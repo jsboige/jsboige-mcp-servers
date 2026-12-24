@@ -8,6 +8,8 @@
  * - #5016 (d): a `[REPAIRED]` append without a readable `scope:` / `portée:`
  *   line (messageId, `#NNNN` or `HH:MMZ`) is said with the template; the
  *   message is written anyway. A scope the reader understands is never flagged.
+ * - #5753: a DATED instant of the first line is not a clock face — the post's
+ *   own clock in ISO silences the scan, a relayed dated time is never a title.
  */
 
 import { describe, test, expect } from 'vitest';
@@ -69,6 +71,45 @@ describe('#5515 — heure HH:MMZ de la première ligne en avance', () => {
 
   test('seuil exporté = 2 min', () => {
     expect(FUTURE_TITLE_THRESHOLD_MS).toBe(120000);
+  });
+});
+
+describe('#5753 — un instant DATÉ n’est pas une horloge', () => {
+  // Le cas réel du 24/12 (po-2027, post `[DONE] c.61`) : la première ligne
+  // portait l’horloge du post en ISO et une échéance datée relayée du pré-vol.
+  const c61 = '[DONE] c.61 (horloge lue 2026-12-24T06:30:40Z) — relais : [LOGIN-DATE] 2027-01-16 14:41Z (23 j)';
+  const at24 = (hh: number, mm: number, ss = 0) => new Date(Date.UTC(2026, 11, 24, hh, mm, ss));
+
+  test('l’horloge du post en instant daté : rien (le cas réel)', () => {
+    expect(checkFutureTitleTime(c61, at24(6, 31, 30))).toBeNull();
+  });
+
+  test('une heure citée AVEC sa date n’est pas jugée sur le cadran 24 h', () => {
+    // Avant : « 14:41Z » retenu, +29 370 s d’avance (21 jours vus comme 8 h).
+    expect(checkFutureTitleTime('[DONE] 2027-01-16 14:41Z — relais login', at24(6, 31, 30))).toBeNull();
+  });
+
+  test('le cas d’origine #5515 reste détecté (aucun instant daté)', () => {
+    const check = checkFutureTitleTime('[DONE] a 18:33Z — rapport', new Date(Date.UTC(2026, 11, 18, 18, 14, 44)));
+    expect(check?.written).toBe('18:33Z');
+    expect(check?.aheadSeconds).toBe(1096);
+  });
+
+  test('#5179 — heure locale étiquetée Z : toujours détectée', () => {
+    const check = checkFutureTitleTime('[DONE] a 16:02Z — rapport', new Date(Date.UTC(2026, 11, 23, 15, 57, 28)));
+    expect(check?.written).toBe('16:02Z');
+  });
+
+  test('une heure nue à côté d’un instant daté reste jugée', () => {
+    expect(checkFutureTitleTime('[DONE] 2027-01-16 14:41Z puis 10:07Z', at24(6, 31, 30))?.written).toBe('10:07Z');
+  });
+
+  test('un instant daté plus ancien qu’un jour ne masque pas la garde', () => {
+    expect(checkFutureTitleTime('[DONE] dépôt 2026-12-20T09:00:00Z — titre à 18:33Z', at24(18, 0))?.written).toBe('18:33Z');
+  });
+
+  test('l’horloge du post en ISO avec secondes et millisecondes : rien', () => {
+    expect(checkFutureTitleTime('[DONE] horloge lue 2026-12-24T06:30:40.123Z — rapport', at24(6, 31, 30))).toBeNull();
   });
 });
 
