@@ -169,10 +169,26 @@ def test_pr_revision_end_to_end_and_countertests(monkeypatch, tmp_path):
     assert any("PATCH" in cmd for cmd in calls["gh"])
     assert "Original body" in calls["patched_body"]
     assert "Révision après livraison" in calls["patched_body"]
-    assert "1 (code)" in calls["patched_body"]
+    assert "- Cellules opérateur : 1 — indices (base 0) 1 (code)." in calls["patched_body"]
     assert ("checkout", "-B", BRANCH) in calls["git"]
     assert not any("origin/main" in cmd for cmd in calls["git"])
     assert not any(cmd[1:2] == ["repos/owner/repo/pulls"] for cmd in calls["gh"])
+
+
+def test_the_revision_section_names_a_count_and_zero_based_indices(monkeypatch, tmp_path):
+    """Issue #2305: « Cellules opérateur : 0 (markdown), 32 (markdown) » read as a count
+    (« 0 operator cells »). The PR-body section and the delivery comment now say how many
+    cells were revised and that the numbers are 0-based indices."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert ("- Cellules opérateur : 1 — indices (base 0) 1 (code)."
+            in calls["patched_body"])
+    comment = next(a[len("body="):] for cmd in calls["gh"]
+                   if len(cmd) > 1 and cmd[1].endswith("/comments")
+                   for a in cmd if a.startswith("body="))
+    assert "1 cellule(s)" in comment
+    assert "indices (base 0) 1 (code)" in comment
 
 
 # ------------------------------------------------ 20/12, grain #32884 (CoursIA PR #32892)
