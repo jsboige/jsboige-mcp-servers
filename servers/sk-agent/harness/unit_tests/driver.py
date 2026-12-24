@@ -446,6 +446,9 @@ def work(target, args, model, sandboxes):
             gained = sum(1 for k in kills.values() if k) - before
         else:
             gained = 0
+        # A mutant that a later round cannot load leaves the count, with what an earlier round credited.
+        for mutant in invalid:
+            kills.pop(mutant, None)
         info["killed"] = sum(1 for k in kills.values() if k)
         record["rounds"].append(info)
         for test, body, detail in failures:

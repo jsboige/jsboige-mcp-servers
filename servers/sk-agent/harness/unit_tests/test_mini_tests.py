@@ -889,3 +889,32 @@ def test_a_run_cut_by_the_engine_is_not_a_whole_answer(frozen, tmp_path, monkeyp
     whole = {"functions": []}
     assert ask.mark_untreated(whole, [{"function": "second"}], [other], 0) == {"functions": []}
 
+
+def test_a_mutant_that_stops_loading_takes_its_earlier_credit_with_it(tmp_path):
+    (tmp_path / "a.py").write_text(SOURCE, "utf-8")
+
+    class Model:
+        rounds = 0
+
+        def ask(self, prompt, mode):
+            self.rounds += 1
+            test = "def test_%d():\n    assert mod.pick([4]) == [7]\n" % self.rounds
+            return {"text": "```python\n" + test + "```", "finish": "stop", "in": 1, "out": 1, "seconds": 0.0}
+
+    class Box:
+        def run(self, job):
+            if job.get("import_only"):
+                return {"outcomes": {"test_import": "passed"}}
+            (name,) = [n for n in ("test_1", "test_2") if "def %s(" % n in job["tests"]]
+            ids = [str(m["id"]) for m in job["mutants"]]
+            # The first test is credited with mutant 0, which the second round cannot load.
+            kills = {ids[0]: ["test_1"]} if name == "test_1" else {ids[0]: ["<import>"], ids[1]: ["test_2"]}
+            return {"base": {"outcomes": {name: "passed"}}, "kills": kills}
+
+    boxes = queue.Queue()
+    boxes.put(Box())
+    args = argparse.Namespace(copy=tmp_path, repo_name="r", sha="abc", model="m", arm="a",
+                              modes=["off", "off"], mutants=40, enough=1.0)
+    record = driver.work({"path": "a.py", "function": "pick", "fingerprint": "f"}, args, Model(), boxes)
+    assert record["killed"] == 1 and record["mutants"] == len(mutate.make_mutants(SOURCE, "pick")) - 1
+    assert list(record["tests"]) == ["test_2"]
