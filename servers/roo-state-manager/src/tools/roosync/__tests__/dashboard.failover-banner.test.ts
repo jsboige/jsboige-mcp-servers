@@ -36,6 +36,47 @@ describe('#5106 trailing session notice', () => {
   });
 });
 
+// One fixture per ending of claudish `SERVING_NOTICE_SEGMENT` (packages/cli/src/fork/failover.ts),
+// shaped as `buildStreamNoticeText` / `buildWalkNoticeText` write them. The fourth ending
+// ("equivalent to the nominal X model's") is SESSION_NOTICE above.
+const SERVING_HEAD = '[claudish] You are serving this session as GLM-4.6 (`zai@glm-4.6`) — the 2nd fallback for the Sonnet role, because the nominal Sonnet model and Terra ahead of you are also temporarily exhausted. Remaining fallbacks: DeepSeek Flash. ';
+const SERVING_NOTICES: Array<[string, string]> = [
+  ['weaker than the nominal', `${SERVING_HEAD}Capability note: GLM-4.6 is weaker than the nominal Sonnet model; the inherited context may reflect the nominal's stronger output.`],
+  ['weaker than the nominal, typographic apostrophe', `${SERVING_HEAD}Capability note: GLM-4.6 is weaker than the nominal Sonnet model; the inherited context may reflect the nominal’s stronger output.`],
+  ['stronger than the nominal', `${SERVING_HEAD}Capability note: GLM-4.6 is stronger than the nominal Sonnet model.`],
+  ['roughly equivalent, armed cascade', `${SERVING_HEAD}Capability is roughly equivalent; continue the work as normal.`],
+  ['roughly equivalent to the nominal (walk)', SESSION_NOTICE],
+];
+
+describe('#5106 every ending of the serving notice', () => {
+  it.each(SERVING_NOTICES)('removes a glued notice: %s', (_name, notice) => {
+    expect(stripTrailingSessionNotice(`- Suite planifiée.${notice}`)).toBe('- Suite planifiée.');
+  });
+  it('keeps a notice the operator note follows', () => {
+    const text = `Corps.\n${SERVING_HEAD}Capability is roughly equivalent; continue the work as normal. Note opérateur.`;
+    expect(stripTrailingSessionNotice(text)).toBe(text);
+  });
+});
+
+describe('#5106 the status goes through stripFailoverNotice too', () => {
+  const STATUS_BODY = '## État\n\n- Siège sain.';
+  const BANNER = '**[claudish] Failover model active.**\n\n`sonnet` is being served by **Terra** (`cx@gpt-6.1-terra`) — the 1st fallback.\n\nThe nominal model is restored automatically as the cascade of budget substitutions clears.';
+
+  it('strips a serving notice glued to a status', () => {
+    expect(stripFailoverNotice(`${STATUS_BODY}${SESSION_NOTICE}`).content).toBe(STATUS_BODY);
+  });
+  it('strips both notices whichever comes last', () => {
+    expect(stripFailoverNotice(`${STATUS_BODY}${SESSION_NOTICE}\n\n${BANNER}`).content).toBe(STATUS_BODY);
+    expect(stripFailoverNotice(`${STATUS_BODY}\n\n${BANNER}\n\n${SESSION_NOTICE}`).content).toBe(STATUS_BODY);
+  });
+  it('is idempotent and leaves a quoted notice in prose alone', () => {
+    const once = stripFailoverNotice(`${STATUS_BODY}${SESSION_NOTICE}`).content;
+    expect(stripFailoverNotice(once).content).toBe(once);
+    const quoted = `- Exemple : \`\`${SESSION_NOTICE}\`\``;
+    expect(stripFailoverNotice(quoted).content).toBe(quoted);
+  });
+});
+
 const EM = '—'; // em dash, as the hub emits it
 
 const ENGLISH_FULL = `## [ws] — État au 2026-12-03

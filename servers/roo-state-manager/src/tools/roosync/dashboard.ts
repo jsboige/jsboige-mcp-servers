@@ -9416,8 +9416,13 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
   return { fallbackReason: 'failover-active (no served-model line)' };
 }
 
-// The measured third notice can be glued to the preceding summary line. Require
-// its complete observed ending: an opener alone may be a quotation or ordinary text.
+// #5106 — the third hub notice has no line of its own: a model glues it to the preceding
+// summary or status line. The hub writes it with one of four fixed endings, taken from its
+// own recogniser `SERVING_NOTICE_SEGMENT` in claudish `packages/cli/src/fork/failover.ts`
+// (`.` before `s` also matches the U+2019 apostrophe a model retypes). A complete ending at
+// the end of the text is required: an opener alone may be a quotation or ordinary text.
+const SERVING_NOTICE_TAIL = /^\[claudish\] You are serving this session as [^\r\n]*?(?:Capability note: [^\r\n]*?is weaker than the nominal [A-Za-z]+ model; the inherited context may reflect the nominal.s stronger output\.|Capability note: [^\r\n]*?is stronger than the nominal [A-Za-z]+ model\.|Capability is roughly equivalent; continue the work as normal\.|Capability is roughly equivalent to the nominal [A-Za-z]+ model.s\.)\s*$/;
+
 export function stripTrailingSessionNotice(text: string): string {
   const opener = '[claudish] You are serving this session as ';
   const start = text.lastIndexOf(opener);
@@ -9428,8 +9433,7 @@ export function stripTrailingSessionNotice(text: string): string {
   if ((line.match(/`/g)?.length ?? 0) % 2 !== 0 ||
       (line.match(/"/g)?.length ?? 0) % 2 !== 0 ||
       /['“‘]$/.test(line)) return text;
-  const suffix = text.slice(start);
-  if (!/^\[claudish\] You are serving this session as [^\r\n]+\. Capability is roughly equivalent to the nominal [^\r\n]+ model's\.\s*$/.test(suffix)) return text;
+  if (!SERVING_NOTICE_TAIL.test(text.slice(start))) return text;
   return prefix.trimEnd();
 }
 
@@ -9443,6 +9447,9 @@ export function stripTrailingSessionNotice(text: string): string {
  * A status can carry MORE THAN ONE notice (a banner a previous regeneration kept,
  * plus a restored notice after a later call — measured back-to-back, 09/12): every
  * block is stripped, and the FIRST failover banner's facts are the telemetry.
+ * The "You are serving this session as …" notice is stripped here too, so that every
+ * path (status and summary) goes through one function; it runs after the banner blocks
+ * so that a banner following it cannot keep it in place.
  */
 export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
   let content = text;
@@ -9452,7 +9459,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
   for (let round = 0; round < 4; round++) {
     const lines = content.split('\n');
     const start = lines.findIndex(line => HUB_NOTICE_START.test(line));
-    if (start === -1) return { content, notice };
+    if (start === -1) break;
     const restored = RESTORED_NOTICE_START.test(lines[start]);
     // The block runs from its opening line through every row that belongs to it and
     // stops at the first real content row (`## heading`, `---`, an ordinary status
@@ -9473,7 +9480,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
     while (after.length > 0 && after[0].trim() === '') after.shift();
     content = [...before, ...after].join('\n');
   }
-  return { content, notice };
+  return { content: stripTrailingSessionNotice(content), notice };
 }
 
 /**
@@ -9705,7 +9712,7 @@ async function condenseIntercom(
   // written as STATUS/SUMMARY content, and keep what it said as structured
   // telemetry. Both legs can carry their own banner (they are separate calls).
   const statusFailover = newStatus !== null ? stripFailoverNotice(newStatus) : null;
-  const summaryFailover = llmSummary !== null ? stripFailoverNotice(stripTrailingSessionNotice(llmSummary)) : null;
+  const summaryFailover = llmSummary !== null ? stripFailoverNotice(llmSummary) : null;
   if (statusFailover) { newStatus = statusFailover.content; if (statusFailover.notice) stampServedBy(statusCall.stats, statusFailover.notice); }
   // The summary also sheds any preamble before its first heading (arbitration 05/12).
   if (summaryFailover) { llmSummary = stripLeadingPreamble(summaryFailover.content); if (summaryFailover.notice) stampServedBy(summaryCall.stats, summaryFailover.notice); }
@@ -9875,7 +9882,7 @@ async function condenseIntercom(
     llmSummary = summaryPreScrub.scrubbed;
   }
   {
-    const guard = stripFailoverNotice(stripTrailingSessionNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled())));
+    const guard = stripFailoverNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled()));
     llmSummary = guard.content;
     if (guard.notice && !summaryCall.stats.servedBy) stampServedBy(summaryCall.stats, guard.notice);
     // #5106 review — the guard makes its OWN LLM call, and a model answering that
