@@ -9416,6 +9416,27 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
   return { fallbackReason: 'failover-active (no served-model line)' };
 }
 
+// #5106 — the third hub notice has no line of its own: a model glues it to the preceding
+// summary or status line. The hub writes it with one of four fixed endings, taken from its
+// own recogniser `SERVING_NOTICE_SEGMENT` in claudish `packages/cli/src/fork/failover.ts`
+// (`.` before `s` also matches the U+2019 apostrophe a model retypes). A complete ending at
+// the end of the text is required: an opener alone may be a quotation or ordinary text.
+const SERVING_NOTICE_TAIL = /^\[claudish\] You are serving this session as [^\r\n]*?(?:Capability note: [^\r\n]*?is weaker than the nominal [A-Za-z]+ model; the inherited context may reflect the nominal.s stronger output\.|Capability note: [^\r\n]*?is stronger than the nominal [A-Za-z]+ model\.|Capability is roughly equivalent; continue the work as normal\.|Capability is roughly equivalent to the nominal [A-Za-z]+ model.s\.)\s*$/;
+
+export function stripTrailingSessionNotice(text: string): string {
+  const opener = '[claudish] You are serving this session as ';
+  const start = text.lastIndexOf(opener);
+  if (start < 0) return text;
+  const prefix = text.slice(0, start);
+  const line = prefix.slice(prefix.lastIndexOf('\n') + 1);
+  // Do not mistake a quoted example for a hub notice.
+  if ((line.match(/`/g)?.length ?? 0) % 2 !== 0 ||
+      (line.match(/"/g)?.length ?? 0) % 2 !== 0 ||
+      /['“‘]$/.test(line)) return text;
+  if (!SERVING_NOTICE_TAIL.test(text.slice(start))) return text;
+  return prefix.trimEnd();
+}
+
 /**
  * #5106 — remove the hub's failover banner — and, since R3, its "Nominal model
  * restored" notice — from an LLM output and return the facts a failover banner
@@ -9426,6 +9447,9 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
  * A status can carry MORE THAN ONE notice (a banner a previous regeneration kept,
  * plus a restored notice after a later call — measured back-to-back, 09/12): every
  * block is stripped, and the FIRST failover banner's facts are the telemetry.
+ * The "You are serving this session as …" notice is stripped here too, so that every
+ * path (status and summary) goes through one function; it runs after the banner blocks
+ * so that a banner following it cannot keep it in place.
  */
 export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
   let content = text;
@@ -9435,7 +9459,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
   for (let round = 0; round < 4; round++) {
     const lines = content.split('\n');
     const start = lines.findIndex(line => HUB_NOTICE_START.test(line));
-    if (start === -1) return { content, notice };
+    if (start === -1) break;
     const restored = RESTORED_NOTICE_START.test(lines[start]);
     // The block runs from its opening line through every row that belongs to it and
     // stops at the first real content row (`## heading`, `---`, an ordinary status
@@ -9456,7 +9480,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
     while (after.length > 0 && after[0].trim() === '') after.shift();
     content = [...before, ...after].join('\n');
   }
-  return { content, notice };
+  return { content: stripTrailingSessionNotice(content), notice };
 }
 
 /**
