@@ -211,7 +211,7 @@ export function looksLikeSecretValue(value: string): boolean {
  * pas (sinon `projectSettingsSafe` puis `formatValue` dégraderaient un marqueur
  * en digest, et les passes embarquées se masqueraient l'une l'autre).
  */
-function hasRedactionMarkers(value: string): boolean {
+export function hasRedactionMarkers(value: string): boolean {
   return (
     value.includes('<credentials@>') || // marqueurs hérités (anciens snapshots)
     value.includes('<redacted>') ||
@@ -272,8 +272,8 @@ function redactUrlCore(value: string, parsed: URL): string {
  * même discrimination par empreinte. Idempotent.
  */
 export function redactUrlCredentials(value: string): string {
-  if (hasRedactionMarkers(value)) return value;
   return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate) => {
+    if (hasRedactionMarkers(candidate)) return candidate;
     let url: URL;
     try {
       url = new URL(candidate);
@@ -300,7 +300,6 @@ export function redactUrlCredentials(value: string): string {
  * query-string de `redactValue` : deux secrets différents restent distinguables.
  */
 export function redactAssignedSecrets(value: string): string {
-  if (hasRedactionMarkers(value)) return value;
   let out = value;
   // Jeton `Bearer <tok>` au milieu de la chaîne (`-H "Authorization: Bearer …"`).
   out = out.replace(/(Bearer\s+)([A-Za-z0-9._-]{8,})/gi,
@@ -310,7 +309,7 @@ export function redactAssignedSecrets(value: string): string {
   // valeur déjà marquée (posée par redactUrlCredentials) n'est pas re-digérée.
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^\s"'`;|&]{6,})/g,
     (m, name: string, eq: string, val: string) =>
-      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val)) && !val.startsWith('<redacted:')
+      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val)) && !hasRedactionMarkers(val)
         ? `${name}${eq}<redacted:sha256=${secretDigest(val)}>`
         : m
   );
@@ -319,7 +318,7 @@ export function redactAssignedSecrets(value: string): string {
   // traité par la passe du dessus (sa valeur est le marqueur, pas un secret).
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(:\s+)([^\s"';|&]{6,})/g,
     (m, name: string, sep: string, val: string) =>
-      isSensitiveQueryParamName(name) && !/^Bearer$/i.test(val) && !val.startsWith('<redacted:')
+      isSensitiveQueryParamName(name) && !/^Bearer$/i.test(val) && !hasRedactionMarkers(val)
         ? `${name}${sep}<redacted:sha256=${secretDigest(val)}>`
         : m
   );

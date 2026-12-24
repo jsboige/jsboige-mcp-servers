@@ -1,6 +1,12 @@
 import { homedir } from 'os';
 import { join, sep, isAbsolute, normalize } from 'path';
 import { findRooExtensionsRoot } from '../utils/repo-root.js';
+import {
+  hasRedactionMarkers,
+  looksLikeSecretValue,
+  redactUrlCredentials,
+  redactAssignedSecrets,
+} from './ClaudeSettingsService.js';
 
 export type ConfigType = 'mcp_config' | 'mode_definition' | 'profile_settings' | 'roomodes_config' | 'model_config' | 'rules_config';
 
@@ -17,6 +23,7 @@ export interface INormalizationService {
 }
 
 export class ConfigNormalizationService implements INormalizationService {
+  // Name-based masking stays; value-based masking below covers credentials under other names (#5751).
   private readonly SENSITIVE_KEYS = ['apiKey', 'token', 'password', 'secret', 'key', 'auth'];
   private readonly HOME_PLACEHOLDER = '%USERPROFILE%'; // Standardisé pour Windows/Linux dans le JSON
   private readonly ROOT_PLACEHOLDER = '%ROO_ROOT%';
@@ -31,7 +38,12 @@ export class ConfigNormalizationService implements INormalizationService {
    */
   public async normalize(content: any, type: ConfigType): Promise<any> {
     const context = this.contextOverride || this.getCurrentContext();
-    return this.processObject(content, context, 'normalize');
+    const result = this.processObject(content, context, 'normalize');
+    // Role prose may contain literal `NAME=value`; only MCP config gets value-based masking (#5751).
+    if (type === 'mcp_config') {
+      this.maskSecretsByValue(result);
+    }
+    return result;
   }
 
   /**
@@ -114,8 +126,8 @@ export class ConfigNormalizationService implements INormalizationService {
 
     const result: any = {};
     for (const [key, value] of Object.entries(obj)) {
-      // Gestion des secrets
-      if (this.isSensitiveKey(key)) {
+      // Value-masked placeholders can occur under any key (#5751).
+      if (this.isSensitiveKey(key) || this.isSecretPlaceholder(value)) {
         if (mode === 'normalize') {
           // Si la valeur est déjà un placeholder de secret, on la laisse telle quelle
           if (typeof value === 'string' && value.startsWith('{{SECRET:') && value.endsWith('}}')) {
@@ -150,6 +162,33 @@ export class ConfigNormalizationService implements INormalizationService {
       result[key] = this.processObject(value, context, mode);
     }
     return result;
+  }
+
+  /** Mask inline and whole-value credentials regardless of their key (#5751). */
+  private maskSecretsByValue(obj: any): void {
+    if (obj === null || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) {
+      for (const item of obj) this.maskSecretsByValue(item);
+      return;
+    }
+    for (const [key, value] of Object.entries(obj)) {
+      if (value === null || typeof value !== 'object') {
+        if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
+          let out = redactUrlCredentials(value);
+          out = redactAssignedSecrets(out);
+          if (looksLikeSecretValue(out)) {
+            out = hasRedactionMarkers(out) ? out : `{{SECRET:${key}}}`;
+          }
+          obj[key] = out;
+        }
+      } else {
+        this.maskSecretsByValue(value);
+      }
+    }
+  }
+
+  private isSecretPlaceholder(value: unknown): boolean {
+    return typeof value === 'string' && value.startsWith('{{SECRET:') && value.endsWith('}}');
   }
 
   private processValue(value: any, context: MachineContext, mode: 'normalize' | 'denormalize'): any {
