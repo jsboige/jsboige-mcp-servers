@@ -168,23 +168,30 @@ export class ConfigNormalizationService implements INormalizationService {
   private maskSecretsByValue(obj: any): void {
     if (obj === null || typeof obj !== 'object') return;
     if (Array.isArray(obj)) {
-      for (const item of obj) this.maskSecretsByValue(item);
+      for (let i = 0; i < obj.length; i++) {
+        const item = obj[i];
+        if (item !== null && typeof item === 'object') {
+          this.maskSecretsByValue(item);
+        } else if (typeof item === 'string' && item.length > 0 && !this.isSecretPlaceholder(item)) {
+          obj[i] = this.maskString(item, String(i));
+        }
+      }
       return;
     }
     for (const [key, value] of Object.entries(obj)) {
-      if (value === null || typeof value !== 'object') {
-        if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
-          let out = redactUrlCredentials(value);
-          out = redactAssignedSecrets(out);
-          if (looksLikeSecretValue(out)) {
-            out = hasRedactionMarkers(out) ? out : `{{SECRET:${key}}}`;
-          }
-          obj[key] = out;
-        }
-      } else {
+      if (value !== null && typeof value === 'object') {
         this.maskSecretsByValue(value);
+      } else if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
+        obj[key] = this.maskString(value, key);
       }
     }
+  }
+
+  private maskString(value: string, key: string): string {
+    const withoutUrls = redactUrlCredentials(value);
+    const inline = redactAssignedSecrets(withoutUrls);
+    if (inline !== withoutUrls) return inline;
+    return looksLikeSecretValue(withoutUrls) && !hasRedactionMarkers(withoutUrls) ? `{{SECRET:${key}}}` : withoutUrls;
   }
 
   private isSecretPlaceholder(value: unknown): boolean {

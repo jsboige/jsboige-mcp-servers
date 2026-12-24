@@ -38,6 +38,21 @@ function userScopePackage(): any {
 }
 
 describe('ConfigNormalizationService — value-based secret masking (#5751)', () => {
+  test('credentials embedded in MCP argument arrays are masked inline', async () => {
+    const service = new ConfigNormalizationService(windowsContext);
+    const opaqueCredential = 's' + 'k-ant-' + 'a1B2'.repeat(6);
+    const out = await service.normalize(
+      { mcpServers: { hub: { args: ['--api-key=' + opaqueCredential, '-H', 'Authorization: Bearer abcdefgh12345678', '--design=dark', '--author=jd'] } } },
+      'mcp_config'
+    );
+    const args = out.mcpServers.hub.args;
+    expect(args[0]).toMatch(/^--api-key=<redacted:sha256=[0-9a-f]{16}>$/);
+    expect(args[2]).toMatch(/^Authorization: Bearer <redacted:sha256=[0-9a-f]{16}>$/);
+    expect(args.slice(3)).toEqual(['--design=dark', '--author=jd']);
+    expect(JSON.stringify(out)).not.toContain(opaqueCredential);
+    expect(JSON.stringify(out)).not.toContain('abcdefgh12345678');
+  });
+
   test('a credential under a name outside SENSITIVE_KEYS never reaches the package in clear', async () => {
     const service = new ConfigNormalizationService(windowsContext);
     const out = await service.normalize(userScopePackage(), 'mcp_config');
