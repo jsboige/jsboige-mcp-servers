@@ -16,13 +16,22 @@
  * stored row: the store has no update or delete path, so the middle a window
  * omitted stays omitted (`displacedRows` reports it).
  *
- * The anchor must be UNIQUE in the transcript, and that is proven over the WHOLE
- * stream before anything is written: the transcript is walked twice — once to
- * count the rows that carry the stored top's identity, once to write what
- * follows it. An ambiguous anchor writes nothing (`ambiguous-anchor`): a wrong
+ * The anchor must be PROVEN over the whole stream before anything is written:
+ * the transcript is walked twice — once to count the rows that carry the stored
+ * top's identity, once to write what follows it. #5645: the anchor need not be
+ * unique — the store can hold the same top TWICE (a compaction replays an
+ * entry), and the writer's rule (ms#2249) then applies: with n stored copies,
+ * the anchor is the n-th transcript match — taken only when that boundary is
+ * PROVEN against the store (#5266): the transcript rows from the first copy to
+ * the n-th are the last rows the store holds. With ONE stored copy and several
+ * matches (#5645, coordinator 23/12), that rule compares the first match with
+ * itself and proves nothing: the anchor is the match the rows the store holds
+ * UNDER its top precede in the transcript, and none or several fitting is
+ * `ambiguous-anchor` too. An anchor that is neither absent nor that proven
+ * match writes nothing (`ambiguous-anchor`): a wrong
  * anchor would number the rows that follow an EARLIER copy of the stored top,
- * and the rows the store already holds (past its 256-row tail) would be written
- * a second time, at new seqs, forever.
+ * or skip the rows a replay left between two copies, and the store has no
+ * update or delete path to undo either.
  *
  * Bounded on purpose: `limit` sessions per run, `maxRowsPerSession` rows per
  * session. Re-running continues from the new stored top.
@@ -61,6 +70,8 @@ export type HealStatus =
    * The store's lag for this task is under the floor (`minLagHours`), or is an
    * epoch artefact (more than 3 650 days — a timestamp read in the wrong unit).
    * Reported only for the tasks a run was asked for by name (`explainSkipped`).
+   * A task asked for by name skips the floor (`explicitTasks`): #5266 — a
+   * session whose header is late too is compared with the store, not skipped.
    */
   | 'not-frozen'
   /** This seat holds no transcript for the task. */
@@ -70,8 +81,12 @@ export type HealStatus =
   | 'no-anchor'
   | 'already-complete'
   /**
-   * #5266: the stored top is carried by more than one row of the transcript —
-   * the anchor is not unique, so the boundary is unknown. Nothing was written.
+   * #5266: the boundary is unknown, so nothing was written. #5645: the anchor is
+   * the n-th copy of the stored top, by the number of copies the STORE holds
+   * (ms#2249). It is refused when the transcript carries FEWER copies than the
+   * store holds; when no row carries the top's content while several share its
+   * ts and role; and when the transcript rows from the first copy to the n-th
+   * are not proven to be the rows the store holds under its top (#5266).
    */
   | 'ambiguous-anchor'
   /** #5266: apply mode ran but the store did not gain the planned rows. */
@@ -136,6 +151,17 @@ export interface HealOptions {
   apply?: boolean;
   /** Only sessions frozen at least this long. Default 24. */
   minLagHours?: number;
+  /**
+   * #5266 — the tasks in `taskIds` were asked for BY NAME (the CLI's `--task`):
+   * the lag floor is skipped and the transcript is compared with the store, so
+   * a session whose header is late too (its `header_last_ts` at or behind the
+   * last stored row) is still healed when the transcript runs past it. The
+   * floor stays on the whole-seat scan, where it is what saves reading
+   * thousands of files. Measured on ai-01 (22/12): three sessions whose header
+   * and rows were refused together answered `not-frozen` under `--task` even
+   * with `--min-lag-hours 0`.
+   */
+  explicitTasks?: boolean;
   /** Max sessions processed per run. */
   limit?: number;
   /** Max rows written per session. Default 100 000. */
@@ -273,8 +299,28 @@ interface AnchorScan {
   exactMatches: number;
   /** Rows carrying the anchor's ts and role alone, but not its content. */
   weakMatches: number;
-  /** Position of the first exact match in the transcript's row order (-1: none). */
-  exactIndex: number;
+  /**
+   * Positions of the exact matches, in the transcript's row order. Every one of
+   * them: the n-th copy rule (#5645) picks one by the number of STORED copies,
+   * which pass 1 does not know — positions only, never the rows themselves.
+   */
+  exactPositions: number[];
+  /**
+   * #5266 — the identity keys (`messageKey`) of the transcript rows from the
+   * FIRST exact match on, in row order, at most the stored tail's length of
+   * them. Keys, never the rows: enough to prove that the rows between the
+   * first copy and the n-th are the rows the store holds under its top.
+   */
+  keysFromFirstMatch: string[];
+  /**
+   * #5645 (coordinator, 23/12) — exact matches that the rows the store holds
+   * UNDER its top precede in the transcript (`precedesLikeStore`), and the
+   * position of the last of them (-1: none) — read only when `fitCount` is 1,
+   * where first and last are the same match. For the ONE stored copy case:
+   * the n-th copy rule would compare the first match with itself.
+   */
+  fitCount: number;
+  fitPosition: number;
   /** Position of the first weak match in the transcript's row order (-1: none). */
   weakIndex: number;
   /** Rows the transcript yielded. */
@@ -284,28 +330,130 @@ interface AnchorScan {
 }
 
 /**
- * #5266 — the anchor must be UNIQUE in the transcript.
+ * #5266 — the anchor's position is PROVEN, never guessed; #5645 — it need not
+ * be unique.
  *
  * The store has no UPDATE and no DELETE on `messages`: a row written at the
  * wrong position stays there forever. The transcript, on the other hand, can
  * carry the stored top's identity MORE THAN ONCE (a compaction replays an
- * entry, an empty content makes many rows look alike). Anchoring on the first
- * copy would number the rows that follow it from the stored top — writing the
- * rows the store already holds (past its 256-row tail) a second time, at new
- * seqs. Anchoring on the last copy would skip the rows in between.
+ * entry, an empty content makes many rows look alike) — and so can the STORE,
+ * when the same top was ingested from two slices. Anchoring on the first copy
+ * would number the rows that follow it from the stored top — writing the rows
+ * the store already holds (past its 256-row tail) a second time, at new seqs.
+ * Anchoring on the last copy would skip the rows in between.
  *
- * The same discipline as the writer's `appendAnchoredRows`: the exact identity
- * must be unique; when it is absent, the weaker one (ts and role alone — a row
- * written before the content was cut the way it is today keeps its ts and role)
- * must be unique too. An ambiguous match is NOT resolved by falling through to
- * the weaker identity: that weaker identity would pick a different boundary.
+ * The same discipline as the writer's `appendAnchoredRows` (ms#2249), in the
+ * writer's own order. ONE exact match is the anchor, whatever the store holds.
+ * SEVERAL: with `storedCopies` copies of the top's identity in the store, the
+ * anchor is the `storedCopies`-th exact match in the transcript — the rows
+ * between that copy and a later one are the missing end, not duplicates.
+ * ONE stored copy with several matches (#5645, coordinator 23/12) is NOT the
+ * first match: the n-th copy rule would compare it with itself and prove
+ * nothing. The anchor is the match the rows the store holds UNDER its top
+ * precede in the transcript (`precedesLikeStore`); none or several fit is
+ * `ambiguous-anchor`.
+ * Fewer matches than stored copies is NOT resolved by taking the last one: the
+ * store holds a copy the transcript does not carry, so the boundary is not
+ * proven. When there is no exact match, the weaker identity (ts and role alone
+ * — a row written before the content was cut the way it is today keeps its ts
+ * and role) must be unique: it has no stored copy count to resolve several
+ * matches.
+ *
+ * #5266 (coordinator, 22/12): the n-th match is TAKEN only when the boundary
+ * is proven against the store (`boundaryProven`). The count alone does not
+ * place it: a copy replayed elsewhere in the transcript makes the n-th match a
+ * row the store never stopped at, and nothing could ever undo that.
  */
-function resolveAnchor(scan: AnchorScan): { index: number; ambiguous: boolean } {
-  if (scan.exactMatches > 1) return { index: -1, ambiguous: true };
-  if (scan.exactMatches === 1) return { index: scan.exactIndex, ambiguous: false };
-  if (scan.weakMatches > 1) return { index: -1, ambiguous: true };
-  if (scan.weakMatches === 1) return { index: scan.weakIndex, ambiguous: false };
-  return { index: -1, ambiguous: false };
+function resolveAnchor(
+  scan: AnchorScan,
+  storedCopies: number | undefined,
+  tail: MessageRow[]
+): { index: number; ambiguous: boolean; unproven: boolean } {
+  if (scan.exactMatches === 1) return { index: scan.exactPositions[0], ambiguous: false, unproven: false };
+  if (scan.exactMatches > 1) {
+    if (storedCopies === undefined || storedCopies <= 0 || scan.exactMatches < storedCopies) {
+      return { index: -1, ambiguous: true, unproven: false };
+    }
+    if (storedCopies === 1) {
+      // #5645 (coordinator, 23/12): ONE stored copy and several matches — the
+      // n-th copy rule would compare the first match with itself and prove
+      // nothing. The anchor is the match the rows the store holds UNDER its
+      // top precede in the transcript; none or several fit is no boundary.
+      if (scan.fitCount === 1) return { index: scan.fitPosition, ambiguous: false, unproven: false };
+      return { index: -1, ambiguous: true, unproven: scan.fitCount === 0 };
+    }
+    const nth = scan.exactPositions[storedCopies - 1];
+    if (!boundaryProven(scan, nth, tail)) return { index: -1, ambiguous: true, unproven: true };
+    return { index: nth, ambiguous: false, unproven: false };
+  }
+  if (scan.weakMatches > 1) return { index: -1, ambiguous: true, unproven: false };
+  if (scan.weakMatches === 1) return { index: scan.weakIndex, ambiguous: false, unproven: false };
+  return { index: -1, ambiguous: false, unproven: false };
+}
+
+/**
+ * #5266 — is the n-th exact match the boundary? Only when the transcript rows
+ * from the FIRST copy to the n-th, in order, are the last rows the store holds:
+ * adjacent twins (the multi-block answer) are the common case, and a copy
+ * replayed further on is proven the same way when the rows between were stored
+ * under the top. Anything else — a replay the store never saw, twins the store
+ * does not hold side by side, copies too far apart for the tail to reach — is
+ * not proven, so not written.
+ */
+function boundaryProven(scan: AnchorScan, nth: number, tail: MessageRow[]): boolean {
+  const span = nth - scan.exactPositions[0] + 1;
+  if (span > scan.keysFromFirstMatch.length || span > tail.length) return false;
+  const under = tail.length - span;
+  for (let k = 0; k < span; k++) {
+    if (scan.keysFromFirstMatch[k] !== messageKey(tail[under + k])) return false;
+  }
+  return true;
+}
+
+/**
+ * #5645 (coordinator, 23/12) — ONE stored copy and several matches: is this
+ * match the one the rows the store holds UNDER its top precede? `window` is a
+ * ring of the last `underKeys.length` transcript row keys, oldest at
+ * `windowAt`; the keys are never more than the stored tail holds. A match with
+ * fewer rows before it than the store holds under its top cannot fit.
+ */
+function precedesLikeStore(window: string[], windowAt: number, underKeys: string[]): boolean {
+  const under = underKeys.length;
+  for (let k = 0; k < under; k++) {
+    if (window[(windowAt + k) % under] !== underKeys[k]) return false;
+  }
+  return true;
+}
+
+/**
+ * #5645 (coordinator, 23/12) — ONE stored copy, several transcript matches:
+ * none of them is the anchor, and this says why.
+ */
+function singleCopyError(copies: string, fitCount: number, underCount: number): string {
+  if (underCount === 0) {
+    return `${copies}, and the store holds no row under its top — no match can be told apart, nothing was written`;
+  }
+  if (fitCount === 0) {
+    return `${copies}, but no match is preceded by the rows the store holds under its top — the boundary is not proven, nothing was written`;
+  }
+  return `${copies}, and ${fitCount} matches are preceded by the rows the store holds under its top — the boundary cannot be told apart, nothing was written`;
+}
+
+/**
+ * #5645 — the heal's equivalent of the writer's `countStoredCopiesOf`
+ * (`PgUnifiedStoreWriter`): how many copies of the top's identity the store
+ * holds at or below the stored top's seq. The stored rows at the top's
+ * instant, filtered on the same identity — a row of another role at that
+ * instant is not a copy. One round trip, read for a twinned top ONLY.
+ */
+async function countStoredCopies(
+  writer: IUnifiedStoreWriter,
+  taskId: string,
+  anchor: MessageRow,
+  maxSeq: number
+): Promise<number> {
+  const stored = await writer.readMessagesAt(taskId, [anchor.ts], maxSeq);
+  return stored.filter(row => sameMessage(row, anchor)).length;
 }
 
 /**
@@ -319,31 +467,55 @@ function sameStoredRow(stored: MessageRow, planned: MessageRow): boolean {
 /**
  * #5266 — pass 1 of the heal: walk the WHOLE transcript and count the rows
  * that could be the anchor. Nothing is written here; what this pass counts is
- * what lets pass 2 write past an anchor that is provably unique. It holds
- * counts and positions, never the rows: a whole long session does not fit in
- * memory, and the cost of the second walk is the price of that proof.
+ * what lets pass 2 write past an anchor whose position is proven (#5645: the
+ * n-th exact match, by the stored copy count). It holds counts and positions,
+ * never the rows: a whole long session does not fit in memory, and the cost of
+ * the second walk is the price of that proof.
  */
 async function scanAnchor(
   transcriptPath: string,
   taskId: string,
   anchor: MessageRow,
-  chunkRows: number
+  chunkRows: number,
+  maxSpan: number,
+  underKeys: string[]
 ): Promise<AnchorScan> {
   const scan: AnchorScan = {
-    exactMatches: 0, weakMatches: 0, exactIndex: -1, weakIndex: -1, rows: 0, complete: false,
+    exactMatches: 0, weakMatches: 0, exactPositions: [], keysFromFirstMatch: [], fitCount: 0, fitPosition: -1,
+    weakIndex: -1, rows: 0, complete: false,
   };
+  // #5645 (coordinator, 23/12): the last keys of the rows the store holds
+  // UNDER its top are compared with the transcript rows right before each
+  // exact match — a ring of that many keys, never the rows.
+  const under = underKeys.length;
+  const window: string[] = new Array(under);
+  let windowAt = 0;
   const stream = await ClaudeStorageDetector.streamSessionChunks(
     transcriptPath,
     { chunkEntries: chunkRows },
     (sequence) => {
       for (const row of mapConversationSliceToRows(taskId, sequence, 0)) {
         const position = scan.rows++;
-        if (sameMessage(row, anchor)) {
+        const exact = sameMessage(row, anchor);
+        if (exact) {
           scan.exactMatches++;
-          if (scan.exactIndex < 0) scan.exactIndex = position;
+          scan.exactPositions.push(position);
+          if (under > 0 && precedesLikeStore(window, windowAt, underKeys)) {
+            scan.fitCount++;
+            scan.fitPosition = position;
+          }
         } else if (sameTsRole(row, anchor)) {
           scan.weakMatches++;
           if (scan.weakIndex < 0) scan.weakIndex = position;
+        }
+        // From the first copy on, the rows' keys — the proof the n-th copy
+        // needs (`boundaryProven`), and no more of them than the tail can hold.
+        if (scan.exactMatches > 0 && scan.keysFromFirstMatch.length < maxSpan) {
+          scan.keysFromFirstMatch.push(messageKey(row));
+        }
+        if (under > 0) {
+          window[windowAt] = messageKey(row);
+          windowAt = (windowAt + 1) % under;
         }
       }
       return true;
@@ -403,23 +575,38 @@ export async function healFrozenSession(
     const anchor: MessageRow | null = tail.length > 0 ? tail[tail.length - 1] : null;
     const startSeq = range.max_seq + (range.rows > 0 ? 1 : 0);
 
-    // Pass 1: the anchor's position, proven UNIQUE over the whole transcript
-    // before a single row is written (`resolveAnchor`).
+    // Pass 1: the anchor's position, proven over the whole transcript before a
+    // single row is written (`resolveAnchor`).
     let anchorIndex = -1;
     if (anchor !== null) {
-      const scan = await scanAnchor(transcriptPath, taskId, anchor, chunkRows);
-      // Two exact copies are ambiguous whatever the rest of the file holds —
-      // that much a partial read proves. Nothing else: on less than the WHOLE
-      // file the anchor is neither "absent" nor "unique", and nothing is
-      // written on a guess. A read that fails before its first row is no
-      // exception: zero rows make the anchor look ABSENT, and `no-anchor` exits 0.
-      if (!scan.complete && scan.exactMatches <= 1) {
-        throw new Error('the transcript could not be read to its end — the anchor cannot be proven absent or unique, nothing was written');
+      const underKeys = tail.slice(0, -1).map(messageKey);
+      const scan = await scanAnchor(transcriptPath, taskId, anchor, chunkRows, tail.length, underKeys);
+      // A file that was not read to its end places no anchor — one rule for
+      // every count. Before #5645 two exact copies were the exception: they
+      // proved the anchor ambiguous whatever the unread part held. The n-th
+      // copy rule took that proof away: the anchor is now a matter of COUNTS
+      // (the stored copies against the transcript's matches), and an unread
+      // part can always add a match. Nothing is written on a guess. A read that
+      // fails before its first row is no exception: zero rows make the anchor
+      // look ABSENT, and `no-anchor` exits 0.
+      if (!scan.complete) {
+        throw new Error('the transcript could not be read to its end — the anchor cannot be proven absent or placed on its n-th copy, nothing was written');
       }
-      const resolved = resolveAnchor(scan);
+      // #5645 / ms#2249: the transcript carries the top more than once — the
+      // STORE says which copy is the anchor. Read here and only here: a unique
+      // match costs no round trip, as before.
+      const storedCopies = scan.exactMatches > 1
+        ? await countStoredCopies(writer, taskId, anchor, range.max_seq)
+        : undefined;
+      const resolved = resolveAnchor(scan, storedCopies, tail);
       if (resolved.ambiguous) {
+        const copies = `the stored top is carried by ${scan.exactMatches} rows of the transcript and the store holds ${storedCopies} cop${storedCopies === 1 ? 'y' : 'ies'} of it`;
         report.error = scan.exactMatches > 1
-          ? `the stored top is carried by ${scan.exactMatches} rows of the transcript — the anchor is not unique, nothing was written`
+          ? (storedCopies === 1
+            ? singleCopyError(copies, scan.fitCount, underKeys.length)
+            : resolved.unproven
+              ? `${copies}, but the transcript rows from the first copy to the ${storedCopies}-th cannot be proven to be the rows the store holds under its top — the boundary is not proven, nothing was written`
+              : `${copies} — the anchor is not the n-th copy, nothing was written`)
           : `${scan.weakMatches} rows of the transcript share the stored top's ts and role and none its content — the anchor is not unique, nothing was written`;
         return { ...report, status: 'ambiguous-anchor' };
       }
@@ -526,8 +713,9 @@ export async function healFrozenSession(
       return report;
     }
 
-    // Apply: `upsertMessages` is best-effort — `withRetry` swallows the failure
-    // and resolves. The status is therefore decided from the store itself —
+    // Apply: `upsertMessages` is best-effort — it resolves with an outcome
+    // (`ok:false` on failure, #5616) instead of throwing, and the heal ignores
+    // the outcome. The status is therefore decided from the store itself —
     // from the PLANNED rows: what the store holds in the seq range the plan
     // occupies.
     //
@@ -702,7 +890,7 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
       } else if (lag > EPOCH_ARTIFACT_HOURS) {
         totals.epochArtifacts++;
         skip(range.task_id, 'not-frozen', lag, `a lag of ${Math.round(lag / 24)} days is an epoch artefact (a timestamp read in the wrong unit), not a frozen end`);
-      } else if (lag >= minLagHours) {
+      } else if (options.explicitTasks === true || lag >= minLagHours) {
         measured.push({ taskId: range.task_id, lagHours: lag });
       } else {
         skip(range.task_id, 'not-frozen', Math.max(0, lag), `${Math.max(0, lag).toFixed(1)} h behind its header, under the ${minLagHours} h floor`);
@@ -992,8 +1180,8 @@ export async function fillSeqGaps(
       // proof just made, so the fill is declared.
       await options.writer.upsertMessages(plan.slice(at, at + chunkRows), { provenGapFill: true });
     }
-    // `upsertMessages` is best-effort (withRetry resolves); the store is the
-    // witness. The range's own answer is exact: the planned rows are there or
+    // `upsertMessages` is best-effort (it resolves with an outcome, #5616, never
+    // throws); the store is the witness. The range's own answer is exact: the planned rows are there or
     // they are not, and the boundaries tell them from rows that merely occupy
     // the same seqs.
     const last = from + n - 1;

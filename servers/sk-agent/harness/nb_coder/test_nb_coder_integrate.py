@@ -1329,6 +1329,115 @@ def test_twin_links_stay_marked_when_the_series_is_judged_or_unmeasured(tmp_path
             assert "arête nav" in msg and "lien de jumeau + " not in msg
 
 
+def test_marker_free_link_uses_a_plain_twin_paragraph_and_skips_exercises(tmp_path):
+    """Percolation-03 before #34129: its header has an arrow on an unrelated
+    series link; only the unrecognised `Jumeau de ce carnet` paragraph could
+    anchor the Rust twin. Without it the first eligible host was Exercise 1."""
+    for line in ("Jumeau de ce carnet : [Version C#](Solo-01-CSharp.ipynb)",
+                 "**Jumeau de ce carnet** : [Version C#](Solo-01-CSharp.ipynb)"):
+        header = ("# Solo 01\n\n[← Série](../README.md) · Python\n\n"
+                  + line + "\n\nIntroduction.\n")
+        cells = [_md(header),
+                 _md("### Exercice 1 — À vous\n\nTexte.\n"),
+                 _md("## Références\n\n- [Suite](Solo-02-Python.ipynb)\n")]
+        twin = _nb(tmp_path / "T.ipynb", cells)
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb", set(), marked=False)
+        assert plan["how"] == "added-marker-free-link" and plan["cells"] == [0]
+        assert plan["label"] == "Version Rust"
+        assert "".join(plan["_nb"]["cells"][0]["source"]) == header.replace(
+            "ipynb)\n\nIntroduction.",
+            "ipynb)\n\n**Jumeau Rust** : [Version Rust](Solo-01-Rust.ipynb)\n\nIntroduction.")
+        assert plan["_nb"]["cells"][1]["source"] == cells[1]["source"]
+    # A hot header is still never edited; the link goes to the next normal host.
+    cells = [dict(_md(header), id="intro"),
+             _md("### Exercice 1\n\nTexte.\n"), _md("## Conclusion\n\nBilan.\n")]
+    twin = _nb(tmp_path / "Hot.ipynb", cells)
+    plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb", {"intro"}, marked=False)
+    assert plan["how"] == "added-marker-free-link" and plan["cells"] == [2]
+    assert plan["_nb"]["cells"][0]["source"] == cells[0]["source"]
+    assert "".join(plan["_nb"]["cells"][2]["source"]).startswith(
+        "**Jumeau Rust** : [Version Rust](Solo-01-Rust.ipynb)\n\n")
+
+
+def test_a_real_bar_is_extended_beside_an_exercise_or_a_bibliography(tmp_path):
+    """77 of the 1,330 Python notebooks (23/12) carry their bar in a cell that also
+    holds an exercise or a bibliography. Judged on the cell, 16 of them lost it and
+    got a second bar at the top of the notebook."""
+    bar = "**Navigation** : [<< Précédent](Solo-00-Python.ipynb) | [Suivant >>](Solo-02-Python.ipynb)"
+    for text in (
+            # KNOTS-01: the last exercise, a break, the closing bar
+            f"### Exercice 5 — Extraire\n\nConsigne.\n\n***\n{bar}\n",
+            # Security-05: the bibliography, a break, the closing bar
+            f"## 7. Références\n\n- Engels et al.\n\n---\n{bar}\n",
+            # SIG-03: no break, the label itself leaves the section
+            f"## Références\n\n- Engels et al.\n\n{bar}\n",
+            # FT-00d: the bar first, the bibliography below
+            f"# Solo 01\n\n{bar}\n\n## Références\n\n- Engels et al.\n"):
+        twin = _nb(tmp_path / "B.ipynb", [_md("# Titre\n\nTexte.\n"), _md(text)])
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb")
+        assert plan["how"] == "extended-nav-bar" and plan["cells"] == [1]
+        assert "".join(plan["_nb"]["cells"][1]["source"]) == text.replace(
+            bar, bar + " | [jumeau Rust](Solo-01-Rust.ipynb)")
+    # Both copies of the bar are still extended.
+    twin = _nb(tmp_path / "Two.ipynb", [
+        _md(f"{bar}\n\n# Solo 01\n"), _md(f"## Références\n\n- Engels.\n\n***\n{bar}\n")])
+    plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb")
+    assert plan["how"] == "extended-nav-bar" and plan["cells"] == [0, 1]
+    # An arrowed list item of the bibliography is no bar (Structures-02 cell 51).
+    twin = _nb(tmp_path / "Ref.ipynb", [
+        _md(f"{bar}\n\n# Solo 01\n"),
+        _md("## Références\n\n- Carnet source → [Solo 00](Solo-00-Python.ipynb)\n")])
+    plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb")
+    assert plan["how"] == "extended-nav-bar" and plan["cells"] == [0]
+    # « À retenir » then « Références » in one cell: the list of another cell wins.
+    twin = _nb(tmp_path / "Mix.ipynb", [
+        _md("# Solo 01\n\nTexte.\n"),
+        _md("## Pour aller plus loin\n\n- [Suite](Solo-02-Python.ipynb)\n\n"
+            "## Références\n\n- [Source](Solo-00-Python.ipynb)\n")])
+    plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb")
+    out = "".join(plan["_nb"]["cells"][1]["source"])
+    assert plan["how"] == "added-nav-list-item" and plan["cells"] == [1]
+    assert out.index("Solo-01-Rust.ipynb") < out.index("## Références")
+
+
+def test_marker_free_link_goes_above_a_cell_only_outside_exercises_and_references(tmp_path):
+    """GameTheory-04 cell 2 (bibliography) and SemanticKernel-14 cell 5 (exercise)."""
+    for text in ("## Références\n\n- Nash (1950).\n", "### Exercice : à vous\n\nConsigne.\n"):
+        twin = _nb(tmp_path / "F.ipynb", [_md(text), _md("## 1. Définition\n\nTexte.\n")])
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb", set(), marked=False)
+        assert plan["how"] == "added-marker-free-link" and plan["cells"] == [1]
+
+
+def test_twin_link_never_uses_an_exercise_and_references_are_last_resort(tmp_path):
+    for marker in ("Exercices", "À vous", "Solution"):
+        twin = _nb(tmp_path / f"{marker}.ipynb", [
+            _md(f"### {marker} — consigne\n\nÀ compléter.\n"),
+            _md("## Pour aller plus loin\n\n- [Suite](Solo-02-Python.ipynb)\n")])
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb")
+        assert plan["how"] == "added-nav-list-item" and plan["cells"] == [1]
+
+    references = ("## Références\n\n- [Précédent](Solo-00-Python.ipynb)\n")
+    for cells, expected, how in (
+            ([_md(references),
+              _md("## Pour aller plus loin\n\n- [Suite](Solo-09-Python.ipynb)\n")],
+             1, "added-nav-list-item"),
+            ([_md("### Exercice 1\n\nTexte.\n"), _md(references)],
+             1, "added-nav-list-item")):
+        twin = _nb(tmp_path / "R.ipynb", cells)
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb")
+        assert plan["how"] == how and plan["cells"] == [expected]
+    # Reference-only notebook with no navigation marker: the final fallback.
+    ref_only = _nb(tmp_path / "Ref.ipynb", [
+        _md("## Bibliographie\n\n- [Ouvrage](Ouvrage.ipynb)\n")])
+    plan = nbci.plan_nav_link(ref_only, "Solo-01-Rust.ipynb")
+    assert plan["how"] == "added-nav-list-item" and plan["cells"] == [0]
+    # ... unless a twin link is already present in that passage.
+    duplicate = _nb(tmp_path / "Dup.ipynb", [
+        _md("## Références\n\n**Jumeau Rust** : [jumeau Rust](Solo-01-Rust.ipynb)\n")])
+    plan = nbci.plan_nav_link(duplicate, "Solo-01-Rust.ipynb")
+    assert plan == {"todo": False, "why": "twin link already present"}
+
+
 def test_marker_free_link_never_lands_in_a_hot_cell_or_a_navigation_context(tmp_path):
     twin = _nb(tmp_path / "T.ipynb", [
         _md("## Navigation\n\n| ← | [Index](README.md) |"),
@@ -1354,6 +1463,28 @@ def test_marker_free_link_never_lands_in_a_hot_cell_or_a_navigation_context(tmp_
         _md("**Navigation** : [jumeau Rust](Solo-01-Rust.ipynb)\n\n# Titre\n")])
     plan = nbci.plan_nav_link(already, "Solo-01-Rust.ipynb", set(), marked=False)
     assert plan == {"todo": False, "why": "twin link already present"}
+
+
+def test_marker_free_link_follows_the_line_that_names_another_twin(tmp_path):
+    """23/12, CoursIA#33924: on top of the cell the link stood above the title, away from
+    `**Jumeau C#** : […](…)`. It goes after that paragraph, in the same form."""
+    stem_line = "**Jumeau C#** : [Solo-01-CSharp](Solo-01-CSharp.ipynb) — en C#.\n"
+    for line, label in ((stem_line, "Solo-01-Rust"),
+                        ("**Jumeau C#** : [jumeau C#](Solo-01-CSharp.ipynb)\nsans NumPy.\n",
+                         "jumeau Rust"),
+                        # another notebook's twin is no host
+                        ("**Jumeau C#** : [Autre](Autre-CSharp.ipynb)\n", None)):
+        twin = _nb(tmp_path / "T.ipynb", [_md("Avant-propos.\n"),
+                                          _md("# Solo 01\n\n" + line + "\nIntro.\n")])
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb", set(), marked=False)
+        assert plan["how"] == "added-marker-free-link"
+        if label is None:
+            assert plan["cells"] == [0]
+            continue
+        assert plan["cells"] == [1] and plan["label"] == label
+        assert "".join(plan["_nb"]["cells"][1]["source"]) == (
+            "# Solo 01\n\n" + line + f"\n**Jumeau Rust** : [{label}](Solo-01-Rust.ipynb)\n"
+            + "\nIntro.\n")
 
 
 def test_red_guards_counts_only_a_measured_rc():

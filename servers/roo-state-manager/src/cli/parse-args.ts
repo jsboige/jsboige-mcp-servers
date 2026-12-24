@@ -23,7 +23,7 @@ export type ListArgs = {
     workspacePathMatch?: 'exact' | 'normalized' | 'substring';
     pendingSubtaskOnly?: boolean;
     contentPattern?: string;
-    source?: 'roo' | 'claude' | 'all';
+    source?: 'roo' | 'claude' | 'all' | 'condensation';
     startDate?: string;
     endDate?: string;
     machineId?: string;
@@ -66,7 +66,8 @@ export const LIST_FLAGS: Readonly<Record<string, FlagSpec>> = {
     },
     'pending-subtask-only': { kind: 'boolean', field: 'pendingSubtaskOnly' },
     'content-pattern': { kind: 'string', field: 'contentPattern' },
-    'source': { kind: 'string', values: ['roo', 'claude', 'all'] },
+    // #5234 — même filtre que le tool MCP `list` (tâches synthétiques _cond-* seules).
+    'source': { kind: 'string', values: ['roo', 'claude', 'all', 'condensation'] },
     'start-date': { kind: 'string', field: 'startDate' },
     'end-date': { kind: 'string', field: 'endDate' },
     'machine-id': { kind: 'string', field: 'machineId' }

@@ -127,6 +127,34 @@ export function readMessageAppendCounters(): MessageAppendCounters | null {
 }
 
 /**
+ * #5616 — what `readWriteOutcomeCounters` reports: the writer's durable write
+ * failures, apart from the message-append counters above. `upsertsFailed`
+ * counts every write the writer answered `ok:false` for (`deterministic`
+ * refusal, retries exhausted, breaker skip); `lastErrorTs` is the ISO instant
+ * of the last one — null before any failure. The pair is what the status
+ * needs: `upsertsFailed` alone cannot tell a failure from this tick from one
+ * of yesterday.
+ */
+export interface WriteOutcomeCounters {
+  upsertsFailed: number;
+  lastErrorTs: string | null;
+}
+
+/**
+ * #5616 — the live writer's write-outcome counters. Same reading contract as
+ * `readMessageAppendCounters`: READS the singleton without creating it, null
+ * when this process holds no PG writer, per-process and since it started.
+ */
+export function readWriteOutcomeCounters(): WriteOutcomeCounters | null {
+  if (!(instance instanceof PgUnifiedStoreWriter)) return null;
+  const metrics = instance.getMetrics();
+  return {
+    upsertsFailed: metrics.upsertsFailed,
+    lastErrorTs: metrics.lastErrorTs ?? null,
+  };
+}
+
+/**
  * Mask credentials in connection string for logging.
  * postgres://user:secret@host/db → postgres://user:***@host/db
  */

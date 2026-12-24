@@ -306,7 +306,8 @@ def _cell(text, svg=False):
 
 
 @pytest.mark.parametrize("line", ["Imports OK : numpy, matplotlib", "NumPy 2.5.2 | matplotlib 3.10.8",
-                                  "Python 3.13.16, stdlib only", "Configuration : numpy 2.4.4, graine 42"])
+                                  "Python 3.13.16, stdlib only", "Configuration : numpy 2.4.4, graine 42",
+                                  "Environnement pret : numpy + matplotlib"])
 def test_what_the_banner_gate_refuses_the_conformance_gate_does_not_compare(line):
     assert H.python_banners([_cell(line + "\nTotal : 3\n")])
     assert N.drop_leading_env_banner(line + "\nTotal : 3\n")[0] == "Total : 3\n"
@@ -317,7 +318,8 @@ def test_what_the_banner_gate_refuses_the_conformance_gate_does_not_compare(line
 
 
 @pytest.mark.parametrize("line", ["numpy 2.4.4 : score=123", "numpy  12.34 ms", "numpy, scipy, pandas",
-                                  "Rust 12.5 ms", "Total chargé : 3.10"])
+                                  "Rust 12.5 ms", "Total chargé : 3.10",
+                                  "Environnement : numpy", "Environnement pret : numpy, 3 essais"])
 def test_a_result_line_is_neither_refused_nor_dropped(line):
     text = line + "\nTotal : 3\n"
     assert H.python_banners([_cell(text), _cell(text, svg=True)]) == []

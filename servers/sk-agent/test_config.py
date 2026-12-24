@@ -677,10 +677,13 @@ class TestHelpers:
 # (measured outside the repo on vllm#627; frozen here at po-2028's request).
 #
 # These tests live in this file, not in a new ``test_config_*.py``, on
-# purpose: CI runs an explicit file list (``.github/workflows/ci.yml``, job
-# ``test-sk-agent``) and a file missing from it never runs — the stale assert
-# of ``test_inventory_validation.py`` sat red, unseen, for exactly that
-# reason.
+# purpose: CI lets pytest discover the test files, so a new file runs without
+# any workflow change (#5648 removed the explicit file list the job used to
+# carry — a file missing from it never ran, and the stale assert of
+# ``test_inventory_validation.py`` sat red, unseen, for exactly that reason).
+# A file stays out of the job when ``conftest.py`` excludes it
+# (``collect_ignore``), or when it sits in a directory pytest does not
+# descend into.
 
 TEMPLATE_PATH = Path(__file__).parent / "sk_agent_config.template.json"
 
@@ -744,14 +747,58 @@ def _resolution(cfg) -> dict[str, bool]:
     return out
 
 
+def _declared_off(raw: dict) -> list[str]:
+    """Agents the DECLARED document turns off on purpose (ms#2327).
+
+    Read from the raw file, never from the parse: the expectation must not
+    come from the code under test.
+    """
+    off_models = {
+        model.get("id")
+        for model in raw.get("models", [])
+        if model.get("enabled", True) is False and model.get("disabled_reason")
+    }
+    return sorted(
+        agent["id"]
+        for agent in raw.get("agents", [])
+        if agent.get("model") in off_models
+    )
+
+
+def _intentionally_disabled(cfg) -> set[str]:
+    """Agents whose model is disabled **with a declared reason** (ms#2327).
+
+    Such a model is off on purpose: the agent stays declared, and a call is
+    refused with that reason instead of resolving to an LLM. A model that is
+    disabled WITHOUT a reason is not in this set — it stays an ordinary
+    ``unresolved`` agent, so a silent disable still fails the criteria.
+    """
+    out = set()
+    for agent in cfg.agents:
+        model = cfg.get_model(agent.model) if agent.model else None
+        if model is not None and not model.enabled and model.disabled_reason:
+            out.add(agent.id)
+    return out
+
+
 def _publication_report(cfg, declared_ids) -> dict[str, list[str]]:
-    """The criteria a published config must satisfy, all read from the parse."""
+    """The criteria a published config must satisfy, all read from the parse.
+
+    ``unresolved`` excludes the intentionally-disabled agents (ms#2327); they
+    are reported separately so the caller must assert their exact set.
+    """
     parsed = [agent.id for agent in cfg.agents]
     resolved = _resolution(cfg)
+    intentional = _intentionally_disabled(cfg)
     return {
         "missing": sorted(set(declared_ids) - set(parsed)),
         "duplicates": _duplicates(parsed),
-        "unresolved": sorted(agent_id for agent_id, ok in resolved.items() if not ok),
+        "unresolved": sorted(
+            agent_id
+            for agent_id, ok in resolved.items()
+            if not ok and agent_id not in intentional
+        ),
+        "intentionally_disabled": sorted(intentional),
     }
 
 
@@ -832,19 +879,38 @@ class TestLoaderContractOnParsedConfig:
         ``test_inventory_validation`` guards it at the VALIDATION level; this
         asserts the PARSE — no entry dropped, none rejected, every agent
         reaching an enabled model without a base_url error.
+
+        One declared exception (ms#2327): the vision presets cite a model that
+        is off ON PURPOSE, its reason written in the file. They are reported
+        as ``intentionally_disabled`` and asserted as an exact set — a fifth
+        agent going off, or a disable without a reason, still fails here.
         """
         import sk_agent_config  # noqa: PLC0415
 
         _set_placeholder_env(monkeypatch)
         raw = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
         declared = [agent["id"] for agent in raw.get("agents", [])]
+        expected_off = _declared_off(raw)
 
         cfg = sk_agent_config.load_config(str(TEMPLATE_PATH))
 
         assert [agent.id for agent in cfg.agents] == declared
         assert all(agent.config_error is None for agent in cfg.agents)
         report = _publication_report(cfg, declared)
-        assert report == {"missing": [], "duplicates": [], "unresolved": []}
+        assert report == {
+            "missing": [],
+            "duplicates": [],
+            "unresolved": [],
+            "intentionally_disabled": expected_off,
+        }
+        # Pinned, not only derived: the set of agents a call will refuse is
+        # reviewed here, never grown by a quiet edit to the template.
+        assert expected_off == [
+            "owui-vision",
+            "vision-analyst",
+            "vision-local",
+            "vision-local-owui",
+        ]
 
     def test_additive_publication_keeps_every_template_agent_intact(
         self, monkeypatch, tmp_path
@@ -855,11 +921,16 @@ class TestLoaderContractOnParsedConfig:
         Every template agent must come back identical — same model, same MCP
         list, same memory flag, same prompt — and the presets must resolve.
         This is the positive control: the criteria above can PASS.
+
+        The agents the base turns off on purpose (ms#2327) stay off — the
+        publication must neither revive nor lose them.
         """
         import sk_agent_config  # noqa: PLC0415
 
         _set_placeholder_env(monkeypatch)
         base_raw = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
+        expected_off = _declared_off(base_raw)
+        assert expected_off  # the control carries the disabled case too
         base = sk_agent_config.load_config(str(TEMPLATE_PATH))
         declared = [agent["id"] for agent in base_raw.get("agents", [])]
         # Test-owned ids. The scenario is "one model + four presets the base
@@ -910,7 +981,12 @@ class TestLoaderContractOnParsedConfig:
             assert grown.memory.enabled == agent.memory.enabled
             assert grown.system_prompt == agent.system_prompt
         report = _publication_report(cfg, declared + preset_ids)
-        assert report == {"missing": [], "duplicates": [], "unresolved": []}
+        assert report == {
+            "missing": [],
+            "duplicates": [],
+            "unresolved": [],
+            "intentionally_disabled": expected_off,
+        }
 
     def test_block_fusion_last_id_wins_and_amputates_the_parse(self, tmp_path):
         """The trap: fusing two files by appending the second one's lists.
@@ -1057,3 +1133,84 @@ class TestLoaderContractOnParsedConfig:
         report = _publication_report(cfg, [a["id"] for a in base["agents"]])
         assert report["duplicates"] == ["analyst", "summarizer-local", "vision-local"]
         assert report["unresolved"] == []
+
+
+# ---------------------------------------------------------------------------
+# roo-extensions#5577 — one reading for max_auto_invoke_attempts
+# ---------------------------------------------------------------------------
+
+
+class TestAutoInvokeAttemptsTableWitnesses:
+    """Each row of the #5577 table, pinned against the real entry points.
+
+    Measured pair: ``validate_config(raw)`` then ``load_config(file)`` on the
+    same config. After the fix both layers give the same verdict: accepted
+    values load as an int cap; rejected values isolate the conversation
+    (``config_error``, same pattern as a malformed agent #1748) instead of
+    being truncated, loaded as-is, or raising out of the load.
+    """
+
+    @staticmethod
+    def _raw(cap_field: str, value) -> dict:
+        conv = {"id": "t2", "max_rounds": 2}
+        conv[cap_field] = value
+        return {"config_version": 2, "conversations": [conv]}
+
+    @pytest.mark.parametrize("value", [2, "2", 2.0, "2.0"])
+    def test_accepted_values_load_as_int_cap(self, tmp_path, value):
+        raw = self._raw("max_auto_invoke_attempts", value)
+        import sk_agent_config  # noqa: PLC0415
+
+        assert sk_agent_config.validate_config(raw) == []
+        cfg = _load_doc(tmp_path, raw)
+        conv = [c for c in cfg.conversations if c.id == "t2"][0]
+        assert conv.config_error is None
+        assert type(conv.max_auto_invoke_attempts) is int
+        assert conv.max_auto_invoke_attempts == 2
+
+    @pytest.mark.parametrize("value", [2.5, 0, -1, 10001, "deux"])
+    def test_rejected_values_isolate_the_conversation(self, tmp_path, value):
+        raw = self._raw("max_auto_invoke_attempts", value)
+        import sk_agent_config  # noqa: PLC0415
+
+        errors = sk_agent_config.validate_config(raw)
+        assert len(errors) == 1
+        assert "conversations.0.max_auto_invoke_attempts" in errors[0]
+        # load_config returns (no exception) and the conversation is refused.
+        cfg = _load_doc(tmp_path, raw)
+        conv = [c for c in cfg.conversations if c.id == "t2"][0]
+        assert conv.config_error
+        assert "max_auto_invoke_attempts" in conv.config_error
+        assert conv.max_auto_invoke_attempts is None
+
+    def test_zero_is_refused_at_load(self, tmp_path):
+        """The table's 0 row: schema error, and the loader does not keep it."""
+        raw = self._raw("max_auto_invoke_attempts", 0)
+        cfg = _load_doc(tmp_path, raw)
+        conv = [c for c in cfg.conversations if c.id == "t2"][0]
+        assert conv.config_error
+        assert conv.max_auto_invoke_attempts != 0
+
+    def test_witness_max_rounds_zero_keeps_original_behaviour(self, tmp_path):
+        """Witness row: max_rounds: 0 is still reported then loaded as before."""
+        raw = self._raw("max_rounds", 0)
+        import sk_agent_config  # noqa: PLC0415
+
+        errors = sk_agent_config.validate_config(raw)
+        assert len(errors) == 1
+        assert "max_rounds" in errors[0]
+        cfg = _load_doc(tmp_path, raw)
+        conv = [c for c in cfg.conversations if c.id == "t2"][0]
+        assert conv.max_rounds == 0
+        assert conv.config_error is None
+
+    def test_rejected_conversation_does_not_take_down_the_others(self, tmp_path):
+        raw = self._raw("max_auto_invoke_attempts", 0)
+        raw["conversations"].append(
+            {"id": "good", "max_rounds": 2, "max_auto_invoke_attempts": 2}
+        )
+        cfg = _load_doc(tmp_path, raw)
+        by_id = {c.id: c for c in cfg.conversations}
+        assert by_id["t2"].config_error
+        assert by_id["good"].config_error is None
+        assert by_id["good"].max_auto_invoke_attempts == 2

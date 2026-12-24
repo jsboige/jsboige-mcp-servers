@@ -114,8 +114,17 @@ qualité anti-faux-positifs, pilote 09-22).
 | `pr_base` / `pr_repo` / `pr_branch` / `allow_foreign_origin` | — | gardes GitHub |
 
 Verdicts `ok` : `built-executed-ok`, `gates-ok`, `stage0-only`, `stage1-only`,
-`verify-approved`, `pr-created`. Sous `max_stage 5` le run est **sec** : ni
+`verify-approved`, `pr-created`, `branch-held`. Sous `max_stage 5` le run est **sec** : ni
 branche, ni commit, ni push, ni PR.
+
+### Une PR par série
+
+`--hold-pr` (champ `hold_pr` d'une ligne de file, avec `max_stage` 5) : l'étape 5 fait tout ce
+qu'elle fait d'habitude (intégration, attestation, gardes, push de la branche) et n'ouvre **aucune
+PR**. Le verdict est `branch-held` ; `pr.branch`, `pr.title` et `pr.body_file` sont dans la trace.
+La lane fusionne les branches d'une série dans une branche commune et ouvre une seule PR. La
+réservation `[CLAIMED]` reste posée jusque-là, et aucun `[DELIVERED]` n'est écrit. Une révision
+d'une PR déjà ouverte ignore ce mode.
 
 ### Révision après livraison
 
@@ -180,6 +189,19 @@ compte jamais `done`. Sur les relances successives de la même ligne de file, le
 fichier de la trace est occupé par l'enregistrement du lancement refusé précédent : le
 maillage `kept_as` est suivi jusqu'au premier enregistrement non `refused-*` (relecture
 c0377, borné et sans cycle) — un maillon illisible ou manquant n'approuve rien.
+
+Même lecture pour un `--verify-from` reporté avant tout travail (porte de capacité, garde de
+claim, quota GitHub, arbre en attente) : son enregistrement prend le nom de la trace reprise et dit
+seulement « plus tard ». La relance suivante juge l'enregistrement qui est derrière
+(`record_behind_deferrals`), pas le report. Sans cela, un vérificateur planté puis une porte
+rouge finissaient en `refused-verify-not-crashed:deferred-by-capacity-gate`
+(CoursIA#33897, 23/12).
+
+Un grain approuvé par une ligne plafonnée à `max_stage: 4` se livre de la même façon : une ligne
+`verify_from` sur sa trace, avec `max_stage: 5` (et `hold_pr: true` pour une branche tenue). Seule
+l'étape 5 tourne, sur le build approuvé, sans noyau ni appel de modèle ; un build modifié depuis
+l'approbation est refusé (`refused-pr-resume-build-changed`). La ligne d'origine du grain, déjà
+`done`, se retire d'abord de la file.
 
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 
@@ -304,7 +326,15 @@ Le même chemin par MCP depuis n'importe quel agent du siège :
 Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_ENGINE_METRICS`, `NBCODER_KERNEL_MAP`, `SK_AGENT_NB_CODER_HOME`,
 `NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3 ;
-`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800) :
+`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
+`SK_AGENT_MCP_CONNECT_TIMEOUT_S` — délai de démarrage d'un plugin MCP, 120 s pour un grain et
+30 s ailleurs ; passé ce délai, le grain est différé (`deferred-by-mcp-plugin`) ;
+`NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
+plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
+N secondes que ce verdict quitte ROUGE ; l'attente épuisée, la trace porte
+`kernel-start-failed` et `kernel_start_cause: host-memory`, le grain est différé avec son claim
+et son arbre, et la relance (`verify_from`) exécute le carnet déjà écrit ; une sonde qui ne
+rend pas de niveau mémoire laisse partir le noyau, le journal dit `starts unchecked`) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —

@@ -18,8 +18,9 @@ import { getServerCapabilities } from '@vibesync/core/utils/server-capabilities'
 import { getLocalIdentityDiagnostic } from '../../utils/message-helpers.js';
 
 import { getDiagnoseVibeSyncPort } from '../../services/diagnose-registry.js';
-import type { MessageAppendCounters } from '../../services/unified-store/writer-factory.js';
+import type { MessageAppendCounters, WriteOutcomeCounters } from '../../services/unified-store/writer-factory.js';
 import type { WorkerAReading } from '../../services/worker-a-status.js';
+import type { ProcessMemoryMb } from '../../services/worker-a-status.js';
 
 // V-side adapters remain lazy (#1910), behind the core diagnostic contract.
 
@@ -699,6 +700,36 @@ function formatAppendCounters(counters: MessageAppendCounters): string {
         `pre-anchor skips ${counters.preAnchorSkipped} (absent ${counters.preAnchorAbsent}; per append, not distinct rows)`;
 }
 
+/**
+ * #5616 — the writer's durable failures (`upsertsFailed`, `lastErrorTs`) and the
+ * Claude sessions refused for good (`deterministic`, cursor NOT frozen), for the
+ * health summary. Empty string when there is nothing to say.
+ * #5616 review: sessions whose message rows were HELD by the #5312 split (write
+ * succeeded, budget spent, nothing refused) get their own segment — never "refused".
+ */
+function formatWriteOutcome(
+    writeFailures: WriteOutcomeCounters | null,
+    deterministicRefused: Record<string, string>,
+    heldClaudeSessions: Record<string, string>,
+): string {
+    const parts: string[] = [];
+    if (writeFailures) {
+        parts.push(
+            `write failures ${writeFailures.upsertsFailed}` +
+            (writeFailures.lastErrorTs ? ` (last ${writeFailures.lastErrorTs})` : '')
+        );
+    }
+    const refused = Object.keys(deterministicRefused);
+    if (refused.length > 0) {
+        parts.push(`refused for good (deterministic, cursor not frozen): ${refused.join(', ')}`);
+    }
+    const held = Object.keys(heldClaudeSessions);
+    if (held.length > 0) {
+        parts.push(`rows held (budget spent, cursor not frozen): ${held.join(', ')}`);
+    }
+    return parts.length ? `; ${parts.join('; ')}` : '';
+}
+
 function formatAge(ageMs: number): string {
     return ageMs < 120_000
         ? `${Math.max(0, Math.round(ageMs / 1000))}s`
@@ -714,9 +745,14 @@ function formatAge(ageMs: number): string {
 function messageAppendsForHealth(
     workerA: WorkerAReading,
     own: MessageAppendCounters | null,
+    writeFailures: WriteOutcomeCounters | null,
     processStartedAt: string,
 ): { block: Record<string, unknown>; summary: string } {
     if (workerA.thisProcessIsLeader) {
+        // #5616: the leader's live counters; the refused-for-good list comes from
+        // its own last published tick (the state lives in the refresh worker).
+        const deterministicRefused = workerA.published?.deterministicRefused ?? {};
+        const heldClaudeSessions = workerA.published?.heldClaudeSessions ?? {};
         return {
             block: {
                 scope: 'machine-leader',
@@ -730,10 +766,14 @@ function messageAppendsForHealth(
                 stale: null,
                 currentLeader: true,
                 ...appendCountersFields(own),
+                writeFailures,
+                deterministicRefused,
+                heldClaudeSessions,
                 thisProcess: null,
             },
             summary: `Message appends (this process is the Worker A leader of this machine, PID ${process.pid}, since ${processStartedAt}): ` +
-                (own ? formatAppendCounters(own) : 'not counted (no PG writer in this process)'),
+                (own ? formatAppendCounters(own) : 'not counted (no PG writer in this process)') +
+                formatWriteOutcome(writeFailures, deterministicRefused, heldClaudeSessions),
         };
     }
 
@@ -759,6 +799,9 @@ function messageAppendsForHealth(
                 stale: null,
                 currentLeader: null,
                 ...appendCountersFields(null),
+                writeFailures: null,
+                deterministicRefused: {},
+                heldClaudeSessions: {},
                 thisProcess,
             },
             summary: `Message appends: NOT COUNTED — this process (PID ${process.pid}) is a Worker A follower; the counts belong to the machine's leader ${leader}`,
@@ -788,12 +831,58 @@ function messageAppendsForHealth(
             stale: published.stale,
             currentLeader: published.fromCurrentLeader,
             ...appendCountersFields(published.counters),
+            writeFailures: published.writeFailures,
+            deterministicRefused: published.deterministicRefused,
+            heldClaudeSessions: published.heldClaudeSessions,
             thisProcess,
         },
         summary: `Message appends (Worker A leader of this machine, PID ${published.pid}, since ${published.since}, published ${formatAge(published.ageMs)} ago` +
             (caveats.length ? ` — ${caveats.join('; ')}` : '') +
             `; this process, PID ${process.pid}, is a follower: these are the leader's counts, not its own): ` +
-            (published.counters ? formatAppendCounters(published.counters) : 'not counted (no PG writer in the leader process)'),
+            (published.counters ? formatAppendCounters(published.counters) : 'not counted (no PG writer in the leader process)') +
+            formatWriteOutcome(published.writeFailures, published.deterministicRefused, published.heldClaudeSessions),
+    };
+}
+
+function formatMemory(memory: ProcessMemoryMb): string {
+    return `${memory.rss} MB (heap used ${memory.heapUsed} of ${memory.heapTotal}, external ${memory.external})`;
+}
+
+/**
+ * roo-extensions#5670 — memory of the answering process and of the machine's
+ * Worker A leader. On a seat with N server processes one of them weighed
+ * 1.2 GB against 150-280 MB for the others, and nothing read from a tool said
+ * that it was the leader.
+ */
+function memoryForHealth(workerA: WorkerAReading, own: ProcessMemoryMb): { block: Record<string, unknown>; summary: string } {
+    const mine = `this process (PID ${process.pid}) ${formatMemory(own)}`;
+    if (workerA.thisProcessIsLeader) {
+        return {
+            block: { thisProcess: { pid: process.pid, isLeader: true, ...own }, leader: null },
+            summary: `Memory: ${mine}, Worker A leader of this machine`,
+        };
+    }
+    const published = workerA.published;
+    const memory = published?.memory ?? null;
+    return {
+        block: {
+            thisProcess: { pid: process.pid, isLeader: false, ...own },
+            leader: published && memory
+                ? {
+                    pid: published.pid,
+                    publishedAt: new Date(published.updatedAt).toISOString(),
+                    stale: published.stale,
+                    currentLeader: published.fromCurrentLeader,
+                    ...memory,
+                }
+                : null,
+        },
+        summary: `Memory: ${mine}; Worker A leader ` + (published && memory
+            ? `(PID ${published.pid}) ${formatMemory(memory)}, published ${formatAge(published.ageMs)} ago${published.stale ? ' — STALE' : ''}` +
+                (published.fromCurrentLeader === false ? ` — PREVIOUS leader, the lock is now held by PID ${workerA.lockPid}` : '')
+            : workerA.lockPid !== null
+                ? `(PID ${workerA.lockPid}) NOT MEASURED (it published no memory)`
+                : 'NOT MEASURED (no readable leader lock, no published memory)'),
     };
 }
 
@@ -855,20 +944,25 @@ async function handleHealthAction(
   // #5278/#5324 — a batch held for long was visible only through a console.warn
   // limited to one line per task per hour. The counts are the machine's Worker A
   // leader's (see messageAppendsForHealth), read without creating any writer.
-  const { readMessageAppendCounters } = await import('../../services/unified-store/writer-factory.js');
+  const { readMessageAppendCounters, readWriteOutcomeCounters } = await import('../../services/unified-store/writer-factory.js');
   const { readWorkerAStatus, resolveWorkerAMachineId, processStartedAtIso } = await import('../../services/worker-a-status.js');
   const workerA = await readWorkerAStatus(resolveWorkerAMachineId());
-  const appends = messageAppendsForHealth(workerA, readMessageAppendCounters(), processStartedAtIso());
+  const appends = messageAppendsForHealth(workerA, readMessageAppendCounters(), readWriteOutcomeCounters(), processStartedAtIso());
+
+  // roo-extensions#5670
+  const { readProcessMemoryMb } = await import('../../services/worker-a-status.js');
+  const memory = memoryForHealth(workerA, readProcessMemoryMb());
 
   return {
     success: true,
     action: 'health',
     timestamp,
-    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | ${appends.summary}`,
+    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | ${appends.summary} | ${memory.summary}`,
     data: {
       measuredSource: 'memory-skeleton-cache',
       pgConversationTier: pgTier,
       messageAppends: appends.block,
+      memoryMb: memory.block,
       tiers: {
         tier1_roo: { enabled: true, count: stats.tier1_roo },
         tier2_claude: { enabled: stats.config.enableClaudeTier, count: stats.tier2_claude },

@@ -63,6 +63,33 @@ def test_default_timeout_constant_is_bound():
     assert DEFAULT_MCP_CONNECT_TIMEOUT_S <= 60
 
 
+def test_seat_variable_sets_the_default_and_the_entry_wins(monkeypatch):
+    name = sk_agent.MCP_CONNECT_TIMEOUT_ENV
+    monkeypatch.delenv(name, raising=False)
+    assert sk_agent.mcp_connect_timeout_s() == DEFAULT_MCP_CONNECT_TIMEOUT_S
+    monkeypatch.setenv(name, "120")
+    assert sk_agent.mcp_connect_timeout_s() == 120.0
+    assert sk_agent.mcp_connect_timeout_s(1.5) == 1.5
+
+
+def test_an_unusable_seat_variable_keeps_the_bound(monkeypatch):
+    for raw in ("", "0", "-3", "abc", "nan", "inf", "301"):
+        monkeypatch.setenv(sk_agent.MCP_CONNECT_TIMEOUT_ENV, raw)
+        assert sk_agent.mcp_connect_timeout_s() == DEFAULT_MCP_CONNECT_TIMEOUT_S, raw
+
+
+def test_the_loader_reads_the_seat_variable(monkeypatch):
+    """An entry without connect_timeout_s waits the seat's bound, not the 30 s constant."""
+    silent = McpConfig(id="silent", command=sys.executable,
+                       args=["-c", "import time; time.sleep(120)"])
+    monkeypatch.setenv(sk_agent.MCP_CONNECT_TIMEOUT_ENV, "1.5")
+    mgr = _manager_with([silent])
+    t0 = time.monotonic()
+    assert asyncio.run(mgr._ensure_mcp_loaded("silent")) is False
+    assert time.monotonic() - t0 < 1.5 + _MCP_CLOSE_TIMEOUT_S + 5.0
+    assert mgr._mcp_failure_reason["silent"] == "handshake_timeout"
+
+
 def test_mcp_config_connect_timeout_round_trip():
     cfg = McpConfig.from_dict({"id": "x", "command": "c", "connect_timeout_s": 12.5})
     assert cfg.connect_timeout_s == 12.5
@@ -109,13 +136,14 @@ def test_degraded_continuation_after_timeout():
 
     async def scenario():
         first = await mgr._ensure_mcp_loaded("hang-server")
-        second = await mgr._ensure_mcp_loaded("echo-server")
-        return first, second
+        try:
+            assert first is False
+            assert await mgr._ensure_mcp_loaded("echo-server"), "healthy plugin must still load after a timeout"
+            assert "echo-server" in mgr._mcp_plugins
+        finally:
+            await mgr.stop()
 
-    first, second = asyncio.run(scenario())
-    assert first is False
-    assert second is True, "healthy plugin must still load after a timeout"
-    assert "echo-server" in mgr._mcp_plugins
+    asyncio.run(scenario())
 
 
 def test_negative_cache_short_circuits_retry():
@@ -163,9 +191,14 @@ def test_relative_args_resolve_against_config_dir(tmp_path, monkeypatch):
             connect_timeout_s=15.0,
         )
     ])
-    ok = asyncio.run(mgr._ensure_mcp_loaded("sibling-echo"))
-    assert ok is True, "relative args must resolve against the config directory"
-    assert "sibling-echo" in mgr._mcp_plugins
+    async def scenario():
+        try:
+            assert await mgr._ensure_mcp_loaded("sibling-echo"), "relative args must resolve against the config directory"
+            assert "sibling-echo" in mgr._mcp_plugins
+        finally:
+            await mgr.stop()
+
+    asyncio.run(scenario())
 
 
 def test_diagnostics_lists_unavailable_plugins(monkeypatch):

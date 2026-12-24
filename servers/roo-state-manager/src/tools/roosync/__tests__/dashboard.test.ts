@@ -347,9 +347,13 @@ describe('roosync_dashboard', () => {
 
       const result = await roosyncDashboard({ action: 'read', type: 'global', intercomLimit: 1 });
 
-      expect(result.markdownContent).toContain('Msg 3');
-      expect(result.markdownContent).not.toContain('Msg 1');
-      expect(result.markdownContent).not.toContain('Msg 2');
+      expect(result.data?.intercom?.messages.map(m => m.content)).toEqual(['Msg 3']);
+      // #5342 — the two others are named in the notice, one line each, not served.
+      const [notice, servedPart] = result.markdownContent!.split('\n### [');
+      expect(servedPart).toContain('Msg 3');
+      expect(servedPart).not.toMatch(/Msg [12]/);
+      expect(notice).toMatch(/- 2 · .*Msg 2/);
+      expect(notice).toMatch(/- 1 · .*Msg 1/);
     });
   });
 
@@ -836,7 +840,7 @@ describe('roosync_dashboard', () => {
       await roosyncDashboard({ action: 'append', type: 'global', content: `ok ${i}` });
     }
 
-    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' });
+    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom', maxChars: 0 });
     const messageCount = result.data?.intercom?.messages?.length ?? 0;
 
     // All 100 messages should be preserved — size is under 50KB
@@ -1232,7 +1236,7 @@ describe('roosync_dashboard', () => {
       expect(result.splitCount).toBeGreaterThan(1);
       expect(result.messageCount).toBe(result.splitCount);
       // Each part should be tagged with the PART marker for readers.
-      const dashboard = await roosyncDashboard({ action: 'read', type: 'global' });
+      const dashboard = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 0 });
       const firstMsg = dashboard.data?.intercom?.messages?.[0];
       expect(firstMsg?.content).toMatch(/^\*\*\[PART 1\//);
     });
@@ -2913,11 +2917,15 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
   // par un tiers ait au moins échoué à le prendre. Preuve : la branche « détenu »
   // d'acquireAppendLock lit le fichier de verrou après son EEXIST — or readFile
   // est un vi.fn au niveau de la suite (mock module-level en tête de fichier).
-  // On laisse la boucle d'événements tourner (I/O réel) jusqu'à lire la preuve.
-  const waitForLockAttempt = async (lockPath: string, maxTurns = 2000): Promise<boolean> => {
+  // On laisse la boucle d'événements tourner (I/O réel) jusqu'à lire la preuve,
+  // ou jusqu'à ce que l'appel SUT ait rendu la main. Pas de plafond de tours :
+  // 2 000 `setImmediate` passent en quelques millisecondes, moins que les
+  // lectures disque du SUT sur un coureur chargé. La fin est garantie par le
+  // SUT, qui passe sans verrou au bout de son budget d'attente.
+  const waitForLockAttempt = async (lockPath: string, isSettled: () => boolean): Promise<boolean> => {
     const calls = vi.mocked(fsp.readFile).mock.calls;
     const seen = () => calls.some(call => call[0] === lockPath);
-    for (let turns = 0; turns < maxTurns && !seen(); turns++) {
+    while (!seen() && !isSettled()) {
       await new Promise<void>(resolve => setImmediate(resolve));
     }
     return seen();
@@ -2993,12 +3001,12 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     vi.mocked(fsp.readFile).mockClear(); // les seeds ont lu ce verrou en le relâchant
     let settled = false;
     const pendingRead = roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' })
-      .then(result => { settled = true; return result; });
+      .finally(() => { settled = true; }); // un rejet aussi termine l'attente
     void pendingRead.catch(() => {}); // un rejet est lu par le await ci-dessous, jamais « unhandled »
     try {
       // Le read n'a pas rendu la main ET il a déjà échoué à prendre le verrou :
       // il attend, il n'est pas passé sans verrou.
-      expect(await waitForLockAttempt(lockPath)).toBe(true);
+      expect(await waitForLockAttempt(lockPath, () => settled)).toBe(true);
       expect(settled).toBe(false);
 
       // Pendant l'attente, une « autre machine » append au fichier. L'écriture

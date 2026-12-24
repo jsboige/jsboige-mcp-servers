@@ -555,16 +555,16 @@ class TestCollectMcpPluginsParity:
             asyncio.run(mgr._collect_mcp_plugins(["ov"], "spec-agent"))
         assert ei.value.mcp_id == "ov"
 
-    def test_override_path_passes_portable(self, monkeypatch):
+    def test_override_path_refuses_failed_portable(self, monkeypatch):
         monkeypatch.setenv(sk_agent_config.SK_AGENT_RUNTIME_ENV, "container")
         mgr = _make_manager(
             mcps=[McpConfig(id="portable", command="no-such-binary-4741")],
             agents=[],
         )
-        # No raise: load attempt proceeds (and fails to spawn — missing
-        # binary — returning an empty list, plugin-less but not refused).
-        plugins = asyncio.run(mgr._collect_mcp_plugins(["portable"], "spec"))
-        assert plugins == []
+        # Portable in this runtime does not mean the failed spawn can be ignored.
+        with pytest.raises(sk_agent.McpPluginUnavailableError) as ei:
+            asyncio.run(mgr._collect_mcp_plugins(["portable"], "spec"))
+        assert ei.value.mcp_id == "portable"
 
 
 # ---------------------------------------------------------------------------

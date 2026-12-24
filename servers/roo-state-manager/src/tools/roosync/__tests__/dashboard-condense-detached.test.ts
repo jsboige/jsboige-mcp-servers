@@ -157,6 +157,7 @@ let llmGate: Promise<void> | null = null;
 let releaseLlmGate: (() => void) | null = null;
 let llmMode: 'ok' | 'throw' = 'ok';
 let llmCalls = 0;
+let llmTimeouts: number[] = []; // #5015 — délai accordé au moteur à chaque appel
 const LLM_STATUS = 'STATUT RESUME PAR LLM (#4527)';
 // #4434 G7a-3 : la jambe résumé porte le contrat 4 sections ; le même mock
 // sert les deux jambes, la réponse résumé doit être conforme pour réussir en
@@ -167,8 +168,12 @@ vi.mock('@/services/openai', () => ({
   getChatOpenAIClient: () => ({
     chat: {
       completions: {
-        create: async (params: { messages: Array<{ role: string; content: string }> }) => {
+        create: async (
+          params: { messages: Array<{ role: string; content: string }> },
+          options?: { timeout?: number }
+        ) => {
           llmCalls += 1;
+          llmTimeouts.push(options?.timeout ?? NaN);
           if (llmGate) await llmGate;
           if (llmMode === 'throw') throw new Error('injected primary failure (#4527)');
           const isSummary = (params.messages ?? [])
@@ -184,7 +189,7 @@ vi.mock('@/services/openai', () => ({
   getFallbackLLMModelId: () => 'test-fallback-model',
 }));
 
-import { roosyncDashboard, awaitDetachedCondense, resetCondenseCircuitBreaker, resetDetachedCondenseOutcomes, verifyCondenseLanding, condenseStallSighting } from '../dashboard.js';
+import { roosyncDashboard, awaitDetachedCondense, resetCondenseCircuitBreaker, resetDetachedCondenseOutcomes, verifyCondenseLanding, condenseStallSighting, condensePassBudgetMs } from '../dashboard.js';
 
 const testTmpBase = path.join(os.tmpdir(), 'dashboard-condense-detached-');
 const PREEMPTIVE_THRESHOLD = Math.floor(50 * 1024 * 0.92); // ~46 KB, cf. dashboard.ts
@@ -208,6 +213,8 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     releaseLlmGate = null;
     llmMode = 'ok';
     llmCalls = 0;
+    llmTimeouts = [];
+    delete process.env.CONDENSE_PASS_DEADLINE_MS;
     fsFail.archiveWriteFails = false;
     fsFail.readFails = false;
     warn.mockClear();
@@ -282,6 +289,7 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     delete process.env.ROOSYNC_WORKSPACE_ID;
     delete process.env.DASHBOARD_CONDENSE_STATUS_MODE;
     delete process.env.CONDENSE_DETACHED;
+    delete process.env.CONDENSE_PASS_DEADLINE_MS;
   });
 
   function getDashboardFilePath(key: string): string {
@@ -338,6 +346,48 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     const fill = Math.max(400, PREEMPTIVE_THRESHOLD - estimated + 150);
     return `${token}: ${'y'.repeat(fill)}`;
   }
+
+  it('#5015 — budget de passe : 420 s détachée, 165 s quand un appelant attend, valeur explicite prioritaire', () => {
+    expect(condensePassBudgetMs()).toBe(420000);
+    process.env.CONDENSE_DETACHED = '0';
+    expect(condensePassBudgetMs()).toBe(165000);
+    process.env.CONDENSE_PASS_DEADLINE_MS = '50000';
+    expect(condensePassBudgetMs()).toBe(50000);
+    delete process.env.CONDENSE_DETACHED;
+    expect(condensePassBudgetMs()).toBe(50000);
+    process.env.CONDENSE_PASS_DEADLINE_MS = 'illisible';
+    expect(condensePassBudgetMs()).toBe(420000);
+  });
+
+  it('#5015 — une passe détachée ne dépasse pas le TTL du verrou de condensation du siège', async () => {
+    process.env.CONDENSE_LOCK_TTL_MS = '180000'; // lu au chargement du module
+    vi.resetModules();
+    try {
+      const fresh = await import('../dashboard.js');
+      expect(fresh.condensePassBudgetMs()).toBe(180000);
+    } finally {
+      delete process.env.CONDENSE_LOCK_TTL_MS;
+      vi.resetModules();
+    }
+  });
+
+  it.each([
+    { mode: 'détachée', detached: undefined, min: 300000, max: 420000 },
+    { mode: 'synchrone', detached: '0', min: 80000, max: 165000 },
+  ])('#5015 — passe $mode : le moteur local reçoit le délai de SA voie', async ({ detached, min, max }) => {
+    const { key, status } = await populateBelowThreshold();
+    if (detached !== undefined) process.env.CONDENSE_DETACHED = detached;
+    await roosyncDashboard({
+      action: 'append', type: 'workspace', content: crossingContent(status, 'APPEND-BUDGET-5015'), tags: ['INFO'],
+    });
+    await awaitDetachedCondense(key);
+
+    expect(llmTimeouts).toHaveLength(2); // statut + résumé
+    for (const granted of llmTimeouts) {
+      expect(granted).toBeGreaterThan(min);
+      expect(granted).toBeLessThanOrEqual(max);
+    }
+  });
 
   it('rend la main avant la fin de la passe, puis condense (critère de fermeture)', async () => {
     const { key, status } = await populateBelowThreshold();
@@ -1123,5 +1173,154 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     const second = await condenseStallSighting(key, 118);
     expect(second.condensationStallSweepArmed).toBe(true);
     await awaitDetachedCondense(key);
+  });
+
+  // ─── #5143 — un `update` de statut qui franchit 92 % planifie la passe ─────
+  //
+  // Mesuré po-2026 05/12 : `machine-myia-po-2027` à 97,7 % depuis 72 h — son
+  // statut grossissait par `update` (13 990 caractères), 0 archive. Le bloc
+  // CONDENSE-AFTER ne vivait que dans handleAppend : ai-01 (23/12) a tranché
+  // pour armer la même passe détachée, mêmes verrous, sur un `update` qui
+  // porte le total au-dessus du seuil.
+
+  /**
+   * Remplit SOUS le seuil à ~100 octets près, puis construit un statut qui le
+   * fait franchir SANS dépasser 200 caractères : sous ce plancher, le garde
+   * « jamais pire que l'entrée » (#3962, `isModelFailureStatus`) ne protège pas
+   * l'ancien statut, donc le statut court rendu par le LLM mocké est accepté
+   * tel quel. Un statut qui franchit à lui seul ferait ~6 Ko, et la réponse
+   * mockée (29 car.) serait rejetée `too-short` : l'archive aurait lieu, pas le
+   * statut régénéré.
+   */
+  async function populateJustBelowThreshold(): Promise<{ key: string; crossing: string }> {
+    const initial = 'STATUT INITIAL #5143';
+    const w = await roosyncDashboard({
+      action: 'write',
+      type: 'workspace',
+      content: initial,
+      createIfNotExists: true,
+    });
+    const key = w.key;
+    const target = PREEMPTIVE_THRESHOLD - 100;
+    let estimated = 200 + Buffer.byteLength(initial, 'utf8');
+    const count = 40;
+    for (let i = 0; i < count; i++) {
+      const prefix = `FILL ${i}: `;
+      const budget = target - estimated;
+      const contentLen = Math.max(10, Math.floor(budget / (count - i)) - 110 - Buffer.byteLength(prefix, 'utf8'));
+      const content = `${prefix}${'x'.repeat(contentLen)}`;
+      await roosyncDashboard({ action: 'append', type: 'workspace', content, tags: ['INFO'] });
+      estimated += 110 + Buffer.byteLength(content, 'utf8');
+    }
+    const token = 'UPDATE-CROISEMENT-5143';
+    const prefixLen = Buffer.byteLength(`${token}: `, 'utf8');
+    const crossingLen = (PREEMPTIVE_THRESHOLD - estimated) + Buffer.byteLength(initial, 'utf8') + 30;
+    return { key, crossing: `${token}: ${'y'.repeat(crossingLen - prefixLen)}` };
+  }
+
+  it('#5143 un update de statut, SEUL, fait franchir le seuil → passe détachée planifiée puis condensée (critère de fermeture)', async () => {
+    const { key, crossing } = await populateJustBelowThreshold();
+    const token = 'UPDATE-CROISEMENT-5143';
+    // Le statut de franchissement reste sous le plancher du garde too-short.
+    expect(Buffer.byteLength(crossing, 'utf8')).toBeLessThan(200);
+
+    const result = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: crossing,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.condensationDeferred).toBe(true);
+    expect(result.message).toContain('#5143');
+    // Marqueur durable posé au départ de la passe, comme pour l'append.
+    expect(condenseHealthMocks.markCondenseAttempt).toHaveBeenCalledWith(key, expect.stringMatching(/\S/));
+
+    await awaitDetachedCondense(key);
+
+    // La passe a réellement tourné : statut régénéré par le LLM, et le
+    // dashboard est repassé sous le seuil (les messages archivés ont quitté la
+    // fenêtre vivante).
+    expect(llmCalls).toBeGreaterThan(0);
+    expect(await readStatusSection(key)).toContain(LLM_STATUS);
+    const raw = await readFile(getDashboardFilePath(key), 'utf8');
+    expect(raw).not.toContain(token);
+  });
+
+  it('#5143 un update qui laisse le total sous le seuil n\'arme rien', async () => {
+    const { key } = await populateBelowThreshold();
+    const result = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: 'statut court, sous le seuil',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.condensationDeferred).toBeUndefined();
+    expect(result.condensationStalled).toBeUndefined();
+    expect(result.message).not.toContain('#5143');
+    expect(condenseHealthMocks.markCondenseAttempt).not.toHaveBeenCalled();
+    await awaitDetachedCondense(key);
+    expect(llmCalls).toBe(0);
+  });
+
+  it('#5143 update au-dessus du seuil mais fenêtre conservée pleine → refus window-full nommé, aucune passe', async () => {
+    const bigStatus = `S`.repeat(47.5 * 1024);
+    const w = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: bigStatus,
+    });
+    expect(w.success).toBe(true);
+
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: `${bigStatus} `,
+    });
+
+    expect(r.success).toBe(true);
+    expect(r.condensationDeferred).toBeUndefined();
+    expect(r.condensationStalled).toBeUndefined();
+    expect(r.message).toContain('fenêtre conservée déjà pleine');
+    expect(r.message).toContain('seule une réduction du statut');
+    expect(condenseHealthMocks.markCondenseAttempt).not.toHaveBeenCalled();
+    await awaitDetachedCondense(w.key);
+    expect(llmCalls).toBe(0);
+  });
+
+  it('#5143 update au-dessus du seuil, verrou condense tenu par un autre → condensationStalled lock-held, pas de passe', async () => {
+    const { key, crossing } = await populateJustBelowThreshold();
+    mocks.acquireDashboardSharedLock.mockImplementation(
+      async (_lockKey: string, _holder: string, _ttl: number, opts?: { holderLiveness?: string }) => {
+        if (opts) opts.holderLiveness = 'alive';
+        return 'held';
+      }
+    );
+    const acquiredAt = new Date(Date.now() - 60_000).toISOString();
+    mocks.readDashboardSharedLock.mockResolvedValue({
+      holder: { machineId: 'myia-web2', workspace: 'roo-extensions', pid: 15972, acquiredAt },
+      acquiredAt,
+      ageMs: 60_000,
+    });
+
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: crossing,
+    });
+
+    expect(r.success).toBe(true);
+    expect(r.condensationDeferred).toBeUndefined();
+    expect(r.condensationStalled).toBe('lock-held');
+    expect(r.message).toContain('verrou condense détenu');
+    expect(condenseHealthMocks.markCondenseAttempt).not.toHaveBeenCalled();
+    await awaitDetachedCondense(key);
+    expect(llmCalls).toBe(0);
   });
 });

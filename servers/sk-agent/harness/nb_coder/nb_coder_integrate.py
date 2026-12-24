@@ -733,25 +733,76 @@ def _is_prose_line(line: str) -> bool:
     return _words_outside_links(line) > PROSE_WORDS_MAX and not _has_nav_head(line)
 
 
+HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(?:\d+(?:\.\d+)*[.)]?\s+)?(?P<title>.*)$")
+EXERCISE_TITLE_RE = re.compile(r"(?:exercices?|à\s+vous|a\s+vous|solutions?)\b", re.IGNORECASE)
+REFERENCE_TITLE_RE = re.compile(r"(?:références?|references?|bibliographies?)\b", re.IGNORECASE)
+BREAK_RE = re.compile(r"^\s{0,3}(?:\*\s*){3,}$|^\s{0,3}(?:-\s*){3,}$|^\s{0,3}(?:_\s*){3,}$")
+
+
+def _title_kind(line: str) -> str | None:
+    """Kind of the section a heading opens, None when the line is no heading."""
+    m = HEADING_RE.match(line)
+    if not m:
+        return None
+    if EXERCISE_TITLE_RE.match(m.group("title")):
+        return "exercise"
+    return "reference" if REFERENCE_TITLE_RE.match(m.group("title")) else "normal"
+
+
+def _section_kind(lines: list[str], j: int) -> str:
+    """`exercise`, `reference` or `normal`: the section that holds line ``j``.
+
+    Judged on the LINE, not on the cell: a series often closes its bibliography,
+    or its last exercise, with a `***` and its nav bar in the same cell (77 of
+    the 1,330 Python notebooks measured on 23/12), and that bar is a real one. The
+    nearest heading above decides; a thematic break, or a line that opens on a
+    nav label, leaves the section. A cell without any heading is an exercise
+    when it says « À compléter »."""
+    if _has_nav_head(lines[j]):
+        return "normal"
+    for line in reversed(lines[:j + 1]):
+        if BREAK_RE.match(line):
+            return "normal"
+        kind = _title_kind(line)
+        if kind:
+            return kind
+    return _headless_kind(lines)
+
+
+def _headless_kind(lines: list[str]) -> str:
+    if any(_title_kind(line) for line in lines):
+        return "normal"
+    return "exercise" if "à compléter" in "\n".join(lines).casefold() else "normal"
+
+
+def _top_kind(cell: dict) -> str:
+    """Kind of the section a paragraph put on top of the cell would introduce."""
+    lines = cell_text(cell).splitlines()
+    return next((k for k in map(_title_kind, lines) if k), None) or _headless_kind(lines)
+
+
 def _nav_bar_cells(cells: list[dict]) -> dict[int, int]:
     """{cell index: line index} of the LAST nav-bar line of every markdown cell
     that carries one — a bar is a line with a .ipynb link and a nav marker
     (`**Navigation** :`, `<<`, `>>`, arrows...) in its VISIBLE text, link
     targets excluded. Series that duplicate the bar at the end of the notebook
     (ChoixSocial cells 0 and 27) get every copy extended, matching the lot-1
-    hand fix."""
+    hand fix. A list item of an exercise or of a bibliography is no bar."""
     out: dict[int, int] = {}
     for i, cell in enumerate(cells):
         if cell.get("cell_type") != "markdown":
             continue
         last = None
-        for j, line in enumerate(cell_text(cell).splitlines()):
+        lines = cell_text(cell).splitlines()
+        for j, line in enumerate(lines):
             if not any(m in visible_text(line).lower() for m in NAV_LINE_MARKERS):
                 continue
             if not any(m.group(2).lower().endswith(".ipynb")
                        for m in LINK_RE.finditer(line)):
                 continue
             if _is_prose_line(line):
+                continue
+            if LIST_ITEM_RE.match(line) and _section_kind(lines, j) != "normal":
                 continue
             last = j
         if last is not None:
@@ -952,7 +1003,8 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
     first non-hot markdown cell -- or is DECLARED not placed when every
     markdown cell is hot. A bar line that is a prose list item
     (`- **Carnet suivant** : [..](..) — ...`) gets a sibling list item, never a
-    ` | [..]` tail.
+    ` | [..]` tail. The link never lands inside an exercise; a
+    bibliography is the last resort, when no other markdown can host it.
     """
     nb_rel = nb_rel.replace("\\", "/")
     new_name = nb_rel.rsplit("/", 1)[-1]
@@ -1029,25 +1081,36 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
         text = cell_text(cells[i])
         if "navigation" not in visible_text(text).lower():
             continue
+        lines = text.rstrip().splitlines()
+        if _section_kind(lines, len(lines) - 1) != "normal":
+            continue  # the line goes to the end of the cell
         addition = f"**Jumeau {lang}** : [{stem}]({new_name})"
         set_cell_text(cells[i], text.rstrip("\n") + "\n\n" + addition + "\n")
         return _finish_plan(twin_path, nb, fmt, raw,
                             {"todo": True, "how": "appended-under-navigation-cell",
                              "cells": [i], "label": f"Jumeau {lang}", **extra})
     label = _family_label(cells, base_stem, lang) or f"jumeau {lang}"
-    for i in reversed(md):
-        lines = cell_text(cells[i]).splitlines(keepends=True)
-        items = [j for j, line in enumerate(lines)
-                 if LIST_ITEM_RE.match(line) and any(
-                     m.group(2).lower().endswith(".ipynb")
-                     for m in LINK_RE.finditer(line))]
-        if not items:
-            continue
-        _insert_list_item(lines, items[-1], label, stem, new_name, lang, origin)
-        set_cell_text(cells[i], "".join(lines))
-        return _finish_plan(twin_path, nb, fmt, raw,
-                            {"todo": True, "how": "added-nav-list-item",
-                             "cells": [i], "label": label, **extra})
+
+    def list_item(kind: str) -> dict | None:
+        for i in reversed(md):
+            lines = cell_text(cells[i]).splitlines(keepends=True)
+            items = [j for j, line in enumerate(lines)
+                     if LIST_ITEM_RE.match(line) and any(
+                         m.group(2).lower().endswith(".ipynb")
+                         for m in LINK_RE.finditer(line))
+                     and _section_kind(lines, j) == kind]
+            if not items:
+                continue
+            _insert_list_item(lines, items[-1], label, stem, new_name, lang, origin)
+            set_cell_text(cells[i], "".join(lines))
+            return _finish_plan(twin_path, nb, fmt, raw,
+                                {"todo": True, "how": "added-nav-list-item",
+                                 "cells": [i], "label": label, **extra})
+        return None
+
+    placed = list_item("normal")
+    if placed:
+        return placed
     if not md:
         if any(c.get("cell_type") == "markdown" for c in cells):
             return {"todo": False, "hot_skipped": hot_skipped,
@@ -1055,7 +1118,17 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
                            "(hot-subset ratchet, CoursIA#13551): no host the "
                            "pass may edit -- inbound edge NOT placed, reported"}
         return {"todo": False, "why": "twin has no markdown cell to host a nav bar"}
-    first_md = md[0]
+    first_md = next((i for i in md if _top_kind(cells[i]) == "normal"), None)
+    if first_md is None:  # nothing but exercises and a bibliography
+        if _link_exists(cells, new_name):
+            return {"todo": False, "why": "twin link already present"}
+        placed = list_item("reference")
+        if placed:
+            return placed
+        first_md = next((i for i in md if _top_kind(cells[i]) == "reference"), None)
+    if first_md is None:
+        return {"todo": False, "hot_skipped": hot_skipped,
+                "why": "no safe markdown host outside an exercise cell"}
     bar = f"**Navigation** : [jumeau {lang}]({new_name})\n\n"
     set_cell_text(cells[first_md], bar + cell_text(cells[first_md]))
     return _finish_plan(twin_path, nb, fmt, raw,
@@ -1069,31 +1142,83 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
 def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: list[dict],
                            is_hot, new_name: str, lang: str, base_stem: str | None,
                            extra: dict) -> dict | None:
-    """`marked=False`: one line on top of the first non-hot markdown cell that
-    is no navigation context (the word, or a marked line: the organ reads an
-    edge from the cell or the line, whatever the link says). None when there is
-    no such cell, or when the twin's own name carries a nav word -- that link
-    is an edge however it is written; the caller then plans the marked shapes."""
+    """`marked=False`: one paragraph in a non-hot markdown cell that is no
+    navigation context (the word, or a marked line: the organ reads an edge from
+    the cell or the line, whatever the link says). Right after the paragraph
+    where the notebook already names another twin (`**Jumeau C#** : […](…)`,
+    Percolation, CoursIA#33924: on top of the cell, the link stood above the
+    title), else on top of the first such cell. None when there is no such cell,
+    or when the twin's own name carries a nav word -- that link is an edge
+    however it is written; the caller then plans the marked shapes."""
     label = _family_label(cells, base_stem, lang) or f"jumeau {lang}"
     if any(k in f"{label} {new_name}".lower() for k in NAV_KEYWORDS):
         return None
+    anchors, hosts = [], []
     for i, cell in enumerate(cells):
         if cell.get("cell_type") != "markdown" or is_hot(i):
             continue
         text = cell_text(cell)
-        if "navigation" in text.lower() or any(
-                m in visible_text(line).lower()
-                for line in text.splitlines() for m in NAV_LINE_MARKERS):
+        if "navigation" in text.lower():
             continue
-        set_cell_text(cell, f"**Jumeau {lang}** : [{label}]({new_name})\n\n" + text)
-        return _finish_plan(path, nb, fmt, raw,
-                            {"todo": True, "how": "added-marker-free-link",
-                             "cells": [i], "label": label,
-                             "note": "series without internal nav edge (organ: "
-                                     "not_judged/no_internal_nav_edge): the twin "
-                                     "link carries no nav marker",
-                             **extra})
-    return None
+        # An arrow on another line of the cell does not turn the link into an
+        # edge: the twin paragraph is a host there too (Percolation-03).
+        anchors.append(i)
+        if not any(m in visible_text(line).lower()
+                   for line in text.splitlines() for m in NAV_LINE_MARKERS):
+            hosts.append(i)
+    # On top of a cell: never above an exercise, above a bibliography only when
+    # there is nothing else.
+    hosts = ([i for i in hosts if _top_kind(cells[i]) == "normal"]
+             or [i for i in hosts if _top_kind(cells[i]) == "reference"])
+    for i in anchors:
+        lines = cell_text(cells[i]).splitlines(keepends=True)
+        j, label_at = _twin_paragraph(lines, base_stem, new_name, label)
+        if j is None:
+            continue
+        label = label_at
+        tail = "\n" if lines[j].endswith("\n") else ""
+        lines[j] = lines[j].rstrip("\r\n") + "\n"
+        lines[j + 1:j + 1] = ["\n", f"**Jumeau {lang}** : [{label}]({new_name}){tail}"]
+        set_cell_text(cells[i], "".join(lines))
+        break
+    else:
+        if not hosts:
+            return None
+        i = hosts[0]
+        set_cell_text(cells[i], f"**Jumeau {lang}** : [{label}]({new_name})\n\n"
+                                + cell_text(cells[i]))
+    return _finish_plan(path, nb, fmt, raw,
+                        {"todo": True, "how": "added-marker-free-link",
+                         "cells": [i], "label": label,
+                         "note": "series without internal nav edge (organ: "
+                                 "not_judged/no_internal_nav_edge): the twin "
+                                 "link carries no nav marker",
+                         **extra})
+
+
+# `**Jumeau C#** : [Percolation-01-…-CSharp](Percolation-01-…-CSharp.ipynb)`
+# and Percolation's `Jumeau de ce carnet : [Version C#](…)` (bold optional).
+TWIN_LINE_RE = re.compile(
+    r"^\s*(?:\*\*Jumeau [^*]+\*\*|Jumeau de ce carnet)\s*:\s*"
+    r"\[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)", re.IGNORECASE)
+
+
+def _twin_paragraph(lines: list[str], base_stem: str | None, new_name: str,
+                    label: str) -> tuple[int | None, str]:
+    """(index of the last line of the paragraph naming another twin, label of the new
+    link), or (None, label). A twin named by its file (`[X-CSharp](X-CSharp.ipynb)`)
+    gives the new link the same form."""
+    family = twin_family_names(base_stem) if base_stem else set()
+    for j, line in enumerate(lines):
+        m = TWIN_LINE_RE.match(line)
+        if not m or m.group("tgt") not in family:
+            continue
+        if m.group("label") == m.group("tgt")[:-len(".ipynb")]:
+            label = new_name[:-len(".ipynb")]
+        while j + 1 < len(lines) and lines[j + 1].strip():
+            j += 1
+        return j, label
+    return None, label
 
 
 def _finish_plan(path: Path, nb: dict, fmt: dict, raw: str, plan: dict) -> dict:
@@ -2895,6 +3020,9 @@ _WILD_NUMBER = r"[0-9]+(?:[.,][0-9]+)?"
 # row masks the final column.
 _MASK_EXP_CLASS = r"[-+]?[0-9]+(?:[.,][0-9]+)?(?:[eE][-+]?[0-9]+)?"
 _MASK_CLOCK_CLASS = _MASK_EXP_CLASS + r"[a-zA-Zµ]*"
+# The numbers of a text matched by a `forme seulement` regex, sign and exponent
+# included (`-3.1e-15`, `+45.0000`).
+_FORM_NUMBER_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?")
 _MASK_CLOCK_RE = re.compile(_MASK_EXP_CLASS + r"[a-zA-Zµ]*")
 _BACKTICKED_RE = re.compile(r"`([^`\n]+)`")
 _REGEX_META = set("\\[]{}+*?|^$")
@@ -3071,6 +3199,10 @@ def _spec_absent_reason(kind: str, cell: int, row: dict, spec_ref: str | None) -
     """The `absent:` motif of a spec-declared Rust side: it QUOTES the spec row
     so a reviewer reads the contract, not a bare skip."""
     at = f"{spec_ref}, " if spec_ref else ""
+    if kind == "declared_gap":
+        return (f"ecart declare par la spec ({at}Tolerances, cellule {cell}), seule difference"
+                " entre les deux textes : "
+                + " ; ".join(s for s in (row.get("tolerance"), row.get("compare")) if s))
     if kind == "duration":
         return (f"durees en presence seule (spec {at}Tolerances, cellule {cell}) : "
                 f"{row.get('tolerance') or ''}".rstrip(" :"))
@@ -3163,13 +3295,42 @@ def _mask_non_comparable(py: str, rs: str, row: dict) -> tuple[
     return spans, rust, None
 
 
+def _form_residue_spans(a: str, b: str) -> list[tuple[int, int, int, int]]:
+    """`[(start, end, rust_start, rust_end), …]`: the numbers that differ between
+    two texts matched by one `forme seulement` regex, when each of them is in
+    scientific notation on both sides and everything else is the same text.
+    Empty otherwise -- the caller then says why the row does not hold."""
+    ta, tb = list(_FORM_NUMBER_RE.finditer(a)), list(_FORM_NUMBER_RE.finditer(b))
+    if len(ta) != len(tb) or _FORM_NUMBER_RE.split(a) != _FORM_NUMBER_RE.split(b):
+        return []
+    out: list[tuple[int, int, int, int]] = []
+    for x, y in zip(ta, tb):
+        if x.group(0) == y.group(0):
+            continue
+        if not all(re.search(r"[eE]", m.group(0)) for m in (x, y)):
+            return []
+        out.append((x.start(), x.end(), y.start(), y.end()))
+    return out
+
+
 def _mask_form(py: str, rs: str, row: dict) -> tuple[
         list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
     """`forme seulement` -- `Compare a` holds a REGEX the output satisfies on
     its own (`Solution \\(MAC\\): [0-9.]+ms, 81 assignations, 0 backtracks`: the
     counters are pinned BY the regex, the milliseconds float is not). Both
     sides must satisfy it; what differs between the two matches is the mask,
-    and it must be a number on both sides."""
+    and it must be a number on both sides.
+
+    Two readings of a ROUNDING RESIDUE (`7.1e-14` against `1.1e-13`), which
+    depends on the order of the operations (vllm lot 7, 23/12):
+    - the two values may come out EQUAL. The row then holds with nothing to
+      mask; until now it was « not a number » and its cell lost every other
+      row, so a port was refused for one value it had right;
+    - its exponent may differ, and one regex may name several residues of a
+      line. Every differing number is masked when all of them are in
+      scientific notation on both sides (`_form_residue_spans`). A plain
+      number beside another one stays refused: a counter the regex forgot to
+      pin is never tolerated."""
     rx = None
     for lit in _BACKTICKED_RE.findall(row.get("compare") or ""):
         if not any(ch in _REGEX_META for ch in lit):
@@ -3187,6 +3348,8 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
     if not mr:
         return [], [], "la sortie Rust ne satisfait pas la regex déclarée"
     a, b = mp.group(0), mr.group(0)
+    if a == b:
+        return [], [], None
     p = 0
     while p < min(len(a), len(b)) and a[p] == b[p]:
         p += 1
@@ -3195,10 +3358,69 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
         s += 1
     mid_a, mid_b = a[p:len(a) - s], b[p:len(b) - s]
     if not (_MASK_NUMBER_RE.fullmatch(mid_a) and _MASK_NUMBER_RE.fullmatch(mid_b)):
+        cut = _form_residue_spans(a, b)
+        if cut:
+            return ([(mp.start() + x, mp.start() + y, _MASK_EXP_CLASS) for x, y, _, _ in cut],
+                    [(mr.start() + x, mr.start() + y, _MASK_EXP_CLASS) for _, _, x, y in cut],
+                    None)
         return [], [], ("la partie variable de « forme seulement » n'est pas un nombre : "
                         f"« {mid_a} » côté Python, « {mid_b} » côté Rust")
     return ([(mp.start() + p, mp.start() + len(a) - s, _MASK_NUMBER_CLASS)],
             [(mr.start() + p, mr.start() + len(b) - s, _MASK_NUMBER_CLASS)], None)
+
+
+# An expected Rust line quoted in a finding is bounded at this many characters; a
+# cut keeps the head (the very part a lost-prefix port dropped) and says so.
+DECLARED_EXPECTED_MAX = 200
+
+
+def _bounded_quote(text: str, cap: int = DECLARED_EXPECTED_MAX) -> str:
+    """A line quoted in a finding: whole when it fits `cap`, else its head and a
+    marker counting what is not shown. A long line never makes a finding an
+    unbounded wall, and is never cut silently."""
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"… ({len(text) - cap} caractères non montrés)"
+
+
+def _declared_expected_line(py: str, rs: str, ref: str, dec: str,
+                            row: dict) -> tuple[int, str] | None:
+    """`(line number, Rust line)`: the FIRST line where the Rust text parts from
+    the text the row would accept -- `py` with the reference form alone replaced
+    by the declared one -- when that line can be promised: the row's count of
+    concerned lines is read (it declares none, or exactly that many) and the
+    PYTHON line of that rank carries the reference form. `None` otherwise: the
+    difference then sits on a line the row says nothing about, or on a row no
+    single line can make hold, and no line is promised.
+
+    CoursIA#34081, #34083, #34084 (23/12): the port printed the declared form
+    `Rust, bibliothèque standard seule` for the whole Python line
+    `Imports OK : json, re (…)`, and the revision rounds went by without the
+    finding ever saying which line this gate reads as accepted. The reason now
+    quotes it. It states what THIS gate accepts, nothing more: for an
+    environment line that is the Python line with its value swapped, which the
+    issue's own « Interdits » may forbid (« Imports OK » in a Rust notebook)."""
+    blob = " ".join((row.get("compare") or "", row.get("tolerance") or ""))
+    m = _SPEC_DECLARED_LINES_RE.search(_flat(blob))
+    if m:
+        try:
+            declared = 1 if m.group(1) is None else int(m.group(1))
+        except ValueError:      # a digit run too long for int(): no count is read
+            return None
+        if declared != sum(1 for line in py.split("\n") if ref in line):
+            return None
+    py_l = py.split("\n")
+    want_l = py.replace(ref, dec).split("\n")
+    rs_l = rs.split("\n")
+    for n in range(max(len(want_l), len(rs_l))):
+        want = want_l[n] if n < len(want_l) else None
+        got = rs_l[n] if n < len(rs_l) else None
+        if want == got:
+            continue
+        if want is not None and n < len(py_l) and ref in py_l[n]:
+            return n + 1, want
+        return None
+    return None
 
 
 def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
@@ -3206,7 +3428,10 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     """`écart déclaré` -- a NAMED difference (« `/` au lieu de `\\`, une seule
     ligne concernée »). The form the Python twin shows is the reference and the
     other the declared one; the two texts must differ by that substitution
-    ALONE, on the number of lines the row declares."""
+    ALONE, on the number of lines the row declares. When another difference
+    keeps the row from holding, its reason also QUOTES the line that row would
+    accept (`_declared_expected_line`): a message improvement only -- the row
+    refuses and accepts exactly the same texts as before."""
     blob = " ".join((row.get("compare") or "", row.get("tolerance") or ""))
     lits = _BACKTICKED_RE.findall(blob)
     if len(lits) != 2 or lits[0] == lits[1]:
@@ -3219,7 +3444,14 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     else:
         return [], [], "une seule des deux formes doit être lisible côté Python"
     if py.replace(ref, dec) != rs:
-        return [], [], f"l'écart « {dec} » au lieu de « {ref} » n'est pas la seule différence"
+        reason = f"l'écart « {dec} » au lieu de « {ref} » n'est pas la seule différence"
+        hint = _declared_expected_line(py, rs, ref, dec, row)
+        if hint is not None:
+            # What THIS gate reads as accepted, and where the line comes from.
+            n, want = hint
+            reason += (f" ; ligne attendue côté Rust : « {_bounded_quote(want)} »"
+                       f" (ligne {n} du jumeau Python, seul l'écart déclaré remplacé)")
+        return [], [], reason
     lines = sum(1 for line in py.split("\n") if ref in line)
     m = _SPEC_DECLARED_LINES_RE.search(_flat(blob))
     if m:
@@ -3229,6 +3461,20 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     cls = f"(?:{re.escape(dec)}|{re.escape(ref)})"
     return ([(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(ref), py)],
             [(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(dec), rs)], None)
+
+
+def _declared_gap_holds(py: str, rs: str, rows: list[dict]) -> bool:
+    """Every mask row of the segment is a declared gap, and the Rust text is the Python one
+    with that substitution alone."""
+    return (all(_spec_one_row_kind(r) == "declared_gap" for r in rows)
+            and not _spec_mask(py.replace("\r\n", "\n"), rs.replace("\r\n", "\n"), rows)[2])
+
+
+def _declared_gap_names(head: str, rows: list[dict]) -> bool:
+    """A declared-gap row names a form written in `head`, the banner lines just dropped."""
+    return any(lit in head for r in rows if _spec_one_row_kind(r) == "declared_gap"
+               for lit in _BACKTICKED_RE.findall(
+                   " ".join((r.get("compare") or "", r.get("tolerance") or ""))))
 
 
 def _declared_literals(row: dict) -> list[str]:
@@ -4000,6 +4246,16 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         rs_full = rs_out.get(i) or ""
         py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
         rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
+        if bool(py_banners) != bool(rs_banners) and _declared_gap_names(
+                py_out[i][:len(py_out[i]) - len(py_txt)] + rs_full[:len(rs_full) - len(rs_txt)],
+                all_rows.get(i, [])):
+            # Only one side opens on a banner, and the spec DECLARES a difference on the very
+            # line dropped as that banner. Dropped, the row is compared with
+            # nothing and refuses a port that prints exactly what it asks for (CoursIA#33923
+            # c2, 23/12: three rounds, six findings, no text could satisfy the gate).
+            # Nothing is dropped, and the row decides on the full outputs.
+            py_txt, py_banners, py_off = py_out[i], 0, 0
+            rs_txt, rs_banners, rs_off = rs_full, 0, 0
         lead = ""
         if py_banners or rs_banners:
             if not py_txt.strip():
@@ -4081,6 +4337,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                     and mask_rows and not decl_broken):
                 masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
+                if masked is None and _declared_gap_holds(seg["text"], got, mask_rows):
+                    # The two declared forms are the whole segment: no text is left for a
+                    # masked measure, and the strict one can never pass.
+                    absent_reason = _spec_absent_reason("declared_gap", i, mask_rows[0], spec_ref)
             if masked is not None and masked["masked"] is not None:
                 # The mask holds and every piece is written: the cell stays
                 # measured, only the named value is never compared.

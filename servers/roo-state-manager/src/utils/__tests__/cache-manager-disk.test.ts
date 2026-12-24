@@ -125,10 +125,17 @@ describe('CacheManager — Disk Persistence', () => {
 	});
 
 	it('gracefully handles write errors in persistEntry', async () => {
-		const readOnlyDir = '/nonexistent/path/that/cannot/be/created';
+		// A FILE stands where the parent directory should be, so mkdir fails on
+		// every system. The previous `/nonexistent/...` path was created for real
+		// on Windows, at the root of the current drive (roo-extensions#5712).
+		await fs.mkdir(tmpDir, { recursive: true });
+		const blocker = `${tmpDir}/not-a-directory`;
+		await fs.writeFile(blocker, '');
+		const uncreatableDir = `${blocker}/sub`;
+		await expect(fs.mkdir(uncreatableDir, { recursive: true })).rejects.toThrow();
 		cm = new CacheManager({
 			persistToDisk: true,
-			cacheDir: readOnlyDir,
+			cacheDir: uncreatableDir,
 			maxSize: 1024 * 1024,
 			maxAge: 60000,
 			cleanupInterval: 10000
@@ -136,6 +143,11 @@ describe('CacheManager — Disk Persistence', () => {
 
 		// Should not throw even if disk write fails
 		await expect(cm.set('fail-key', 'data')).resolves.toBeUndefined();
+		// and the write did fail: nothing stands under the blocker, still a file
+		expect((await fs.stat(blocker)).isFile()).toBe(true);
+		expect(await fs.readdir(tmpDir)).toEqual(['not-a-directory']);
+		// the entry is served from memory all the same
+		expect(await cm.get('fail-key')).toBe('data');
 	});
 
 	it('gracefully handles unlink errors in removeFromDisk', async () => {

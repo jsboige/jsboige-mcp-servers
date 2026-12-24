@@ -323,31 +323,28 @@ describe('compare / status — trois surfaces, jamais fusionnées', () => {
 });
 
 /**
- * #4427 — notes qu'AUCUNE variable d'environnement ne fait lire comme le canon
- * le dit.
+ * #4427 — notes par barreau.
  *
- * Rapport po-2025:claudish (27/11) : une note au 2ᵉ barreau et rien au 1ᵉʳ
- * n'arrive sur aucun siège — et rien ne le disait. L'écrivain s'arrête au trou
- * DÉLIBÉRÉMENT : depuis claudish `34941b09` le runtime lit `_NOTE`
- * POSITIONNELLEMENT (un trou est un placeholder, `a>>c` garde sa place), donc
- * l'écriture positionnelle est représentable — mais elle est un grain de suivi,
- * pas cette PR. Ce qui manquait n'est pas l'écriture — c'est la VISIBILITÉ :
- * l'instrument rapporte désormais chaque note laissée de côté, sans jamais
- * inventer de valeur dans le `.env`.
+ * Rapports po-2025:claudish (27/11, 23/12) : une note au 2ᵉ barreau et rien au
+ * 1ᵉʳ n'arrivait sur aucun siège. Le runtime lit `_NOTE` POSITIONNELLEMENT
+ * (claudish `34941b09`) : la case vide est écrite (`>note`) et la note garde
+ * son barreau. Reste rapportée, jamais corrigée : la note qui contient
+ * elle-même le séparateur `>`, que le runtime coupe.
  */
 const GAP_NOTE = 'note du 2e barreau';
+const CUT_NOTE = 'note > coupée';
 
 /** Payload du canon de tête, avec une note au 2ᵉ barreau et rien au 1ᵉʳ. */
-function gappedPayload() {
+function gappedPayload(note = GAP_NOTE) {
     const gapped = structuredClone(PAYLOAD);
-    gapped.roles.SONNET.steps[1].note = GAP_NOTE;
+    gapped.roles.SONNET.steps[1].note = note;
     return gapped;
 }
 
-async function publishGapped(): Promise<Record<string, unknown>> {
+async function publishGapped(note = GAP_NOTE): Promise<Record<string, unknown>> {
     const result = (await roosyncClaudishCascade({
         action: 'publish',
-        payload: gappedPayload(),
+        payload: gappedPayload(note),
         version: 'v2',
         now: T0,
     })) as Record<string, unknown>;
@@ -356,17 +353,17 @@ async function publishGapped(): Promise<Record<string, unknown>> {
 }
 
 describe('notes non représentables — rapportées, jamais inventées', () => {
-    test('publish d’un canon à trou RAPPORTE la note laissée de côté', async () => {
-        const published = await publishGapped();
+    test('publish RAPPORTE la note que le runtime coupera', async () => {
+        const published = await publishGapped(CUT_NOTE);
         expect(published.unrepresentable_notes).toEqual([
-            { role: 'SONNET', index: 1, target: 'kc@k3', note: GAP_NOTE, reason: 'after-hole' },
+            { role: 'SONNET', index: 1, target: 'kc@k3', note: CUT_NOTE, reason: 'contains-separator' },
         ]);
-        // Le canon publié garde la note à SA place : rien n'est réécrit pour
-        // « réparer » le trou dans le magasin.
+        // Le canon publié garde la note telle quelle : rien n'est réécrit pour
+        // « réparer » la valeur dans le magasin.
         const latest = readLatestCascade(shared);
         expect(latest).not.toBeNull();
         const stored = latest!.payload as { roles: Record<string, { steps: Array<{ note?: string }> }> };
-        expect(stored.roles.SONNET.steps[1].note).toBe(GAP_NOTE);
+        expect(stored.roles.SONNET.steps[1].note).toBe(CUT_NOTE);
     });
 
     test('publish sans trou ne porte PAS le champ (état normal, résultat inchangé)', async () => {
@@ -380,20 +377,30 @@ describe('notes non représentables — rapportées, jamais inventées', () => {
         expect('unrepresentable_notes' in published).toBe(false);
     });
 
-    test('apply (dry_run) : la note à trou n’est pas écrite (écriture positionnelle = grain de suivi) et elle est rapportée', async () => {
-        await publishGapped();
+    test('apply : la note au 2ᵉ barreau est écrite à sa place (`>note`), et rien n’est rapporté', async () => {
+        const published = await publishGapped();
+        expect('unrepresentable_notes' in published).toBe(false);
         const result = (await roosyncClaudishCascade({
             action: 'apply',
             env_path: envPath,
             now: T0,
         })) as Record<string, unknown>;
-        const keys = (result.would_write as Array<{ key: string }>).map((w) => w.key);
-        // Depuis claudish 34941b09 l'écriture positionnelle (`a>>c`) serait lue
-        // correctement ; l'écrivain ne la fait pas encore — la note n'est donc
-        // pas écrite, et c'est ce que le diagnostic rend visible.
-        expect(keys).not.toContain('CLAUDISH_FAILOVER_SONNET_NOTE');
-        const dropped = result.unrepresentable_notes as Array<Record<string, unknown>>;
-        expect(dropped.map((d) => `${String(d.role)}#${String(d.index)}`)).toEqual(['SONNET#1']);
+        const write = (result.would_write as Array<{ key: string; value: string }>).find(
+            (w) => w.key === 'CLAUDISH_FAILOVER_SONNET_NOTE',
+        );
+        expect(write?.value).toBe(`>${GAP_NOTE}`);
+        expect('unrepresentable_notes' in result).toBe(false);
+
+        // Écriture RÉELLE : la valeur commence par `>`, le `.env` relu la rend
+        // à l'identique et la comparaison ne voit plus de différence.
+        await roosyncClaudishCascade({ action: 'apply', env_path: envPath, dry_run: false, now: T0 });
+        expect(readFileSync(envPath, 'utf8')).toContain(`CLAUDISH_FAILOVER_SONNET_NOTE=>${GAP_NOTE}`);
+        const compared = (await roosyncClaudishCascade({
+            action: 'compare',
+            env_path: envPath,
+            now: T0,
+        })) as Record<string, unknown>;
+        expect(compared.written).toMatchObject({ aligned: true });
     });
 
     test('contrôle négatif : une note de TÊTE est écrite, et rien n’est rapporté', async () => {
@@ -419,8 +426,8 @@ describe('notes non représentables — rapportées, jamais inventées', () => {
         expect('unrepresentable_notes' in result).toBe(false);
     });
 
-    test('compare et confirm rapportent le trou du canon de tête, sans déplacer le verdict', async () => {
-        await publishGapped();
+    test('compare et confirm rapportent la note coupée du canon de tête, sans déplacer le verdict', async () => {
+        await publishGapped(CUT_NOTE);
 
         const compared = (await roosyncClaudishCascade({
             action: 'compare',

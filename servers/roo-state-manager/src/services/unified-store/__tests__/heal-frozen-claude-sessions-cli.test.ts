@@ -42,6 +42,19 @@ const STUBS: Record<string, string> = {
     const ZERO = { healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0, 'not-in-store': 0, 'no-anchor': 0,
                    'already-complete': 0, 'ambiguous-anchor': 0, 'write-failed': 0, error: 0 };
     export async function healFrozenSessions(options) {
+      // #5611: the run stops on an error — before anything, or after the sessions HEAL_CLI_REPORTS names.
+      if (process.env.HEAL_CLI_THROW === '1') {
+        for (const report of JSON.parse(process.env.HEAL_CLI_REPORTS ?? '[]')) options.onReport?.(report);
+        throw new Error('Connection terminated unexpectedly');
+      }
+      // #5611: the measured crash form — an 'error' event emitted with no listener, while the run is still going.
+      if (process.env.HEAL_CLI_THROW === 'event') {
+        for (const report of JSON.parse(process.env.HEAL_CLI_REPORTS ?? '[]')) options.onReport?.(report);
+        options.resolveTranscript?.(process.env.HEAL_CLI_IN_FLIGHT ?? '');
+        const { EventEmitter } = await import('node:events');
+        setTimeout(() => new EventEmitter().emit('error', new Error('Connection terminated unexpectedly')), 20);
+        return new Promise(() => {});
+      }
       // What the script passed, minus what JSON cannot carry: the test reads it back.
       const { writer, resolveTranscript, onReport, ...rest } = options;
       if (process.env.HEAL_CLI_OPTIONS_FILE) writeFileSync(process.env.HEAL_CLI_OPTIONS_FILE, JSON.stringify(rest));
@@ -414,5 +427,101 @@ describe('heal-frozen-claude-sessions.mjs — the --max-duration-seconds bound (
     const without = runCli([], { partial: 1 }, 0, { HEAL_CLI_REPORTS: JSON.stringify([report(0)]) });
     expect(without.stdout).toContain('claude-proj--abc  partial  10  displaced=0');
     expect(without.stdout).not.toContain('spareCopies=');
+  });
+});
+
+// ─── #5266 — a task asked for by name skips the lag floor (ai-01, 22/12) ───
+
+describe('heal-frozen-claude-sessions.mjs — --task skips the lag floor (#5266)', () => {
+  beforeEach(() => {
+    root = makeRoot();
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('--task reaches the heal as an explicit task: the lag floor does not apply to it', () => {
+    const seen = path.join(root, 'seen-options.json');
+    const run = runCli(['--task', 'claude-proj--abc'], { healed: 1 }, 0, {
+      HEAL_CLI_OPTIONS_FILE: seen, ...seatWithTranscript(),
+    });
+
+    const options = JSON.parse(readFileSync(seen, 'utf-8'));
+    expect(options.explicitTasks).toBe(true);
+    expect(options.taskIds).toEqual(['claude-proj--abc']);
+    expect(options.explainSkipped).toBe(true);
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a whole-seat scan keeps the floor: explicitTasks is not set without --task', () => {
+    const seen = path.join(root, 'seen-options.json');
+    const run = runCli([], { healed: 1 }, 0, { HEAL_CLI_OPTIONS_FILE: seen, ...seatWithTranscript() });
+
+    const options = JSON.parse(readFileSync(seen, 'utf-8'));
+    expect(options.explicitTasks).toBe(false);
+    expect(options.explainSkipped).toBe(false);
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('the help says the floor is not applied to a task asked for by name', () => {
+    const run = runCli(['--help'], {});
+
+    expect(run.stdout).toContain('Not applied to a task');
+    expect(run.stdout).toContain('lag floor is skipped');
+    expect(run.status).toBe(0);
+  });
+});
+
+// ─── #5611 — a transport drop at top level ends the run, but it must still say
+// what it did: the heal measures and writes, so its result block is the only
+// record of both. The drop is not one of the announced outcomes.
+
+describe('heal-frozen-claude-sessions.mjs — a transport drop reaches the result block (#5611)', () => {
+  beforeEach(() => {
+    root = makeRoot();
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('a dry-run stopped by a rejection escaping the heal prints its result block and exits 1', () => {
+    const run = runCli([], { healed: 5 }, 0, { HEAL_CLI_THROW: '1' });
+
+    expect(run.stdout).toContain('=== Result ===');
+    expect(run.stdout).toContain('stopped by:         Connection terminated unexpectedly');
+    expect(run.stdout).toContain('sessions reported:  0');
+    expect(run.stdout).toContain('DRY RUN STOPPED before its end (exit 1)');
+    expect(run.stdout).not.toContain('DRY RUN complete');
+    expect(run.status, run.stdout).toBe(1);
+  });
+
+  test('a LIVE run stopped mid-heal prints what it already wrote, and exits 1', () => {
+    const healed = { taskId: 'claude-proj--abc', status: 'healed', rowsBefore: 10, rowsAfter: 50, rowsPlanned: 40, rowsLanded: 40, displacedRows: 0 };
+    const run = runCli(['--apply'], {}, 0, { HEAL_CLI_THROW: '1', HEAL_CLI_REPORTS: JSON.stringify([healed]) });
+
+    expect(run.stdout).toContain('=== Result ===');
+    expect(run.stdout).toContain('rows written:       40');
+    expect(run.stdout).toContain('claude-proj--abc  healed  10 → 50  displaced=0');
+    expect(run.stdout).toContain('LIVE heal STOPPED before its end (exit 1)');
+    expect(run.stdout).not.toContain('LIVE heal complete');
+    expect(run.status, run.stdout).toBe(1);
+  });
+
+  test('an unlistened client error event during the heal prints the result block, names the session in flight, and exits 1', () => {
+    const measured = { taskId: 'claude-proj--abc', status: 'not-frozen', error: '2.0 h behind its header', rowsBefore: 0, rowsPlanned: 0, displacedRows: 0 };
+    const run = runCli(['--apply'], {}, 0, {
+      HEAL_CLI_THROW: 'event',
+      HEAL_CLI_REPORTS: JSON.stringify([measured]),
+      HEAL_CLI_IN_FLIGHT: 'claude-proj--def',
+    });
+
+    expect(run.stdout).toContain('=== Result ===');
+    expect(run.stdout).toContain('stopped by:         Connection terminated unexpectedly');
+    expect(run.stdout).toContain('session in flight:  claude-proj--def — its outcome is unknown');
+    expect(run.stdout).toContain('rows written:       0');
+    expect(run.stdout).toContain('LIVE heal STOPPED before its end (exit 1)');
+    expect(run.status, run.stdout).toBe(1);
   });
 });

@@ -218,6 +218,14 @@ export const DashboardArgsSchema = z.object({
     .describe('Read: status, intercom, all, pinned; update: status, pinned; default status.'),
   intercomLimit: z.number().optional()
     .describe('Max messages to return (default: all)'),
+  // #5342 — a read is bounded in characters, and pages back from messageEnd.
+  maxChars: z.number().int().nonnegative().optional()
+    .describe('read: intercom budget in characters (markdown default 8000, json none); 0 = no limit'),
+  // #5727 — .min(1), not .positive(): with target openApi3 zod-to-json-schema emits the
+  // draft-04 boolean `exclusiveMinimum: true`, which the Anthropic API rejects (the whole
+  // tool is then dropped from the session). .min(1) emits a numeric `minimum: 1`.
+  messageEnd: z.number().int().min(1).optional()
+    .describe('read: position (1 = oldest) of the newest message to serve; pages back'),
   mentionsOnly: z.boolean().optional()
     .describe('(read) Only messages mentioning local machine/agent'),
   format: z.enum(['markdown', 'json']).optional()

@@ -197,6 +197,14 @@ interface ToolUsageCacheFile {
      * only while no complete scan has finished since.
      */
     last_scan_at?: string | null;
+    /**
+     * jsboige-mcp-servers#2092: when the last UNBOUNDED pass ended, whatever it
+     * covered. It spaces two background passes: a cache that cannot complete
+     * (a live transcript, a file that cannot be read) would otherwise re-arm a
+     * full pass on every call, the moment the previous one ends. Optional so a
+     * cache written before this field still loads: no stamp, no cooldown.
+     */
+    last_refresh_at?: string | null;
 }
 
 /**
@@ -359,14 +367,26 @@ function mergeFileAggregates(
     }
 }
 
-/** #753: parse a Roo api_conversation_history.json into per-file aggregates. Throws on unreadable/invalid JSON. */
-async function parseRooFileAggregates(apiPath: string): Promise<FileAggregates> {
+/**
+ * #753: parse a Roo api_conversation_history.json into per-file aggregates. Throws on unreadable/invalid JSON.
+ *
+ * jsboige-mcp-servers#2092: the deadline is read after the read. The whole
+ * file is read, then parsed in one synchronous call that cannot be
+ * interrupted — so this bounds the pass at one file: once the read has used
+ * up the budget, the parse is skipped and the file is left to the background
+ * pass, instead of adding its whole parse time to an answer that is already
+ * late.
+ */
+async function parseRooFileAggregates(apiPath: string, deadline = Infinity): Promise<FileAggregates> {
     const fs = await import('fs/promises');
     let content: string;
     try {
         content = await fs.readFile(apiPath, 'utf-8');
     } catch {
         throw new Error(`unreadable Roo file: ${apiPath}`);
+    }
+    if (Date.now() > deadline) {
+        throw new ToolUsageBudgetExceeded(`tool_usage_stats budget expired reading ${apiPath}`);
     }
     if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
     let messages: any[];
@@ -511,14 +531,20 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
     try {
         const { createReadStream } = await import('fs');
         const readline = await import('readline');
-        const rl = readline.createInterface({ input: createReadStream(jsonlPath, 'utf-8'), crlfDelay: Infinity });
+        const fileStream = createReadStream(jsonlPath, 'utf-8');
+        const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
 
         let linesRead = 0;
         for await (const line of rl) {
             // #5108: one 6 GB transcript can outlast the whole client budget, so
             // the deadline is checked inside the file too, not only between files.
             if ((++linesRead & 0xfff) === 0 && Date.now() > deadline) {
+                // jsboige-mcp-servers#2092: `close()` releases the readline
+                // side only — the file stream stayed open until a GC nobody
+                // schedules, once per aborted file per pass. Same shape as
+                // services/task-indexer/ChunkExtractor.ts.
                 rl.close();
+                fileStream.destroy();
                 throw new ToolUsageBudgetExceeded(`tool_usage_stats budget expired inside ${jsonlPath}`);
             }
             const trimmed = line.trim();
@@ -726,6 +752,27 @@ function getToolUsageSyncBudgetMs(): number {
     return Number.isFinite(value) && value >= 0 ? value : TOOL_USAGE_SYNC_BUDGET_MS_DEFAULT;
 }
 
+/**
+ * jsboige-mcp-servers#2092: minimum interval between two unbounded passes.
+ * The single-flight guard makes two passes mutually exclusive, never spaced:
+ * a cache that cannot complete re-armed a full pass on every call the moment
+ * the previous one ended (measured ~284 s over 6.3 GB, ai-01 06/12) — the
+ * tool was a continuous full scan of the disk. Five minutes keeps a seat's
+ * cache minutes old at most, for a handful of passes an hour instead of one
+ * per call. It is a constant on purpose: not a seat tuning, the scan's own
+ * contract.
+ */
+const TOOL_USAGE_RESCAN_COOLDOWN_MS = 5 * 60_000;
+
+/**
+ * roo-extensions#5720: an unbounded pass saves its cache as it goes. Saved only
+ * at its end, a pass cut short (the host process exits with its session) lost
+ * everything it had parsed, and the next one started over: on ai-01 (32.9 GiB
+ * of Claude transcripts, 23/12) the cache still held 628 files of 11 285 two
+ * hours after a pass had been started. A constant on purpose, like the cooldown.
+ */
+const TOOL_USAGE_CHECKPOINT_MS = 30_000;
+
 interface ToolUsageSourceFile {
     path: string;
     source: 'roo' | 'claude';
@@ -793,7 +840,9 @@ interface ToolUsageScanOutcome {
     state: 'fresh' | 'stale' | 'partial' | 'computing';
     /** When the last COMPLETE scan finished; null if none has since this field existed. */
     asOf: string | null;
-    rescan: 'none' | 'started' | 'in_progress';
+    /** `deferred` (#2092): a background pass was due, and the last one ended
+     *  inside the cooldown — the next call past it starts one. */
+    rescan: 'none' | 'started' | 'in_progress' | 'deferred';
 }
 
 /** #5108: single-flight guard — one background rescan per process at a time. */
@@ -834,6 +883,19 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
     const rescanRunning = toolUsageRefresh !== null;
     const budgetMs = opts.complete ? Infinity : (rescanRunning ? 0 : getToolUsageSyncBudgetMs());
     const deadline = budgetMs === Infinity ? Infinity : Date.now() + budgetMs;
+    // jsboige-mcp-servers#2092: the cooldown is read from the cache file, not
+    // from a variable, so it also spaces the passes of the several host
+    // processes a seat runs — each one sees when the last pass ended.
+    // ms#2319 follow-up (review, point 3): the window is [0, 5 min). A stamp in
+    // the future — a clock set back, or a seat whose clock runs ahead writing
+    // into the shared store — gave a negative age, which read as "inside the
+    // cooldown" and deferred every rescan until that date. The lower bound at
+    // 0 keeps it out of the window: it never blocks.
+    const lastRefreshMs = typeof usageCache.last_refresh_at === 'string' ? Date.parse(usageCache.last_refresh_at) : NaN;
+    const refreshAgeMs = Date.now() - lastRefreshMs;
+    const withinCooldown = Number.isFinite(lastRefreshMs)
+        && refreshAgeMs >= 0
+        && refreshAgeMs < TOOL_USAGE_RESCAN_COOLDOWN_MS;
 
     const mergedPerDay: Record<string, DayBucket> = {};
     const absorbEntry = (fileAgg: FileAggregates): void => {
@@ -843,6 +905,7 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
     let cacheHits = 0;
     let cacheMisses = 0;
     let cacheDirty = false;
+    let lastCheckpointMs = Date.now();
     const discoveredPaths = new Set<string>();
 
     for (const file of files) {
@@ -867,7 +930,7 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
 
         try {
             const fileAgg = file.source === 'roo'
-                ? await parseRooFileAggregates(file.path)
+                ? await parseRooFileAggregates(file.path, deadline)
                 : await parseClaudeFileAggregates(file.path, deadline);
             usageCache.files[file.path] = { mtimeMs: file.mtimeMs, size: file.size, source: file.source, perDay: fileAgg.perDay };
             cacheDirty = true;
@@ -888,8 +951,24 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
                     mtimeMs: file.mtimeMs, size: file.size, source: file.source, perDay: {}, unparsable: true,
                 };
                 cacheDirty = true;
+            } else if (cached) {
+                // jsboige-mcp-servers#2093: any other failure (the file moved
+                // or became unreadable between discovery and the read) — serve
+                // what was last measured for it, as the budget case does. The
+                // entry stays outdated, so the file counts in `filesPending`
+                // under `stale`, whose contract is full coverage with lagging
+                // entries; dropped instead, it counted for zero under a label
+                // that promised it.
+                absorbEntry({ perDay: cached.perDay });
             }
-            // unreadable (I/O) → cache miss, nothing cached (fail-open)
+            // unreadable (I/O), nothing cached → cache miss (fail-open)
+        }
+
+        // #5720: no `last_refresh_at` here — a pass that dies between two
+        // checkpoints is no cooldown, the next call resumes it at once.
+        if (opts.complete && cacheDirty && Date.now() - lastCheckpointMs >= TOOL_USAGE_CHECKPOINT_MS) {
+            await saveToolUsageCache(cachePath, usageCache, fs);
+            lastCheckpointMs = Date.now();
         }
     }
 
@@ -922,6 +1001,14 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
         usageCache.last_scan_at = new Date().toISOString();
         cacheDirty = true;
     }
+    // jsboige-mcp-servers#2092: an unbounded pass stamps its own end, complete
+    // or not — a pass that ends incomplete is the very case the cooldown is
+    // for. Stamped even when nothing else changed, and saved: the stamp is the
+    // cooldown.
+    if (opts.complete) {
+        usageCache.last_refresh_at = new Date().toISOString();
+        cacheDirty = true;
+    }
     // The refresh owns the cache while it runs; a concurrent FOREGROUND writer
     // would drop the entries it has just parsed (atomic rename, last writer wins).
     // The refresh itself (`complete`) and save_snapshot must write.
@@ -939,7 +1026,9 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
 
     let rescan: ToolUsageScanOutcome['rescan'] = 'none';
     if (!complete && !opts.complete) {
-        rescan = rescanRunning ? 'in_progress' : startToolUsageRefresh();
+        if (rescanRunning) rescan = 'in_progress';
+        else if (withinCooldown) rescan = 'deferred';
+        else rescan = startToolUsageRefresh();
     }
 
     return { mergedPerDay, filesScanned, cacheHits, cacheMisses, filesPending, filesMissing, filesUnreadable, state, asOf, rescan };
@@ -3175,7 +3264,7 @@ export async function handleRooSyncIndexing(
                             summary: `${totalCalls} tool calls across ${Object.keys(toolCounts).length} tools, ${sortedWeeks.length} weeks (${startDate.toISOString().slice(0, 10)} → ${endDate.toISOString().slice(0, 10)}). Errors: ${Object.values(errorCounts).reduce((s, c) => s + c, 0)}, Retries: ${Object.values(retryCounts).reduce((s, c) => s + c, 0)}, Downstream actions: ${Object.values(downstreamActionCounts).reduce((s, c) => s + c, 0)}, Unknown server tools: ${unknownServerToolsTotal}` +
                                 (scan.state === 'fresh'
                                     ? ''
-                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan}]`) +
+                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan === 'deferred' ? 'is deferred: the last one ended under 5 min ago' : scan.rescan}]`) +
                                 // #5292: `fresh` describes what CAN be read; a file
                                 // whose content is absent by construction still
                                 // undercounts the totals, and the text says so.
@@ -3231,16 +3320,54 @@ export async function handleRooSyncIndexing(
                     return { isError: true, content: [{ type: 'text', text: 'tool_usage_stats returned no text content' }] };
                 }
                 const parsed = JSON.parse((textContent as any).text);
+                // jsboige-mcp-servers#2091: an unbounded pass is not always a
+                // complete one — a file nobody can read stays pending. Saved as
+                // `saved`/`weekly_baseline`, such a snapshot undercounts and, as
+                // a baseline, turns the next cycle's real count into growth. The
+                // numbers are still kept (a seat's only measurement of the
+                // week), under their own status and type, the state echoed;
+                // trend_report leaves them out of its comparisons.
+                const scanState: string = typeof parsed.state === 'string' ? parsed.state : 'fresh';
+                const scanFresh = scanState === 'fresh';
                 const snapshot = {
                     ...parsed,
                     snapshot_metadata: {
                         machine: hostname,
                         captured_at: now.toISOString(),
-                        snapshot_type: 'weekly_baseline',
+                        snapshot_type: scanFresh ? 'weekly_baseline' : 'partial_measurement',
+                        state: scanState,
+                        as_of: parsed.as_of ?? null,
                     },
                 };
 
-                await fs.writeFile(snapshotPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+                // ms#2319 follow-up (review, point 2): the file name is per machine
+                // and per day, so a second save_snapshot the same day overwrites the
+                // first. A partial scan must not replace a complete snapshot — the
+                // seat would lose its weekly comparison point. The state is read as
+                // trend_report reads it (declared state, else legacy = fresh); a
+                // file that cannot be read is not known to be complete, so the
+                // partial is written, as before.
+                let keptExisting: { filename: string; state: string; captured_at: string | null } | null = null;
+                if (!scanFresh) {
+                    try {
+                        const existing = JSON.parse(await fs.readFile(snapshotPath, 'utf-8'));
+                        const declared = existing?.snapshot_metadata?.state ?? existing?.state;
+                        const existingState = typeof declared === 'string' ? declared : 'fresh';
+                        if (existingState === 'fresh') {
+                            keptExisting = {
+                                filename,
+                                state: existingState,
+                                captured_at: typeof existing?.snapshot_metadata?.captured_at === 'string'
+                                    ? existing.snapshot_metadata.captured_at
+                                    : null,
+                            };
+                        }
+                    } catch { /* no same-day snapshot (ENOENT) or unreadable: the partial is written, as before */ }
+                }
+
+                if (!keptExisting) {
+                    await fs.writeFile(snapshotPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+                }
 
                 // 4. List existing snapshots
                 let existingFiles: string[] = [];
@@ -3252,14 +3379,22 @@ export async function handleRooSyncIndexing(
                         type: 'text',
                         text: JSON.stringify({
                             action: 'save_snapshot',
-                            status: 'saved',
+                            status: scanFresh ? 'saved' : 'saved-partial',
                             path: snapshotPath,
                             filename,
+                            state: scanState,
+                            as_of: parsed.as_of ?? null,
+                            files_pending: parsed.files_pending ?? null,
+                            files_missing: parsed.files_missing ?? null,
                             total_tool_calls: parsed.total_tool_calls,
                             unique_tools: parsed.unique_tools,
                             date_range: parsed.date_range,
                             total_snapshots: existingFiles.length,
                             all_snapshots: existingFiles,
+                            kept_existing: keptExisting,
+                            ...(keptExisting ? {
+                                note: `Kept the complete snapshot already saved for ${dateStr} (${keptExisting.filename}): the scan was ${scanState}, and a partial snapshot does not replace a complete one.`,
+                            } : {}),
                         }, null, 2),
                     }],
                 };
@@ -3295,6 +3430,31 @@ export async function handleRooSyncIndexing(
                     };
                 }
 
+                // jsboige-mcp-servers#2091: a snapshot whose scan was not fresh
+                // undercounts — as a comparison point it turns the next cycle's
+                // real count into growth. Read before the filename selection:
+                // a machine whose only snapshots are partial has NO comparable
+                // points at all, rather than two points one of which is later
+                // dropped. Read failures are fail-open, as the JSON.parse of
+                // the selected snapshots already was. An absent field is a
+                // snapshot from before #2091: legacy, treated as fresh, as today.
+                const isComparableSnapshot = async (f: string): Promise<{ filename: string; state: string; fresh: boolean }> => {
+                    try {
+                        const raw = JSON.parse(await fs.readFile(path.join(snapshotsDir, f), 'utf-8'));
+                        const declared = raw?.snapshot_metadata?.state ?? raw?.state;
+                        const state = typeof declared === 'string' ? declared : 'fresh';
+                        return { filename: f, state, fresh: state === 'fresh' };
+                    } catch {
+                        return { filename: f, state: 'unreadable', fresh: true };
+                    }
+                };
+                const freshness = new Map((await Promise.all(files.map(isComparableSnapshot))).map((r) => [r.filename, r]));
+                const skippedSnapshots = files.filter((f) => !freshness.get(f)!.fresh)
+                    .map((f) => `${f} (state=${freshness.get(f)!.state})`);
+                const skippedLine = skippedSnapshots.length > 0
+                    ? `**Not comparable (scan state, #2091):** ${skippedSnapshots.join(', ')}`
+                    : null;
+
                 // #3027: select the two most recent snapshots OF THE SAME MACHINE.
                 // The previous logic sorted filenames lexicographically then took
                 // slice(-2). Because the filename starts with the machineId, that
@@ -3313,8 +3473,10 @@ export async function handleRooSyncIndexing(
                 const unparsed: string[] = [];
                 for (const f of files) {
                     const m = f.match(filenameRe);
-                    if (m) parsed.push({ filename: f, machineId: m[1].toLowerCase(), date: m[2] });
-                    else unparsed.push(f);
+                    if (m) {
+                        if (freshness.get(f)?.fresh) parsed.push({ filename: f, machineId: m[1].toLowerCase(), date: m[2] });
+                        // else: dated, read, not comparable — listed below, never a comparison point
+                    } else unparsed.push(f);
                 }
 
                 const byMachine = new Map<string, ParsedFile[]>();
@@ -3351,6 +3513,7 @@ export async function handleRooSyncIndexing(
                     lines.push(``);
                     lines.push(`**Generated:** ${new Date().toISOString().slice(0, 10)}`);
                     lines.push(`**Snapshots:** ${files.length} total, ${byMachine.size} machines`);
+                    if (skippedLine) lines.push(skippedLine);
                     lines.push(`**Mode:** fleet aggregate — each machine compares its two most recent snapshots (trailing 4-week window each)`);
                     lines.push(``);
 
@@ -3522,6 +3685,24 @@ export async function handleRooSyncIndexing(
                     selectionReason = `legacy filenames (no YYYY-MM-DD suffix) — lexicographic fallback`;
                 }
 
+                if (toLoad.length === 0) {
+                    // #2091: every snapshot on the store says it undercounts.
+                    // Reporting a comparison from them would be a fabrication;
+                    // an empty store still answers "No snapshots found".
+                    const noComparable: string[] = [
+                        '# Tool Usage Trend Report',
+                        '',
+                        'No comparable snapshot: every snapshot on the store says it undercounts (its scan was not fresh).',
+                        '',
+                        `Available snapshots (${files.length}):`,
+                        ...files.map((f) => `- ${f}${freshness.get(f)!.fresh ? '' : ` (state=${freshness.get(f)!.state})`}`),
+                    ];
+                    return {
+                        isError: false,
+                        content: [{ type: 'text', text: noComparable.join('\n') }],
+                    };
+                }
+
                 const snapshots: any[] = [];
                 for (const f of toLoad) {
                     const content = await fs.readFile(path.join(snapshotsDir, f), 'utf-8');
@@ -3543,6 +3724,7 @@ export async function handleRooSyncIndexing(
                     ? `${toLoad[0]} (baseline only)`
                     : `${toLoad[0]} → ${toLoad[1]}`;
                 lines.push(`**Snapshots:** ${files.length} total, comparing ${compareStr}`);
+                if (skippedLine) lines.push(skippedLine);
                 lines.push(`**Machine selected:** ${selectionReason}`);
                 lines.push(``);
 

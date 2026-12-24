@@ -234,23 +234,6 @@ export const roosyncSummarizeTool: Tool = {
 };
 
 /**
- * Extrait le projectName d'un taskId Claude Code.
- * Format taskId: claude-{projectName}--{sessionUuid}
- * Ex: "claude-d--dev-roo-extensions--1026d78b-2c6c-441d-be96-33f11a258bae"
- * → projectName: "d--dev-roo-extensions"
- */
-function extractClaudeProjectName(taskId: string): string {
-    const withoutPrefix = taskId.startsWith('claude-') ? taskId.slice(7) : taskId;
-    // lastIndexOf pour trouver le séparateur projectName--sessionUuid
-    // (projectName peut contenir des '--', ex: "d--dev-roo-extensions")
-    const doubleDashIndex = withoutPrefix.lastIndexOf('--');
-    if (doubleDashIndex > 0) {
-        return withoutPrefix.slice(0, doubleDashIndex);
-    }
-    return withoutPrefix;
-}
-
-/**
  * #5233 — relit depuis le store PG le corps d'une conversation que la source
  * locale ne porte pas (session d'une autre machine), avec le budget de contenu
  * du type de résumé. Même chargeur et même gate que `view` (#2191). Ne lève
@@ -292,9 +275,17 @@ export function createConversationGetter(
                 return requestCache.get(taskId) ?? null;
             }
             const allLocations = await ClaudeStorageDetector.detectStorageLocations();
-            const projectName = extractClaudeProjectName(taskId);
-            const locations = allLocations.filter(loc => loc.projectName === projectName);
-            const searchLocations = locations.length > 0 ? locations : allLocations;
+            // #5233 — seuls les projets qui POSSÈDENT l'id sont ouverts, même
+            // prédicat que `view` (findConversationById #852/#937). L'ancien
+            // repli « aucune location matchante → toutes » agrégeait le premier
+            // projet venu sous un id inconnu : un UUID nu avec source "claude"
+            // rendait la trace d'une AUTRE tâche, sans erreur (po-2024, 12/12).
+            // Un id hors de la forme rendue par `list` ne scanne rien : repli PG
+            // exact, puis « introuvable ».
+            const suffix = taskId.startsWith('claude-') ? taskId.substring(7) : null;
+            const searchLocations = suffix === null
+                ? []
+                : allLocations.filter(loc => loc.projectName === suffix || suffix.startsWith(loc.projectName + '--'));
 
             for (const location of searchLocations) {
                 const skeleton = await ClaudeStorageDetector.analyzeConversation(

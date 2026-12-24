@@ -138,6 +138,7 @@ class _SelfMcpConfig:
         # #4741 review (d): real McpConfig carries the parse-time rejection
         # marker; this fake entry is valid.
         self.config_error = None
+        self.connect_timeout_s = None
 
     def available_in(self, runtime: str) -> bool:
         return not self.runtimes or runtime in self.runtimes
@@ -155,7 +156,7 @@ class _SpyPlugin:
     """Records construction; never starts a subprocess.
 
     The allow path constructs the plugin (proving the guard let the spawn
-    through) and fails on ``__aenter__`` so the loader exercises its
+    through) and fails on ``open_owned`` so the loader exercises its
     exception handler deterministically — no network, no subprocess.
     """
 
@@ -164,11 +165,8 @@ class _SpyPlugin:
     def __init__(self, **kwargs):
         type(self).constructed.append(kwargs)
 
-    async def __aenter__(self):
+    def open_owned(self, load):
         raise RuntimeError("spy plugin: no real subprocess in guard tests")
-
-    async def __aexit__(self, *exc_info):
-        return False
 
 
 def _build_self_inclusion_manager(
@@ -222,7 +220,7 @@ class TestEnsureMcpLoadedGuard:
     def test_depth_below_ceiling_loads(self, monkeypatch, spy_plugin, caplog):
         # Parent at depth 0, max=2 -> the guard lets the spawn through: the
         # plugin IS constructed and no ceiling warning is logged. The spy's
-        # __aenter__ then fails, so the loader returns False via its
+        # open_owned then fails, so the loader returns False via its
         # exception handler — but the construction record proves the guard
         # did not refuse.
         with caplog.at_level(logging.WARNING, logger="sk-agent"):
@@ -234,7 +232,7 @@ class TestEnsureMcpLoadedGuard:
             "Guard must let a below-ceiling spawn reach plugin construction"
         )
         assert "Recursion ceiling reached" not in caplog.text
-        assert result is False  # spy __aenter__ fails — not a guard refusal
+        assert result is False  # spy open_owned fails — not a guard refusal
         assert "sk-agent" not in manager._mcp_plugins
 
     def test_depth_at_ceiling_refuses(self, monkeypatch, spy_plugin, caplog):
@@ -583,7 +581,7 @@ class TestModuleFormRespectsCeiling:
 
         assert len(spy_plugin.constructed) == 1
         assert "Recursion ceiling reached" not in caplog.text
-        assert result is False  # spy __aenter__ fails — not a guard refusal
+        assert result is False  # spy open_owned fails — not a guard refusal
         child_env = spy_plugin.constructed[0]["env"]
         assert child_env["SK_AGENT_DEPTH"] == "1", (
             "Child must inherit depth+1 so the ceiling terminates the chain"
@@ -785,7 +783,7 @@ class TestTemplateDelegatingPresetIsBounded:
             sibling = _SelfMcpConfig("mini-web-research", ["-y", "mcp-searxng"])
             manager._mcp_configs[sibling.id] = sibling
 
-            # The child starts and fails (spy __aenter__ raises): the parent
+            # The child starts and fails (spy open_owned raises): the parent
             # must absorb it.
             first = _run(manager._ensure_mcp_loaded("sk-agent"))
             assert first is False, "a failed child degrades, it does not raise"

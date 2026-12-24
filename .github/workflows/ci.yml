@@ -6,12 +6,79 @@ on:
   pull_request:
     branches: [ main ]
 
+# One group per PR or main ref: a new push on a PR cancels the run of the
+# previous head; on main the running run is kept and at most one pending run
+# survives (the latest, the intermediates being replaced — #5681).
+concurrency:
+  group: ci-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
+  # roo-extensions#5672 — a pull request runs only the jobs of the server(s) it
+  # touches; a push on main always runs every job. A change in .github/, at the
+  # root, in a shared package or in a path not mapped to a server runs
+  # everything: doubt plays the full suite. No `paths:` at the workflow level —
+  # it would drop the run entirely and leave the PR with no check, which reads
+  # as green.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      sk_agent: ${{ steps.filter.outputs.sk_agent }}
+      roo_state_manager: ${{ steps.filter.outputs.roo_state_manager }}
+      jupyter_mcp_server: ${{ steps.filter.outputs.jupyter_mcp_server }}
+      jinavigator_server: ${{ steps.filter.outputs.jinavigator_server }}
+    steps:
+    - name: Which servers does this pull request touch?
+      id: filter
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        sk_agent=false
+        roo_state_manager=false
+        jupyter_mcp_server=false
+        jinavigator_server=false
+        all=false
+        if [ "$EVENT" != "pull_request" ]; then
+          # A push on main runs every job.
+          all=true
+        else
+          # An unreadable change list is not "nothing changed": run everything.
+          files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' || true)
+          if [ -z "$files" ]; then
+            all=true
+          fi
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              servers/sk-agent/*) sk_agent=true ;;
+              servers/roo-state-manager/*) roo_state_manager=true ;;
+              servers/jupyter-mcp-server/*) jupyter_mcp_server=true ;;
+              servers/jinavigator-server/*) jinavigator_server=true ;;
+              *) all=true ;;
+            esac
+          done <<< "$files"
+        fi
+        if [ "$all" = "true" ]; then
+          sk_agent=true
+          roo_state_manager=true
+          jupyter_mcp_server=true
+          jinavigator_server=true
+        fi
+        {
+          echo "sk_agent=$sk_agent"
+          echo "roo_state_manager=$roo_state_manager"
+          echo "jupyter_mcp_server=$jupyter_mcp_server"
+          echo "jinavigator_server=$jinavigator_server"
+        } >> "$GITHUB_OUTPUT"
+
+  test-jupyter-mcp-server:
+    name: test (jupyter-mcp-server)
+    needs: changes
+    if: needs.changes.outputs.jupyter_mcp_server == 'true'
     runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        server: [jupyter-mcp-server, jinavigator-server]
 
     steps:
     - uses: actions/checkout@v3
@@ -24,33 +91,78 @@ jobs:
 
     - name: Install dependencies
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         npm install
 
     - name: Build
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         npm run build
 
     - name: Run tests
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         npm test
 
     - name: Run coverage tests
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         npm run test:coverage
 
     - name: Upload coverage reports
       uses: codecov/codecov-action@v5
       with:
-        directory: servers/${{ matrix.server }}/coverage
-        flags: ${{ matrix.server }}
-        name: ${{ matrix.server }}-coverage
+        directory: servers/jupyter-mcp-server/coverage
+        flags: jupyter-mcp-server
+        name: jupyter-mcp-server-coverage
+        fail_ci_if_error: false
+
+  test-jinavigator-server:
+    name: test (jinavigator-server)
+    needs: changes
+    if: needs.changes.outputs.jinavigator_server == 'true'
+    runs-on: ubuntu-22.04
+
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        # Repo-wide node floor, set by @qdrant/js-client-rest@1.20.0 in roo-state-manager (#4808)
+        node-version: '22.x'
+
+    - name: Install dependencies
+      run: |
+        cd servers/jinavigator-server
+        npm install
+
+    - name: Build
+      run: |
+        cd servers/jinavigator-server
+        npm run build
+
+    - name: Run tests
+      run: |
+        cd servers/jinavigator-server
+        npm test
+
+    - name: Run coverage tests
+      run: |
+        cd servers/jinavigator-server
+        npm run test:coverage
+
+    - name: Upload coverage reports
+      uses: codecov/codecov-action@v5
+      with:
+        directory: servers/jinavigator-server/coverage
+        flags: jinavigator-server
+        name: jinavigator-server-coverage
         fail_ci_if_error: false
 
   roo-state-manager:
+    needs: changes
+    if: needs.changes.outputs.roo_state_manager == 'true'
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v3
@@ -89,6 +201,8 @@ jobs:
     # Windows PowerShell / APPDATA run here, and only here. vitest.config.ci.windows.ts is
     # the CI config with its include narrowed to that list (scripts/windows-only-tests.mjs)
     # and the exclusion of those files lifted for this job alone.
+    needs: changes
+    if: needs.changes.outputs.roo_state_manager == 'true'
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@v3
@@ -110,12 +224,11 @@ jobs:
     - name: Run the Windows-only tests (CI config, Windows leg)
       run: npm run test:run --workspace roo-state-manager -- --config vitest.config.ci.windows.ts
 
-  lint:
+  lint-jupyter-mcp-server:
+    name: lint (jupyter-mcp-server)
+    needs: changes
+    if: needs.changes.outputs.jupyter_mcp_server == 'true'
     runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        server: [jupyter-mcp-server, jinavigator-server]
-
     steps:
     - uses: actions/checkout@v3
     - name: Set up Node.js
@@ -126,45 +239,100 @@ jobs:
 
     - name: Install dependencies
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         npm install
-    
+
     - name: Check README.md exists
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         if [ ! -f README.md ]; then
-          echo "README.md is missing for ${{ matrix.server }}"
+          echo "README.md is missing for jupyter-mcp-server"
           exit 1
         fi
-    
+
     - name: Check Jest config exists
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         if [ ! -f jest.config.js ] && [ ! -f jest.config.cjs ]; then
-          echo "jest.config.js or jest.config.cjs is missing for ${{ matrix.server }}"
+          echo "jest.config.js or jest.config.cjs is missing for jupyter-mcp-server"
           exit 1
         fi
-    
+
     - name: Check test files exist
       run: |
-        cd servers/${{ matrix.server }}
+        cd servers/jupyter-mcp-server
         if [ ! -d __tests__ ]; then
-          echo "Tests directory is missing for ${{ matrix.server }}"
+          echo "Tests directory is missing for jupyter-mcp-server"
           exit 1
         fi
-        
+
         # Check for specific test files
         if [ ! -f __tests__/error-handling.test.js ]; then
-          echo "error-handling.test.js is missing for ${{ matrix.server }}"
+          echo "error-handling.test.js is missing for jupyter-mcp-server"
           exit 1
         fi
-        
+
         if [ ! -f __tests__/performance.test.js ]; then
-          echo "performance.test.js is missing for ${{ matrix.server }}"
+          echo "performance.test.js is missing for jupyter-mcp-server"
+          exit 1
+        fi
+
+  lint-jinavigator-server:
+    name: lint (jinavigator-server)
+    needs: changes
+    if: needs.changes.outputs.jinavigator_server == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v3
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        # Repo-wide node floor, set by @qdrant/js-client-rest@1.20.0 in roo-state-manager (#4808)
+        node-version: '22.x'
+
+    - name: Install dependencies
+      run: |
+        cd servers/jinavigator-server
+        npm install
+
+    - name: Check README.md exists
+      run: |
+        cd servers/jinavigator-server
+        if [ ! -f README.md ]; then
+          echo "README.md is missing for jinavigator-server"
+          exit 1
+        fi
+
+    - name: Check Jest config exists
+      run: |
+        cd servers/jinavigator-server
+        if [ ! -f jest.config.js ] && [ ! -f jest.config.cjs ]; then
+          echo "jest.config.js or jest.config.cjs is missing for jinavigator-server"
+          exit 1
+        fi
+
+    - name: Check test files exist
+      run: |
+        cd servers/jinavigator-server
+        if [ ! -d __tests__ ]; then
+          echo "Tests directory is missing for jinavigator-server"
+          exit 1
+        fi
+
+        # Check for specific test files
+        if [ ! -f __tests__/error-handling.test.js ]; then
+          echo "error-handling.test.js is missing for jinavigator-server"
+          exit 1
+        fi
+
+        if [ ! -f __tests__/performance.test.js ]; then
+          echo "performance.test.js is missing for jinavigator-server"
           exit 1
         fi
 
   docs:
+    needs: changes
+    if: needs.changes.outputs.roo_state_manager == 'true'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
@@ -208,6 +376,8 @@ jobs:
         done
 
   test-sk-agent:
+    needs: changes
+    if: needs.changes.outputs.sk_agent == 'true'
     runs-on: ubuntu-22.04
     steps:
     - uses: actions/checkout@v3
@@ -231,7 +401,11 @@ jobs:
         git config --global user.name "ci-sk-agent"
         git config --global user.email "ci-sk-agent@users.noreply.github.com"
 
-    - name: Run sk-agent schema, config-provenance, facade, context-condensation, mid-turn-condensation, recursion-guard, mini-delegation-guard, fallback-visibility, document-processing, spec-composition, capability-matrix, inventory-validation, review-pr-propagation, empty-response-guard, run-conversation-empty-guard, group-chat-synthesizer, gitignore-guard, model-budget, sampling-penalty, rate-limit, sync-from-template, benchmark-model-derivation, mcp-connect-bound, model-connect-bound, model-default-headers, model-max-retries, claudish-response-headers, mcp-env/schema, mcp-container-runtime, source-file-channel, dockerfile-copy-guard, harness-portability, turn-control, stop-shutdown, nb-coder-verifier, nb-coder-create, nb-coder-scheduler, nb-coder-driver, nb-coder-gates, nb-coder-claim, nb-coder-invoke, nb-coder-plugin, nb-coder-json-repair, producer-label, repair-scope, revise, served-identity, spec, usage, absent_crate, nb-coder-window-replay, revision-view-cited, claim_late, crate_cascade, dep_timeout, detach, error_digest, fresh_conv, private_path, ramp_admission, rate_limit, repair_bisect, repair_extend, toolless_gatewait, conformance_spec_tolerances, csharp_twin_view, ext_banner, repo_guards, unmeasured-output, writer-source-lines, endpoint_unreachable, nb-coder-feeder-port, subprocess-encoding, nb-coder-guard-timeout, nb-coder-verify-deferral and nb-coder-acceptance-thread and nb-coder-preflight and nb-coder-revise-drain and nb-coder-recycle and nb-coder-empty-at-cap tests and nav-reseal-filter tests
+    # pytest discovers the test files itself: the CI names none, so a new
+    # test file needs no workflow change and two PRs never touch the same
+    # line.  What is excluded is named in servers/sk-agent/conftest.py
+    # (collect_ignore), one reason per script.
+    - name: Run sk-agent tests
       run: |
         cd servers/sk-agent
-        python -m pytest test_config.py test_config_provenance.py test_context_condensation.py test_mid_turn_condensation.py test_recursion_guard.py test_mini_delegation_guards.py test_fallback_visibility.py test_document_processing.py test_agent_specs.py test_capability_matrix.py test_inventory_validation.py test_review_pr.py test_empty_response_guard.py test_run_conversation_empty_guard.py test_group_chat_synthesizer.py test_gitignore_guard.py test_model_budget_overrides.py test_sampling_penalty_call_overrides.py test_rate_limit.py test_sync_from_template.py test_run_benchmark_models.py test_mcp_connect_timeout.py test_model_connect_timeout.py test_model_default_headers.py test_model_max_retries.py test_claudish_response_headers.py test_mcp_env_and_schema.py test_source_file_channel.py test_mcp_container_runtime.py test_sk_agent.py test_usage_telemetry.py test_dockerfile_copy_guard.py test_capacity_gate.py test_github_plugin.py test_nb_coder_entries.py test_nb_coder_plugin.py test_harness_portable.py test_turn_control.py test_stop_shutdown.py harness/nb_coder/test_nb_coder_invoke.py harness/nb_coder/test_nb_coder_verify.py harness/nb_coder/test_nb_coder_create.py harness/nb_coder/test_nb_coder_scheduler.py harness/nb_coder/test_nb_coder_driver.py harness/nb_coder/test_nb_coder_gates.py harness/nb_coder/test_nb_coder_figures.py harness/nb_coder/test_nb_coder_claim.py harness/nb_coder/test_nb_coder_adopt.py harness/nb_coder/test_nb_coder_coord_refs.py harness/nb_coder/test_nb_coder_crate_api.py harness/nb_coder/test_nb_coder_grain_names.py harness/nb_coder/test_nb_coder_kernel_start.py harness/nb_coder/test_nb_coder_lot_spec.py harness/nb_coder/test_nb_coder_ramp_window.py harness/nb_coder/test_nb_coder_root_first.py harness/nb_coder/test_nb_coder_rust_panic.py harness/nb_coder/test_nb_coder_json_repair.py harness/nb_coder/test_nb_coder_producer_label.py harness/nb_coder/test_nb_coder_repair_scope.py harness/nb_coder/test_nb_coder_revise.py harness/nb_coder/test_nb_coder_served_identity.py harness/nb_coder/test_nb_coder_spec.py harness/nb_coder/test_nb_coder_spec_enumerate.py harness/nb_coder/test_nb_coder_usage.py harness/nb_coder/test_nb_coder_ramp_content.py harness/nb_coder/test_nb_coder_step_models.py harness/nb_coder/test_source_lines.py harness/nb_coder/test_nb_coder_repo_guards.py harness/nb_coder/test_nb_coder_ext_banner.py harness/nb_coder/test_nb_coder_absent_crate.py harness/nb_coder/test_nb_coder_claim_late.py harness/nb_coder/test_nb_coder_crate_cascade.py harness/nb_coder/test_nb_coder_dep_timeout.py harness/nb_coder/test_nb_coder_detach.py harness/nb_coder/test_nb_coder_error_digest.py harness/nb_coder/test_nb_coder_fresh_conv.py harness/nb_coder/test_nb_coder_private_path.py harness/nb_coder/test_nb_coder_ramp_admission.py harness/nb_coder/test_nb_coder_rate_limit.py harness/nb_coder/test_nb_coder_repair_bisect.py harness/nb_coder/test_nb_coder_repair_extend.py harness/nb_coder/test_nb_coder_toolless_gatewait.py harness/nb_coder/test_nb_coder_conformance_spec_tolerances.py harness/nb_coder/test_nb_coder_csharp_twin_view.py harness/nb_coder/test_nb_coder_claim_release.py harness/nb_coder/test_nb_coder_drift.py harness/nb_coder/test_nb_coder_gh_pin.py harness/nb_coder/test_nb_coder_integrate.py harness/nb_coder/test_nb_coder_nav_reseal_filter.py harness/nb_coder/test_nb_coder_midrun_claim.py harness/nb_coder/test_nb_coder_pr_body_integration.py harness/nb_coder/test_nb_coder_rust_conformance.py harness/nb_coder/test_nb_coder_rust_absolute_time.py harness/nb_coder/test_nb_coder_unit_result.py harness/nb_coder/test_nb_coder_unmeasured.py harness/nb_coder/test_nb_coder_dotnet_api.py harness/nb_coder/test_nb_coder_gate_excerpts.py harness/nb_coder/test_nb_coder_port_content_rules.py harness/nb_coder/test_nb_coder_qualification_defer.py harness/nb_coder/test_nb_coder_window_replay.py harness/nb_coder/test_nb_coder_revision_view_cited.py harness/nb_coder/test_nb_coder_unmeasured_output.py harness/nb_coder/test_nb_coder_endpoint_unreachable.py harness/nb_coder/test_nb_coder_verify_deferral.py harness/nb_coder/test_nb_coder_preflight.py harness/nb_coder/test_nb_coder_feeder.py harness/nb_coder/test_nb_coder_unfold.py harness/nb_coder/test_nb_coder_leaf_check.py harness/nb_coder/test_nb_coder_reserve.py harness/nb_coder/test_nb_coder_guard_timeout.py harness/nb_coder/test_nb_coder_figure_lost.py harness/nb_coder/test_nb_coder_blank_spec.py harness/nb_coder/test_nb_coder_candidates.py test_subprocess_encoding.py harness/nb_coder/test_nb_coder_empty_cut.py harness/nb_coder/test_nb_coder_empty_segment.py harness/nb_coder/test_nb_coder_empty_at_cap.py harness/nb_coder/test_nb_coder_operator_cells.py test_ci_selection.py harness/nb_coder/test_nb_coder_revise_bisect.py harness/nb_audit/test_nb_audit_ledger.py harness/nb_audit/test_nb_audit_collision.py harness/nb_coder/test_nb_coder_acceptance_thread.py harness/nb_coder/test_nb_coder_seat.py harness/nb_coder/test_nb_coder_bilan_window.py harness/nb_coder/test_nb_coder_connect_timeout.py harness/nb_coder/test_nb_coder_revise_drain.py harness/nb_coder/test_nb_coder_recycle.py harness/nb_coder/test_nb_coder_json_display.py test_sk_agent_schemas.py test_sk_agent_trio.py harness/nb_coder/test_nb_coder_spec_classify.py harness/nb_coder/test_nb_coder_spec_draft.py harness/nb_coder/test_nb_coder_issue_body_cap.py harness/nb_audit/test_nb_audit_budgets.py harness/nb_coder/test_nb_coder_hygiene_regressions.py harness/nb_coder/test_nb_coder_post_delivery.py harness/nb_coder/test_nb_coder_push_hook.py harness/nb_coder/test_nb_coder_revise_not_rejected.py harness/nb_coder/test_nb_coder_rust_prompt_hygiene.py harness/nb_coder/test_nb_coder_rust_side.py harness/nb_coder/test_nb_coder_twin_layout.py harness/nb_coder/test_nb_coder_worktree_resilience.py harness/nb_coder/test_nb_coder_revision_window.py harness/nb_coder/test_nb_coder_front_matter.py -v
+        python -m pytest -v

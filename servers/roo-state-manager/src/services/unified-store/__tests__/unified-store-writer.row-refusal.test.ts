@@ -512,12 +512,16 @@ describe('the fallback keeps three bounds', () => {
     });
     const writer = createWriter();
 
-    await writer.upsertMessages(messageRows(rows));
+    const outcome = await writer.upsertMessages(messageRows(rows));
 
     const [{ tokens }] = journal('[PG-BATCH-REFUSED]');
     const accepted = Number(tokens.accepted);
     const refused = Number(tokens.refused);
     const held = Number(tokens.held);
+    // #5616 review: refused rows AND held rows — the outcome stays a refusal
+    // (a row was not written), and carries the held suffix count alongside.
+    expect(outcome).toMatchObject({ ok: false, reason: 'deterministic', held });
+    expect(typeof (outcome as { detail?: unknown }).detail).toBe('string');
     expect(tokens.statements).toBe(String(BUDGET));
     expect(statements, 'the batch statement, then the budget').toHaveLength(1 + BUDGET);
     expect(accepted + refused + held, 'every row of the batch is accounted for').toBe(rows);
@@ -700,14 +704,54 @@ describe('the lines of a split batch', () => {
     expect(journal('[PG-ROW-REFUSED]')[0].tokens.task).toBe('t'.repeat(128));
   });
 
-  test('a journal that cannot be written never replaces the outcome: stderr carries the outcome and the key, never the message', async () => {
+  test('#5616 review: a split that only HELD rows (refused = 0) answers written with the held count, never deterministic', async () => {
+    // The real walk descends to single rows, so `refused = 0, held > 0` cannot be
+    // reached through the server double: the split is stubbed to answer exactly that.
+    startServer({ refused: allRefused(5) });
+    const writer = createWriter();
+    const splitSpy = vi.spyOn(writer as any, 'splitRefusedMessages').mockResolvedValue({
+      systematic: false,
+      accepted: 2,
+      held: 3,
+      statements: BUDGET,
+      refused: [],
+    });
+
+    try {
+      const outcome = await writer.upsertMessages(messageRows(5));
+
+      expect(splitSpy, 'the batch was refused whole with a class-22 error, so the split ran').toHaveBeenCalledTimes(1);
+      expect(outcome, 'nothing was refused: the write succeeded, carrying the held count').toEqual({
+        ok: true,
+        reason: 'written',
+        held: 3,
+      });
+      expect(writer.getMetrics()).toMatchObject({
+        upsertsSuccess: 1,
+        upsertsFailed: 0,
+        messageRowsRefused: 0,
+        messageRowsSplitHeld: 3,
+      });
+      expect(journal('[PG-ROW-REFUSED]'), 'no row was refused').toEqual([]);
+    } finally {
+      splitSpy.mockRestore();
+    }
+  });
+
+  test('#5616: a refused row answers deterministic, not written; a journal that cannot be written never replaces the outcome', async () => {
     startServer({ refused: [`${TASK}#5`] });
     loggerError.mockImplementation(() => {
       throw new Error('journal unavailable');
     });
     const writer = createWriter();
 
-    await expect(writer.upsertMessages(messageRows(8))).resolves.toBeUndefined();
+    // #5616: one row was NOT written — the batch answers `deterministic` (the
+    // session is named, the cursor is not frozen), with the row's own error.
+    await expect(writer.upsertMessages(messageRows(8))).resolves.toEqual({
+      ok: false,
+      reason: 'deterministic',
+      detail: expect.stringContaining('invalid input syntax for type jsonb'),
+    });
 
     expect(writer.getMetrics()).toMatchObject({ upsertsSuccess: 1, messageRowsRefused: 1 });
     expect(stderrFallbackLines()).toEqual([

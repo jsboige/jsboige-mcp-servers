@@ -39,6 +39,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -451,6 +452,18 @@ class ModelSpec(_StrictModel):
     capabilities: CapabilityProfile = Field(default_factory=CapabilityProfile)
     context_window: int = Field(default=32_000, ge=128, le=10_000_000)
     enabled: bool = True
+    disabled_reason: str = Field(
+        default="",
+        max_length=4096,
+        description=(
+            "WHY a deliberately disabled model is off (ms#2327), e.g. the "
+            "engine behind the route no longer accepts images. Empty "
+            "(default) keeps the legacy disabled-model behaviour: warn and "
+            "fall through. A non-empty reason opts into the typed "
+            "model_disabled refusal, so the caller learns why instead of "
+            "being answered by another model. Serialized only when set."
+        ),
+    )
     system_prompt: str = Field(default="", max_length=32_768)
     # #3797: per-model budget overrides (optional; defaults keep #1587 behaviour)
     request_timeout_s: float | None = Field(
@@ -747,6 +760,39 @@ class AgentPreset(_StrictModel):
         return value
 
 
+# roo-extensions#5577: one definition for the auto-invoke cap's coercion and
+# bounds. ``ConversationPreset`` declares the field with this alias and
+# ``coerce_auto_invoke_attempts`` runs the same field rules for the dataclass
+# loader (``ConversationConfig.from_dict``), so the schema and the loader give
+# the same verdict: "2", 2.0 and "2.0" -> 2; 2.5, 0, -1, 10001 and "deux" are
+# rejected.
+AUTO_INVOKE_ATTEMPTS_MIN = 1
+AUTO_INVOKE_ATTEMPTS_MAX = 10_000
+AutoInvokeAttempts = Annotated[
+    int, Field(ge=AUTO_INVOKE_ATTEMPTS_MIN, le=AUTO_INVOKE_ATTEMPTS_MAX)
+]
+_AUTO_INVOKE_ATTEMPTS_ADAPTER: TypeAdapter[AutoInvokeAttempts | None] = (
+    TypeAdapter(AutoInvokeAttempts | None)
+)
+
+
+def coerce_auto_invoke_attempts(value: Any) -> int | None:
+    """Validate and coerce a ``max_auto_invoke_attempts`` value.
+
+    Runs the ConversationPreset field's own lax rules (``"2"``, ``2.0`` and
+    ``"2.0"`` all bind to ``2``; ``None`` stays ``None``) and bounds
+    (1..10_000). Raises ``ValueError`` for any value the schema rejects.
+    """
+    try:
+        return _AUTO_INVOKE_ATTEMPTS_ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(
+            f"max_auto_invoke_attempts must be an integer between "
+            f"{AUTO_INVOKE_ATTEMPTS_MIN} and {AUTO_INVOKE_ATTEMPTS_MAX} "
+            f"(got {value!r})"
+        ) from exc
+
+
 class ConversationPreset(_StrictModel):
     """A multi-agent conversation preset."""
 
@@ -757,7 +803,8 @@ class ConversationPreset(_StrictModel):
     max_rounds: int = Field(default=10, ge=1, le=10_000)
     # roo-extensions#5514: at least one tool round. 0 would run no tool round and
     # switch off the spent-budget recovery (`limit > 0`).
-    max_auto_invoke_attempts: int | None = Field(default=None, ge=1, le=10_000)
+    # roo-extensions#5577: shared alias (same verdict as coerce_auto_invoke_attempts).
+    max_auto_invoke_attempts: AutoInvokeAttempts | None = Field(default=None)
     # roo-extensions#5514: output ceiling for every completion of the
     # conversation's turns. It lowers the model's budget, never raises it.
     max_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
@@ -1439,6 +1486,8 @@ __all__ = [
     "ToolSpec",
     "AgentPreset",
     "ConversationPreset",
+    "AutoInvokeAttempts",
+    "coerce_auto_invoke_attempts",
     "SKAgentConfig",
     "validate_config_payload",
     "validate_effective_capabilities",

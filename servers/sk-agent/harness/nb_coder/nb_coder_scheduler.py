@@ -80,6 +80,8 @@ ITEM_FIELDS = {
     "claim": bool,
     "claim_late": bool,        # --claim-late: no [CLAIMED] before an openable PR (CoursIA
                                # auto-pick rule 21/11); needs claim and max_stage 5
+    "hold_pr": bool,           # --hold-pr: the branch is pushed, no PR is opened (one PR per
+                               # series, opened by the lane); needs max_stage 5
     "fresh_worktree": bool,
     "agent": str,
     "intention": str,
@@ -112,6 +114,8 @@ ITEM_FIELDS = {
     "create_anyway": bool,     # scheduler-only: the operator read the notebook of the same
                                # name found at ANOTHER path of origin/main and wants this
                                # creation all the same (see SUPERSEDED_STATUS)
+    "heavy_build": bool,       # scheduler-only: this grain compiles crates outside std (z3...).
+                               # While it runs an ORANGE host keeps --orange-max-active grains
 }
 # Verdicts the driver itself treats as success (its own exit-0 list, kept in
 # sync so a rc!=0 wrapper around a successful verdict is still classified done).
@@ -166,6 +170,13 @@ ITEM_FIELDS = {
 # behaviour is then byte-for-byte the one above.
 PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
 ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
+# deferred-by-engine-unreachable (23/12): the model ENGINE was down or restarting.
+# Measured on ai-01:vllm, CoursIA#33987: 127.0.0.1:5002 was restarted on an announced
+# window (~2 min); the build call died `stage2-call-failed` on HTTP 500, and the
+# scheduler classed the grain a terminal failure, releasing claim and worktree. Like the
+# relay deferral below, the launch is REFUNDED and waits the ordinary backoff, bounded by
+# ENGINE_REFUND_MAX; past the bound the generic deferred path spends launches as before.
+ENGINE_UNREACHABLE_VERDICT = "deferred-by-engine-unreachable"
 # The PRE-WORK capacity refusal: the driver's own gate probe, run after its claim check and
 # issue fetch and BEFORE any model call, came back non-green. The driver names it bare;
 # a refusal met mid-run, after real work, carries a suffix
@@ -203,6 +214,9 @@ CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
 # because the shared clone was being repacked. Used to surface as `crashed:TimeoutExpired`
 # (claim released, CoursIA#33485). Ordinary backoff; the launch is NOT refunded.
 WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
+# deferred-by-mcp-plugin (23/12): a plugin of the agent did not start in time on a busy host
+# (CoursIA#34126, #33744). No model call was made. Ordinary backoff; the launch is NOT refunded.
+MCP_PLUGIN_VERDICT = "deferred-by-mcp-plugin"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -211,9 +225,11 @@ DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-github-rate-limit",
     PROVIDER_RATE_LIMIT_VERDICT,
     ENDPOINT_UNREACHABLE_VERDICT,
+    ENGINE_UNREACHABLE_VERDICT,
     EMPTY_CUT_VERDICT,
     REVISE_TIMEOUT_VERDICT,
     WORKTREE_TIMEOUT_VERDICT,
+    MCP_PLUGIN_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
@@ -270,6 +286,9 @@ RELAY_HEALTH_TIMEOUT_S = 5.0
 # At most this many refunds per grain: a relay that never comes back must not make a
 # grain wait for ever -- after this the ordinary wall path applies, unchanged.
 RELAY_REFUND_MAX = 6
+# The same bound for an unreachable model engine: an engine that never comes back must
+# not refund launches for ever; past this the generic deferred path spends them.
+ENGINE_REFUND_MAX = 6
 
 # --- the seat-wide slot semaphore (28/11) ----------------------------------------------
 # A seat runs SEVERAL schedulers (one per batch) against a seat-wide cap of grains. The
@@ -475,6 +494,7 @@ DONE_VERDICT_SUFFIXES = (
     "stage1-only",
     "verify-approved",
     "pr-created",
+    "branch-held",             # --hold-pr: the sealed branch is on origin, the PR is the lane's
 )
 
 
@@ -627,8 +647,19 @@ DELIVERY_REFUSED_VERDICTS = ("pr-branch-failed", "pr-git-failed", "pr-push-faile
 # The driver names that refusal in the record (`verify.deferral`, the build stages'
 # `defer_refusal` reading); the scheduler waits on the same trace instead, without spending
 # the recovery, and a grain whose launches run out keeps its claim (`attempts-exhausted`).
+#
+# A kernel start whose wait for the host's memory ran out judged nothing either (23/12,
+# CoursIA#33898 and #33922: two builds written, then two hours of memory ROUGE; the grain
+# would have ended `failed`, its claim released for 3 days). The driver names that cause
+# (`kernel_start_cause`) and --verify-from runs the build that waits on disk. The relaunch
+# passes the capacity gate, which starts nothing while the memory is ROUGE.
+KERNEL_START_VERDICT = "kernel-start-failed"
+HOST_MEMORY_DEFERRAL = "deferred-by-host-memory"
+
+
 def verify_deferral(record: Path | None, verdict: str) -> str:
-    """The deferral the driver named for THIS run's verifier call, or "". Never raises.
+    """The deferral the driver named for THIS run's verifier call or kernel start, or "".
+    Never raises.
 
     Read only from a record whose verdict is the reaped verify-error: a resumed driver
     that died early leaves the previous round's record in place, and a deferral read from
@@ -638,7 +669,8 @@ def verify_deferral(record: Path | None, verdict: str) -> str:
     launch writes its record before it prints the verdict line the scheduler reaps, and
     stage 4 moves the old verify trace aside before the new call. A driver change that
     printed before writing would reopen that case."""
-    if record is None or not (verdict or "").startswith(VERIFY_RECOVERY_PREFIX):
+    if record is None or not (verdict or "").startswith((VERIFY_RECOVERY_PREFIX,
+                                                         KERNEL_START_VERDICT)):
         return ""
     try:
         rec = json.loads(record.read_text(encoding="utf-8", errors="replace"))
@@ -646,6 +678,12 @@ def verify_deferral(record: Path | None, verdict: str) -> str:
         return ""
     if not isinstance(rec, dict) or rec.get("verdict") != verdict:
         return ""
+    if verdict == KERNEL_START_VERDICT:
+        # what the driver resumes (awaits_its_kernel); anything else fails as before
+        waits = (rec.get("kernel_start_cause") == "host-memory" and rec.get("create_mode")
+                 and (rec.get("built_notebook") or {}).get("path")
+                 and not (rec.get("stages") or {}).get("pr_revision"))
+        return HOST_MEMORY_DEFERRAL if waits else ""
     v = rec.get("verify")
     deferral = v.get("deferral") if isinstance(v, dict) else None
     if not isinstance(deferral, str) or not deferral.startswith(DEFERRED_VERDICT_PREFIXES):
@@ -978,6 +1016,9 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
             if "max_stage" in item and item["max_stage"] < 5:
                 raise QueueError(f"queue line {lineno}: claim_late reserves before stage 5: "
                                  "max_stage must be 5")
+        if item.get("hold_pr") and item.get("max_stage", 5) < 5:
+            raise QueueError(f"queue line {lineno}: hold_pr is a stage-5 mode: "
+                             "max_stage must be 5")
         key = grain_key(item)
         if key in seen:
             raise QueueError(f"queue line {lineno}: duplicate grain {key}")
@@ -1372,6 +1413,8 @@ class Scheduler:
                 # launches of its previous life, the grain stayed `pending` and was skipped
                 # at every tick without an event, while later grains started.
                 previous = g.get("attempts", 0)
+                if previous > 0:
+                    g["launched_before"] = True     # its claim and tree may still be there
                 g.update({"status": "pending", "not_before": None, "attempts": 0,
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
                 g.pop("gate_refusals", None)
@@ -1731,6 +1774,8 @@ class Scheduler:
             cmd.append("--claim")
             if item.get("claim_late", getattr(a, "claim_late", False)):
                 cmd.append("--claim-late")
+        if item.get("hold_pr"):
+            cmd.append("--hold-pr")
         if item.get("fresh_worktree", a.fresh_worktree):
             cmd.append("--fresh-worktree")
         if item.get("allow_foreign_origin", False):
@@ -2002,6 +2047,22 @@ class Scheduler:
                             roles=self._relay_roles(now),
                             refunds=g["relay_refunds"], retry_in_s=wait)
             elif ((dverdict := deferred_verdict(verdict))
+                  and dverdict.startswith(ENGINE_UNREACHABLE_VERDICT)
+                  and g.get("engine_refunds", 0) < ENGINE_REFUND_MAX):
+                # The model engine was down or restarting when the call failed (23/12,
+                # CoursIA#33987: a ~2 min restart). It judged nothing: the launch is
+                # refunded and the grain waits the ordinary backoff, like the relay
+                # deferral; past ENGINE_REFUND_MAX the generic deferred path applies.
+                g["status"] = "deferred"
+                g["engine_refunds"] = g.get("engine_refunds", 0) + 1
+                g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("deferred-engine-unreachable", key=key, rc=rc,
+                            verdict=verdict, refunds=g["engine_refunds"],
+                            retry_in_s=wait)
+            elif ((dverdict := deferred_verdict(verdict))
                   and self.approved_undelivered_trace(entry.get("item"), verdict) is None):
                 # the bare deferral, or one the driver wrapped in a refused late claim. When
                 # that late claim closed a run whose build is approved and on disk, only the
@@ -2032,7 +2093,7 @@ class Scheduler:
                 ramp["done"] += 1
                 self._event("completed", key=key, rc=rc, verdict=verdict,
                             elapsed_s=elapsed)
-            elif (verdict.startswith(VERIFY_RECOVERY_PREFIX)
+            elif (verdict.startswith((VERIFY_RECOVERY_PREFIX, KERNEL_START_VERDICT))
                   and (trace := self.launch_record(entry.get("item") or {})) is not None
                   and (deferral := verify_deferral(trace, verdict))):
                 # The verifier's call was refused for a reason that says RETRY (see
@@ -2044,6 +2105,12 @@ class Scheduler:
                 g["resume_from"] = str(trace)
                 wait = min(self.args.backoff_s * g["verify_deferrals"],
                            self.args.backoff_max_s)
+                refunded = (deferral.startswith(ENGINE_UNREACHABLE_VERDICT)
+                            and g.get("engine_refunds", 0) < ENGINE_REFUND_MAX)
+                if refunded:
+                    g["engine_refunds"] = g.get("engine_refunds", 0) + 1
+                    g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                    wait = self.args.backoff_s
                 # the clock is the helper's second argument since #1996 (a wall waits to its
                 # announced reset): without it the first refused verifier raised in _reap,
                 # before _save_state() (review ai-01, 29/11)
@@ -2054,7 +2121,9 @@ class Scheduler:
                 ramp["deferred"] += 1
                 self._event("verify-deferred", key=key, rc=rc, verdict=verdict,
                             deferral=deferral[:200], trace=str(trace),
-                            deferrals=g["verify_deferrals"], retry_in_s=wait)
+                            deferrals=g["verify_deferrals"], retry_in_s=wait,
+                            **({"refunded": True, "engine_refunds": g["engine_refunds"]}
+                               if refunded else {}))
             elif (verdict.startswith(VERIFY_RECOVERY_PREFIX)
                   and g.get("verify_recoveries", 0) < getattr(self.args,
                                                               "verify_recoveries", 0)
@@ -2165,7 +2234,8 @@ class Scheduler:
         a second content failure on the same draft is terminal.
 
         One resume is not a second chance: a launch resumed ONLY because its verifier was
-        refused for a reason that says retry (`verify_deferrals`, no `verify_recoveries`).
+        refused for a reason that says retry, or its kernel start held for the host's
+        memory (`verify_deferrals`, no `verify_recoveries`).
         That refusal names the transport or the provider, never the draft, so the first
         verdict on the draft is still to come; releasing on it would hold the issue 3 days
         for a draft judged once (review ai-01, 29/11 — deferrals outnumber crashes). A
@@ -2772,9 +2842,8 @@ class Scheduler:
                 # 22/12: on a host whose memory verdict is ORANGE a few light grains still
                 # fit, a full conveyor does not. The gate says which level the host is at;
                 # only the scheduler knows how many grains are in flight.
-                orange = int(getattr(self.args, "orange_max_active", 0) or 0)
-                if orange and gate.get("host_memory") == "ORANGE" \
-                   and orange - len(self.active) < budget:
+                orange = self._orange_limit(gate)
+                if orange is not None and orange - len(self.active) < budget:
                     budget, limit = orange - len(self.active), "host-memory-orange"
                 gap = float(getattr(self.args, "launch_gap_s", 0) or 0)
                 # Same-issue grains are NOT serialized here: only their claim
@@ -2786,6 +2855,10 @@ class Scheduler:
                         held = held or limit
                         break
                     item = self.items_by_key[key]
+                    if orange is not None and item.get("heavy_build") \
+                            and len(self.active) >= self.args.orange_max_active:
+                        held = "host-memory-orange"
+                        break
                     # #506 palier 1 — launch in canon, not in cohorts. Every launch
                     # in one tick makes a homogeneous cohort whose conversations all
                     # grow together (the funnel). With a gap, at most one grain starts
@@ -2808,9 +2881,10 @@ class Scheduler:
                                 "superseded_by": by,
                                 "last_verdict": f"{SUPERSEDED_STATUS}:{by['where']}:"
                                                 f"{by['paths'][0]}"})
-                            if grain.get("attempts", 0) > 0:
+                            if grain.get("attempts", 0) > 0 or grain.get("launched_before"):
                                 # launched, deferred, and delivered elsewhere meanwhile: the
-                                # claim of that launch and its tree end with the grain
+                                # claim of that launch and its tree end with the grain (a
+                                # re-added grain counts its launches afresh, hence the mark)
                                 self._release_claim(key, item, grain["last_verdict"])
                                 self._release_worktree(key, item)
                         continue
@@ -2838,6 +2912,9 @@ class Scheduler:
                         self._seat_bind(key, slot)
                     launched += 1
                     budget -= 1
+                    if orange is not None and item.get("heavy_build"):
+                        budget = min(budget, self.args.orange_max_active - len(self.active))
+                        limit = "host-memory-orange"
         if held:
             self._event("held", reason=held, pending=len(pending),
                         active=len(self.active), gate=gate.get("verdict"), **held_extra)
@@ -2845,6 +2922,33 @@ class Scheduler:
         return {"gate": gate.get("verdict"), "launched": launched,
                 "active": len(self.active), "held": held,
                 "max_active": self.state["ramp"]["max_active"]}
+
+    def _orange_limit(self, gate: dict) -> int | None:
+        """Grains in flight allowed on a host whose memory verdict is ORANGE; None = no limit
+        (another verdict, or none asked for).
+
+        Two steps (rule of the seat's Maintenance lane, 23/12): --orange-max-active, and
+        --orange-roomy-active while the gate reports at least --orange-roomy-gb available. When
+        the extra grains leave less than --orange-stop-gb, nothing starts before the host is
+        back at --orange-roomy-gb. A gate that gives no figure is read as below every floor.
+        A running grain marked heavy_build keeps the seat at the low step."""
+        low = int(getattr(self.args, "orange_max_active", 0) or 0)
+        if not low or gate.get("host_memory") != "ORANGE":
+            self.state.pop("orange_stopped", None)
+            return None
+        roomy = int(getattr(self.args, "orange_roomy_active", 0) or 0)
+        if roomy <= low:
+            return low
+        available = gate.get("host_available_gb")
+        if available is not None and available >= self.args.orange_roomy_gb:
+            self.state.pop("orange_stopped", None)
+            heavy = any((e.get("item") or {}).get("heavy_build") for e in self.active.values())
+            return low if heavy else roomy
+        if len(self.active) > low and (available is None or available < self.args.orange_stop_gb):
+            if not self.state.get("orange_stopped"):
+                self._event("orange-stopped", available_gb=available, active=len(self.active))
+            self.state["orange_stopped"] = True
+        return 0 if self.state.get("orange_stopped") else low
 
     def unfinished(self) -> bool:
         now = self.clock()
@@ -3030,6 +3134,15 @@ def parse_args(argv=None):
                          "(0 = no such limit). Only useful with a gate that stays green in "
                          "ORANGE (SWIFT_GATE_ORANGE_STARTS=1); by default ORANGE is yellow "
                          "and nothing starts")
+    ap.add_argument("--orange-roomy-active", type=int, default=0,
+                    help="in ORANGE, grains in flight while the gate reports at least "
+                         "--orange-roomy-gb of available memory (host_available_gb); above "
+                         "--orange-max-active or without effect (0 = off)")
+    ap.add_argument("--orange-roomy-gb", type=float, default=25.0,
+                    help="available memory, in GB, from which --orange-roomy-active applies")
+    ap.add_argument("--orange-stop-gb", type=float, default=22.0,
+                    help="with more than --orange-max-active grains in flight, less available "
+                         "memory than this stops every launch until --orange-roomy-gb is back")
     ap.add_argument("--max-future-s", type=float, default=86400.0,
                     help="a deferred grain further than this still counts as unfinished")
     ap.add_argument("--timeout-s", type=float, default=0,
@@ -3085,6 +3198,11 @@ def parse_args(argv=None):
         ap.error("--launch-gap-s must be >= 0")
     if args.orange_max_active < 0:
         ap.error("--orange-max-active must be >= 0")
+    if args.orange_roomy_active:
+        if not 0 < args.orange_max_active < args.orange_roomy_active:
+            ap.error("--orange-roomy-active goes above a non-zero --orange-max-active")
+        if not 0 < args.orange_stop_gb < args.orange_roomy_gb:
+            ap.error("--orange-stop-gb must be between 0 and --orange-roomy-gb")
     if bool(args.seat_dir) != bool(args.seat_cap):
         ap.error("--seat-dir and --seat-cap go together (a directory without a cap, "
                  "or a cap without a directory, is not a seat)")

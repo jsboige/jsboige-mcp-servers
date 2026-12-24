@@ -4,6 +4,19 @@
 
 Serveur MCP (Model Context Protocol) unifié pour la gestion des conversations et configurations Roo.
 
+## WS refresh independent probe
+
+From `servers/roo-state-manager`, run `node scripts/probe-ws-refresh.mjs [env-file] [factor]` on the writer seat.
+The optional env-file defaults to this server's `.env`; the positive factor defaults to 3. The probe reads the
+configured workspace, local lease and refresh state without modifying them. Exit 0 means disabled, current, or
+within the allowed divergence delay; exit 2 means no lease, an invalid lease, a dead holder, a stale live holder,
+or no progress; exit 3 means the verdict is undetermined. A missing indexed HEAD in the reflog is undetermined,
+not green. Lease alarms include the lease path and PID when valid; no-progress includes the two short commit IDs.
+For a stale live holder, verify the PID is not an RSM host and no writer is running before an authorized operator
+removes the lease file. Never remove a malformed lease until its holder and writer are independently ruled out.
+The age of a divergence is measured from the first subsequent move in this clone's HEAD reflog, not the commit date.
+This local probe does not establish exclusion across different machines.
+
 ## 🔒 CI & Branch Protection
 
 **Branch `main` is protected.** The `roo-state-manager` CI job must pass before merging.
@@ -31,11 +44,12 @@ The 6 Windows-only files need Windows PowerShell / APPDATA and are excluded on L
 `include` to that list and keeps only the hygiene exclusions (no declared exclusion is inherited). Run it locally on
 Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
 
-**Inherited from `vitest.config.unit.ts`:** its 3 declared exclusions (`**/_archives/**`, `FileLockManager.simple`,
-`PresenceManager.integration`) are merged into the CI config and audited with the CI entries — one registry row each
-(11 rows for 11 entries, since 2026-12-19, roo-extensions#5343). Measured on that date with the three lifted under
-`vitest.config.ci.ts`: 10 files, 109 tests, 103 green / 6 red. Trackers: `jsboige/jsboige-mcp-servers#2276`
-(archived tests) and `jsboige/jsboige-mcp-servers#2277` (the two named files).
+**Inherited from `vitest.config.unit.ts`:** 1 declared exclusion left (`**/_archives/**`), merged into the CI config
+and audited with the CI entries — 9 registry rows for 9 entries. The two named files left on 2026-12-22
+(`jsboige/jsboige-mcp-servers#2277`): `FileLockManager.simple` green 14/14 after the async-updater fix in
+`updateJsonWithLock`, `PresenceManager.integration` retired, its 5 scenarios covered by
+`src/services/roosync/__tests__/PresenceManager.test.ts`. (History — measured 2026-12-19 with the three then
+present lifted under `vitest.config.ci.ts`: 10 files, 109 tests, 103 green / 6 red.)
 
 **Removed 2026-12-14 (roo-extensions#5343, no caller left, history preserved by git):**
 - `vitest.config.filelock.ts` — added by `757fffb8e` (2026-01-09). Referenced by no script, workflow or doc in either

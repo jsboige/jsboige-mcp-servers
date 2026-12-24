@@ -50,6 +50,7 @@ import {
 } from './roosync-mailbox-predicates.js';
 import { canonicalMachineId, normalizeWorkspaceId, parseMachineWorkspace } from '../../utils/message-helpers.js';
 import { pgApplicationName } from './pg-application-name.js';
+import { guardCheckedOutClients } from './pg-loan-error-guard.js';
 
 /**
  * Normalise a `pg` timestamp to ISO 8601 (strings in, strings out).
@@ -230,6 +231,11 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       console.warn('[PgUnifiedStoreReader] Idle pool client error — pool stays usable', err?.message ?? err);
     });
     pool.on('connect', client => this.unusedClients.add(client));
+    // #5611: the checked-out half of the same protection. Placed HERE, in
+    // createPool(), so a pool rebuilt by recyclePool() gets it too — covering
+    // init()'s verification connect, ping() and timedMailboxQuery(), which
+    // left the protected pool.query() path with ms#2219.
+    guardCheckedOutClients(pool, 'PgUnifiedStoreReader');
     return pool;
   }
 

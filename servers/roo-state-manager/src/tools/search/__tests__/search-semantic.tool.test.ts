@@ -674,8 +674,9 @@ describe('searchTasksByContentTool', () => {
 				defaultFallback
 			);
 
+			// #5707: without max_results the answer is still bounded (10).
 			expect(defaultFallback).toHaveBeenCalledWith(
-				{ query: 'test query', workspace: 'ws1' },
+				expect.objectContaining({ query: 'test query', workspace: 'ws1', max_results: 10 }),
 				expect.any(Map)
 			);
 			expect(getTextContent(result)).toBe('fallback results here');
@@ -3058,6 +3059,52 @@ describe('helper functions (indirect via handler)', () => {
 				expect(payload.circuit_component).toBe('embedding');
 				// The Qdrant search was never reached in either call.
 				expect(mockQdrantClient.query).not.toHaveBeenCalled();
+			});
+
+			// #5707: with a breaker open, `max_results: 3` came back as 216 results (102 KB):
+			// the short-circuit passed the query and the workspace only.
+			const fullArgs = {
+				search_query: 'bounded query', workspace: 'roo-extensions', max_results: 3, offset: 6,
+				source: 'claude-code' as const, start_date: '2026-12-01', end_date: '2026-12-23',
+				has_errors: true, role: 'user' as const
+			};
+			const textModeArgs = {
+				query: 'bounded query', workspace: 'roo-extensions', max_results: 3, offset: 6,
+				source: 'claude-code', start_date: '2026-12-01', end_date: '2026-12-23',
+				has_errors: true, filters_requested: true
+			};
+			const runFull = () => searchTasksByContentTool.handler(fullArgs, makeCache(), mockEnsureCache, defaultFallback);
+
+			test('#5707: an open QDRANT breaker keeps every argument of the caller', async () => {
+				vi.useRealTimers();
+				_resetEmbeddingCircuitBreaker();
+				mockOpenAIClient.embeddings.create.mockResolvedValueOnce({
+					data: [{ embedding: new Array(1536).fill(0.1) }]
+				});
+				mockQdrantClient.query.mockRejectedValueOnce(qdrantTimeout());
+
+				// First call: the search fails. Second call: it is not attempted.
+				await runFull();
+				expect(defaultFallback).toHaveBeenLastCalledWith(textModeArgs, expect.any(Map));
+				const payload = getJsonPayload(await runFull());
+				expect(payload.fallback_reason).toBe('qdrant_circuit_breaker_active');
+				expect(defaultFallback).toHaveBeenCalledTimes(2);
+				expect(defaultFallback).toHaveBeenLastCalledWith(textModeArgs, expect.any(Map));
+			});
+
+			test('#5707: an open EMBEDDING breaker keeps every argument of the caller', async () => {
+				vi.useFakeTimers();
+				_resetEmbeddingCircuitBreaker();
+				mockOpenAIClient.embeddings.create.mockRejectedValue(Object.assign(new Error('Service Unavailable'), {
+					response: { status: 503, statusText: 'Service Unavailable', data: {} }
+				}));
+
+				const first = runFull();
+				await vi.runAllTimersAsync();
+				await first;
+				const payload = getJsonPayload(await runFull());
+				expect(payload.fallback_reason).toBe('embedding_circuit_breaker_active');
+				expect(defaultFallback).toHaveBeenLastCalledWith(textModeArgs, expect.any(Map));
 			});
 
 			test('the Qdrant breaker stops blocking after its TTL', async () => {

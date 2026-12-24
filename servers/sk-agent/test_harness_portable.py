@@ -186,14 +186,18 @@ BORN_HERE = [
     "nb_coder/nb_coder_figures.py",
     "nb_coder/nb_coder_front_matter.py",
     "nb_coder/nb_coder_rust_hygiene.py",
+    "nb_coder/test_nb_coder_dotenv.py",
+    "nb_coder/test_nb_coder_engine_unreachable.py",
     "nb_coder/test_nb_coder_figures.py",
     "nb_coder/test_nb_coder_front_matter.py",
     "nb_coder/test_nb_coder_hygiene_regressions.py",
+    "nb_coder/test_nb_coder_mcp_plugin.py",
     "nb_coder/test_nb_coder_post_delivery.py",
     "nb_coder/test_nb_coder_push_hook.py",
     "nb_coder/test_nb_coder_revise_not_rejected.py",
     "nb_coder/test_nb_coder_rust_prompt_hygiene.py",
     "nb_coder/test_nb_coder_rust_side.py",
+    "nb_coder/test_nb_coder_stray_semicolon.py",
     "nb_coder/test_nb_coder_twin_layout.py",
     "nb_coder/test_nb_coder_worktree_resilience.py",
 ]
@@ -238,7 +242,8 @@ def test_the_gate_and_the_conventions_are_read_from_the_harness_tree(tmp_path, m
 
 
 # ------------------------------------------------------------------ CI wiring
-def _sk_agent_pytest_lines() -> list[str]:
+def _sk_agent_job_lines() -> list[str]:
+    """the lines of the test-sk-agent job in ci.yml"""
     ci = HERE.parents[1] / ".github" / "workflows" / "ci.yml"
     if not ci.exists():
         pytest.skip("server copied without its repository (no ci.yml)")
@@ -249,16 +254,35 @@ def _sk_agent_pytest_lines() -> list[str]:
         if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
             break  # next job
         job.append(line)
-    return [line for line in job if "python -m pytest" in line]
+    return job
+
+
+def _sk_agent_pytest_lines() -> list[str]:
+    return [line for line in _sk_agent_job_lines() if "python -m pytest" in line]
+
+
+def _collect_ignore() -> set[str]:
+    """the modules conftest.py excludes from the collection"""
+    return set(_load("sk_agent_conftest_under_test", HERE / "conftest.py").collect_ignore)
 
 
 def test_ci_runs_every_harness_test_file():
-    """The test-sk-agent job runs a closed file list: a harness test file absent from it
-    runs nowhere. Measured 26/11 — test_nb_coder_unmeasured_output.py was committed
-    without its line, so the pins of the gate it carries were inert in CI, and only the
-    provenance guard above saw the file. Every harness test file on disk has its line."""
-    tokens = {tok for line in _sk_agent_pytest_lines() for tok in line.split()}
+    """The test-sk-agent job lets pytest discover the tests: a harness test file on disk
+    is collected unless it is explicitly excluded. Measured 26/11 — test_nb_coder_unmeasured_output.py
+    was committed without its line, so the pins of the gate it carries were inert in CI, and only the
+    provenance guard above saw the file. Since #5648 the command names no file: it must run from
+    servers/sk-agent (so pytest descends into harness/) and exclude nothing of the tree."""
+    job = _sk_agent_job_lines()
+    pytest_lines = [line for line in job if "python -m pytest" in line]
+    assert pytest_lines, "the test-sk-agent job runs no pytest command"
+    named = sorted({tok for line in pytest_lines for tok in line.split() if tok.endswith(".py")})
+    assert not named, f"the pytest command still names test files: {named}"
+    assert any("cd servers/sk-agent" in line for line in job), (
+        "the test-sk-agent job does not run pytest from servers/sk-agent -- "
+        "discovery would not descend into harness/"
+    )
+    excluded = _collect_ignore()
     on_disk = sorted(p.relative_to(HERE).as_posix() for p in HARNESS.rglob("test_*.py"))
     assert on_disk, "harness copy is missing"
-    missing = [rel for rel in on_disk if rel not in tokens]
-    assert missing == [], f"harness test files absent from the test-sk-agent pytest list: {missing}"
+    missing = [rel for rel in on_disk if Path(rel).name in excluded]
+    assert missing == [], f"harness test files excluded from the test-sk-agent run: {missing}"

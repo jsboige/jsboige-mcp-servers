@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { FORM_LAYER_MARKER, createPublicationMasker, maskSecretTextForPublication, redactSecrets } from '../src/utils/secret-redaction.js';
+import { FORM_LAYER_MARKER, SECRET_PATTERNS, createPublicationMasker, maskSecretTextForPublication, redactSecrets } from '../src/utils/secret-redaction.js';
 
 /** Un corps de `n` caractères pris dans l'alphabet de la famille, par répétition. */
 const body = (alphabet: string, n: number): string => alphabet.repeat(Math.ceil(n / alphabet.length)).slice(0, n);
@@ -236,5 +236,40 @@ describe('FORM_LAYER_MARKER — branche URI : verdict inchangé, coût linéaire
       // pour un runner chargé ; le défaut mesuré est de l'ordre du millième.
       expect(elapsedMs, `${text.length} car. : ${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
     }
+  });
+});
+
+describe('NAME=VALUE — one start per run: same output, linear cost (roo-extensions#5699)', () => {
+  // The pattern as it was: the oracle.
+  const BEFORE = /((?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|URL|URI|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)\s*[=:]\s*)['"]?[A-Za-z0-9_\-./+]{8,}['"]?/gi;
+  const NOW = SECRET_PATTERNS[SECRET_PATTERNS.length - 1][0];
+  const apply = (re: RegExp, text: string) => text.replace(re, '$1<redacted>');
+
+  it('gives the output of the former pattern on generated texts', () => {
+    const pieces = [
+      'TOKEN', 'my_token', 'API-KEY', 'api_key', 'x', '9', '_', '-', '.', '/', '=', ':', ' ', '"', "'", '\n',
+      'value123', 'abcdefgh', 'URL', 'DSN', 'conn-str', 'é', '\\', '}', ',', '+',
+    ];
+    let seed = 5699;
+    const next = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+    let redacted = 0;
+    for (let i = 0; i < 40000; i++) {
+      let text = '';
+      for (let k = 2 + next(12); k > 0; k--) text += pieces[next(pieces.length)];
+      const expected = apply(BEFORE, text);
+      if (expected !== text) redacted++;
+      expect(apply(NOW, text), JSON.stringify(text)).toBe(expected);
+    }
+    // The corpus does exercise the pattern.
+    expect(redacted).toBeGreaterThan(1000);
+  });
+
+  it('a long run after a marker does not cost the square of its length', () => {
+    const text = 'TOKEN ' + 'a'.repeat(40000);
+    redactSecrets(text); // warm-up
+    const start = performance.now();
+    expect(redactSecrets(text)).toBe(text);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs, `${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
   });
 });

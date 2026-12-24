@@ -62,12 +62,12 @@ vi.mock('../heartbeat-activity.js', () => ({
   recordRooSyncActivityAsync: mockRecordRooSyncActivityAsync,
 }));
 
-import { roosyncDashboard, resetCondenseCircuitBreaker } from '../dashboard.js';
+import { roosyncDashboard, resetCondenseCircuitBreaker, pinnedBlockNamedLane } from '../dashboard.js';
 import { toPinnedView } from '@/services/unified-store/roosync-dashboard-pinned.js';
 
 const testTmpBase = path.join(os.tmpdir(), 'dashboard-pinned-');
 
-const DEFAULT_CAPS = { maxBlockBytes: 4096, maxDashboardBytes: 12800, staleDays: 7 };
+const DEFAULT_CAPS = { maxBlockBytes: 4096, maxDashboardBytes: 65536, staleDays: 7 };
 
 interface Lane {
   machine: string;
@@ -111,6 +111,7 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     process.env.ROOSYNC_WORKSPACE_ID = 'test-workspace';
     process.env.CONDENSE_DETACHED = '0';
     process.env.DASHBOARD_CONDENSE_STATUS_MODE = 'always';
+    delete process.env.ROOSYNC_TRUSTED_CALLER_IDS;
     delete process.env.OPENAI_API_KEY;
     delete process.env.OPENAI_BASE_URL;
     delete process.env.OPENAI_CHAT_MODEL_ID;
@@ -142,22 +143,24 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
       if (prev && prev.content === args.content) {
         return { ok: true, reason: 'unchanged', blockBytes: bytes, dashboardBytes: totalBytes(), heads: heads() };
       }
-      if (bytes > args.caps.maxBlockBytes) {
+      const prevBytes = prev ? Buffer.byteLength(prev.content, 'utf8') : 0;
+      const laneCap = Math.max(args.caps.maxBlockBytes, prevBytes);
+      if (bytes > laneCap) {
         return {
           ok: false,
           reason: 'cap-block',
-          detail: `bloc ${bytes} octets > limite ${args.caps.maxBlockBytes} (ROOSYNC_PINNED_BLOCK_MAX_BYTES)`,
+          detail: `bloc ${bytes} octets > limite ${laneCap} (ROOSYNC_PINNED_BLOCK_MAX_BYTES)`,
           blockBytes: bytes,
           dashboardBytes: totalBytes(),
           heads: heads(),
         };
       }
-      const otherBytes = totalBytes() - (prev ? Buffer.byteLength(prev.content, 'utf8') : 0);
+      const otherBytes = totalBytes() - prevBytes;
       if (otherBytes + bytes > args.caps.maxDashboardBytes) {
         return {
           ok: false,
           reason: 'cap-dashboard',
-          detail: `total ${otherBytes + bytes} octets > limite ${args.caps.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_PCT du budget dashboard)`,
+          detail: `total ${otherBytes + bytes} octets > limite ${args.caps.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_MAX_BYTES)`,
           blockBytes: bytes,
           dashboardBytes: totalBytes(),
           heads: heads(),
@@ -181,6 +184,7 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     delete process.env.ROOSYNC_WORKSPACE_ID;
     delete process.env.CONDENSE_DETACHED;
     delete process.env.DASHBOARD_CONDENSE_STATUS_MODE;
+    delete process.env.ROOSYNC_TRUSTED_CALLER_IDS;
   });
 
   const block = '## Ma lane (test-machine)\n\n- point A\n- point B\n';
@@ -227,6 +231,188 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(again.message).toContain('inchangé');
     expect(mockWritePinnedBlock).toHaveBeenCalledTimes(2); // both calls; the store answered unchanged
     expect(again.pinnedUpdate?.reason).toBe('unchanged');
+  });
+
+  it('#5236 — bloc épinglé sans author sur le tableau d\'une autre lane : la lane est le siège, pas le workspace cible', async () => {
+    await createDashboard();
+    const upd = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      workspace: 'pin-create',
+      section: 'pinned',
+      content: block,
+    });
+    expect(upd.success).toBe(true);
+    // L'ancienne ligne rangeait le bloc sous test-machine:pin-create (le workspace cible).
+    expect([...lanes.keys()]).toEqual(['test-machine:test-workspace']);
+  });
+
+  // ─── #5704 — a block that names another lane never replaces it ────
+
+  const FLEET = [
+    'myia-ai-01', 'myia-po-2023', 'myia-po-2024', 'myia-po-2025',
+    'myia-po-2026', 'myia-po-2027', 'myia-po-2028', 'myia-web1', 'myia-web2',
+  ];
+  // On 23/12, nanoclaw's block replaced the one of roo-extensions in its slot.
+  const RX_BLOCK =
+    '[ASK-USER] myia-ai-01:roo-extensions — 23/12, 4 ouvertes, toutes en oui/non, aucune nouvelle. Aucune échéance.\n' +
+    '**Q-1** (23/12) — question.\n**Q-2** (23/12) — question.\n';
+  const NANOCLAW_BLOCK =
+    '[ASK-USER] myia-ai-01:nanoclaw — 23/12 — 3 ouvertes (Q-1, Q-2, Q-3).\n' +
+    '**Q-1** (1 j) — question.\n';
+  // The first lines of the 12 blocks on `global` on 23/12 (17:07Z): lane and
+  // punctuation as written, the text of the questions left out. 11 name their
+  // own lane, the EPF one names none.
+  const GLOBAL_BLOCKS: ReadonlyArray<readonly [lane: string, firstLine: string, namesLane: boolean]> = [
+    ['myia-ai-01:LivresAgités', '[ASK-USER] myia-ai-01:LivresAgités — 23/12/2026, 16:50Z — 4 ouvertes, 1 neuve (Q-1). Réponse : « Q-1 a ».', true],
+    ['myia-ai-01:nanoclaw', '[ASK-USER] myia-ai-01:nanoclaw — 23/12 — **4 ouvertes** (Q-1, Q-2, Q-3, Q-4).', true],
+    ['myia-ai-01:qdrant', '[ASK-USER] myia-ai-01:qdrant — 23/12, horloge lue 12:35:27Z. **1 question ouverte : Q29.**', true],
+    ['myia-ai-01:roo-extensions', '[ASK-USER] myia-ai-01:roo-extensions — 23/12, 4 ouvertes, toutes en oui/non, aucune nouvelle. Aucune échéance.', true],
+    ['myia-po-2023:CoursIA', '[ASK-USER] myia-po-2023:CoursIA — Q-1, ouverte le 19/12 : une autre lane rapporte…', true],
+    ['myia-po-2024:CoursIA-3', '[ASK-USER] myia-po-2024:CoursIA-3 — 23/12 16:43Z — **3 ouvertes, 1 neuve**.', true],
+    ['myia-po-2025:2026-MSMIN5IN43-Search-Symbolic-Min2', '**[ASK-USER] EPF — 1 question ouverte (posée le 23/12/2026)**', false],
+    ['myia-po-2026:claudish', '[ASK-USER] myia-po-2026:claudish — 23/12, horloge lue 16:31:12Z — **1 point ouvert, 0 nouvelle, 0 close**.', true],
+    ['myia-po-2026:CoursIA', '[ASK-USER] myia-po-2026:CoursIA — 19/12, horloge lue 13:39Z — bloc épinglé (l\'entrée de 09:26Z est sortie de la vue vive). **2 questions ouvertes**', true],
+    ['myia-po-2026:vllm', '[ASK-USER] myia-po-2026:vllm — 23/12 14:17Z — **2 ouvertes, 6 fermées.** Répondre : « Q-1 (a) ».', true],
+    ['myia-web1:roo-extensions', '[ASK-USER] myia-web1:roo-extensions — 23/12 — 2 ouvertes (Q30, Q31), 1 close (Q28).', true],
+    ['myia-web2:roo-extensions', '[ASK-USER] myia-web2:roo-extensions — 23/12 15:59Z, c.325 — **1 ouverte**', true],
+  ];
+
+  function seedRxBlock() {
+    lanes.set('myia-ai-01:roo-extensions', {
+      machine: 'myia-ai-01',
+      workspace: 'roo-extensions',
+      content: RX_BLOCK,
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+  }
+
+  it('#5704 — un bloc dont la première ligne nomme une AUTRE lane : REFUSÉ, rien n\'est écrit, l\'author à passer est donné', async () => {
+    await createDashboard();
+    process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+    seedRxBlock();
+
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'global',
+      section: 'pinned',
+      author: { machineId: 'myia-ai-01', workspace: 'roo-extensions' },
+      content: NANOCLAW_BLOCK,
+    });
+    expect(r.success).toBe(false);
+    expect(r.message).toContain('#5704');
+    expect(r.message).toContain('myia-ai-01:nanoclaw');
+    expect(r.message).toContain('author={"machineId":"myia-ai-01","workspace":"nanoclaw"}');
+    expect(mockWritePinnedBlock).not.toHaveBeenCalled();
+    expect(lanes.get('myia-ai-01:roo-extensions')!.content).toBe(RX_BLOCK);
+    expect(lanes.size).toBe(1);
+  });
+
+  it('#5704 — sans author : la cible est le siège appelant, même refus', async () => {
+    await createDashboard();
+    process.env.ROOSYNC_MACHINE_ID = 'myia-ai-01';
+    process.env.ROOSYNC_WORKSPACE_ID = 'roo-extensions';
+    seedRxBlock();
+
+    const r = await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: NANOCLAW_BLOCK });
+    expect(r.success).toBe(false);
+    expect(r.message).toContain('#5704');
+    expect(r.message).toContain('author={"machineId":"myia-ai-01","workspace":"nanoclaw"}');
+    expect(mockWritePinnedBlock).not.toHaveBeenCalled();
+    expect(lanes.get('myia-ai-01:roo-extensions')!.content).toBe(RX_BLOCK);
+  });
+
+  it.each(GLOBAL_BLOCKS.map(([lane, firstLine, namesLane]) => ({ lane, firstLine, namesLane })))(
+    '#5704 — le bloc de $lane s\'écrit tel quel pour sa propre lane (sa première ligne nomme une lane : $namesLane)',
+    async ({ lane, firstLine, namesLane }) => {
+      await createDashboard();
+      process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+      const cut = lane.indexOf(':');
+      const content = `${firstLine}\n**Q-x** (0 j) — question.\n`;
+
+      const own = await roosyncDashboard({
+        action: 'update',
+        type: 'global',
+        section: 'pinned',
+        author: { machineId: lane.slice(0, cut), workspace: lane.slice(cut + 1) },
+        content,
+      });
+      expect(own.success).toBe(true);
+      expect(own.message).toContain('écrit');
+      expect(lanes.get(lane)!.content).toBe(content);
+
+      // From another lane's slot: refused when the first line names a lane,
+      // written as before when it names none.
+      const other = await roosyncDashboard({
+        action: 'update',
+        type: 'global',
+        section: 'pinned',
+        author: { machineId: 'myia-web2', workspace: 'other-slot' },
+        content,
+      });
+      expect(other.success).toBe(!namesLane);
+      expect(lanes.get(lane)!.content).toBe(content);
+      expect(lanes.has('myia-web2:other-slot')).toBe(!namesLane);
+    }
+  );
+
+  it('#5704 — même lane sous une autre graphie (alias court, casse du workspace) : accepté', async () => {
+    await createDashboard();
+    process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'global',
+      section: 'pinned',
+      author: { machineId: 'myia-po-2024', workspace: 'CoursIA-3' },
+      content: '[ASK-USER] PO-2024:coursia-3 — 23/12 16:43Z — **3 ouvertes, 1 neuve**.\n',
+    });
+    expect(r.success).toBe(true);
+    expect(lanes.get('myia-po-2024:CoursIA-3')).toBeDefined();
+  });
+
+  it.each([
+    { workspace: 'vllm', line: '[ASK-USER] myia-po-2026:vllm. 2 ouvertes' },
+    { workspace: 'Demo roo', line: '[ASK-USER] myia-po-2026:Demo roo — 1 ouverte' },
+    { workspace: 'vllm', line: '\n[ASK-USER] myia-po-2026:vllm — 1 ouverte' },
+  ])('#5704 — le nom de sa propre lane est lu entier : $line', async ({ workspace, line }) => {
+    await createDashboard();
+    process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'global',
+      section: 'pinned',
+      author: { machineId: 'myia-po-2026', workspace },
+      content: `${line}\n**Q-1** — question.\n`,
+    });
+    expect(r.success).toBe(true);
+    expect(lanes.has(`myia-po-2026:${workspace}`)).toBe(true);
+  });
+
+  it.each([
+    { target: 'roo', line: '[ASK-USER] myia-ai-01:roo-extensions — 1 ouverte' },
+    { target: 'roo-extensions', line: '\n[ASK-USER] myia-ai-01:nanoclaw — 1 ouverte' },
+  ])('#5704 — le bloc d\'une autre lane reste refusé pour $target : $line', async ({ target, line }) => {
+    await createDashboard();
+    process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'global',
+      section: 'pinned',
+      author: { machineId: 'myia-ai-01', workspace: target },
+      content: `${line}\n**Q-1** — question.\n`,
+    });
+    expect(r.success).toBe(false);
+    expect(mockWritePinnedBlock).not.toHaveBeenCalled();
+  });
+
+  it('#5704 — pinnedBlockNamedLane : seule la première ligne compte, et seulement une lane de la flotte', () => {
+    expect(pinnedBlockNamedLane('## Ma lane\n[ASK-USER] myia-ai-01:nanoclaw — x')).toBeUndefined();
+    expect(pinnedBlockNamedLane('[ASK-USER] EPF — échéance:15/01 — x')).toBeUndefined();
+    expect(pinnedBlockNamedLane('[ASK-USER] Q-10: (a)')).toBeUndefined();
+    expect(pinnedBlockNamedLane('[ASK-USER] 12:35:27Z myia-ai-01:nanoclaw')).toEqual({ machineId: 'myia-ai-01', workspace: 'nanoclaw' });
+    expect(pinnedBlockNamedLane('[ASK-USER] **myia-ai-01:LivresAgités** — x')).toEqual({ machineId: 'myia-ai-01', workspace: 'LivresAgités' });
+    expect(pinnedBlockNamedLane('[ASK-USER] po-2024:CoursIA-3 — x')).toEqual({ machineId: 'myia-po-2024', workspace: 'CoursIA-3' });
   });
 
   it('dashboard absent en PG → le handler le crée (createIfNotExists) puis réessaie le bloc', async () => {
@@ -471,5 +657,87 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(r.pinnedCount).toBe(1);
     expect(r.markdownContent).toContain('périmé');
     expect(lanes.size).toBe(1); // nothing deleted
+  });
+
+  // ─── #5057 — plain read of global: index + own block; update: own block ──
+
+  it('#5057 — read global section="all" : index de tous les blocs + le bloc de l’appelant seul', async () => {
+    await createDashboard();
+    const other = '**Q-other-1** (2 j) — question secrète de l’autre lane\nsuite CONFIDENTIELLE\n';
+    lanes.set('other-machine:w', {
+      machine: 'other-machine',
+      workspace: 'w',
+      content: other,
+      updatedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
+      id: nextId++,
+    });
+    await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: '**Q-mine** (0 j) — ma question\n' });
+
+    const all = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    expect((all.pinned ?? []).map(b => b.lane)).toEqual(['test-machine:test-workspace']);
+    expect(all.pinnedCount).toBe(2);
+    const index = all.pinnedIndex ?? [];
+    expect(index.map(e => e.lane)).toEqual(['other-machine:w', 'test-machine:test-workspace']);
+    expect(index[0]).toMatchObject({ questions: 1, bytes: Buffer.byteLength(other, 'utf8') });
+    expect(index[1].questions).toBe(1);
+    expect(JSON.stringify(all)).not.toContain('CONFIDENTIEL');
+    const md = String(all.markdownContent);
+    expect(md).toContain('other-machine:w');
+    expect(md).not.toContain('CONFIDENTIEL');
+    expect(md).toContain('**Q-mine**');
+    expect(md).toContain('section:"pinned"');
+
+    const full = await roosyncDashboard({ action: 'read', type: 'global', section: 'pinned' });
+    expect((full.pinned ?? []).map(b => b.lane)).toEqual(['other-machine:w', 'test-machine:test-workspace']);
+    expect(full.pinnedIndex).toBeUndefined();
+    expect(JSON.stringify(full)).toContain('CONFIDENTIEL');
+  });
+
+  it('#5057 — update ne renvoie que le bloc de l’appelant et les totaux', async () => {
+    await createDashboard();
+    lanes.set('other-machine:w', {
+      machine: 'other-machine',
+      workspace: 'w',
+      content: 'bloc voisin CONFIDENTIEL',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const upd = await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: block });
+    expect(upd.success).toBe(true);
+    expect((upd.pinned ?? []).map(b => b.lane)).toEqual(['test-machine:test-workspace']);
+    expect(upd.pinnedCount).toBe(2);
+    expect(JSON.stringify(upd)).not.toContain('CONFIDENTIEL');
+  });
+
+  it('#5057 — read global section="all" sans bloc appelant : index seul, pas de contenu d’autrui', async () => {
+    await createDashboard();
+    lanes.set('other-machine:w', {
+      machine: 'other-machine',
+      workspace: 'w',
+      content: '**Q-x** question\n',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const all = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    expect(all.pinned).toEqual([]);
+    expect(all.pinnedCount).toBe(1);
+    expect(all.pinnedIndex).toHaveLength(1);
+    expect(all.pinnedIndex![0].questions).toBe(1);
+    expect(all.markdownContent).toContain('pas de bloc épinglé');
+    expect(all.markdownContent).not.toContain('**Q-x** question');
+  });
+
+  it('#5057 — un autre tableau (workspace) garde la liste complète des blocs', async () => {
+    await createDashboard('workspace');
+    lanes.set('other-machine:test-workspace', {
+      machine: 'other-machine',
+      workspace: 'test-workspace',
+      content: 'bloc voisin',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const all = await roosyncDashboard({ action: 'read', type: 'workspace', section: 'all' });
+    expect((all.pinned ?? []).map(b => b.lane)).toEqual(['other-machine:test-workspace']);
+    expect(all.pinnedIndex).toBeUndefined();
   });
 });

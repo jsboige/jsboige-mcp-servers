@@ -63,6 +63,7 @@ import threading
 import time
 import tokenize
 import traceback
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -120,6 +121,14 @@ GATE = Path(os.environ.get("NBCODER_GATE", str(HERE.parent / "swift_capacity_gat
 # the exact failure the claim registry exists to prevent. Empty means "refuse at --claim time".
 LANE = os.environ.get("NBCODER_LANE", "")
 ENGINE_METRICS = os.environ.get("NBCODER_ENGINE_METRICS", "http://localhost:5002/metrics")
+# The engine's health endpoint, probed when a call dies on a 5xx or a connection error
+# (measured 23/12: 127.0.0.1:5002 restarted ~2 min, a build call got HTTP 500). Derived
+# from ENGINE_METRICS; 127.0.0.1, never localhost (the name is tried on ::1 first and
+# hangs: swift_capacity_gate.py:73-75).
+ENGINE_HEALTH = os.environ.get(
+    "NBCODER_ENGINE_HEALTH",
+    re.sub(r"/metrics/?$", "/health", ENGINE_METRICS)
+    .replace("//localhost:", "//127.0.0.1:").replace("//localhost/", "//127.0.0.1/"))
 
 # requirement #3: canonical kernel per series, version read from the neighbours on main.
 # NBCODER_KERNEL_MAP (JSON, {"Series dir": "kernel"}) merges seat-local series over these.
@@ -5928,7 +5937,8 @@ def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
         "par les portes du harnais : des caractères d'alphabets étrangers insérés dans la "
         "prose française (réécris la cellule en recopiant la prose du jumeau Python fournie, "
         "en n'adaptant QUE les termes propres au code), et/ou une référence de coordination "
-        "(Epic, lane, « voir #N ») qu'un carnet livré ne porte pas — seule exception, la note "
+        "(Epic, lane, « voir #N ») ou une remarque sur les fichiers que tu as reçus (« arbre "
+        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas — seule exception, la note "
         "de pied de la DERNIÈRE cellule sous la forme exacte `> Carnet issu de l'EPIC #N.`. "
         "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
         + "\n\n".join(blocks)
@@ -7023,6 +7033,92 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# ENGINE UNREACHABLE = the model ENGINE was down or restarting (measured 23/12 on
+# ai-01:vllm, CoursIA#33987): the model server on 127.0.0.1:5002 was restarted on an
+# announced window (~2 min); the build call "2-build+0" died with HTTP 500
+# InternalServerError, the run ended `stage2-call-failed`, and the scheduler counted the
+# grain a terminal failure: claim and worktree released. An engine cut judged nothing
+# about the grain: connection refused/reset, a 5xx met while the endpoint's health probe
+# fails, or a bare connection error DEFER the grain with the launch
+# REFUNDED, bounded by the scheduler's ENGINE_REFUND_MAX, like the relay deferral. A
+# timeout, or a 4xx/500 on a healthy engine, keeps today's verdict. APIConnectionError
+# stays with endpoint_unreachable, which existing verdicts pin; the bare words
+# "connection error" are engine-unreachable here (a dead kernel or MCP server is the
+# harness's to repair, not this class).
+ENGINE_UNREACHABLE_VERDICT = "deferred-by-engine-unreachable"
+ENGINE_HEALTH_TIMEOUT_S = 5.0
+_ENGINE_CONN_MARKERS = ("connection refused", "connection reset", "connectionrefused",
+                        "connectionreset", "econnrefused", "econnreset")
+_ENGINE_5XX_RE = re.compile(
+    r"(?:error code|status code|http(?: status)?|response status)[:\s]+5\d\d\b"
+    r"|\binternal server error\b|\binternalservererror\b"
+    r"|\bbad gateway\b|\bservice unavailable\b|\bgateway timeout\b", re.I)
+_ENGINE_4XX_RE = re.compile(
+    r"(?:error code|status code|http(?: status)?|response status)[:\s]+4\d\d\b", re.I)
+
+
+def engine_health_ok(url: str | None = None,
+                     timeout: float = ENGINE_HEALTH_TIMEOUT_S) -> bool:
+    """True when the engine's health endpoint answers 2xx at this moment. Never raises:
+    a refused connection, a non-2xx status or a timeout reads as the engine being DOWN."""
+    target = url or ENGINE_HEALTH
+    if not target:
+        return False
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            code = getattr(resp, "status", None) or resp.getcode()
+            return 200 <= int(code) < 300
+    except Exception:
+        return False
+
+
+def engine_unreachable(env: dict, probe=None) -> str:
+    """The bare scheduler deferral when the model ENGINE was unreachable, or "".
+
+    Read through `defer_refusal` at every site that assembles a verdict from a call that
+    never answered, before `call_failure`. `probe` answers whether the engine is healthy
+    at this moment (default `engine_health_ok`, injectable for tests)."""
+    err = (env.get("error") or "").strip()
+    if not err or _TIMEOUT_RE.search(err):
+        return ""
+    low = err.lower()
+    hit = next((m for m in _ENGINE_CONN_MARKERS if m in low), "")
+    if hit:
+        return f"{ENGINE_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
+    if _ENGINE_4XX_RE.search(err):
+        return ""                  # the endpoint answered: today's behaviour
+    # APIConnectionError stays with endpoint_unreachable, which existing verdicts pin.
+    if "connection error" in low and "apiconnectionerror" not in low:
+        return (f"{ENGINE_UNREACHABLE_VERDICT}: "
+                f"{_excerpt(err, 'connection error')}")
+    five = _ENGINE_5XX_RE.search(err)
+    if not five or (probe or engine_health_ok)():
+        return ""                  # a 500 on a healthy engine stays a call-failed
+    hit = five.group(0).lower()
+    return f"{ENGINE_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
+
+
+# A PLUGIN of the agent that did not start = the host was busy, not the grain wrong. Measured
+# 23/12 on ai-01:vllm: `open_terminal` missed its 30 s handshake on CoursIA#34126 (17:36Z)
+# and CoursIA#33744 (18:19Z), host load 35 to 42 on 32 threads. sk-agent refused the first
+# model call, the run ended `stage1-call-failed: mcp_plugin_unavailable`, and the scheduler
+# counted a terminal failure; #33744 lost its claim. No model had read either grain. The
+# launch is not refunded, so --max-attempts bounds a plugin that never comes back.
+MCP_PLUGIN_VERDICT = "deferred-by-mcp-plugin"
+
+
+def mcp_plugin_refusal(env: dict) -> str:
+    """The deferral when sk-agent refused the call because a plugin did not start, or "".
+
+    The server's typed payload carries `retryable`: false (not configured, recursion ceiling,
+    child that will not exit) keeps today's verdict, since waiting cannot cure it. The
+    verifier's trace keeps the error word alone; that one defers."""
+    if (env.get("error") or "").strip() != "mcp_plugin_unavailable" or not env.get("retryable", True):
+        return ""
+    what = " ".join(str(env[k]) for k in ("mcp_id", "reason") if env.get(k))
+    return f"{MCP_PLUGIN_VERDICT}: {what or 'unnamed'}"
+
+
 # A CONNECT timeout says as little about the grain as a cut transport. Measured 30/11 on
 # ai-01:vllm, batch conveyor-20261130b: the claudish hub that the `critic` agent calls
 # (`glm-5.3-critic`, served on po-2025) went unreachable from about 10:46Z to 11:51Z. The
@@ -7173,13 +7269,14 @@ def github_rate_refusal(env: dict) -> str:
     return rate_limit_verdict(github_reset(github_rate_bucket(err)))
 
 
-def defer_refusal(env: dict) -> str:
+def defer_refusal(env: dict, probe=None) -> str:
     """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, a
-    drained GitHub bucket, cut transport, empty cut. The verdict sites call this single
-    helper so a new deferrable class is wired everywhere at once, not into six of the
-    seven places a verdict is minted."""
+    drained GitHub bucket, unreachable engine, cut transport, empty cut. The verdict sites
+    call this single helper so a new deferrable class is wired everywhere at once, not
+    into six of the seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
-            or github_rate_refusal(env)
+            or github_rate_refusal(env) or mcp_plugin_refusal(env)
+            or engine_unreachable(env, probe=probe)
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
@@ -7659,6 +7756,105 @@ async def execute_cells(pm: ClientSession, nb_path: Path, kernel_id: str,
     return results
 
 
+# What the host-memory verdict of the seat holds back in a grain already running (22/12,
+# ai-01). The capacity gate caps its answer to red when that verdict is ROUGE, and sk-agent
+# reads the gate before EVERY model call: two grains stood still for 30 minutes each on an
+# engine serving one request, and a grain held that long is deferred, its paid work dropped.
+# A model call takes no memory on the host; the kernel that runs the notebook does, and
+# nothing held it back. With NBCODER_KERNEL_MEMORY_WAIT_S=N (N > 0) the verdict moves to
+# where it applies: the calls of a running grain no longer read it (sk_child_env), and a
+# kernel start waits up to N seconds for the verdict to leave ROUGE (kernel_memory_wait).
+# The engine rules, the commit ceiling and the launch of a new grain are untouched. Unset or
+# 0: nothing changes for the seat.
+KERNEL_MEMORY_HELD = ("ROUGE", "unmeasured")
+_memory_sleep = asyncio.sleep   # seam for tests
+_kernel_refusal = "start"       # why the last start_kernel gave None (kernel_start_failed)
+
+
+def kernel_memory_wait_s() -> int:
+    """NBCODER_KERNEL_MEMORY_WAIT_S, read at call time; 0 when unset. A value that is not a
+    whole number >= 0 is refused loud: a bound the driver cannot honour is no bound."""
+    raw = os.environ.get("NBCODER_KERNEL_MEMORY_WAIT_S", "").strip()
+    if raw and not raw.isdecimal():
+        raise ValueError(f"NBCODER_KERNEL_MEMORY_WAIT_S must be an integer >= 0, got {raw!r}")
+    return int(raw or 0)
+
+
+# Bound of a plugin handshake inside the sk-agent child (its default is 30 s).
+MCP_CONNECT_TIMEOUT_S = "120"
+
+
+def sk_child_env() -> dict:
+    """Environment of the sk-agent child: this process's, the seat's config, and no
+    host-memory rule in its gate when the kernel starts carry that rule instead."""
+    env = {**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)}
+    # A grain is worth a slow plugin start: the operator's own value wins when it is set.
+    env.setdefault("SK_AGENT_MCP_CONNECT_TIMEOUT_S", MCP_CONNECT_TIMEOUT_S)
+    if kernel_memory_wait_s():
+        env["SWIFT_GATE_MEMORY_VERDICT"] = ""     # swift_capacity_gate.py: empty path = off
+    return env
+
+
+_DOTENV_MODULE = None
+
+
+def _dotenv_module():
+    """sk_agent_dotenv from THIS driver's tree (#5673).
+
+    Anchored on the driver file (harness/nb_coder/ -> ../.. = the sk-agent root
+    that ships the module), never on SK_DIR: SK_DIR is overridable per seat and
+    a seat checkout may predate the module (the preflight tests point it at a
+    tmp seat). Loaded by path so sys.path is not touched.
+    """
+    global _DOTENV_MODULE
+    if _DOTENV_MODULE is None:
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / "sk_agent_dotenv.py"
+        spec = importlib.util.spec_from_file_location("_nb_coder_sk_agent_dotenv", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _DOTENV_MODULE = mod
+    return _DOTENV_MODULE
+
+
+def load_seat_dotenv() -> list[str]:
+    """Fill os.environ from the .env beside SK_CONFIG (#5673): names, never values.
+
+    Called once at launch, before the preflight reads a credential and before
+    any child (sk-agent, verifier) inherits this environment. An exported
+    variable keeps priority; no .env means nothing changes. Fail-open: a
+    missing helper or unreadable file leaves the environment untouched.
+    """
+    try:
+        return _dotenv_module().load_config_dotenv(SK_CONFIG)
+    except (OSError, ImportError, AttributeError, ValueError):
+        return []
+
+
+async def kernel_memory_wait(kernel_name: str) -> bool:
+    """True when a kernel may start. Waits while the gate reports the host's memory ROUGE or
+    unreadable; False once the budget is spent. A gate that reports no memory level (remote
+    engine, no instrument, unreachable engine) holds nothing back, and the trace says so:
+    the model calls no longer read the rule either, so the seat would run without it."""
+    budget, waited = kernel_memory_wait_s(), 0
+    while budget:
+        level = (await asyncio.to_thread(gate_call, "warn")).get("host_memory")
+        if level is None:
+            print(f"[kernel] {kernel_name} starts unchecked: {GATE} reports no host memory",
+                  file=sys.stderr)
+        if level not in KERNEL_MEMORY_HELD:
+            break
+        if waited >= budget:
+            print(f"[kernel] {kernel_name} not started: host memory still {level} after "
+                  f"{waited} s", file=sys.stderr)
+            return False
+        print(f"[kernel] {kernel_name} waits: host memory {level} ({waited}/{budget} s)",
+              file=sys.stderr)
+        await _memory_sleep(GATE_WAIT_POLL_S)
+        waited += GATE_WAIT_POLL_S
+    return True
+
+
 async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -> str | None:
     """The kernel runs with the SOURCE notebook's directory as cwd. Without it the MCP
     server's own cwd wins, and any notebook loading a sibling file of its series dies —
@@ -7670,7 +7866,15 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
     30 s to answer, and the evcxr `rust` kernel's first start of a session overshoots it
     (`Kernel didn't respond in 30 seconds`) while the next one passes — measured on
     CoursIA#27133, where the miss came at stage 3 after 1,273 s of paid model work. The
-    server cleans up the spawned process of a failed start, so a retry leaks nothing."""
+    server cleans up the spawned process of a failed start, so a retry leaks nothing.
+
+    On a seat that sets NBCODER_KERNEL_MEMORY_WAIT_S the start first waits for the host's
+    memory verdict (kernel_memory_wait)."""
+    global _kernel_refusal
+    _kernel_refusal = "start"
+    if not await kernel_memory_wait(kernel_name):
+        _kernel_refusal = "host-memory"
+        return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
         r = await pm_call(pm, "manage_kernel", payload)
@@ -7685,6 +7889,13 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
         if attempt < KERNEL_START_ATTEMPTS:
             await _kernel_retry_sleep(KERNEL_START_BACKOFF_S * attempt)
     return None
+
+
+def kernel_start_failed(rec: dict) -> None:
+    """The verdict of a grain without a kernel, and its cause: `host-memory` = the wait ran
+    out, the notebook and its kernelspec are not in question; `start` = the server gave none."""
+    rec["verdict"] = "kernel-start-failed"
+    rec["kernel_start_cause"] = _kernel_refusal
 
 
 def _kernel_start_attempts_from_env(default: int = 3) -> int:
@@ -7716,14 +7927,27 @@ _kernel_retry_sleep = asyncio.sleep
 # ---------------------------------------------------------------- stages 3-5
 # Convention forms (nb-coder-conventions.md): a coordination reference only ever survives
 # as the exact footer note; anything else the BUILD adds is a violation.
-# NB: the bare word `lane` in the alternation is deliberately broad -- ANY use of the
-# word in a built cell is a candidate violation, whitelisted only by the footer note
-# (PROVENANCE_RE). This is prose-vocabulary policing, not claim-marker matching: the
-# registry's own markers live on issue comments, never inside notebooks.
-COORD_REF_RE = re.compile(r"(?i)\b(?:epic|see|part\s+of)\s*#|\blane\b")
+# NB: the word `lane` in the alternation is broad -- a lane of the fleet is named in many
+# ways -- and is prose-vocabulary policing, not claim-marker matching: the registry's own
+# markers live on issue comments, never inside notebooks. It is the common noun, in lower
+# case and standing alone, or a capital one that introduces a machine name. Until 22/12 any
+# case matched: `strip_coord_refs` dropped eight lines of Evolution-03 (CoursIA#33899) that
+# quote the biologist Nick Lane, the gate forbade the model to put them back, and the
+# verifier rejected the grain for lost content after three rounds. Same surname elsewhere
+# (Saunders Mac Lane, G. C. Lane); « lane interne », « lane entière » are terms of the transport notebooks.
+COORD_REF_RE = re.compile(
+    r"(?i:\b(?:epic|see|part\s+of)\s*#)"
+    r"|(?<![\w\\/.-])lane(?![\w-])(?!\s+(?:interne|enti[eè]re|de\s+(?:routage|redistribution))\b)"
+    r"|\bcross-lane\b"
+    r"|\b(?i:lane)\s*:?\s*[`*]*(?:myia-|po-\d|ai-\d)")
 # The typographic apostrophe is the same note (22/11, CoursIA#28104: « Carnet issu de
 # l’EPIC #26534. » refused for its U+2019 alone).
 PROVENANCE_RE = re.compile(r"Carnet issu de l['’]EPIC #\d+")
+# The producer talking about what it was handed, not about the lesson. PyDS-01-CSharp reached
+# learners with « NumPy C# : cible non disponible dans l’arbre fourni » in its first cell and
+# the same remark in its last one (reported by the CoursIA coordinator, 22/12); three twins of
+# Complexity-03c name « le brief ». « l'arbre fournit » is a verb: the word boundary spares it.
+BUILD_NOTE_RE = re.compile(r"\barbre\s+fourni\b|\bcible\s+non\s+disponible\b|\bpar\s+le\s+brief\b", re.I)
 
 
 def strip_coord_refs(text: str) -> tuple[str, int]:
@@ -7750,7 +7974,9 @@ def last_md_index(cells: list) -> int:
 def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
     """Coordination references on BUILD-CHANGED cells — the coord-refs gate's own rule
     (delta-judged; the footer note in the last markdown cell is legit). Shared by
-    run_gates and the in-session prose round, which can still repair them."""
+    run_gates and the in-session prose round, which can still repair them.
+    A remark about the files the producer was handed (BUILD_NOTE_RE) counts too, unless
+    the twin's cell at the same index already says it (a graph lesson may hand out a tree)."""
     last_md = last_md_index(built_cells)
     hits: list[dict] = []
     for i, c in enumerate(built_cells):
@@ -7758,7 +7984,12 @@ def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
         if i < len(src_cells) and txt == _text(src_cells[i].get("source")):
             continue                      # untouched by the build
         m = COORD_REF_RE.search(txt)
-        if m and not (i == last_md and PROVENANCE_RE.search(txt)):
+        if m and i == last_md and PROVENANCE_RE.search(txt):
+            m = None
+        if not m and not (i < len(src_cells)
+                          and BUILD_NOTE_RE.search(_text(src_cells[i].get("source")))):
+            m = BUILD_NOTE_RE.search(txt)
+        if m:
             hits.append({"cell": i, "cell_type": c.get("cell_type"),
                          "excerpt": txt[max(0, m.start() - 60):m.end() + 60]})
     return hits
@@ -8790,22 +9021,31 @@ def _rust_hygiene():
 
 
 def seal_rust_tails(nb_path: Path, rec: dict, stage: str) -> list[int]:
-    """Before an execution of a port in creation mode: `;` after the last block of a Rust cell
-    when that block is worth `()`. The gate `unit-result` asked the model for that one
-    character, a paid round at a time, and grains still died on it (22/12: #33659 after its
-    repair rounds; #33656, #33658 and #33660 at the verifier, the `()` beside a figure).
-    An edited notebook is left alone: its other cells are not ours to touch."""
+    """Before an execution of a port in creation mode: drop trailing lines made only of `;`
+    after a `;`-ending statement (measured 23/12, CoursIA#33971 cell 13: evcxr reported
+    only `unnecessary trailing semicolon` and hid the real error), then `;` after the last
+    block of a Rust cell when that block is worth `()`. The gate `unit-result` asked the
+    model for that one character, a paid round at a time, and grains still died on it
+    (22/12: #33659 after its repair rounds; #33656, #33658 and #33660 at the verifier, the
+    `()` beside a figure). An edited notebook is left alone: its other cells are not ours
+    to touch."""
     if not rec.get("create_mode"):
         return []
     try:
         if (_kernel_language(nb_path) or "").lower() != "rust":
             return []
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        cells = _rust_hygiene().seal_unit_tails(nb)
-        if cells:
+        mod = _rust_hygiene()
+        stray = mod.drop_stray_semicolon_lines(nb)
+        cells = mod.seal_unit_tails(nb)
+        if stray or cells:
             nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
                                encoding="utf-8")
-            rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
+            if stray:
+                rec.setdefault("stray_semicolons", []).append(
+                    {"stage": stage, "cells": stray})
+            if cells:
+                rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
         return cells
     except (OSError, ValueError) as e:
         rec.setdefault("unit_tails", []).append(
@@ -10519,6 +10759,9 @@ def note_execution_kernel(rec: dict, kname: str) -> None:
                                   "source": "manage_kernel-start"}
 
 
+HELD_VERDICT = "branch-held"      # --hold-pr: branch on origin, PR left to the lane
+
+
 def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
               token: str | None) -> None:
     """Stage 5 — harness-only GitHub gestures: the model never writes to git or GitHub.
@@ -11012,9 +11255,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
     body_file = built_nb.parent / f"pr-body-{args.issue}.md"
     body_file.write_text(pr_body, encoding="utf-8")
+    title = pr_title(args.issue, desc, rec.get("create_mode"))
+    if getattr(args, "hold_pr", False):
+        # 22/12 (CoursIA coordinator, c0403): one PR per series, 3 to 5 notebooks. The branch
+        # is pushed, sealed and guarded like any delivery; the lane merges the branches of the
+        # series and opens the one PR. The title and the body stay on disk, next to the trace,
+        # so that PR can quote them. No [DELIVERED] marker: nothing is delivered yet, and the
+        # claim posted before this stage keeps holding the notebook.
+        entry |= {"held": True, "title": title, "body_file": str(body_file)}
+        step("held")
+        rec["pr"], rec["verdict"] = entry, HELD_VERDICT
+        rec["stage5_s"] = round(time.time() - t0, 1)
+        return
     entry["gh_identity"] = gh_identity_record()
     rc, out = gh(["api", f"repos/{repo_slug}/pulls",
-                  "-f", f"title={pr_title(args.issue, desc, rec.get('create_mode'))}",
+                  "-f", f"title={title}",
                   "-f", f"head={branch}", "-f", f"base={args.pr_base}",
                   "-F", f"body=@{body_file}"], token, timeout=120)
     body_file.unlink(missing_ok=True)
@@ -11346,12 +11601,22 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
                 crate_api, conv, head=head)
             bisect["cause"] = cause
         if not part or not part.get("cells"):
+            refusal = defer_refusal(env)
             rec.setdefault("repairs", []).append(
                 {"stage": stage, "round": rnd,
                  "verdict": (call_failure(env) or (f"bisect-{cause}" if bisect else "")
                              or "unparsed"),
                  "raw_tail": (env.get("response") or "")[-1500:],
+                 **({"deferred": refusal} if refusal else {}),
                  **({"bisect": bisect} if bisect else {})})
+            if refusal:
+                # scheduler defer contract: the repair call never answered, so the errors it
+                # was to fix are not this run's verdict either — same rule as the revision
+                # loop (#28069). Measured 23/12 (CoursIA#33987): the engine restarted while
+                # a grain was building and its call failure ended the run as a failure.
+                if rec.get("verdict"):
+                    rec["last_content_verdict"] = rec["verdict"]
+                rec["verdict"] = refusal
             break
         # Scope = what the round showed: the failing cells + the upstream ones offered.
         rep = apply_repairs(scratch, part,
@@ -11375,7 +11640,7 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
             break
         seal_rust_tails(scratch, rec, f"{stage}+{rnd}")
         rec["execution"] = await execute_cells(pm, scratch, kid, exec_targets)
@@ -11413,12 +11678,14 @@ def counts_contiguous(counts: list) -> bool:
 
 def execution_verdict(rec: dict, scratch: Path) -> None:
     """C.2 proof (execution_count contiguous k..k+N-1 over non-empty code cells) + the
-    execution verdict. A dead kernel keeps its failure verdict, never overwritten."""
+    execution verdict. A dead kernel or a deferral met during a repair round keeps its
+    verdict, never overwritten."""
     counts = [c.get("execution_count") for c in _cells(scratch)
               if c.get("cell_type") == "code" and _text(c.get("source")).strip()]
     rec["c2"] = {"counts": counts, "sequential": counts_contiguous(counts)}
     exec_ok = all(e.get("ok") for e in (rec.get("execution") or []))
-    if rec.get("verdict") == "kernel-start-failed":
+    if (rec.get("verdict") == "kernel-start-failed"
+            or str(rec.get("verdict") or "").startswith("deferred-by-")):
         pass
     elif not exec_ok:
         rec["verdict"] = "built-execution-failed"
@@ -11473,7 +11740,7 @@ async def mcp_sessions(out_dir: Path):
     """sk-agent + papermill MCP sessions, handshake bounded (the 18/11 wave-1b hang:
     a child blocked in StreamHandler.emit never answered initialize, 2h30 lost)."""
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -11521,9 +11788,11 @@ _GATE_FIX_TEXT = {
     # described another defect; five revision rounds aligned cell numbers and the
     # `lane` word stayed. The gate is COORD_REF_RE: an issue-tracker reference.
     "coord-refs": "la cellule porte une référence de coordination — `EPIC #…`, `see #…`, "
-                  "`part of #…` ou le mot `lane` (toute casse) : supprime cette mention ou "
-                  "reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
-                  "d'issue dans les cellules. Seule exception : la note de provenance "
+                  "`part of #…` ou le mot `lane` pour une file de travail : supprime "
+                  "cette mention ou reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
+                  "d'issue dans les cellules. Une remarque sur les fichiers que tu as reçus "
+                  "(« arbre fourni », « cible non disponible », « le brief ») se retire "
+                  "aussi : l'étudiant ne les voit pas. Seule exception : la note de provenance "
                   "`> Carnet issu de l'EPIC #N.`, admise UNIQUEMENT dans la DERNIÈRE cellule "
                   "markdown du carnet — si l'extrait est cette note placée ailleurs, "
                   "retire-la de cette cellule (au besoin, remets-la en fin de la dernière "
@@ -12151,7 +12420,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                         kid = await start_kernel(pm, kname, exec_dir)
                         rec["kernel_id"] = kid
                         if kid is None:
-                            rec["verdict"] = "kernel-start-failed"
+                            kernel_start_failed(rec)
                         else:
                             code_idx = [i for i, c in enumerate(_cells(built_path))
                                         if c.get("cell_type") == "code"]
@@ -12418,7 +12687,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
         else:
             code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
             seal_rust_tails(built, rec, "operator-cells")
@@ -12429,6 +12698,45 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
     note_execution_kernel(rec, kname)
     entry["exec"] = rec["verdict"]
     return True
+
+
+def awaits_its_kernel(prior: dict) -> bool:
+    """A creation whose notebook was written and whose kernel never started (23/12,
+    CoursIA#33898 and #33922: two hours of host memory ROUGE spent the wait of two finished
+    builds). Nothing judged it: the cells on disk are run, not written again."""
+    return (prior.get("verdict") == "kernel-start-failed" and bool(prior.get("create_mode"))
+            and bool((prior.get("built_notebook") or {}).get("path"))
+            and not (prior.get("stages") or {}).get("pr_revision"))
+
+
+async def execute_waiting_build(args, rec: dict, *, src_nb: Path, built: Path, kname: str,
+                                exec_dir: Path, out_dir: Path, conventions: str) -> None:
+    """The execution such a build is owed, as stage 3 gives it: every code cell in a fresh
+    kernel, the repair rounds on the real errors, the prose round. The conversation that
+    wrote the cells died with its process, so a repair opens a new one."""
+    async with mcp_sessions(out_dir) as (sk, pm):
+        kid = await start_kernel(pm, kname, exec_dir)
+        rec["kernel_id"] = kid
+        if kid is None:
+            kernel_start_failed(rec)
+            return
+        targets = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+        seal_rust_tails(built, rec, "3-execute")
+        rec["execution"] = await execute_cells(pm, built, kid, targets)
+        conv = None
+        if rec["execution"] and args.repair_rounds > 0:
+            _, conv = await repair_kernel_errors(sk, pm, args, rec, built, kname, exec_dir,
+                                                 kid, targets, conv, conventions)
+        await repair_markdown_defects(sk, args, rec, built, _cells(src_nb), conv,
+                                      conventions, True, args.from_spec)
+        if rec.get("kernel_id"):
+            rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
+                                               {"action": "stop", "kernel_id": rec["kernel_id"]})
+    execution_verdict(rec, built)
+    note_execution_kernel(rec, kname)
+    if rec["verdict"] != "kernel-start-failed":
+        for k in ("verify", "gate_repair", "exec_repair"):
+            rec.pop(k, None)              # judgments of the cells before this execution
 
 
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
@@ -12445,6 +12753,16 @@ PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "pr-create-failed", "pr-rebase-failed", "pr-integration-red:",
                        "late-claim-refused:deferred-by-")
 
+
+def stopped_before_delivery(prior: dict) -> bool:
+    """An approved build whose run ended at `--max-stage 4`: stage 5 never ran.
+
+    23/12 (CoursIA#33920, #33921, #33966..#33969): six ports were approved by a queue
+    capped at stage 4 and no launch could deliver them -- `--verify-from` answered
+    `refused-verify-not-crashed:verify-approved`, `--revise-from` asked for operator cells,
+    and both would have paid the kernel and the verifier again. Nothing about the content is
+    open: stage 5 alone is run, on the build the approval is bound to."""
+    return prior.get("verdict") == "verify-approved" and not prior.get("pr")
 
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
@@ -13063,6 +13381,55 @@ def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
     return pr_revision
 
 
+# What `run_revision` can answer before any work on a resumed grain: "retry later". Each
+# one leaves a launch record that replaces the record being resumed. All but the capacity
+# gate's carry a detail (`:check`, `:#<pr>`, `:reset=<epoch>`), hence the prefixes.
+_PREWORK_DEFERRAL_PREFIXES = (CLAIM_TIMEOUT_VERDICT, CLAIM_IMPLICIT_VERDICT,
+                              CLAIM_GUARD_TRANSIENT_VERDICT, GITHUB_LIMIT_VERDICT,
+                              WORKTREE_TIMEOUT_VERDICT)
+
+
+def put_off_before_work(rec: dict) -> bool:
+    """True for a launch that ended on "retry later" without a model call.
+
+    The capacity gate is matched exactly: with a detail (`deferred-by-capacity-gate: …`) it
+    refused a call in the middle of a run. The other verdicts can also end a run that has
+    worked (GitHub's bucket at the push), hence the look at `calls`."""
+    verdict = str(rec.get("verdict") or "")
+    return verdict == "deferred-by-capacity-gate" or (
+        verdict.startswith(_PREWORK_DEFERRAL_PREFIXES) and not rec.get("calls"))
+
+
+def record_behind_deferrals(trace: Path, prior: dict) -> tuple[Path, dict]:
+    """The record a `--verify-from` resume was answering when it was put off before work.
+
+    23/12 (CoursIA#33897): the verifier crashed, the scheduler resumed the grain, the
+    capacity gate refused that launch, and the next one read the refusal's own record:
+    `refused-verify-not-crashed:deferred-by-capacity-gate`, the build lost although nothing
+    had judged it. The refusal names the record it was resuming: its `trace`, or `kept_as`
+    when the trace was the launch record itself. A chain that cannot be followed returns
+    the record it stopped at, which the caller refuses as before."""
+    seen = {trace.resolve()}
+    while put_off_before_work(prior):
+        link = prior.get("revised_from") or {}
+        if link.get("mode") not in ("verify", "pr"):
+            break
+        named = Path(str(link.get("trace") or ""))
+        overwritten = named.name == f"issue-{prior.get('issue')}.json"
+        source = Path(str(link.get("kept_as") or "")) if overwritten else named
+        if source.resolve() in seen or not source.is_file():
+            break
+        seen.add(source.resolve())
+        try:
+            behind = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            break
+        if not isinstance(behind, dict):
+            break
+        trace, prior = source, behind
+    return trace, prior
+
+
 async def run_revision(args, rec: dict) -> dict:
     """--revise-from <issue-N.json> / --verify-from <issue-N.json>: resume a grain without
     re-paying plan and build (IT08 #27460: 22.9 min and 4 calls already spent). Fail-closed
@@ -13092,6 +13459,8 @@ async def run_revision(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-revise-trace-missing:{trace_p}"
         return rec
     prior = json.loads(trace_p.read_text(encoding="utf-8"))
+    if resume_from:
+        trace_p, prior = record_behind_deferrals(trace_p, prior)
     rec["revised_from"] = {"trace": str(trace_p), "verdict": prior.get("verdict"),
                            "started": prior.get("started"),
                            "mode": "verify" if resume_from else "revise"}
@@ -13198,11 +13567,15 @@ async def run_revision(args, rec: dict) -> dict:
         # 23/11 (#28209): stage 5 refused to DELIVER an approved build (a source drift
         # made of one markdown cell). The build on disk is the one the verifier
         # approved: stage 5 is re-run on it as it is -- no gate, no verify, no model turn.
-        stage5_only = (str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+        # 23/12: the same for an approval no stage 5 followed (`--max-stage 4`), when this
+        # launch has one.
+        stage5_only = ((str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+                        or (args.max_stage >= 5 and stopped_before_delivery(prior)))
                        and not ((prior.get("stages") or {}).get("pr_revision"))
                        and content_prior == "verify-approved"
                        and (prior.get("verify") or {}).get("verdict") == "approve")
-        if prior.get("verdict") != "verify-error" and not late_refused and not stage5_only:
+        if (prior.get("verdict") != "verify-error" and not late_refused and not stage5_only
+                and not awaits_its_kernel(prior)):
             rec["verdict"] = f"refused-verify-not-crashed:{prior.get('verdict')}"
             return rec
     elif content_prior != "verify-reject" and pr_revision is None:
@@ -13489,6 +13862,12 @@ async def run_revision(args, rec: dict) -> dict:
                 args, rec, op_entry, op_rule, out_dir)
             rec["finished"] = utcnow()
             return rec
+    elif resume_from and awaits_its_kernel(prior):
+        rec["revised_from"]["mode"] = "execute"
+        await execute_waiting_build(args, rec, src_nb=src_nb, built=built, kname=kname,
+                                    exec_dir=exec_dir, out_dir=out_dir, conventions=conventions)
+        gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
+                          spec_body=issue.get("body"), spec_ref=_spec_ref(args, issue))
     elif resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
@@ -13727,7 +14106,7 @@ async def run(args, rec: dict) -> dict:
 
     scratch_nb = (out_dir / f"nb_{args.issue}_built.ipynb").as_posix()
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -13883,7 +14262,7 @@ async def run(args, rec: dict) -> dict:
                         # a kernel that fails to start must never read as a pass: without
                         # this, an absent .net-csharp kernelspec would produce a
                         # built-executed-ok verdict with ZERO executed cells
-                        rec["verdict"] = "kernel-start-failed"
+                        kernel_start_failed(rec)
                     # exec policy: plan indexes are SOURCE-space and shift with deletes/inserts.
                     # auto = run ALL built code cells in order when the plan touches code
                     # (state-safe: dependencies run first, execution_count contiguous —
@@ -14574,6 +14953,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "post the [CLAIMED] only once the verifier approved, right before "
                          "stage 5 (CoursIA auto-pick rule 21/11: a failed launch locks "
                          "nothing). Requires --max-stage 5")
+    ap.add_argument("--hold-pr", action="store_true",
+                    help="stage 5 pushes the sealed branch and opens NO PR: the title and the "
+                         "body stay in --out-dir and the verdict is branch-held (the lane "
+                         "groups the branches of one series in one PR). Requires --max-stage 5; "
+                         "a revision of an open PR ignores it")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="warn",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
@@ -14720,6 +15104,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    if args.gate:             # one probe for the whole run: the kernel wait has no args at hand
+        global GATE
+        GATE = args.gate
     # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
     # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
     # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
@@ -14746,6 +15133,8 @@ def main() -> int:
     if args.claim_late and args.max_stage < 5:
         ap.error("--claim-late reserves right before stage 5: a run stopping earlier would "
                  "spend model turns under no reservation and never take one")
+    if args.hold_pr and args.max_stage < 5:
+        ap.error("--hold-pr is a stage-5 mode: a run stopping earlier pushes no branch")
     if args.source_nb and args.write_mode == "mcp":
         ap.error("creation mode (--source-nb) requires --write-mode json: the harness "
                  "assembles the whole notebook in one write, MCP cell tools would race "
@@ -14804,6 +15193,9 @@ def main() -> int:
     if args.spec_mode == "run" and args.revise_from:
         ap.error("--spec-mode run has no effect with --revise-from: a revision re-plans "
                  "nothing, the spec turn would never run (declare --spec-mode skip)")
+    # #5673: the seat's keys may live in the .env beside SK_CONFIG; fill them
+    # before the preflight judges them and before any child inherits the env.
+    load_seat_dotenv()
     if args.max_stage >= 1:   # stage 0 is git-only: a claim must not require the MCP wiring
         _preflight(ap, args)
     if args.max_stage >= 5:   # stage 5 cuts the delivery branch: one of the same grain
@@ -14873,7 +15265,8 @@ def main() -> int:
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))
     verdict = rec.get("verdict", "")
     return 0 if not verdict.startswith("refused-") and verdict.endswith(
-        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created")) else 1
+        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created",
+         HELD_VERDICT)) else 1
 
 
 if __name__ == "__main__":
