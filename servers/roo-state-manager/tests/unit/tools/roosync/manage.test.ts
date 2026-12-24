@@ -29,6 +29,7 @@ const {
     mockGetInboxStats,
     mockCleanupExpiredMessages,
     mockSendExpiryReminders,
+    mockReadSeatDaemonStatus,
 } = vi.hoisted(() => ({
     mockGetMessageManager: vi.fn(),
     mockGetLocalMachineId: vi.fn(() => 'myia-po-2025'),
@@ -41,6 +42,11 @@ const {
     mockGetInboxStats: vi.fn(),
     mockCleanupExpiredMessages: vi.fn(() => 0),
     mockSendExpiryReminders: vi.fn(() => 0),
+    mockReadSeatDaemonStatus: vi.fn(async (_name: string): Promise<any> => null),
+}));
+
+vi.mock('../../../../src/services/seat-daemon-lock.js', () => ({
+    readSeatDaemonStatus: mockReadSeatDaemonStatus,
 }));
 
 vi.mock('../../../../src/services/MessageManager.js', () => ({
@@ -369,6 +375,22 @@ describe('roosync_manage', () => {
     });
 
     describe('action=stats', () => {
+        it('labels unauthenticated peer claims without promoting them to seat status', async () => {
+            mockGetInboxStats.mockResolvedValue({ total: 0, unread: 0, read: 0, by_priority: {}, by_sender: {} });
+            mockReadSeatDaemonStatus.mockImplementation(async (name: string) => name === 'auto-archive'
+                ? { running: true, config: { maxAgeDays: 30, unreadMaxAgeDays: 90, intervalHours: 6 }, lastRun: null }
+                : { running: true, config: { lookbackDays: 7, intervalHours: 6 }, lastRun: null });
+            const result = await roosyncManage({ action: 'stats', format: 'json' });
+            const parsed = JSON.parse(result.content[0].text);
+            expect(parsed.rotation.running).toBe(false);
+            expect(parsed.rotation_scope).toBe('process');
+            expect(parsed.rotation_peer_claim).toBe('running-unverified');
+            expect(parsed.channel_reconcile.running).toBe(false);
+            expect(parsed.channel_reconcile_scope).toBe('process');
+            expect(parsed.channel_reconcile_peer_claim).toBe('running-unverified');
+            mockReadSeatDaemonStatus.mockReset().mockResolvedValue(null);
+        });
+
         it('returns inbox statistics', async () => {
             mockGetInboxStats.mockResolvedValue({
                 total: 15, unread: 3, read: 12,
@@ -444,7 +466,9 @@ describe('roosync_manage', () => {
             const parsed = JSON.parse(result.content[0].text);
             expect(parsed.pool_files).toEqual({ total: 0, d0_7: 0, d7_30: 0, d30_90: 0, d90_plus: 0, undated: 0 });
             expect(parsed.rotation).toEqual({ running: false, config: null, lastRun: null });
+            expect(parsed.rotation_scope).toBe('process');
             expect(parsed.channel_reconcile).toEqual({ running: false, config: null, lastRun: null });
+            expect(parsed.channel_reconcile_scope).toBe('process');
         });
     });
 
