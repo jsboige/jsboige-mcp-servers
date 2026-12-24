@@ -294,6 +294,12 @@ Paths are relative to `servers/roo-state-manager/`.
 - `ws_refresh_status` (#4736 P4): read-only — whether the HEAD-poll refresh loop
   is armed in this host, its announced delay, and the persisted per-seat state;
   never writes.
+- Refresh loop, several workspaces (#5655): `WS_INDEX_REFRESH_WORKSPACE` and
+  `WS_INDEX_REFRESH_HASH_PREFIX` each take a `;`-separated list, paired by
+  position (unequal lengths or a workspace listed twice arm nothing). One host
+  lease, one pass after the other, one state file per workspace; with two or
+  more, `ws_refresh_status` reports them under `workspaces` and its top-level
+  `state` is null.
 - `index_code_supplement` and `index_code_ws` have an INVERTED `dry_run`: omitting it
   means `dry_run=TRUE`; those actions write to Qdrant only when `dry_run` is explicitly
   false. The schema value stays `false` so the other actions keep their meaning

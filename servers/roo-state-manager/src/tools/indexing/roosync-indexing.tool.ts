@@ -2015,8 +2015,24 @@ export async function handleRooSyncIndexing(
             const { isWsRefreshLoopRunning, readWsRefreshState, defaultWsRefreshStatePath, WS_REFRESH_DEGRADED_AFTER_FAILURES } = await import(
                 '../../services/code-index/ws-refresh-loop.js'
             );
-            const statePath = defaultWsRefreshStatePath();
-            const state = readWsRefreshState(statePath);
+            const { parseWsRefreshTargets, wsRefreshStatePathFor } = await import(
+                '../../services/code-index/ws-refresh-targets.js'
+            );
+            const { targets, error: configError } = parseWsRefreshTargets(process.env);
+            // With several workspaces (#5655) no single state speaks for the
+            // host: each one is reported under `workspaces`.
+            const several = targets.length > 1;
+            const state = several ? null : readWsRefreshState(defaultWsRefreshStatePath());
+            const workspaces = !several ? [] : targets.map(({ workspaceRoot, hashPathPrefix }) => {
+                const own = readWsRefreshState(wsRefreshStatePathFor(workspaceRoot, targets.length));
+                return {
+                    workspace: workspaceRoot,
+                    hash_path_prefix: hashPathPrefix,
+                    announced_delay_s: own?.announced_delay_s ?? null,
+                    state: own,
+                };
+            });
+            const hasState = state !== null || workspaces.some((entry) => entry.state !== null);
             const envConfig = {
                 enabled: process.env.WS_INDEX_REFRESH_ENABLED === 'true',
                 workspace: process.env.WS_INDEX_REFRESH_WORKSPACE ?? null,
@@ -2041,14 +2057,17 @@ export async function handleRooSyncIndexing(
                         announced_delay_meaning:
                             'a commit is served at worst one poll after it lands plus one incremental ' +
                             'run: poll_seconds + ceil(last successful run seconds). Check it against ' +
-                            'last_refresh_ms, which measures detection→served.',
+                            'last_refresh_ms, which measures detection→served.' +
+                            (several ? ' With several workspaces, the last run time of each of the others is added.' : ''),
                         state,
+                        ...(several ? { workspaces } : {}),
+                        ...(envConfig.enabled && configError ? { config_error: configError } : {}),
                         degraded_after_failures: WS_REFRESH_DEGRADED_AFTER_FAILURES,
                         degraded_meaning:
                             'from this many consecutive_failures on, the loop posts [DEGRADED] on the dashboard of ' +
                             'its writer lane (state.degraded_escalation) and closes it with a scoped [REPAIRED] on its first full success.',
                         ...(loopRunning ? {} : {
-                            hint: state
+                            hint: hasState
                                 ? 'the loop is NOT running in this host (a restart since the last run?) — the state file survives and the next armed host resumes from indexed_head'
                                 : 'the loop is NOT running in this host. To arm it (writer seat only): WS_INDEX_REFRESH_ENABLED=true + WS_INDEX_REFRESH_WORKSPACE + WS_INDEX_REFRESH_HASH_PREFIX in the host env, then restart the host.',
                         }),

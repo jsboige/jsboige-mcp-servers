@@ -591,6 +591,9 @@ class RooStateManagerServer {
      *   WS_INDEX_REFRESH_HASH_PREFIX=<historical Zoo prefix, e.g. d:\dev\roo-extensions>
      *   WS_INDEX_REFRESH_POLL_SECONDS=<cadence, default 120>
      *
+     * Several workspaces (#5655): WORKSPACE and HASH_PREFIX each take a
+     * `;`-separated list, paired by position.
+     *
      * The writer pass itself is injected here (the loop module stays free of
      * the qdrant/embedding chains) and is the SAME runWsIndexWriter the
      * index_code_ws tool action runs — guards included: a foreign writer, a
@@ -604,13 +607,11 @@ class RooStateManagerServer {
             if (process.env.WS_INDEX_REFRESH_ENABLED !== 'true') {
                 return; // default off — not a warning, the loop is opt-in per seat
             }
-            const workspaceRoot = process.env.WS_INDEX_REFRESH_WORKSPACE;
-            const hashPathPrefix = process.env.WS_INDEX_REFRESH_HASH_PREFIX;
-            if (!workspaceRoot || !hashPathPrefix) {
-                logger.warn(
-                    '⚠️ [WsRefresh] WS_INDEX_REFRESH_ENABLED=true mais WS_INDEX_REFRESH_WORKSPACE/' +
-                    'WS_INDEX_REFRESH_HASH_PREFIX manquant — boucle non démarrée'
-                );
+            const { parseWsRefreshTargets, wsRefreshStatePathFor, adoptWsRefreshState } =
+                await import('./services/code-index/ws-refresh-targets.js');
+            const { targets, error: configError } = parseWsRefreshTargets(process.env);
+            if (configError) {
+                logger.warn(`⚠️ [WsRefresh] WS_INDEX_REFRESH_ENABLED=true mais ${configError} — boucle non démarrée`);
                 return;
             }
             const pollSeconds = Math.max(
@@ -648,27 +649,38 @@ class RooStateManagerServer {
                 );
                 return;
             }
-            const writer = resolveWsWriterIdentity(workspaceRoot, stateMachineId);
-            startWsRefreshLoopWithRetry({
-                workspaceRoot,
-                writer,
-                hashPathPrefix,
-                pollSeconds,
-                runWriter: () => runWsIndexWriter({
-                    client: getQdrantClient() as any,
+            const checks = targets.map(({ workspaceRoot, hashPathPrefix }) => {
+                const writer = resolveWsWriterIdentity(workspaceRoot, stateMachineId);
+                return {
                     workspaceRoot,
                     writer,
                     hashPathPrefix,
-                    dryRun: false, // the loop IS the live writer — never dry here
-                    embeddingModelId: getCodebaseEmbeddingModel(),
-                    embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
-                    embed: embedCodebaseTexts,
-                }),
-                signal: createWsRefreshDashboardSignal(writer),
-                log: (message) => logger.info(message),
+                    pollSeconds,
+                    statePath: wsRefreshStatePathFor(workspaceRoot, targets.length),
+                    runWriter: () => runWsIndexWriter({
+                        client: getQdrantClient() as any,
+                        workspaceRoot,
+                        writer,
+                        hashPathPrefix,
+                        dryRun: false, // the loop IS the live writer — never dry here
+                        embeddingModelId: getCodebaseEmbeddingModel(),
+                        embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
+                        embed: embedCodebaseTexts,
+                    }),
+                    signal: createWsRefreshDashboardSignal(writer),
+                    log: (message: string) =>
+                        logger.info(targets.length > 1 ? `${message} [${workspaceRoot}]` : message),
+                };
+            });
+            const [first, ...moreWorkspaces] = checks;
+            startWsRefreshLoopWithRetry({
+                ...first,
+                moreWorkspaces,
+                onLeaseHeld: () => checks.forEach((check) => adoptWsRefreshState(check.workspaceRoot, check.statePath)),
             });
             logger.info(
-                `🔄 [WsRefresh] boucle armée sur ${workspaceRoot} (poll ${pollSeconds}s, writer ${writer})`
+                `🔄 [WsRefresh] boucle armée sur ${checks.map((c) => `${c.workspaceRoot} (writer ${c.writer})`).join(', ')} ` +
+                `(poll ${pollSeconds}s)`
             );
         } catch (error) {
             // Non-fatal by design: the loop is an accelerator, never a boot dependency.
