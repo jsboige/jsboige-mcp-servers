@@ -8378,6 +8378,33 @@ def split_gates(gates: list) -> tuple[list[str], list[str]]:
             [g["gate"] for g in passed if not measured(g)])
 
 
+def advisory_gate_lines(gates: list) -> list[str]:
+    """The markdown lines that PUBLISH the findings of the gates which measure without
+    blocking (the C# parity talk, 24/12). A consultative gate keeps ok: True, so without
+    this the PR body would claim it "OK" and the motif would vanish from the report."""
+    lines = []
+    for g in gates or []:
+        if not isinstance(g, dict):
+            continue
+        d = g.get("detail")
+        if not isinstance(d, dict) or not d.get("advisory"):
+            continue
+        found = d.get("findings") or []
+        if not found:
+            continue
+        lines.append(f"- **Constat consultatif** (`{g.get('gate')}`, non bloquant) : "
+                     f"{len(found)} occurrence(s) — "
+                     + " ; ".join(f"cellule {f.get('cell')} : {(f.get('text') or '').strip()[:120]}"
+                                  for f in found[:6]))
+    return lines
+
+
+def advisory_gate_block(gates: list) -> str:
+    """The same publication, as one block ready to be concatenated into a PR body."""
+    lines = advisory_gate_lines(gates)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def uncommented_code_gate(repo: Path, built_nb: Path) -> dict:
     """The repo's own `Uncommented code` guard (#26690, check_uncommented_code.py --file):
     a code cell of 8 lines or more with no comment."""
@@ -8993,6 +9020,12 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                                        f"une figure ({mime}), ce carnet "
                                                        f"n'en affiche aucune"}
                                               for i, mime in fl_hits][:REPO_GUARD_FINDINGS_MAX]}})
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (_kernel_language(src_nb) or "").lower() == "python":
+        # The parity talk, C# direction (CoursIA#30919, PyDS-02): a C# port that names
+        # its own conformance check, or cites a cell number of the source, is the same
+        # defect as the Rust one (rust_hygiene_gate) -- it was measured nowhere in C#.
+        gates.append(csharp_hygiene_gate(src_nb, built_nb))
     return gates
 
 
@@ -9067,6 +9100,36 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in blocking})[:10],
                        "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+# The C# parity talk is CONSULTATIVE in this first version: the C# ports are frozen
+# until 9 January 2027 in this project, but the harness is shared with the seats that
+# still produce C# twins, and a blocking gate would fail their deliveries on a motif
+# they cannot yet correct. The findings are measured and published all the same
+# (gate detail, PR body); this one line turns the gate blocking.
+CSHARP_HYGIENE_BLOCKING = False
+
+
+def csharp_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
+    """The parity talk of a C# port of a Python notebook: the port that names its own
+    conformance check, or cites a cell number of the source (CoursIA#30919, PyDS-02).
+
+    CONSULTATIVE for now (CSHARP_HYGIENE_BLOCKING): the finding is measured and
+    published, never a silent pass and never a delivery blocker. An instrument failure
+    is explicitly unmeasured, like every other gate here."""
+    try:
+        mod = _rust_hygiene()
+        findings = mod.read_csharp_findings(src_nb, built_nb, rules={"parity-talk"})
+    except Exception as e:
+        return {"gate": "csharp-hygiene", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "csharp-hygiene",
+            "ok": True if not CSHARP_HYGIENE_BLOCKING else not findings,
+            "detail": {"measured": True,
+                       "blocking": CSHARP_HYGIENE_BLOCKING,
+                       "advisory": not CSHARP_HYGIENE_BLOCKING,
+                       "cells": sorted({f["cell"] for f in findings})[:10],
+                       "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
 def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
@@ -11159,6 +11222,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                    f"- Gates : {', '.join(gates_ok) or 'aucune'} OK ; "
                    f"non mesurées : {', '.join(gates_unmeasured) or 'aucune'}.\n"
                    f"- Gardes dépôt (codes de sortie) : {repo_summary}.\n")
+        for _line in advisory_gate_lines(rec.get("gates") or []):
+            section += _line + "\n"
         rebased = pr_revision.get("head_rebased")
         if rebased:
             # ms#2271: a revision that started from the live head says so in the PR itself.
@@ -11227,7 +11292,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         + (f" ; **non mesurés** (outil indisponible, la CI de la PR tranche) : "
            f"{', '.join(gates_unmeasured)}" if gates_unmeasured else "")
         + ".\n"
-        f"- **Vérification indépendante** : `{(rec.get('verify') or {}).get('verdict')}` par "
+        + advisory_gate_block(rec.get("gates") or [])
+        + f"- **Vérification indépendante** : `{(rec.get('verify') or {}).get('verdict')}` par "
         f"`{args.verifier_agent}`, {len(findings)} constat(s). Modèle "
         f"`{(rec.get('verify') or {}).get('model_used')}`.\n"
         f"- **Modèle servi** : {identity_line((rec.get('verify') or {}).get('identity'))}.\n"
@@ -11782,6 +11848,12 @@ _GATE_FIX_TEXT = {
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
                     "résultats recalculés indépendamment (sans recopier les sorties Python) et "
                     "n'appelle aucune macro qui fait échouer le carnet",
+    # The C# parity talk (CoursIA#30919, PyDS-02): the parity lives OUTSIDE the notebook,
+    # in the `twin_pairs.d/` attestation -- the port names neither its own conformance
+    # check nor a cell number of the source.
+    "csharp-hygiene": "le carnet ne parle ni de son propre contrôle de conformité ni d'un "
+                      "numéro de cellule de la source : retire la mention (la parité se vit "
+                      "hors du carnet, dans l'attestation `twin_pairs.d/`)",
     "machine-path": "un chemin local de machine (absolu) figure dans la cellule : remplace-le "
                     "par un chemin relatif au dépôt ou par un littéral de données",
     "svg-display": "la cellule doit AFFICHER une figure vectorielle SVG (sortie réelle), pas "

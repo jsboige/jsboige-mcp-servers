@@ -14,7 +14,10 @@ sometimes rewards -- the defects below:
                       legitimate budgets and arithmetic constants can match too;
 - `assert-no-abs`     `a - b < 1e-9` without `.abs()` holds for every b above a;
 - `parity-talk`       the notebook speaks of its own conformance check, or cites a cell number
-                      of the source;
+                      of the source; read in the Rust direction AND in the C# one
+                      (`split_csharp`): a port that says « conforme au registre de
+                      conformité » is the same defect whichever language it is written in
+                      (CoursIA#30919, PyDS-02, 22/12);
 - `fn-redefined`      a later cell defines an exercise stub again (under evcxr the last definition
                       wins and the learner's solution is erased), or a function under another
                       signature;
@@ -84,11 +87,22 @@ _REF_BINDING_RE = re.compile(
     re.IGNORECASE)
 _FN_RE = re.compile(r"(?m)^[ \t]*(?:pub\s+)?fn\s+(\w+)\s*(?:<[^>{;]*>)?\s*\(")
 _TODO_RE = re.compile(r"(?i)\bTODO\b|[àa] compl[ée]ter")
-_PARITY_CODE_RE = re.compile(
-    r"(?i)rust_conformance|registre de conformit|conformance|parit[ée] (?:avec|python|du jumeau|stricte)"
-    r"|(?:jumeau|carnet|source|sortie|version)s? python|comme en python|identique au python")
-_PARITY_MD_RE = re.compile(
-    r"(?i)rust_conformance|twin_pairs|registre de conformit|conformance|garde de parit[ée]|mesure de parit[ée]")
+# The parity talk, in two directions. The WORDS are the same in both: a port that
+# announces its own conformance check, or names the source in a cell number, is the
+# same defect whichever language it is written in. Only the registry each direction
+# names differs: `rust_conformance.d/` for the Rust ports, `twin_pairs.d/` and the
+# `twin-parity-changed` guard for the C# ones.
+_PARITY_CODE_CORE = (r"registre de conformit|conformance|parit[ée] (?:avec|python|du jumeau|stricte)"
+                     r"|(?:jumeau|carnet|source|sortie|version)s? python|comme en python|identique au python")
+_PARITY_MD_CORE = (r"registre de conformit|conformance|garde de parit[ée]|mesure de parit[ée]")
+# Rust: the port names its own `rust_conformance.d/` attestation.
+_PARITY_CODE_RE = re.compile(r"(?i)rust_conformance|" + _PARITY_CODE_CORE)
+_PARITY_MD_RE = re.compile(r"(?i)rust_conformance|twin_pairs|" + _PARITY_MD_CORE)
+# C# (CoursIA#30919, PyDS-02): the parity lives OUTSIDE the notebook, in the
+# `twin_pairs.d/` attestation and the `twin-parity-changed` guard -- the C# twin
+# names no `rust_conformance.d/`.
+_PARITY_CODE_RE_CS = re.compile(r"(?i)twin_pairs|twin-parity-changed|" + _PARITY_CODE_CORE)
+_PARITY_MD_RE_CS = re.compile(r"(?i)twin_pairs|twin-parity-changed|" + _PARITY_MD_CORE)
 _CELL_REF_RE = re.compile(r"(?i)\bcellules?\s+(?:n[o°]\s*)?\d+")
 _EPIC_RE = re.compile(r"(?i)carnet (?:issu|n[ée]) de l['’ ]epic\b")
 _IDENT_IN_TICKS_RE = re.compile(r"(?<!`)`([A-Za-z_]\w{2,})(?:\([^`]*\)|\[[^`]*\])?`(?!`)")
@@ -155,6 +169,114 @@ def split_rust(src: str) -> tuple[str, str, str]:
             j = min(n, j + 1)
             put(2, src[i:j])
         elif c == "'" and (m := re.match(r"'(?:\\.[^']*|[^\\'])'", src[i:])):
+            j = i + m.end()
+            put(2, src[i:j])
+        else:
+            j = i + 1
+            put(0, c)
+        i = j
+    return "".join(code), "".join(comm), "".join(strs)
+
+
+def _csharp_plain_end(src: str, i: int) -> int:
+    """Index just after the closing quote of the plain string opening at `i`."""
+    n, j = len(src), i + 1
+    while j < n:
+        c = src[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == '"':
+            return j + 1
+        j += 1
+    return n
+
+
+def _csharp_string_end(src: str, i: int, verbatim: bool, interpolated: bool) -> int:
+    """Index just after the closing quote of the string literal opening at `i`.
+
+    A verbatim string (`@"..."`) doubles its quotes instead of escaping them; an
+    interpolated one (`$"..."`, `$@"..."`, `@$"..."`) opens a hole on `{`, where a
+    nested string may carry its own quotes -- the hole is read as code, so the
+    literal does not end there."""
+    n, j, depth = len(src), i + 1, 0
+    while j < n:
+        c = src[j]
+        if depth:
+            if c == '"':
+                j = _csharp_plain_end(src, j)
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            j += 1
+            continue
+        if interpolated and c == "{":
+            depth = 1
+            j += 1
+            continue
+        if c == "\\" and not verbatim:
+            j += 2
+            continue
+        if c == '"':
+            if verbatim and j + 1 < n and src[j + 1] == '"':
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    return n
+
+
+def split_csharp(src: str) -> tuple[str, str, str]:
+    """`(code, comments, strings)` of a C# source, each with the others blanked: same
+    length, same line breaks.
+
+    Read the shapes of the language, not the ones of Rust: `//` and `/* */` comments,
+    plain `"..."`, verbatim `@"..."`, interpolated `$"..."`, `$@"..."` and `@$"..."`
+    strings, and the character literals. A C# port that says « conforme au registre
+    de conformité » in a comment or in a string says it in either language: the rule
+    reads the same prose (CoursIA#30919, PyDS-02, 22/12)."""
+    code, comm, strs = [], [], []
+    i, n = 0, len(src)
+
+    def put(kind: int, text: str) -> None:
+        blank = "".join(c if c == "\n" else " " for c in text)
+        for k, buf in enumerate((code, comm, strs)):
+            buf.append(text if k == kind else blank)
+
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            put(1, src[i:j])
+        elif src.startswith("/*", i):
+            # C# does not nest block comments
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            put(1, src[i:j])
+        elif src.startswith('"""', i):
+            # raw string literal (C# 11): the closing quotes may be longer than the opening
+            j = src.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+            put(2, src[i:j])
+        elif c == '"':
+            j = _csharp_plain_end(src, i)
+            put(2, src[i:j])
+        elif c == "@" and src.startswith('@"', i + 1):
+            j = _csharp_string_end(src, i + 1, verbatim=True, interpolated=False)
+            put(2, src[i:j])
+        elif c == "@" and src.startswith('@$"', i + 1):
+            j = _csharp_string_end(src, i + 3, verbatim=True, interpolated=True)
+            put(2, src[i:j])
+        elif c == "$" and src.startswith('$@"', i + 1) and src.startswith('"', i + 3):
+            j = _csharp_string_end(src, i + 3, verbatim=True, interpolated=True)
+            put(2, src[i:j])
+        elif c == "$" and src.startswith('$"', i + 1):
+            j = _csharp_string_end(src, i + 1, verbatim=False, interpolated=True)
+            put(2, src[i:j])
+        elif c == "'" and (m := re.match(r"'(?:\\.|[^\\'])'", src[i:])):
             j = i + m.end()
             put(2, src[i:j])
         else:
@@ -440,17 +562,19 @@ def _nav_line(line: str) -> bool:
     return "](" in line and (".ipynb" in line or "README" in line)
 
 
-def parity_talk(rs_cells: list, py_cells: list) -> list[dict]:
+def _parity_talk(cells: list, py_cells: list, split, code_rx, md_rx) -> list[dict]:
+    """The parity talk of a port, in the direction of `split`: its own words about its
+    conformance check, and the cell numbers it cites of the source."""
     source_refs = {m.group(0).lower() for c in py_cells for m in _CELL_REF_RE.finditer(_source(c))}
     out = []
-    for i, c in enumerate(rs_cells):
+    for i, c in enumerate(cells):
         src = _source(c)
         if c.get("cell_type") == "code":
-            _, comm, strs = split_rust(src)
-            prose, rx = comm + "\n" + strs, _PARITY_CODE_RE
+            _, comm, strs = split(src)
+            prose, rx = comm + "\n" + strs, code_rx
         else:
             prose = "\n".join(ln for ln in src.splitlines() if not _nav_line(ln))
-            rx = _PARITY_MD_RE
+            rx = md_rx
         m = rx.search(prose)
         if m:
             out.append({"cell": i, "rule": "parity-talk", "text": (
@@ -463,6 +587,18 @@ def parity_talk(rs_cells: list, py_cells: list) -> list[dict]:
                 f"cellule {i} : « {ref} » — un numéro de cellule devient faux dès qu'une cellule est "
                 "insérée ; nomme la fonction ou la section")})
     return out
+
+
+def parity_talk(rs_cells: list, py_cells: list) -> list[dict]:
+    """The parity talk of a Rust port of a Python notebook."""
+    return _parity_talk(rs_cells, py_cells, split_rust, _PARITY_CODE_RE, _PARITY_MD_RE)
+
+
+def parity_talk_csharp(cs_cells: list, py_cells: list) -> list[dict]:
+    """The parity talk of a C# port of a Python notebook: the same defect as the Rust
+    one (the port that speaks of its own conformance check, or cites a cell number of
+    the source), read on the C# source."""
+    return _parity_talk(cs_cells, py_cells, split_csharp, _PARITY_CODE_RE_CS, _PARITY_MD_RE_CS)
 
 
 def _fn_bodies(src: str) -> dict[str, tuple[str, str]]:
@@ -731,6 +867,26 @@ def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) ->
 def read_findings(py_path: Path, rs_path: Path, rules: set[str] | None = None) -> list[dict]:
     return hygiene_findings(json.loads(Path(py_path).read_text(encoding="utf-8")),
                             json.loads(Path(rs_path).read_text(encoding="utf-8")), rules)
+
+
+def csharp_hygiene_findings(py_nb: dict, cs_nb: dict, rules: set[str] | None = None) -> list[dict]:
+    """The findings of a C# port of a Python notebook.
+
+    Only the rules that read a PORT of a Python notebook: the other ones (`python-banner`,
+    `failing-macro`, `fn-redefined`, `docstring-lost`…) describe the Rust language
+    itself, and a C# cell has no `panic!` to refuse."""
+    py, cs = py_nb.get("cells") or [], cs_nb.get("cells") or []
+    checks = {
+        "parity-talk": lambda: parity_talk_csharp(cs, py),
+    }
+    found = [f for name, check in checks.items() if rules is None or name in rules for f in check()]
+    return sorted(found, key=lambda f: (f["cell"], f["rule"]))
+
+
+def read_csharp_findings(py_path: Path, cs_path: Path,
+                         rules: set[str] | None = None) -> list[dict]:
+    return csharp_hygiene_findings(json.loads(Path(py_path).read_text(encoding="utf-8")),
+                                   json.loads(Path(cs_path).read_text(encoding="utf-8")), rules)
 
 
 def main(argv: list[str] | None = None) -> int:
