@@ -22,8 +22,8 @@ the blob it cites, never asserted from memory:
 - figures: the EXECUTED code cells that display an `image/*` output, and the unexecuted ones whose
   code calls `plt.` / `sns.` / `.plot(` (SVG expected), or the measured statement that the source
   draws none;
-- the libraries with no BCL / std equivalent (scipy entropy, mpmath, networkx, torch, ...):
-  « réimplémentation fidèle, jamais une substitution »;
+- the libraries with no std equivalent, Rust mode and C# `from_scratch` accrétions only (scipy entropy,
+  mpmath, networkx, torch, ...): « réimplémentation fidèle, jamais une substitution »;
 - the twins of the same language already in the folder (`ls-tree`), or « premier de sa série ».
 
 Refusals, measured (the entry is not written, the others still are, exit 2):
@@ -53,6 +53,17 @@ The specs file is a JSON list of entries, or {"defaults": {...}, "specs": [...]}
   deps_clause     replaces the default dependency bullet
   force_solved / force_exo / force_pre   lists of code-cell indexes overriding the archetype
   allow_no_csharp (Rust mode only)
+  libraries       C# only: qualified NuGet lines {"roots": [...], "package", "version", "license", "verdict",
+                  "precedent"} read from docs/reference/dotnet-ecosystem-map.md (CoursIA #34786)
+  local_roots     import roots that are repository helpers, never third-party dependencies
+  from_scratch    C# only: true -- an accrétion « from scratch » grain (BCL only, no NuGet line)
+
+C# mode uses the ecosystem SOTA library first (CoursIA #34786, maintainer words 25/12: « BCL seulement
+c'est pour les gestes "from scratch", idéalement en accrétion. Les jumeaux doivent utiliser les libs
+SOTA »). A C# entry is REFUSED (« à qualifier d'abord ») when it declares no `libraries` line, or when a
+third-party import root of the source (stdlib and `local_roots` excluded) has no qualified line: a
+dependency is never silently dropped to the BCL. The BCL-only wording is written for `from_scratch`
+entries only. Rust mode is unchanged (`std seulement`).
 """
 from __future__ import annotations
 
@@ -87,8 +98,9 @@ DRAW = re.compile(
     r"multinomial|dirichlet|standard_normal|triangular)\b|\bdefault_rng\(|\bRandomState\(")
 FIGURE_CODE = re.compile(r"\bplt\.|\.plot\(|\bsns\.")
 
-# Libraries the BCL (C#) / std (Rust) does not carry. Each match is cited with its cells; the
-# twin re-implements what the source computes, it never swaps in another method.
+# Libraries the std (Rust) does not carry, and the BCL for a C# `from_scratch` accrétion ONLY. Each
+# match is cited with its cells; the twin re-implements what the source computes, it never swaps in
+# another method. A standard C# twin never gets this bullet: its libraries are the `libraries` lines.
 NO_EQUIVALENT: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\b(?:stats\.entropy|entropy\s*\(|rel_entr|kl_div)"), "scipy `entropy` / `rel_entr`"),
     (re.compile(r"\bscipy\.optimize\b|\bfrom\s+scipy\s+import\s+optimize\b|\bminimize\(|\blinprog\("),
@@ -102,6 +114,13 @@ NO_EQUIVALENT: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bsympy\b"), "sympy"),
     (re.compile(r"\bpandas\b"), "pandas"),
 ]
+
+# Import roots the Python standard library carries: never a dependency to qualify.
+STDLIB_ROOTS = frozenset(getattr(sys, "stdlib_module_names", ())) | {"__future__"}
+# The five fields of a qualified NuGet line (CoursIA #34786): package, pinned version, licence, verdict,
+# precedent. `precedent` is the one optional field (default « aucun »).
+LIBRARY_KEYS = ("package", "version", "license", "verdict")
+VERSION_PIN = re.compile(r"^\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
 @dataclass(frozen=True)
@@ -125,7 +144,7 @@ LANGS = {
         key="csharp", label="C#", suffix="-CSharp.ipynb", kernel="`.net-csharp`",
         equivalent="Équivalent .NET attendu",
         preamble="imports et définitions équivalents en tête du jumeau",
-        deps_default="BCL seulement ; aucun NuGet, réseau, Lean, solveur ni accès au compendium privé.",
+        deps_default="BCL seule ; aucun NuGet, réseau, Lean, solveur ni accès au compendium privé (accrétion from scratch).",
         link="Lien entrant `[Version C#]` ajouté au Python ; destinations C# réelles ; {readme} ; `_quarto.yml` inchangé.",
         pairs=("Paire `semantic` / `SOTA-OK` enregistrée dans `twin_pairs.d/` avec première attestation réelle ; "
                "hashes régénérées après normalisation/pre-commit et vérifiées contre les blobs Git committés."),
@@ -311,6 +330,115 @@ def no_equivalent_bullet(found: list[tuple[str, list[int]]], lang: Lang) -> str 
     return (f"Sans équivalent {lang.gap} (mesuré) : {libs}. Le jumeau en fait une réimplémentation fidèle de ce "
             "que la source calcule, jamais une substitution par une autre méthode ; la formule réimplémentée "
             "est écrite dans le carnet.")
+
+
+def _root(name: str) -> str:
+    return name.split(".")[0]
+
+
+def third_party_roots(nb: dict, local_roots=()) -> list[str]:
+    """Top-level import roots of the source that are neither stdlib nor a declared local helper."""
+    local = {_root(r) for r in local_roots}
+    return sorted({_root(r) for r in import_roots(nb)} - STDLIB_ROOTS - local)
+
+
+def validate_libraries(libs, file: str) -> list[dict]:
+    """Shape of the `libraries` lines: package, pinned version, licence, verdict, roots; precedent optional."""
+    if not isinstance(libs, list) or not libs:
+        raise SpecError(f"{file}: « Bibliothèques NuGet » requires a non-empty list of qualified lines")
+    for i, lib in enumerate(libs):
+        if not isinstance(lib, dict):
+            raise SpecError(f"{file}: libraries[{i}] is an object, got {type(lib).__name__}")
+        missing = [k for k in LIBRARY_KEYS
+                   if not isinstance(lib.get(k), str) or not lib[k].strip()]
+        if missing:
+            raise SpecError(f"{file}: libraries[{i}] missing {', '.join(missing)} "
+                            "(package, version, license, verdict)")
+        if not VERSION_PIN.match(lib["version"].strip()):
+            raise SpecError(f"{file}: libraries[{i}] version must be pinned (e.g. 0.24.0), got {lib['version']!r}")
+        roots = lib.get("roots")
+        if not isinstance(roots, list) or not roots or any(not isinstance(r, str) or not r.strip() for r in roots):
+            raise SpecError(f"{file}: libraries[{i}] roots is a non-empty list of import roots, got {roots!r:.60}")
+        if "precedent" in lib and not isinstance(lib["precedent"], str):
+            raise SpecError(f"{file}: libraries[{i}] precedent is a string, got {type(lib['precedent']).__name__}")
+    return libs
+
+
+def covered_roots(libs: list[dict]) -> set[str]:
+    return {_root(r) for lib in libs for r in lib["roots"]}
+
+
+def csharp_library_lines(spec: dict, nb: dict) -> tuple[list[dict], list[str]]:
+    """A standard C# entry's qualified NuGet lines, or the refusal « à qualifier d'abord ».
+
+    CoursIA #34786: the SOTA library first, the BCL only for a `from_scratch` accrétion. A third-party
+    dependency the entry does not qualify blocks the spec; it never falls back to the BCL. A source with
+    no third-party root needs no line: there is nothing to qualify.
+    """
+    file = spec["file"]
+    local = spec.get("local_roots", [])
+    if not isinstance(local, list) or any(not isinstance(r, str) or not r.strip() for r in local):
+        raise SpecError(f"{file}: local_roots is a list of import roots, got {local!r:.60}")
+    third_party = third_party_roots(nb, local)
+    libs = spec.get("libraries")
+    if not third_party and libs is None:
+        return [], []
+    if libs is None:
+        raise SpecError(
+            f"{file}: à qualifier d'abord — racines tierces sans ligne « Bibliothèques NuGet » : "
+            f"{', '.join(third_party)} ; la BCL seule n'est plus le défaut (carte "
+            "docs/reference/dotnet-ecosystem-map.md, CoursIA #34786) — ou déclarer from_scratch: true pour une "
+            "accrétion from scratch")
+    validate_libraries(libs, file)
+    missing = [r for r in third_party if r not in covered_roots(libs)]
+    if missing:
+        raise SpecError(
+            f"{file}: à qualifier d'abord — racines tierces sans ligne qualifiée : {', '.join(missing)} "
+            "(ligne de la carte docs/reference/dotnet-ecosystem-map.md, ou local_roots si c'est un helper du dépôt)")
+    return libs, third_party
+
+
+def libraries_section(libs: list[dict], third_party: list[str]) -> str:
+    """The « Bibliothèques NuGet » section: one row per qualified line, derived from the ecosystem map."""
+    rows = [f"| `{'`, `'.join(lib['roots'])}` | {lib['package']} | {lib['version']} | {lib['license']} | "
+            f"{lib['verdict']} | {lib.get('precedent') or 'aucun'} |" for lib in libs]
+    pins = " ; ".join(f"`#r \"nuget: {lib['package']}, {lib['version']}\"`" for lib in libs)
+    roots = ", ".join(f"`{r}`" for r in third_party) or "aucune"
+    return (
+        "## Bibliothèques NuGet\n\n"
+        f"Racines tierces mesurées dans la source : {roots}. Chaque ligne vient de la carte "
+        "[dotnet-ecosystem-map.md](dotnet-ecosystem-map.md) (CoursIA #34786) : paquet, version épinglée, licence, "
+        "verdict, précédent. Une dépendance sans ligne qualifiée bloque la spec (« à qualifier d'abord ») ; elle "
+        "ne retombe pas sur la BCL.\n\n"
+        "| Racine source | Paquet NuGet | Version épinglée | Licence | Verdict | Précédent |\n"
+        "|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n\n"
+        f"Lignes `#r` de tête, une seule fois chacune avant le premier usage : {pins}. Aucune autre "
+        "bibliothèque : ni réseau, ni Lean, ni solveur ni accès au compendium privé."
+    )
+
+
+def no_dependency_section() -> str:
+    """A standard C# twin whose source carries no third-party root: no NuGet line is needed."""
+    return (
+        "## Bibliothèques NuGet\n\n"
+        "Racines tierces mesurées dans la source : aucune (stdlib et helpers du dépôt seulement) — aucune ligne "
+        "NuGet, ni réseau, ni Lean, ni solveur ni accès au compendium privé."
+    )
+
+
+def amorce_section(libs: list[dict], bcl_only: bool = False) -> str:
+    """The specifier's amorce: written and run once under `.net-csharp` before the page goes to the coder."""
+    pins = (" ; ".join(f"`#r \"nuget: {lib['package']}, {lib['version']}\"`" for lib in libs)
+            if libs else ("sans objet — BCL seule" if bcl_only else "sans objet — aucune dépendance tierce"))
+    return (
+        "## Amorce du spécifieur\n\n"
+        "Écrite et exécutée une fois sous `.net-csharp` par le spécifieur, **avant** que la page parte au codeur ; "
+        "une page sans amorce exécutée ne part pas au codeur (spec de portage, ligne 6 bis).\n\n"
+        f"- `#r` de tête, épinglés : {pins}\n"
+        "- Types centraux : <2 ou 3 déclarations (class, record, struct, alias de type) avec leur signature>\n"
+        "- Premier appel : <la ou les lignes qui ouvrent l'usage du paquet> — sortie observée : <sortie>\n"
+        "- Documentation d'API : <pages learn.microsoft.com ou du dépôt amont utiles au codeur>"
+    )
 
 
 def siblings_bullet(sibs: list[str], lang: Lang, folder: str) -> str:
@@ -504,7 +632,14 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
         notes = [render_note(n, ctx) for n in spec.get("notes", [])]
     except SpecError as exc:
         raise SpecError(f"{spec['file']}: {exc}") from exc
-    gap = no_equivalent_bullet(detect_no_equivalent(nb), lang)
+    from_scratch = bool(spec.get("from_scratch"))
+    libs: list[dict] = []
+    third_party: list[str] = []
+    if lang.key == "csharp" and not from_scratch:
+        libs, third_party = csharp_library_lines(spec, nb)
+    # CoursIA #34786: the « Sans équivalent BCL » bullet is for a C# `from_scratch` accrétion only, and
+    # for Rust (std) as before. A standard C# twin states its libraries in the « Bibliothèques NuGet » section.
+    gap = no_equivalent_bullet(detect_no_equivalent(nb), lang) if (lang.key == "rust" or from_scratch) else None
     measured = [alea_bullet(detect_alea(nb), lang), figure_bullet(detect_figures(nb), lang)]
     measured += [gap] if gap else []
     measured.append(siblings_bullet(siblings(m.folder_names, spec["target"], lang), lang, folder))
@@ -513,6 +648,9 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
                         "seulement (le travail d'adaptation du premier portage), sans en copier les sorties.")
     ncode = len(rows)
     readme = spec.get("readme", "ligne du README de série mise à jour")
+    # CoursIA #34786: `BCL seule` is written for a C# `from_scratch` accrétion only; a standard C#
+    # twin's dependencies are the « Bibliothèques NuGet » section; Rust keeps `std seulement`.
+    deps_bullet = spec.get("deps_clause") or (lang.deps_default if (lang.key == "rust" or from_scratch) else None)
     bullets = [
         _rust_acceptance() if lang.key == "rust" else _port_acceptance(),
         *measured,
@@ -523,7 +661,7 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
         "`// TODO etudiant`, sans solution et sans indice AJOUTÉ : les consignes et les indices écrits dans la "
         "source sont conservés.",
         *notes,
-        spec.get("deps_clause") or lang.deps_default,
+        *([deps_bullet] if deps_bullet else []),
         lang.link.format(readme=readme),
         lang.pairs,
         lang.run,
@@ -531,6 +669,14 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     ]
     deps = ", ".join(import_roots(nb)) or "aucun import"
     table = "\n".join(render_row(r) for r in rows)
+    extra = ""
+    if lang.key == "csharp":
+        if libs:
+            extra = "\n\n" + libraries_section(libs, third_party) + "\n\n" + amorce_section(libs)
+        elif from_scratch:
+            extra = "\n\n" + amorce_section([], bcl_only=True)
+        else:
+            extra = "\n\n" + no_dependency_section() + "\n\n" + amorce_section([])
     return (f"{spec['title']}\nGrain: {spec['grain']}\n\nParent : #{spec['parent']}\n\n## Objet\n\n"
             f"{spec.get('objet', '')}\n\n"
             f"- Source Python : `{spec['source']}` ({len(nb.get('cells', []))} cellules, {ncode} code)\n"
@@ -538,7 +684,7 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
             f"- Noyau canonique : {lang.kernel} ; toutes cellules code exécutées.\n\n"
             "## Cellules à porter\n\n"
             f"| Index source | Première ligne (verbatim) | Archétype | {lang.equivalent} |\n|---|---|---|---|\n"
-            f"{table}\n\n## Acceptation\n\n" + "\n".join(f"- {b}" for b in bullets) +
+            f"{table}{extra}\n\n## Acceptation\n\n" + "\n".join(f"- {b}" for b in bullets) +
             f"\n\nDépendances mesurées : {deps}\n\n---\n"
             f"*Depot depuis la spec a blanc (mandat user 20/11) : inventaire de cellules extrait VERBATIM du carnet "
             f"source `{m.sha[:12]}` (arbre `{ctx.ref}` = `{ctx.ref_sha}`) ; ce depot n'affirme aucune valeur "
