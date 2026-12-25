@@ -28,6 +28,7 @@ import { existsSync, readdirSync } from 'fs';
 import { basename, resolve, sep } from 'path';
 import { v5 as uuidv5 } from 'uuid';
 import { ZOO_CODE_BLOCK_NAMESPACE } from './zoo-parity.js';
+import { listGitAncestors, type GitAncestorRelation } from './git-ancestry.js';
 
 // ─── Naming (the Zoo formula) ─────────────────────────────────────────────────
 
@@ -831,7 +832,13 @@ export interface WorkspaceCollectionProbe {
 	} | null;
 	/** The collection `codebase_search` on this workspace resolves today — null when none. */
 	resolved: string | null;
-	resolved_by: 'hash' | 'content-match' | 'none';
+	/**
+	 * 'git-ancestor' (#5825): no collection is keyed on this path, but one of its
+	 * git ancestors (main worktree of this worktree, superproject of this submodule)
+	 * owns one the reader serves for it. NOT a write target for this path — see
+	 * runWsIndexWriter.
+	 */
+	resolved_by: 'hash' | 'content-match' | 'git-ancestor' | 'none';
 	/** Vector config of the resolved collection, when one resolves. */
 	resolved_vectors: { size: number; distance: string } | null;
 	/**
@@ -840,6 +847,21 @@ export interface WorkspaceCollectionProbe {
 	 * `data_type`. null when nothing resolves or the answer carried no schema.
 	 */
 	resolved_payload_fields: Record<string, string> | null;
+	/**
+	 * #5825 — the git ancestors of the path (nearest first) and, when one served,
+	 * which one and how its own collection resolved. null when the path has none.
+	 */
+	git_ancestry: {
+		ancestors: { root: string; relation: GitAncestorRelation; path_prefix: string; via: string[] }[];
+		match: {
+			root: string;
+			relation: GitAncestorRelation;
+			path_prefix: string;
+			resolved: string;
+			/** How the ancestor's OWN collection resolved — never 'git-ancestor' itself. */
+			resolved_by: 'hash' | 'content-match';
+		} | null;
+	} | null;
 	/** Read-only by construction: the probe performs getCollection/scroll only. */
 	writes: 'none';
 }
@@ -884,13 +906,17 @@ function isProvenAbsent(error: unknown): boolean {
  *
  * Resolution mirrors `handleCodebaseSearch` step by step: probe every variant,
  * select among existing ones (liveness first, points tie-break — `selectVariantCollection`),
- * fall back to content match when the ladder resolves nothing or only an EMPTY
- * collection. All calls are getCollection / getCollections / scroll — nothing writes.
+ * then (#5825) the git ancestors' own ladders, then the content match of the path
+ * and of each ancestor. `mode: 'ladder'` replays ONE root's ladder and stops — the
+ * way the full probe examines an ancestor without recursing into its own ancestry.
+ * All calls are getCollection / getCollections / scroll — nothing writes.
  */
 export async function probeWorkspaceCollections(
 	client: CollectionReader,
-	workspacePath: string
+	workspacePath: string,
+	options: { mode?: 'full' | 'ladder' } = {}
 ): Promise<WorkspaceCollectionProbe> {
+	const mode = options.mode ?? 'full';
 	const primary = getWorkspaceCollectionName(workspacePath);
 	const variantNames = getWorkspaceCollectionVariants(workspacePath);
 
@@ -959,61 +985,66 @@ export async function probeWorkspaceCollections(
 	const hashEmpty = hashCollection !== null && selection!.candidate.points === 0;
 
 	let resolved: string | null = hashCollection;
-	let resolvedBy: 'hash' | 'content-match' | 'none' = hashCollection ? 'hash' : 'none';
+	let resolvedBy: WorkspaceCollectionProbe['resolved_by'] = hashCollection ? 'hash' : 'none';
 	let contentMatch: WorkspaceCollectionProbe['content_match'] = null;
 	let resolvedVectors: { size: number; distance: string } | null = null;
+	// #5825: the writer signal of a collection served through a git ancestor.
+	let resolvedWriterSignal: WsWriterSignal | null | undefined;
+	let gitAncestry: WorkspaceCollectionProbe['git_ancestry'] = null;
 	const payloadFieldsByCollection = new Map<string, Record<string, string> | null>();
 
-	// The reader falls back when the ladder finds NOTHING or only an EMPTY collection.
-	if (!hashCollection || hashEmpty) {
+	// The reader falls back when the ladder finds NOTHING or only an EMPTY collection
+	// (mode 'ladder' stops here: an ancestor's ladder is replayed alone).
+	if (mode === 'full' && (!hashCollection || hashEmpty)) {
 		resolved = null;
 		resolvedBy = 'none';
-		if (typeof client.getCollections === 'function' && typeof client.getCollection === 'function') {
-			try {
-				const response = await client.getCollections();
-				const allWs: string[] = (response?.collections ?? response?.result?.collections ?? [])
-					.map((c: any) => c.name)
-					.filter((name: string) => name.startsWith('ws-'));
-				const ranked: { name: string; points: number }[] = [];
-				const vectorsByCollection = new Map<string, { size: number; distance: string } | null>();
-				for (const wsCol of allWs) {
-					try {
-						const info: any = await client.getCollection(wsCol);
-						ranked.push({ name: wsCol, points: Number(info?.points_count ?? 0) });
-						vectorsByCollection.set(wsCol, parseVectorsConfig(info));
-						payloadFieldsByCollection.set(wsCol, readPayloadIndexFields(info));
-					} catch {
-						ranked.push({ name: wsCol, points: -1 });
-					}
-				}
-				ranked.sort((a, b) => b.points - a.points);
-				const match = await findCollectionByContent(
-					client,
-					ranked.map(r => r.name),
-					getWorkspaceRootSignature(workspacePath),
-					workspacePath
-				);
-				contentMatch = {
-					candidates_total: ranked.length,
-					candidates_scanned: Math.min(ranked.length, CONTENT_MATCH_MAX_CANDIDATES),
-					match: match ? {
-						name: match.name,
-						jaccard: match.jaccard,
-						overlap: match.overlap,
-						shared_discriminant_dirs: match.sharedDiscriminants,
-						accepted_via: match.accepted_via,
-						selection_basis: match.selection_basis,
-						...(match.liveness ? { liveness_ratio: Math.round(match.liveness.ratio * 1000) / 1000 } : {}),
-						writer: match.writer,
-					} : null,
-				};
-				if (match) {
-					resolved = match.name;
+		// #5825 (a): a git FACT before any heuristic — the ancestors' own ladders,
+		// nearest first, the reader's order. The sub-probe replays one ancestor's
+		// ladder and nothing else (no content-match, no recursion).
+		const ancestors = await listGitAncestors(workspacePath);
+		if (ancestors.length > 0) {
+			gitAncestry = {
+				ancestors: ancestors.map(a => ({ root: a.root, relation: a.relation, path_prefix: a.pathPrefix, via: a.via })),
+				match: null,
+			};
+			for (const ancestor of ancestors) {
+				const sub = await probeWorkspaceCollections(client, ancestor.root, { mode: 'ladder' });
+				if (sub.resolved_by !== 'hash' || !sub.resolved) continue;
+				resolved = sub.resolved;
+				resolvedBy = 'git-ancestor';
+				resolvedVectors = sub.resolved_vectors;
+				payloadFieldsByCollection.set(sub.resolved, sub.resolved_payload_fields);
+				resolvedWriterSignal = sub.resolved_writer;
+				gitAncestry.match = { root: ancestor.root, relation: ancestor.relation, path_prefix: ancestor.pathPrefix, resolved: sub.resolved, resolved_by: 'hash' };
+				break;
+			}
+		}
+		// (b): the path's own content-match.
+		if (resolved === null) {
+			const own = await probeContentMatchForRoot(client, workspacePath);
+			if (own) {
+				contentMatch = own.content_match;
+				if (own.content_match.match) {
+					resolved = own.content_match.match.name;
 					resolvedBy = 'content-match';
-					resolvedVectors = vectorsByCollection.get(match.name) ?? null;
+					resolvedVectors = own.vectors;
+					payloadFieldsByCollection.set(resolved, own.payloadFields);
 				}
-			} catch {
-				// listing unreachable — stays resolved:null, honest "none"
+			}
+		}
+		// #5825 (c): the ancestors' content-match, against their OWN top-level dirs.
+		if (resolved === null && gitAncestry) {
+			for (const ancestor of ancestors) {
+				const sub = await probeContentMatchForRoot(client, ancestor.root);
+				const match = sub?.content_match.match;
+				if (!sub || !match) continue;
+				resolved = match.name;
+				resolvedBy = 'git-ancestor';
+				resolvedVectors = sub.vectors;
+				payloadFieldsByCollection.set(resolved, sub.payloadFields);
+				resolvedWriterSignal = match.writer;
+				gitAncestry.match = { root: ancestor.root, relation: ancestor.relation, path_prefix: ancestor.pathPrefix, resolved: match.name, resolved_by: 'content-match' };
+				break;
 			}
 		}
 	}
@@ -1021,7 +1052,9 @@ export async function probeWorkspaceCollections(
 	const resolvedEntry = resolvedBy === 'hash' && resolved ? existing.find(v => v.name === resolved) ?? null : null;
 	const resolvedWriter = resolvedBy === 'content-match'
 		? contentMatch?.match?.writer
-		: resolved ? writerSignals?.get(resolved) : undefined;
+		: resolvedBy === 'git-ancestor'
+			? resolvedWriterSignal
+			: resolved ? writerSignals?.get(resolved) : undefined;
 
 	return {
 		workspace: workspacePath,
@@ -1030,6 +1063,8 @@ export async function probeWorkspaceCollections(
 		existing,
 		hash_resolution: { collection: hashCollection, basis: selection?.basis ?? 'points' },
 		content_match: contentMatch,
+		// #5825: the ancestors tried, and the one that served — null when the path has none.
+		git_ancestry: gitAncestry,
 		resolved,
 		resolved_by: resolvedBy,
 		...(writerSignals ? { writer_signals: Object.fromEntries(writerSignals) } : {}),
@@ -1040,4 +1075,69 @@ export async function probeWorkspaceCollections(
 			: resolved ? payloadFieldsByCollection.get(resolved) ?? null : null,
 		writes: 'none',
 	};
+}
+
+/**
+ * The content-match step of the probe for ONE root — the requested path, or
+ * (#5825) one of its git ancestors: list the `ws-*` collections, rank them by
+ * points, sweep them against the root's own top-level dirs. null when the client
+ * cannot list or the listing is unreachable — the caller keeps an honest "none".
+ * Read-only: getCollections / getCollection / scroll.
+ */
+async function probeContentMatchForRoot(
+	client: CollectionReader,
+	root: string
+): Promise<{
+	content_match: NonNullable<WorkspaceCollectionProbe['content_match']>;
+	vectors: { size: number; distance: string } | null;
+	payloadFields: Record<string, string> | null;
+} | null> {
+	if (typeof client.getCollections !== 'function' || typeof client.getCollection !== 'function') return null;
+	try {
+		const response = await client.getCollections();
+		const allWs: string[] = (response?.collections ?? response?.result?.collections ?? [])
+			.map((c: any) => c.name)
+			.filter((name: string) => name.startsWith('ws-'));
+		const ranked: { name: string; points: number }[] = [];
+		const vectorsByCollection = new Map<string, { size: number; distance: string } | null>();
+		const payloadFields = new Map<string, Record<string, string> | null>();
+		for (const wsCol of allWs) {
+			try {
+				const info: any = await client.getCollection(wsCol);
+				ranked.push({ name: wsCol, points: Number(info?.points_count ?? 0) });
+				vectorsByCollection.set(wsCol, parseVectorsConfig(info));
+				payloadFields.set(wsCol, readPayloadIndexFields(info));
+			} catch {
+				ranked.push({ name: wsCol, points: -1 });
+			}
+		}
+		ranked.sort((a, b) => b.points - a.points);
+		const match = await findCollectionByContent(
+			client,
+			ranked.map(r => r.name),
+			getWorkspaceRootSignature(root),
+			root
+		);
+		return {
+			content_match: {
+				candidates_total: ranked.length,
+				candidates_scanned: Math.min(ranked.length, CONTENT_MATCH_MAX_CANDIDATES),
+				match: match ? {
+					name: match.name,
+					jaccard: match.jaccard,
+					overlap: match.overlap,
+					shared_discriminant_dirs: match.sharedDiscriminants,
+					accepted_via: match.accepted_via,
+					selection_basis: match.selection_basis,
+					...(match.liveness ? { liveness_ratio: Math.round(match.liveness.ratio * 1000) / 1000 } : {}),
+					writer: match.writer,
+				} : null,
+			},
+			vectors: match ? vectorsByCollection.get(match.name) ?? null : null,
+			payloadFields: match ? payloadFields.get(match.name) ?? null : null,
+		};
+	} catch {
+		// listing unreachable — the caller stays resolved:null, honest "none"
+		return null;
+	}
 }

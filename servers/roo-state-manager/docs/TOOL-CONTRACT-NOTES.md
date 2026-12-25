@@ -673,6 +673,19 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
+- How `workspace` becomes a collection, in this order: its own path-hash ladder (every
+  spelling), then the ladders of its GIT ANCESTORS (#5825 — the main worktree of a linked
+  worktree, the superproject of a submodule, nearest first), then its own content-match,
+  then the ancestors' content-match. A worktree or a submodule of an indexed repository
+  is therefore served from the ancestor's collection, restricted to the requested
+  checkout's subtree: `collection_resolved_by: "git-ancestor"` plus a `workspace_redirect`
+  block naming the served checkout, the git relationship and the path prefix. Results'
+  `file_path` stay relative to the REQUESTED `workspace` (the prefix is stripped), and the
+  corpus is the ancestor's — files that exist only in this checkout's branch are not in it.
+  A plain subdirectory of a repository is not an ancestor: pass the repository root.
+- `collection_not_found` lists `git_ancestors_tried` when the checkout has ancestors that
+  resolved nothing either; the hint then names the two repairs (index the ancestor at its
+  path, or give this checkout its own collection with `index_code_ws` + `bootstrap:true`).
 
 ---
 
