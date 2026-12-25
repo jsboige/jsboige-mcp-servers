@@ -191,12 +191,27 @@ const WATCHED_ENV = [
 ] as const;
 let savedEnv: Record<string, string | undefined> = {};
 
-/** Trois messages, trois priorités, deux états, deux expéditeurs ; l'un porte un délai d'auto-destruction. */
+/**
+ * Trois messages, trois priorités, deux états, deux expéditeurs. L'un est marqué
+ * `auto_destruct` (booléen, la forme stockée) : la liste ne porte pas cette clé
+ * aujourd'hui (`toInboxListItem`), le golden la fige donc à `null` sur les trois.
+ */
 const SEED = [
   { id: 'msg-20261225T100000-contract-a', from: 'sender-alpha', priority: 'HIGH', status: 'unread' },
-  { id: 'msg-20261225T110000-contract-b', from: 'sender-beta', priority: 'LOW', status: 'read', auto_destruct: '2h' },
+  { id: 'msg-20261225T110000-contract-b', from: 'sender-beta', priority: 'LOW', status: 'read', auto_destruct: true },
   { id: 'msg-20261225T120000-contract-c', from: 'sender-alpha', priority: 'MEDIUM', status: 'unread' },
 ] as const;
+
+/**
+ * L'horodatage d'un message semé, lu dans son identifiant (`msg-AAAAMMJJTHHMMSS-…`).
+ * Une date invalide ferait dépendre l'ordre de la liste — donc les jetons figés par
+ * `limit` et `page` — du sort d'un tri sur NaN : le semis la refuse.
+ */
+function seedTimestamp(id: string): string {
+  const iso = `${id.slice(4, 8)}-${id.slice(8, 10)}-${id.slice(10, 12)}T${id.slice(13, 15)}:${id.slice(15, 17)}:${id.slice(17, 19)}.000Z`;
+  if (Number.isNaN(Date.parse(iso))) throw new Error(`seed ${id}: invalid timestamp ${iso}`);
+  return iso;
+}
 
 async function seedInbox(messages: readonly typeof SEED[number][] = SEED): Promise<void> {
   const dir = path.join(holder.storePath!, 'messages', 'inbox');
@@ -209,7 +224,7 @@ async function seedInbox(messages: readonly typeof SEED[number][] = SEED): Promi
       subject: `Contract ${m.id}`,
       body: 'A body long enough to be cut by the preview rule of the list, which keeps the first hundred characters and nothing more than that.',
       priority: m.priority,
-      timestamp: `20${m.id.slice(4, 6)}-${m.id.slice(6, 8)}-${m.id.slice(8, 10)}T${m.id.slice(10, 12)}:${m.id.slice(12, 14)}:${m.id.slice(14, 16)}:00.000Z`,
+      timestamp: seedTimestamp(m.id),
       status: m.status,
     };
     if ('auto_destruct' in m) message.auto_destruct = m.auto_destruct;
