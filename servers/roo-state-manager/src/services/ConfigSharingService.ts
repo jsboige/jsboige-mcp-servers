@@ -487,14 +487,18 @@ export class ConfigSharingService implements IConfigSharingService {
               const applyResult = await schtasksService.apply(inventory.tasks, options.dryRun);
               filesApplied += applyResult.modified + applyResult.created;
               this.logger.info(`Schtasks applied: ${applyResult.modified} modified, ${applyResult.created} created, ${applyResult.skipped} skipped, ${applyResult.missing.length} missing`);
+              // #5326 — a created task keeps its installer's definition: say what differs
+              for (const change of applyResult.changes.filter(c => c.action === 'created')) {
+                this.logger.info(`Schtasks ${change.taskName}: ${change.details}`);
+              }
               if (applyResult.errors.length > 0) {
                 errors.push(...applyResult.errors);
               }
               // #2406 P1-a — no silent success: tasks absent from this machine
-              // are named and fail the apply (creation from scratch = P1-b
-              // installers). Applies to dry-run too — the real apply would fail.
+              // with no installer in the fleet manifest are named and fail the
+              // apply. Applies to dry-run too — the real apply would fail.
               if (applyResult.missing.length > 0) {
-                errors.push(`Schtasks: ${applyResult.missing.length} task(s) missing on this machine, creation not supported yet (P1-b): ${applyResult.missing.join(', ')}`);
+                errors.push(`Schtasks: ${applyResult.missing.length} task(s) missing on this machine and not listed in scripts/scheduling/fleet-schtasks.json, so not created: ${applyResult.missing.join(', ')}`);
               }
             } else {
               this.logger.info('Schtasks inventory empty, nothing to apply');

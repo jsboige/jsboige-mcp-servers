@@ -594,7 +594,7 @@ describe('ConfigSharingService — #833 C3 coverage complement', () => {
       expect(result.success).toBe(false);
       const joined = result.errors.join(' | ');
       expect(joined).toContain('Claude-Worker');
-      expect(joined).toContain('P1-b');
+      expect(joined).toContain('fleet-schtasks.json');
     });
 
     it('succeeds when the schtasks apply is fully skipped (nothing missing, no errors)', async () => {
