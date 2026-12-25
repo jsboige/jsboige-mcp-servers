@@ -3685,6 +3685,19 @@ describe('#5801 adjacent turns read around the anchor timestamp', () => {
 		expect(JSON.stringify(mockQdrantClient.scroll.mock.calls[0][1].filter)).not.toContain('timestamp');
 	});
 
+	test('an anchor without a timestamp keeps the request of before', async () => {
+		// Nothing to bound the read with: one request by index, and its result.
+		const { timestamp: _dropped, ...payload } = anchorHit('pooled', 5).payload;
+		mockQdrantClient.query.mockResolvedValue([{ score: 0.85, payload }]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver(POOLED));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('before, from the session of November');
+		expect(ctx.after_turn.excerpt).toBe('after, from the session of April');
+		expect(mockQdrantClient.scroll).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(mockQdrantClient.scroll.mock.calls[0][1].filter)).not.toContain('timestamp');
+	});
+
 	test('a neighbour is not lost when the other one fills the page', async () => {
 		// 15 parts of the turn before, last part first: by index alone the
 		// 12-point page is all "before" and the turn after never shows.
