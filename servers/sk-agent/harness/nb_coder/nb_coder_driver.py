@@ -1738,7 +1738,10 @@ def series_canonical_meta(repo: Path, rel: str) -> dict:
         try:
             meta = json.loads(sib.read_text(encoding="utf-8")).get("metadata", {})
             if meta.get("kernelspec") or meta.get("language_info"):
-                return meta
+                # Only these two, as --meta-from and meta_for_kernel do: the rest of a
+                # sibling's metadata is its own, its stable `coursia.id` first. Copied, the
+                # id step found one "already carried" and the port shipped its sibling's.
+                return {k: meta[k] for k in ("kernelspec", "language_info") if k in meta}
         except Exception:
             continue
     return {}
