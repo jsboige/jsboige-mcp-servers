@@ -31,8 +31,13 @@
  *  - ANNOUNCED DELAY: the SLO is derived, never declared out of thin air —
  *    `announced_delay_s = poll_seconds + ceil(last successful run seconds)`.
  *    A commit becomes served at worst one poll after it lands, plus one
- *    incremental run. `last_refresh_ms` measures detection→served so the SLO
- *    is checkable against reality.
+ *    incremental run. With several watched workspaces (#5655) the last run
+ *    time of each of the others is added, since a commit can wait behind them.
+ *    That figure is a snapshot: another workspace's catch-up can exceed it, so
+ *    `run_started_at` marks the pass in flight and the independent probe
+ *    credits a queued workspace with the time the loop spent elsewhere.
+ *    `last_refresh_ms` measures detection→served so the SLO is checkable
+ *    against reality.
  *  - STATE = a local JSON file (atomic tmp+rename), per seat: the loop only
  *    runs on the writer seat, and the observability read (`ws_refresh_status`)
  *    is served by that seat's host. It survives host restarts.
@@ -89,6 +94,8 @@ export interface WsRefreshState {
 	announced_delay_s: number | null;
 	/** detection→served of the last successful refresh, in ms. */
 	last_refresh_ms: number | null;
+	/** Set while a writer pass over this workspace is in flight; null/absent otherwise. */
+	run_started_at?: string | null;
 	updated_at: string;
 	/** The open `[DEGRADED]` escalation of the current failure episode; null/absent = none. */
 	degraded_escalation?: WsRefreshEscalation | null;
@@ -118,7 +125,7 @@ export function readWsRefreshState(statePath: string): WsRefreshState | null {
 }
 
 /** Atomic write (tmp + rename) — a torn state file must never replace a good one. */
-function writeWsRefreshState(statePath: string, state: WsRefreshState): void {
+export function writeWsRefreshState(statePath: string, state: WsRefreshState): void {
 	mkdirSync(dirname(statePath), { recursive: true });
 	const tmp = `${statePath}.tmp`;
 	writeFileSync(tmp, JSON.stringify(state, null, '\t'), 'utf8');
@@ -314,6 +321,8 @@ export interface WsRefreshCheckDeps {
 	 */
 	signal?: (signal: WsRefreshSignal) => Promise<void>;
 	statePath?: string;
+	/** Run time of the other watched workspaces, which a commit can wait behind (#5655). */
+	waitBehindMs?: () => number;
 	readHead?: (workspaceRoot: string) => Promise<string | null>;
 	now?: () => { iso: string; ms: number };
 	log?: (message: string) => void;
@@ -408,6 +417,11 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	state.workspace_root = deps.workspaceRoot;
 	state.writer = deps.writer;
 	state.poll_seconds = deps.pollSeconds;
+	// One pass at a time: a marker found here is left over (final write lost).
+	if (state.run_started_at) {
+		state.run_started_at = null;
+		writeWsRefreshState(statePath, state);
+	}
 
 	const head = await readHead(deps.workspaceRoot);
 	if (head === null) {
@@ -436,7 +450,15 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	const startedIso = now().iso;
 	log(`[WsRefresh] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
 	try {
+		state.run_started_at = startedIso;
+		try {
+			writeWsRefreshState(statePath, state);
+		} catch (error) {
+			// The marker only informs the probe — never a reason to skip the pass.
+			log(`[WsRefresh] in-flight marker not written: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		const report = await deps.runWriter();
+		state.run_started_at = null;
 		const finished = now();
 		const run: WsRefreshRunRecord = {
 			started_at: startedIso,
@@ -462,7 +484,8 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			state.retry_not_before_ms = 0;
 			state.last_error = null;
 			state.last_refresh_ms = finished.ms - detectedMs;
-			state.announced_delay_s = deps.pollSeconds + Math.ceil((report.elapsed_ms ?? 0) / 1000);
+			state.announced_delay_s =
+					deps.pollSeconds + Math.ceil(((report.elapsed_ms ?? 0) + (deps.waitBehindMs?.() ?? 0)) / 1000);
 			state.updated_at = finished.iso;
 			writeWsRefreshState(statePath, state);
 			log(
@@ -483,6 +506,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	} catch (error) {
+		state.run_started_at = null;
 		const finished = now();
 		const message = error instanceof Error ? error.message : String(error);
 		state.consecutive_failures += 1;
@@ -508,6 +532,13 @@ export function isWsRefreshLoopRunning(): boolean {
 }
 
 export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
+	/**
+	 * Further workspaces watched by this loop (#5655): same host lease, one pass
+	 * after the other, one state file each (distinct `statePath` required).
+	 */
+	moreWorkspaces?: WsRefreshCheckDeps[];
+	/** Runs once the host lease is held, before the first tick. */
+	onLeaseHeld?: () => void;
 	/** First check delay (default 30 s) — do not race host startup. */
 	initialDelayMs?: number;
 	/** Test seam isolating the lease from any real loop on the machine. */
@@ -559,6 +590,31 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 			`(${config.leasePath ?? defaultWsRefreshLeasePath()}) — only one loop per HOST (#4736 P4, review B2)`
 		);
 	}
+	try {
+		config.onLeaseHeld?.();
+	} catch (error) {
+		config.log?.(`[WsRefresh] state adoption failed: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	const targets: WsRefreshCheckDeps[] = [config, ...(config.moreWorkspaces ?? [])];
+	// No pass runs yet, so an in-flight marker found now was left by a host that
+	// died mid-pass. All are dropped before the first one starts: the probe would
+	// otherwise credit that time to the workspaces queued behind it.
+	for (const target of targets) {
+		const statePath = target.statePath ?? defaultWsRefreshStatePath();
+		const state = readWsRefreshState(statePath);
+		if (!state?.run_started_at) continue;
+		try {
+			writeWsRefreshState(statePath, { ...state, run_started_at: null });
+		} catch (error) {
+			config.log?.(`[WsRefresh] stale in-flight marker not cleared: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	const lastRunMs =(target: WsRefreshCheckDeps) =>
+		readWsRefreshState(target.statePath ?? defaultWsRefreshStatePath())?.last_run?.elapsed_ms ?? 0;
+	const checkDeps = targets.length === 1 ? targets : targets.map((target) => ({
+		...target,
+		waitBehindMs: () => targets.reduce((sum, other) => (other === target ? sum : sum + lastRunMs(other)), 0),
+	}));
 	const schedule = config.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
 	const cancel = config.cancel ?? ((handle: any) => clearTimeout(handle));
 	const renewSchedule = config.renewalSchedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
@@ -620,11 +676,26 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 		try {
 			passInFlight = true;
 			armRenewal();
-			await checkWsRefreshOnce(config);
-		} catch (error) {
-			// checkWsRefreshOnce already catches its own writer errors; this
-			// belt is for the seams themselves (state file unwritable…).
-			config.log?.(`[WsRefresh] tick crashed: ${error instanceof Error ? error.message : String(error)}`);
+			for (const [index, deps] of checkDeps.entries()) {
+				if (index > 0) {
+					// A stop or a lost lease ends the round: no new pass starts.
+					if (stopped || leaseLostMidRun) break;
+					if (!tryAcquireWsRefreshLease(leaseOptions)) {
+						leaseLostMidRun = true;
+						break;
+					}
+				}
+				try {
+					await checkWsRefreshOnce(deps);
+				} catch (error) {
+					// checkWsRefreshOnce already catches its own writer errors; this
+					// belt is for the seams themselves (state file unwritable…), and
+					// keeps one workspace from holding back the others (#5655).
+					(deps.log ?? config.log)?.(
+						`[WsRefresh] tick crashed: ${error instanceof Error ? error.message : String(error)} [${deps.workspaceRoot}]`
+					);
+				}
+			}
 		} finally {
 			passInFlight = false;
 			if (renewalHandle !== null) {
