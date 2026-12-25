@@ -1321,3 +1321,46 @@ describe('redactUrlCredentials — a marker after a URL does not vouch for the r
     expect(redactUrlCredentials(once)).toBe(once);
   });
 });
+
+describe('redactUrlCredentials — any scheme, and the userinfo ends at the LAST @ (#5751)', () => {
+  it('digests the userinfo of a non-http(s) URL (database and broker schemes)', () => {
+    for (const url of [
+      'postgres://bob:pw-clear@host:5432/db',
+      'postgresql://bob:pw-clear@host:5432/db',
+      'mysql://bob:pw-clear@host:3306/db',
+      'mongodb+srv://bob:pw-clear@host/db',
+      'redis://:pw-clear@host:6379/0',
+      'amqp://bob:pw-clear@host:5672/vhost'
+    ]) {
+      const out = redactUrlCredentials(url);
+      expect(out, url).not.toContain('pw-clear');
+      expect(out, url).not.toContain('bob');
+      expect(out, url).toMatch(/^[a-z+]+:\/\/<credentials:sha256=[0-9a-f]{16}>@/);
+    }
+  });
+
+  it('digests a non-http(s) URL embedded in a longer string, and stays idempotent', () => {
+    const once = redactUrlCredentials('DATABASE_URL=postgres://bob:pw-clear@host/db timeout=5');
+    expect(once).toMatch(/^DATABASE_URL=postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host\/db timeout=5$/);
+    expect(redactUrlCredentials(once)).toBe(once);
+  });
+
+  it('digests the WHOLE userinfo when the password carries a raw @', () => {
+    for (const url of ['https://bob:p@ss-clear@host/db', 'postgres://bob:p@ss-clear@host/db']) {
+      const out = redactUrlCredentials(url);
+      expect(out, url).not.toMatch(/bob|ss-clear/);
+      expect(out, url).toMatch(/^[a-z+]+:\/\/<credentials:sha256=[0-9a-f]{16}>@host\/db$/);
+    }
+  });
+
+  it('leaves a URL without userinfo alone, whatever the scheme', () => {
+    for (const url of ['postgres://host:5432/db?sslmode=no-verify', 'https://host/v1', 'file:///C:/tmp/x']) {
+      expect(redactUrlCredentials(url), url).toBe(url);
+    }
+  });
+
+  it('does not take an @ of the path for a userinfo separator', () => {
+    const url = 'https://host/a//b@c';
+    expect(redactUrlCredentials(url)).toBe(url);
+  });
+});

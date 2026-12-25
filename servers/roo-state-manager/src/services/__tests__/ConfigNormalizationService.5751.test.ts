@@ -110,7 +110,34 @@ describe('ConfigNormalizationService — value-based secret masking (#5751)', ()
     );
     const endpoint = out.mcpServers.db.env.SERVICE_ENDPOINT;
     expect(endpoint).not.toContain(URL_PASSWORD);
+    // Le mot de passe contient un '@' cru : le fragment situé APRÈS le premier
+    // '@' ne doit pas survivre (frontière = dernier '@' de l'autorité).
+    expect(endpoint).not.toContain('ssw0rd');
     expect(endpoint).toMatch(/<credentials:sha256=[0-9a-f]{16}>@/);
+  });
+
+  test('userinfo of a non-http(s) URL is digested under a non-secret name (#5751)', async () => {
+    const service = new ConfigNormalizationService(windowsContext);
+    for (const scheme of ['postgres', 'postgresql', 'mysql', 'mongodb+srv', 'redis', 'amqp']) {
+      const out = await service.normalize(
+        { mcpServers: { db: { env: { SERVICE_ENDPOINT: `${scheme}://user:${URL_PASSWORD}@example.invalid:5432/db` } } } },
+        'mcp_config'
+      );
+      const endpoint = out.mcpServers.db.env.SERVICE_ENDPOINT;
+      expect(endpoint, scheme).not.toContain(URL_PASSWORD);
+      expect(endpoint, scheme).not.toContain('ssw0rd');
+      expect(endpoint, scheme).toMatch(/<credentials:sha256=[0-9a-f]{16}>@/);
+    }
+  });
+
+  test('a URL without userinfo stays verbatim whatever the scheme', async () => {
+    const service = new ConfigNormalizationService(windowsContext);
+    const out = await service.normalize(
+      { mcpServers: { db: { env: { SERVICE_ENDPOINT: 'postgres://example.invalid:5432/db', PLAIN_URL: 'https://example.invalid/v1' } } } },
+      'mcp_config'
+    );
+    expect(out.mcpServers.db.env.SERVICE_ENDPOINT).toBe('postgres://example.invalid:5432/db');
+    expect(out.mcpServers.db.env.PLAIN_URL).toBe('https://example.invalid/v1');
   });
 
   test('denormalize leaves real values alone (no redaction on the apply path)', async () => {
