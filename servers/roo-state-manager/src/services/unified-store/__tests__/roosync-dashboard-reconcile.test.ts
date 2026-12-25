@@ -433,6 +433,17 @@ describe('roosync-dashboard-reconcile (#3151 Phase C)', () => {
       vi.useRealTimers();
     }
   });
+
+  test('daemon: stop before the first pass leaves no timer armed (#5327)', () => {
+    vi.useFakeTimers();
+    try {
+      startDashboardReconcileDaemon({ dashboardsDir });
+      stopDashboardReconcileDaemon();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('roosync-dashboard-reconcile — unreadable source (#4131)', () => {

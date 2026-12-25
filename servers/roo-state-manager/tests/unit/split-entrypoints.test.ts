@@ -85,12 +85,21 @@ function initialize(child: Child): void {
     send(child, { method: 'notifications/initialized' });
 }
 
-async function until(condition: () => boolean, context: () => string, timeoutMs = 20_000): Promise<void> {
+/** Wide on purpose: a cold start of a built entry point has been seen near 20 s. */
+async function until(condition: () => boolean, context: () => string, timeoutMs = 40_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (!condition()) {
         if (Date.now() > deadline) throw new Error(`condition not reached\n${context()}`);
         await new Promise(resolve => setTimeout(resolve, 50));
     }
+}
+
+/** The response of one request; waits for its complete line. */
+async function answer(child: Child, id: number): Promise<any> {
+    const find = () => child.stdout().split('\n').slice(0, -1)
+        .map(line => JSON.parse(line)).find(message => message.id === id);
+    await until(() => find() !== undefined, child.stderr);
+    return find();
 }
 
 describe('split entry points', () => {
@@ -100,13 +109,38 @@ describe('split entry points', () => {
             try {
                 initialize(child);
                 send(child, { id: 2, method: 'tools/list', params: {} });
-                await until(() => /"id":2[,}]/.test(child.stdout()), child.stderr);
-                const answer = child.stdout().trim().split('\n').map(line => JSON.parse(line)).find(message => message.id === 2);
-                expect(answer.result.tools).toHaveLength(count);
+                expect((await answer(child, 2)).result.tools).toHaveLength(count);
             } finally {
                 await stop(child);
             }
-        }, 30_000);
+        }, 60_000);
+    }
+
+    for (const [file, served, args, refused] of [
+        ['index-vibesync.js', 'roosync_messages', { action: 'stats', format: 'json' }, 'conversation_browser'],
+        ['index-conversations.js', 'export_data', {}, 'roosync_messages'],
+    ] as const) {
+        it(`${file} runs a tool of its domain and refuses one of the other`, async () => {
+            const child = launch([path.join(build, file)], childEnv());
+            try {
+                initialize(child);
+                send(child, { id: 2, method: 'tools/call', params: { name: served, arguments: args } });
+                send(child, { id: 3, method: 'tools/call', params: { name: refused, arguments: {} } });
+
+                const own = (await answer(child, 2)).result;
+                expect(own.content[0].text).not.toMatch(/Unknown tool/);
+                // export_data with no argument answers with its own argument error.
+                if (served === 'roosync_messages') expect(own.isError, own.content[0].text).toBeFalsy();
+
+                const foreign = (await answer(child, 3)).result;
+                expect(foreign.isError).toBe(true);
+                // The host appends its timing line to every answer.
+                expect(foreign.content[0].text.split('\n')[0]).toBe(`Unknown tool: ${refused}`);
+                expect(child.process.exitCode, child.stderr()).toBeNull();
+            } finally {
+                await stop(child);
+            }
+        }, 60_000);
     }
 
     it('runs each startup daemon once when the historical and split entry points share a store', async () => {
@@ -135,7 +169,7 @@ describe('split entry points', () => {
         } finally {
             await Promise.all(children.map(stop));
         }
-    }, 40_000);
+    }, 90_000);
 
     it('hands the lock to a follower when the owner process is killed', async () => {
         const moduleUrl = pathToFileURL(path.join(build, 'services', 'seat-daemon-lock.js')).href;
@@ -160,5 +194,5 @@ describe('split entry points', () => {
         } finally {
             await Promise.all([stop(owner), stop(follower)]);
         }
-    }, 40_000);
+    }, 90_000);
 });

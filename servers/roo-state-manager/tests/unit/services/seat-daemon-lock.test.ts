@@ -70,8 +70,22 @@ describe.runIf(supported)('seat daemon lock', () => {
             start('channel-reconcile', store('a')),
             start('channel-reconcile', { ...store('a'), pgUrl: 'postgresql://u:p@db-one:5432/x' }),
             start('channel-reconcile', { ...store('a'), pgUrl: 'postgresql://u:p@db-two:5432/x' }),
+            // Same host: the database name and the port each make another store.
+            start('channel-reconcile', { ...store('a'), pgUrl: 'postgresql://u:p@db-one:5432/y' }),
+            start('channel-reconcile', { ...store('a'), pgUrl: 'postgresql://u:p@db-one:5433/x' }),
         ];
         await until(() => runs.every(run => run.handle.state() === 'owner'));
+    });
+
+    it('never starts the daemon when released before the lock is taken', async () => {
+        const where = store('early-release');
+        const early = start('auto-archive', where);
+        await early.handle.release();
+        await new Promise(resolve => setTimeout(resolve, 100));
+        expect(early.job.calls.start).toBe(0);
+
+        const next = start('auto-archive', where);
+        await until(() => next.handle.state() === 'owner');
     });
 
     it('shares the lock between aliases of one store and between credentials of one database', async () => {

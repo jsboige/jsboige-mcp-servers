@@ -585,6 +585,7 @@ export class MessageManager {
 
   /** Auto-archive daemon timer (#809 — prevents inbox unbounded growth) */
   private autoArchiveTimer: NodeJS.Timeout | null = null;
+  private autoArchiveFirstRun: NodeJS.Timeout | null = null;
   /**
    * Daemon config + last run (#3292) — surfaced by getAutoArchiveStatus() so the
    * fleet can VERIFY the rotation is running. The "nothing schedules the
@@ -603,6 +604,7 @@ export class MessageManager {
    * archive daemon off.
    */
   private channelReconcileTimer: NodeJS.Timeout | null = null;
+  private channelReconcileFirstRun: NodeJS.Timeout | null = null;
   private channelReconcileConfig: { intervalHours: number; lookbackDays: number } | null = null;
   private channelReconcileLastRun: { at: string; result?: ChannelReconcileResult; error?: string } | null = null;
 
@@ -3698,7 +3700,7 @@ export class MessageManager {
     };
 
     // Initial run after 30s — let server boot handshake complete first
-    setTimeout(() => { void runOnce(); }, 30_000);
+    this.autoArchiveFirstRun = setTimeout(() => { void runOnce(); }, 30_000);
 
     // Then every intervalHours
     this.autoArchiveTimer = setInterval(() => { void runOnce(); }, intervalHours * 3600 * 1000);
@@ -3710,6 +3712,9 @@ export class MessageManager {
    */
   stopAutoArchiveDaemon(): void {
     if (this.autoArchiveTimer !== null) {
+      // The first pass too: a stopped daemon must not run once more.
+      if (this.autoArchiveFirstRun !== null) clearTimeout(this.autoArchiveFirstRun);
+      this.autoArchiveFirstRun = null;
       clearInterval(this.autoArchiveTimer);
       this.autoArchiveTimer = null;
       logger.info('[AutoArchive] Daemon stopped');
@@ -3800,7 +3805,7 @@ export class MessageManager {
     };
 
     // Initial run after 60s — staggered vs the archive daemon's 30s first pass
-    setTimeout(() => { void runOnce(); }, 60_000);
+    this.channelReconcileFirstRun = setTimeout(() => { void runOnce(); }, 60_000);
 
     this.channelReconcileTimer = setInterval(() => { void runOnce(); }, intervalHours * 3600 * 1000);
     logger.info(`[ChannelReconcile] Daemon started (interval=${intervalHours}h, lookback=${lookbackDays}d)`);
@@ -3811,6 +3816,8 @@ export class MessageManager {
    */
   stopChannelReconcileDaemon(): void {
     if (this.channelReconcileTimer !== null) {
+      if (this.channelReconcileFirstRun !== null) clearTimeout(this.channelReconcileFirstRun);
+      this.channelReconcileFirstRun = null;
       clearInterval(this.channelReconcileTimer);
       this.channelReconcileTimer = null;
       logger.info('[ChannelReconcile] Daemon stopped');
