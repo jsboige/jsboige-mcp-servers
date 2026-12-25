@@ -101,15 +101,33 @@ export const TOOL_CAPABILITIES: Record<string, Capability[]> = {
  * Enregistre le handler pour ListTools
  * Uses static tool-definitions.ts — zero handler imports, instant startup.
  */
-export function registerListToolsHandler(server: Server): void {
+export type ToolDomain = 'all' | 'vibesync' | 'conversations';
+
+const VIBESYNC_TOOLS = new Set([
+    'roosync_dashboard', 'roosync_messages', 'roosync_config', 'roosync_compare_config',
+    'roosync_baseline', 'roosync_inventory', 'roosync_mcp_management',
+    'roosync_harmonization', 'roosync_claudish_cascade', 'claudish_traffic',
+]);
+const CONVERSATION_TOOLS = new Set([
+    'conversation_browser', 'codebase_search', 'roosync_search', 'roosync_indexing',
+    'export_data', 'roosync_storage_management', 'roosync_diagnose', 'read_vscode_logs',
+]);
+
+export function isToolInDomain(name: string, domain: ToolDomain): boolean {
+    return domain === 'all' || (domain === 'vibesync' ? VIBESYNC_TOOLS : CONVERSATION_TOOLS).has(name);
+}
+
+export function registerListToolsHandler(server: Server, domain: ToolDomain = 'all'): void {
     // #1861: Inject server reference for workspace auto-detection (listRoots)
     import('../utils/workspace-resolver.js').then(({ setServerReference }) => {
         setServerReference(server);
     }).catch(() => {});
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
+        // The historical entry point publishes the whole list, the one the budget guard measures.
+        if (domain === 'all') return { tools: allToolDefinitions as any[] };
         return {
-            tools: allToolDefinitions as any[],
+            tools: (allToolDefinitions as any[]).filter(tool => isToolInDomain(tool.name, domain)),
         };
     });
 }
@@ -124,10 +142,14 @@ export function registerCallToolHandler(
     handleTouchMcpSettings: () => Promise<CallToolResult>,
     // #519: handleExportConversationJson et handleExportConversationCsv retirés (CONS-10 legacy)
     ensureSkeletonCacheIsFresh: (args?: { workspace?: string }) => Promise<boolean>,
-    saveSkeletonToDisk: (skeleton: any) => Promise<void>
+    saveSkeletonToDisk: (skeleton: any) => Promise<void>,
+    domain: ToolDomain = 'all'
 ): void {
     server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
         const { name, arguments: args } = request.params;
+        if (!isToolInDomain(name, domain)) {
+            return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
+        }
         // Temporary cast: cache holds SkeletonHeader but many callees still expect StoredConversation.
         // Safe because those callees only read header fields. Will be fixed in follow-up refactor.
         const cache = state.conversationCache as any as Map<string, import('../services/unified-store/types.js').StoredConversation>;

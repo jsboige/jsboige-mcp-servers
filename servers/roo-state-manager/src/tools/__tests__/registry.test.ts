@@ -39,6 +39,35 @@ vi.mock('../roosync/roosync_init.js', () => ({
 describe('registry.ts - Tool Registration', () => {
 
     describe('registerListToolsHandler - ListTools Registration', () => {
+        it('partitions the historical tools into the two exact domains', async () => {
+            const lists = await Promise.all((['all', 'vibesync', 'conversations'] as const).map(async domain => {
+                const server = { setRequestHandler: vi.fn() } as any;
+                registerListToolsHandler(server, domain);
+                const { tools } = await server.setRequestHandler.mock.calls[0][1]();
+                return tools.map((tool: { name: string }) => tool.name).sort();
+            }));
+            expect(lists.map(list => list.length)).toEqual([18, 10, 8]);
+            expect([...lists[1], ...lists[2]].sort()).toEqual(lists[0]);
+            expect(lists[1]).toEqual([
+                'claudish_traffic', 'roosync_baseline', 'roosync_claudish_cascade',
+                'roosync_compare_config', 'roosync_config', 'roosync_dashboard',
+                'roosync_harmonization', 'roosync_inventory', 'roosync_mcp_management', 'roosync_messages',
+            ]);
+            expect(lists[2]).toEqual([
+                'codebase_search', 'conversation_browser', 'export_data', 'read_vscode_logs',
+                'roosync_diagnose', 'roosync_indexing', 'roosync_search', 'roosync_storage_management',
+            ]);
+        });
+
+        it('rejects a tool outside a split domain before touching state', async () => {
+            const server = { setRequestHandler: vi.fn() } as any;
+            const state = new Proxy({} as any, { get: () => { throw new Error('state accessed'); } });
+            registerCallToolHandler(server, state, vi.fn(), vi.fn(), vi.fn(), 'vibesync');
+            const handler = server.setRequestHandler.mock.calls[0][1];
+            const result = await handler({ params: { name: 'conversation_browser', arguments: {} } });
+            expect(result.isError).toBe(true);
+        });
+
         it('should register ListToolsRequestSchema handler', () => {
             const mockServer = {
                 setRequestHandler: vi.fn()

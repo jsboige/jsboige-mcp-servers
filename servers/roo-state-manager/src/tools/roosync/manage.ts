@@ -25,6 +25,7 @@ import {
 } from '../../utils/message-helpers.js';
 import { getRooSyncService } from '../../services/lazy-roosync.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
+import { getSeatDaemonState } from '../../services/seat-daemon-lock.js';
 
 // Logger instance for manage tool
 const logger: Logger = createLogger('RooSyncManageTool');
@@ -566,6 +567,11 @@ async function showStats(
   // #3292: reconcile GDrive→PG — même motif d'observabilité que la rotation :
   // un daemon invisible est un daemon diagnostiqué "jamais tourné".
   const reconcile = messageManager.getChannelReconcileStatus();
+  // #5327: each daemon runs in one process per seat. `rotation` and `reconcile` are
+  // this process's own; the seat state says whether another process holds it.
+  const rotationSeat = getSeatDaemonState('auto-archive') ?? null;
+  const reconcileSeat = getSeatDaemonState('channel-reconcile') ?? null;
+  const heldElsewhere = (state: string | null) => state === 'collision' || state === 'incompatible-version';
 
   if (format === 'json') {
     return JSON.stringify({
@@ -578,7 +584,9 @@ async function showStats(
       by_sender: stats.by_sender,
       pool_files: pool,
       rotation,
-      channel_reconcile: reconcile
+      rotation_seat_state: rotationSeat,
+      channel_reconcile: reconcile,
+      channel_reconcile_seat_state: reconcileSeat
     }, null, 2);
   }
 
@@ -630,10 +638,10 @@ ${Object.entries(stats.by_sender).sort((a, b) => b[1] - a[1]).map(([s, c]) => `|
 | non datés | ${pool.undated} | noms sans horodatage msg-YYYYMMDDTHHMMSS |
 | **Total** | **${pool.total}** | |
 
-Rotation : ${rotationLine}
+Rotation : ${heldElsewhere(rotationSeat) ? 'tenue par un autre process de ce siège' : rotationLine}
 ${lastRunLine}
 
-Reconcile PG : ${reconcileLine}
+Reconcile PG : ${heldElsewhere(reconcileSeat) ? 'tenu par un autre process de ce siège' : reconcileLine}
 ${reconcileLastRunLine}
 
 ---
