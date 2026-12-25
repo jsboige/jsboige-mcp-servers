@@ -211,6 +211,23 @@ def test_an_unanalysable_cell_is_a_named_refusal_not_a_silence():
         bs.import_roots(nb)
 
 
+# ---- review of 26/12: a cell is a fragment as often as it is a module ----
+
+def test_a_fragment_cell_is_read_not_refused():
+    # a cell that opens with the body of a block the reader cannot see is not a module:
+    # `ast.parse` refuses it as one, the tokenizer reads its logical lines
+    assert bs.import_roots(notebook(code("  x = a | b\nimport z\nimport a"))) == ["a", "z"]
+
+
+def test_a_fragment_cell_keeps_every_root_of_its_imports():
+    assert bs.import_roots(notebook(code("  x = 1\nimport numpy as np, pandas as pd"))) \
+        == ["numpy", "pandas"]
+
+
+def test_a_fragment_cell_that_declares_no_import_stays_silent():
+    assert bs.import_roots(notebook(code("  x = a | b"))) == []
+
+
 def test_an_unanalysable_cell_without_an_import_does_not_block_the_spec():
     nb = notebook(code("import numpy"), code("def f(:\n    pass"))
     assert bs.import_roots(nb) == ["numpy"]

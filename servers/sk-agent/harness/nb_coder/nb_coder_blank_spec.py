@@ -69,10 +69,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import re
 import subprocess
 import sys
+import textwrap
+import tokenize
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -245,6 +248,75 @@ def _strip_magics(src: str) -> str:
     return "\n".join(out)
 
 
+def _roots_of(tree: ast.AST) -> set[str]:
+    """The third-party roots of the import statements of a parsed tree."""
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            # `level > 0` is a relative import: a local module, never a third-party root.
+            roots.add(node.module)
+    return roots
+
+
+def _imports_from_tokens(src: str) -> set[str] | None:
+    """The roots a cell imports, read statement by statement; `None` when the cell cannot be read.
+
+    A cell is a fragment as often as it is a module: it may open with the body of a block the
+    reader cannot see, which `ast.parse` refuses as a module (review of 26/12). The tokenizer
+    has no such rule — it reads the logical lines and hands each of them to `ast`, which alone
+    decides whether a line is an import or prose.
+    """
+    try:
+        toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    roots: set[str] = set()
+    i, n = 0, len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok.type != tokenize.NAME or tok.string not in ("import", "from"):
+            i += 1
+            continue
+        prev = toks[i - 1] if i else None
+        if prev is not None and prev.type == tokenize.OP and prev.string == ".":
+            i += 1  # `x.import`: an attribute, not a statement
+            continue
+        parts: list[str] = []
+        j = i
+        while j < n and toks[j].type not in (tokenize.NEWLINE, tokenize.ENDMARKER):
+            if toks[j].type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.NL,
+                                    tokenize.COMMENT):
+                parts.append(toks[j].string)
+            j += 1
+        try:
+            tree = ast.parse(" ".join(parts))
+        except SyntaxError:
+            i = j + 1
+            continue
+        roots |= _roots_of(tree)
+        i = j + 1
+    return roots
+
+
+def _parse_candidates(src: str) -> list[str]:
+    """The ways a cell can be read as a module, in the order they are tried."""
+    stripped = _strip_magics(src)
+    bases = [src] if src == stripped else [src, stripped]
+    candidates: list[str] = []
+    for text in bases:
+        for form in (
+            text,
+            "if True:\n" + textwrap.indent(text, "    "),
+            "def _nb_fragment():\n" + textwrap.indent(text, "    "),
+            "async def _nb_fragment():\n" + textwrap.indent(text, "    "),
+        ):
+            if form not in candidates:
+                candidates.append(form)
+    return candidates
+
+
 def _cell_imports(src: str) -> tuple[list[str], str | None]:
     """The modules a cell imports, read by `ast`; the error message when the cell is not analysable.
 
@@ -252,19 +324,16 @@ def _cell_imports(src: str) -> tuple[list[str], str | None]:
     begins with `!` is prose, not a shell escape.
     """
     err = ""
-    for text in (src, _strip_magics(src)):
+    for text in _parse_candidates(src):
         try:
             tree = ast.parse(text)
         except SyntaxError as exc:
-            err = f"{exc.__class__.__name__}: {exc.msg} (ligne {exc.lineno})"
+            if not err:
+                err = f"{exc.__class__.__name__}: {exc.msg} (ligne {exc.lineno})"
             continue
-        roots: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                roots.update(a.name for a in node.names)
-            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
-                # `level > 0` is a relative import: a local module, never a third-party root.
-                roots.add(node.module)
+        return sorted(_roots_of(tree)), None
+    roots = _imports_from_tokens(src)
+    if roots is not None:
         return sorted(roots), None
     return [], err
 
@@ -279,6 +348,10 @@ def import_roots(nb: dict) -> list[str]:
     and prose that is prose. A cell that stays unparsable is a named refusal — the spec may not
     claim that a source has no third-party root because one cell could not be read. The refusal is
     named only where the cell declares an import: a cell that holds none cannot hide a root.
+
+    A cell is read as a fragment too: a cell that opens with an indented block is valid in a
+    notebook but is not a module, and `ast` refuses it as one (review of 26/12). It is then read
+    under a dummy block, and the imports are the same statements.
     """
     roots: set[str] = set()
     for i, c in code_cells(nb):
