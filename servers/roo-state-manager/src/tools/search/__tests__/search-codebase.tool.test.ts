@@ -3660,6 +3660,62 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(range).toEqual({ startIdx: 0, endIdx: 2 });
 		});
 
+		// roo-extensions#5818 — live shape of search-semantic.tool.ts around the Postgres join
+		// (bench #2609 scenario 3): deep in a long handler, no declaration within the backward
+		// walk, the call written between two blank lines.
+		const LONE_STATEMENT = [
+			'// Unified-store Postgres enrichment',       // idx 0
+			'const reader = getUnifiedStoreReader();',
+			'if (workspace) pgFilters.workspace = workspace;',
+			'',                                             // idx 3
+			'const pgHits = await reader.joinFromQdrant(qdrantHits, pgFilters);', // idx 4 — ANCHOR
+			'',                                             // idx 5
+			'// only apply the inner-join filter when Postgres returned rows',
+			'if (pgHits.length > 0) {',
+			'\tkeep(pgHits);',
+			'}',                                            // idx 9
+			'',
+			'const later = 1;'                              // idx 11
+		];
+
+		test('computeBlockRange: a one-line paragraph takes in the paragraph above and the one below (#5818 live case)', () => {
+			// Before: { startIdx: 4, endIdx: 4 } — the call alone, a block of one line.
+			expect(computeBlockRange(LONE_STATEMENT, 4)).toEqual({ startIdx: 0, endIdx: 9 });
+		});
+
+		test('computeBlockRange: only the nearest paragraph on each side is taken in', () => {
+			// 'const later = 1;' (idx 11) is a second paragraph below: it stays out.
+			const range = computeBlockRange(LONE_STATEMENT, 4)!;
+			expect(range.endIdx).toBe(9);
+			// anchored on the last line, alone below a blank: the paragraph above, nothing below
+			expect(computeBlockRange(LONE_STATEMENT, 11)).toEqual({ startIdx: 6, endIdx: 11 });
+		});
+
+		test('computeBlockRange: a paragraph of two lines is served as before', () => {
+			// Mutation guard: the rule is for a block of ONE line — `s <= e` instead of `s === e`
+			// would take the neighbours of every paragraph.
+			const lines = ['a();', '', 'b();', 'c();', '', 'd();'];
+			expect(computeBlockRange(lines, 2)).toEqual({ startIdx: 2, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a one-line paragraph with no neighbour stays one line', () => {
+			expect(computeBlockRange(['', 'only();', ''], 1)).toEqual({ startIdx: 1, endIdx: 1 });
+			expect(computeBlockRange(['only();'], 0)).toEqual({ startIdx: 0, endIdx: 0 });
+		});
+
+		test('computeBlockRange: the neighbours of a one-line paragraph stay inside the ±15-line bound', () => {
+			const above = Array.from({ length: 30 }, (_, i) => `above${i}();`);   // idx 0..29
+			const below = Array.from({ length: 30 }, (_, i) => `below${i}();`);   // idx 33..62
+			const lines = [...above, '', 'lone();', '', ...below];                  // anchor idx 31
+			expect(computeBlockRange(lines, 31)).toEqual({ startIdx: 16, endIdx: 46 });
+		});
+
+		test('computeBlockRange: a blank run wider than the bound leaves the one-line paragraph alone', () => {
+			const blanks = Array.from({ length: 20 }, () => '');
+			const lines = ['far();', ...blanks, 'lone();', ...blanks, 'far();'];    // anchor idx 21
+			expect(computeBlockRange(lines, 21)).toEqual({ startIdx: 21, endIdx: 21 });
+		});
+
 		test('computeBlockRange: declaration that CLOSES BEFORE the anchor falls back (compiled-JS live case)', () => {
 			// Live eval finding (2026-09-27, golden scenario 3): on compiled build-* JS the
 			// decl regex latched onto a function above whose braces close before the anchor
