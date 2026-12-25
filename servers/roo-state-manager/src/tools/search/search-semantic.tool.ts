@@ -1640,6 +1640,14 @@ async function classifyToolContinuations(
     return diagnostics;
 }
 
+// #5801: ISO timestamp of the point a chunk was built from. Kept beside the
+// chunk, not on it: the groups are serialized whole into the tool output, and
+// `relative_time` is a display string ("3d ago") that cannot be read back.
+const chunkPointTimestamps = new WeakMap<object, string>();
+function rememberPointTimestamp(chunk: object | undefined, timestamp: unknown): void {
+    if (chunk && typeof timestamp === 'string' && timestamp) chunkPointTimestamps.set(chunk, timestamp);
+}
+
 /**
  * Deduplicate and group results by task_id, keeping the best-scoring chunks per task.
  */
@@ -1668,6 +1676,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                 tool_name: r.metadata.tool_name,
                 has_error: r.metadata.has_error,
             });
+            rememberPointTimestamp(existing.chunks[existing.chunks.length - 1], r.metadata.timestamp);
             if (r.score > existing.best_score) {
                 existing.best_score = r.score;
                 existing.relevance = r.relevance;
@@ -1702,6 +1711,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                     has_error: r.metadata.has_error,
                 }],
             });
+            rememberPointTimestamp(taskMap.get(r.taskId)!.chunks[0], r.metadata.timestamp);
         }
     }
 
@@ -2042,13 +2052,63 @@ function excerptFromStart(content: string, maxChars: number): string {
     return content.substring(0, cut).trim() + '…';
 }
 
+/** Payload of the point chosen for each turn adjacent to an anchor. */
+type AdjacentTurns = { before?: any; after?: any };
+/** The reads of one search, shared by the promotion pre-pass and the context expansion. */
+export type AdjacentTurnMemo = Map<string, Promise<AdjacentTurns>>;
+
+const ADJACENT_PAYLOAD_FIELDS = ['message_index', 'role', 'content', 'timestamp', 'chunk_index', 'harness_turn_kind'];
+const ADJACENT_PAGE_LIMIT = 12;
+const ADJACENT_READ_CONCURRENCY = 4;
+// Distances from the anchor, in time, at which a neighbour is looked for.
+// Measured on the live index (#5801): 96 % of the neighbours sit within 15
+// minutes of their anchor, the rest follow a pause.
+const ADJACENT_WINDOWS_MS = [15 * 60_000, 2 * 3_600_000, 12 * 3_600_000, 3 * 86_400_000];
+// A neighbour may be stamped slightly on the other side of its anchor.
+const ADJACENT_CLOCK_SKEW_MS = 2_000;
+// Parts 2..n of a message split over several points.
+const LATER_PARTS = { key: 'chunk_index', range: { gt: 1 } };
+
+function scrolledPayloads(result: any): any[] {
+    const points = Array.isArray(result?.points) ? result.points : (Array.isArray(result) ? result : []);
+    return points.map((p: any) => p?.payload ?? p);
+}
+
 /**
- * #2609 V3 (rubric (c) — surrounding context): for each retained task, fetch
- * the conversation turns adjacent to the best chunk (message_index ± 1) so a
- * "decision" hit carries the turn that motivated it, not just the matched
- * fragment. One filtered scroll per task (≤ max_results extra Qdrant calls on
- * the local engine — milliseconds); points paginated over several chunk_index
- * within the SAME message are collapsed to their first page.
+ * The point that stands for one message: closest in time to the anchor when
+ * its time is known (a task id pooled by folder holds several sessions, each
+ * numbering its messages from 1), then the earliest part, then the first seen.
+ */
+function pickTurn(payloads: any[], messageIndex: number, anchorMs?: number): any | undefined {
+    let best: any;
+    let bestDistance = Infinity;
+    let bestPart = Infinity;
+    for (const payload of payloads) {
+        if (payload?.message_index !== messageIndex) continue;
+        const part = typeof payload.chunk_index === 'number' ? payload.chunk_index : 1;
+        const gap = anchorMs === undefined ? 0 : Math.abs(Date.parse(payload.timestamp) - anchorMs);
+        // A point whose time cannot be read still stands for its message, last.
+        const distance = Number.isNaN(gap) ? Number.MAX_VALUE : gap;
+        if (distance < bestDistance || (distance === bestDistance && part < bestPart)) {
+            best = payload;
+            bestDistance = distance;
+            bestPart = part;
+        }
+    }
+    return best;
+}
+
+async function forEachBounded<T>(items: T[], limit: number, run: (item: T) => Promise<void>): Promise<void> {
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) await run(items[next++]);
+    }));
+}
+
+/**
+ * Adjacent turns of an anchor whose time is unknown: one scroll on the task
+ * and the two indexes. `message_index` carries no payload index, so this walks
+ * the points of the task until the page fills, the whole task when it does not.
  *
  * The scroll matches the two adjacent indexes EXACTLY (should: anchor-1,
  * anchor+1) instead of a range window: a range over [anchor-1, anchor+1] with
@@ -2059,6 +2119,136 @@ function excerptFromStart(content: string, maxChars: number): string {
  * stayed invisible and the context silently attached to nothing. An exact
  * should-match never fetches anchor chunks, so the page limit cannot starve
  * the neighbors regardless of how many chunks the anchor spans.
+ */
+async function readAdjacentTurnsByIndex(qdrant: any, collectionName: string, taskId: string, anchor: number): Promise<AdjacentTurns> {
+    const payloads = scrolledPayloads(await qdrant.scroll(collectionName, {
+        filter: {
+            must: [
+                { key: 'task_id', match: { value: taskId } },
+            ],
+            should: [
+                { key: 'message_index', match: { value: anchor - 1 } },
+                { key: 'message_index', match: { value: anchor + 1 } },
+            ],
+        },
+        limit: ADJACENT_PAGE_LIMIT,
+        with_vector: false,
+        with_payload: { include: ADJACENT_PAYLOAD_FIELDS },
+    }));
+    return { before: pickTurn(payloads, anchor - 1), after: pickTurn(payloads, anchor + 1) };
+}
+
+/**
+ * #5801 — adjacent turns of an anchor whose time is known. Each neighbour is
+ * looked for inside a time range on its own side of the anchor: `timestamp` is
+ * indexed, so Qdrant checks `message_index` on the points of that range only
+ * (measured on the live index over 12 searches: the reads of one search take
+ * a median 0.7 s against 13 s by index), and a turn of another session
+ * numbered alike is out of reach.
+ *
+ * One request reads the first part of both neighbours in the first window. A
+ * side it leaves open is then read ring by ring, further and further from the
+ * anchor, and stops on the first of:
+ *   - the neighbour, any part: a message can be indexed without its first
+ *     parts (measured: one with parts 3 to 23 only);
+ *   - a point further along the conversation inside the same ring: the
+ *     neighbour was never indexed (a hole), widening would not find it;
+ *   - nothing at or past the neighbour up to the last window: the task ends
+ *     there.
+ * There is no unbounded last step: it would bring back the walk of the task
+ * and the other session's turn.
+ */
+async function readAdjacentTurnsInTime(qdrant: any, collectionName: string, taskId: string, anchor: number, anchorMs: number): Promise<AdjacentTurns> {
+    type Side = 'before' | 'after';
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const task = { key: 'task_id', match: { value: taskId } };
+    const neighbour = (side: Side) => (side === 'before' ? anchor - 1 : anchor + 1);
+    // Time range of one side between two distances from the anchor.
+    const ring = (side: Side, from: number, to: number) => (side === 'before'
+        ? { gte: iso(anchorMs - to), ...(from ? { lt: iso(anchorMs - from) } : { lte: iso(anchorMs + ADJACENT_CLOCK_SKEW_MS) }) }
+        : { ...(from ? { gt: iso(anchorMs + from) } : { gte: iso(anchorMs - ADJACENT_CLOCK_SKEW_MS) }), lte: iso(anchorMs + to) });
+    // The indexed clause first: it is the one that bounds the points read.
+    const neighbourIn = (side: Side, range: object) => [
+        { key: 'timestamp', range },
+        { key: 'message_index', match: { value: neighbour(side) } },
+    ];
+    const read = async (filter: object): Promise<any[]> => scrolledPayloads(await qdrant.scroll(collectionName, {
+        filter, limit: ADJACENT_PAGE_LIMIT, with_vector: false, with_payload: { include: ADJACENT_PAYLOAD_FIELDS },
+    }));
+    const exists = async (filter: object): Promise<boolean> => scrolledPayloads(await qdrant.scroll(collectionName, {
+        filter, limit: 1, with_vector: false, with_payload: false,
+    })).length > 0;
+
+    const lastWindow = ADJACENT_WINDOWS_MS[ADJACENT_WINDOWS_MS.length - 1];
+    const readOpenSide = async (side: Side): Promise<any | undefined> => {
+        let from = 0;
+        for (const to of ADJACENT_WINDOWS_MS) {
+            const range = ring(side, from, to);
+            const [anyPart, firstPart, conversationGoesOn] = await Promise.all([
+                read({ must: [task, ...neighbourIn(side, range)] }),
+                // The first window's first parts were read by the caller.
+                from ? read({ must: [task, ...neighbourIn(side, range)], must_not: [LATER_PARTS] }) : [],
+                exists({ must: [task, { key: 'timestamp', range }, { key: 'message_index', range: side === 'before' ? { lte: anchor - 2 } : { gte: anchor + 2 } }] }),
+            ]);
+            const turn = pickTurn([...firstPart, ...anyPart], neighbour(side), anchorMs);
+            if (turn || conversationGoesOn) return turn;
+            if (!from && to < lastWindow && !(await exists({ must: [task,
+                { key: 'timestamp', range: ring(side, to, lastWindow) },
+                { key: 'message_index', range: side === 'before' ? { lte: anchor - 1 } : { gte: anchor + 1 } },
+            ] }))) return undefined;
+            from = to;
+        }
+        return undefined;
+    };
+
+    const sides = (['before', 'after'] as const).filter(side => neighbour(side) >= 0);
+    const firstParts = await read({
+        must: [task],
+        should: sides.map(side => ({ must: neighbourIn(side, ring(side, 0, ADJACENT_WINDOWS_MS[0])) })),
+        must_not: [LATER_PARTS],
+    });
+    const turns: AdjacentTurns = {};
+    await Promise.all(sides.map(async (side) => {
+        turns[side] = pickTurn(firstParts, neighbour(side), anchorMs) ?? await readOpenSide(side);
+    }));
+    return turns;
+}
+
+/**
+ * The turns adjacent to one anchor (message_index ± 1), one point per turn.
+ * In time windows when the anchor's timestamp is known, by index alone
+ * otherwise. Rollback / A-B: SEARCH_ADJACENT_TIME_WINDOW=0 reads by index.
+ */
+function readAdjacentTurns(
+    qdrant: any,
+    collectionName: string,
+    taskId: string,
+    anchor: number,
+    anchorTimestamp: string | undefined,
+    memo?: AdjacentTurnMemo,
+): Promise<AdjacentTurns> {
+    // The time is part of the key: a pooled task id holds several messages numbered alike.
+    const key = `${taskId}|${anchor}|${anchorTimestamp ?? ''}`;
+    const known = memo?.get(key);
+    if (known) return known;
+    const anchorMs = anchorTimestamp && process.env.SEARCH_ADJACENT_TIME_WINDOW !== '0' ? Date.parse(anchorTimestamp) : NaN;
+    const reading = Number.isNaN(anchorMs)
+        ? readAdjacentTurnsByIndex(qdrant, collectionName, taskId, anchor)
+        : readAdjacentTurnsInTime(qdrant, collectionName, taskId, anchor, anchorMs);
+    if (memo) {
+        memo.set(key, reading);
+        // A failed read is not kept: the next caller reads again, as it did before.
+        reading.catch(() => memo.delete(key));
+    }
+    return reading;
+}
+
+/**
+ * #2609 V3 (rubric (c) — surrounding context): for each retained task, fetch
+ * the conversation turns adjacent to the best chunk (message_index ± 1) so a
+ * "decision" hit carries the turn that motivated it, not just the matched
+ * fragment. The read is `readAdjacentTurns`; the groups are read
+ * ADJACENT_READ_CONCURRENCY at a time.
  *
  * Non-blocking by design: any failure leaves the group without context —
  * search results are never dropped or delayed by context expansion.
@@ -2067,62 +2257,30 @@ function excerptFromStart(content: string, maxChars: number): string {
  * Must run AFTER grouping + diversify + Postgres enrichment + cross-task dedup,
  * so no fetch is spent on a group that a later stage would prune.
  */
-async function attachConversationContext(groups: GroupedTask[], qdrant: any, collectionName: string): Promise<number> {
+async function attachConversationContext(groups: GroupedTask[], qdrant: any, collectionName: string, memo?: AdjacentTurnMemo): Promise<number> {
     if (process.env.SEARCH_CONTEXT_EXPANSION === '0') return 0;
     let attached = 0;
-    for (const group of groups) {
-        const anchor = group.chunks[0]?.message_index;
-        if (typeof anchor !== 'number') continue;
+    await forEachBounded(groups, ADJACENT_READ_CONCURRENCY, async (group) => {
+        const rep = group.chunks[0];
+        const anchor = rep?.message_index;
+        if (typeof anchor !== 'number') return;
         try {
-            const scrollResult: any = await qdrant.scroll(collectionName, {
-                filter: {
-                    // Exact match on the two neighbors only (see function doc):
-                    // must(task) + at-least-one(should) — the anchor's own
-                    // chunks are never fetched, so a heavily chunked anchor
-                    // cannot saturate the page before the neighbors show up.
-                    must: [
-                        { key: 'task_id', match: { value: group.taskId } },
-                    ],
-                    should: [
-                        { key: 'message_index', match: { value: anchor - 1 } },
-                        { key: 'message_index', match: { value: anchor + 1 } },
-                    ],
-                },
-                limit: 12,
-                with_vector: false,
-                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index'] },
-            });
-            const points = Array.isArray(scrollResult?.points)
-                ? scrollResult.points
-                : (Array.isArray(scrollResult) ? scrollResult : []);
-            // First page per adjacent message_index (a message may be split into
-            // several chunk_index pages — the turn opening is the useful excerpt).
-            const byMessage = new Map<number, { chunkIndex: number; payload: any }>();
-            for (const p of points) {
-                const payload = p?.payload ?? p;
-                const mi = payload?.message_index;
-                if (typeof mi !== 'number' || mi === anchor) continue;
-                const ci = typeof payload?.chunk_index === 'number' ? payload.chunk_index : 1;
-                const cur = byMessage.get(mi);
-                if (!cur || ci < cur.chunkIndex) byMessage.set(mi, { chunkIndex: ci, payload });
-            }
+            const turns = await readAdjacentTurns(qdrant, collectionName, group.taskId, anchor, chunkPointTimestamps.get(rep), memo);
             const context: NonNullable<GroupedTask['conversation_context']> = {};
-            const before = byMessage.get(anchor - 1);
-            if (before) {
+            if (turns.before) {
                 context.before_turn = {
-                    role: String(before.payload?.role ?? 'unknown'),
+                    role: String(turns.before.role ?? 'unknown'),
                     message_index: anchor - 1,
-                    timestamp: before.payload?.timestamp,
-                    excerpt: excerptFromStart(String(before.payload?.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
+                    timestamp: turns.before.timestamp,
+                    excerpt: excerptFromStart(String(turns.before.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
                 };
             }
-            const after = byMessage.get(anchor + 1);
-            if (after) {
+            if (turns.after) {
                 context.after_turn = {
-                    role: String(after.payload?.role ?? 'unknown'),
+                    role: String(turns.after.role ?? 'unknown'),
                     message_index: anchor + 1,
-                    timestamp: after.payload?.timestamp,
-                    excerpt: excerptFromStart(String(after.payload?.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
+                    timestamp: turns.after.timestamp,
+                    excerpt: excerptFromStart(String(turns.after.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
                 };
             }
             if (context.before_turn || context.after_turn) {
@@ -2132,8 +2290,70 @@ async function attachConversationContext(groups: GroupedTask[], qdrant: any, col
         } catch {
             // Non-blocking: a task without context is still a valid search result.
         }
-    }
+    });
     return attached;
+}
+
+/** The chunk that stands for a group when one of its adjacent turns is a passage. */
+function adjacentPassageChunk(group: GroupedTask, turns: AdjacentTurns): GroupedTask['chunks'][number] | undefined {
+    const rep = group.chunks[0];
+    const anchor = rep.message_index as number;
+    // Prefer the longer qualifying neighbor; both directions are the
+    // same distance from the anchor, so length is the only criterion.
+    let best: { message_index: number; payload: any; excerpt: string; harnessKind: HarnessTurnKind | null; agentKind: AgentReportKind | null } | undefined;
+    for (const [mi, payload] of [[anchor + 1, turns.after], [anchor - 1, turns.before]] as const) {
+        if (!payload) continue;
+        const role = String(payload.role ?? 'unknown');
+        if (role !== 'user' && role !== 'assistant') continue;
+        const excerpt = excerptFromStart(String(payload.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS);
+        // #4939: the excerpt is cut FROM THE START (`excerptFromStart`), so
+        // the anchored classifier applies to it — a neighbouring compaction
+        // summary must not be promoted as the group's representative, and
+        // the stored chunk must carry the kind it was judged by.
+        // #5367: a neighbour the transcript marked as harness-written (a
+        // command body) opens with no envelope — its carried kind is the
+        // only thing that tells it.
+        const harnessKind = effectiveHarnessTurnKindOf(payload.harness_turn_kind, excerpt);
+        // #4992: same contract for the agent REPORT — a neighbouring cycle
+        // report must not be promoted as the group's representative either.
+        const agentKind = effectiveAgentReportKind(excerpt, role);
+        // #4992 (iii): an assistant neighbour is NOT skipped. Decision
+        // ai-01 of 2026-12-14 removed the adjacent-promotion skip with
+        // the malus: the promoted chunk is composed as on `main`, and
+        // the q4 rubric judges the role it carries.
+        if (!isPassageChunk({
+            snippet: excerpt,
+            chunk_type: 'message_exchange',
+            role,
+            tool_continuation_status: 'not_tool_result',
+            harness_turn_kind: harnessKind,
+            agent_report_kind: agentKind,
+        } as GroupedTask['chunks'][number])) continue;
+        if (!best || excerpt.length > best.excerpt.length) {
+            best = { message_index: mi, payload, excerpt, harnessKind, agentKind };
+        }
+    }
+    if (!best) return undefined;
+    const derived: GroupedTask['chunks'][number] = {
+        score: group.best_score,
+        relevance: rep?.relevance ?? group.relevance,
+        snippet: best.excerpt,
+        machine_output_kind: null,
+        harness_turn_kind: best.harnessKind,
+        agent_report_kind: best.agentKind,
+        tool_continuation_status: 'not_tool_result',
+        chunk_type: 'message_exchange',
+        role: String(best.payload?.role ?? 'unknown'),
+        relative_time: best.payload?.timestamp ?? rep?.relative_time ?? '',
+        message_position: undefined,
+        message_index: best.message_index,
+        drill_down: buildDrillDown(group.taskId, best.message_index, group.conversation_stats?.total_messages),
+        tool_name: undefined,
+        has_error: undefined,
+    };
+    // The context expansion reads around this turn once it is the representative.
+    rememberPointTimestamp(derived, best.payload?.timestamp);
+    return derived;
 }
 
 /**
@@ -2145,7 +2365,7 @@ async function attachConversationContext(groups: GroupedTask[], qdrant: any, col
  * the page cannot promote what the recall never surfaced as a chunk, but the
  * adjacent turn costs one scroll and IS the passage the rubric asks for.
  *
- * This pre-pass fetches that turn (same exact-index scroll as
+ * This pre-pass fetches that turn (`readAdjacentTurns`, the read of
  * attachConversationContext) for at most `shortfall + 3` non-passage
  * candidates and stashes a derived chunk keyed by group. composePassageSlots
  * treats stashed groups as slot-eligible (demotion-immune, promotable); the
@@ -2160,99 +2380,28 @@ export async function collectAdjacentPassageCandidates(
     qdrant: any,
     collectionName: string,
     stash: Map<GroupedTask, GroupedTask['chunks'][number]>,
+    memo?: AdjacentTurnMemo,
 ): Promise<number> {
     if (shortfall <= 0 || process.env.SEARCH_CONTEXT_EXPANSION === '0') return 0;
     const maxFetches = shortfall + 3;
+    const anchored = targets.filter(group => typeof group.chunks[0]?.message_index === 'number');
     let fetches = 0;
-    for (const group of targets) {
-        if (stash.size >= shortfall || fetches >= maxFetches) break;
-        const anchor = group.chunks[0]?.message_index;
-        if (typeof anchor !== 'number') continue;
-        fetches++;
-        try {
-            const scrollResult: any = await qdrant.scroll(collectionName, {
-                filter: {
-                    must: [
-                        { key: 'task_id', match: { value: group.taskId } },
-                    ],
-                    should: [
-                        { key: 'message_index', match: { value: anchor - 1 } },
-                        { key: 'message_index', match: { value: anchor + 1 } },
-                    ],
-                },
-                limit: 12,
-                with_vector: false,
-                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index', 'harness_turn_kind'] },
-            });
-            const points = Array.isArray(scrollResult?.points)
-                ? scrollResult.points
-                : (Array.isArray(scrollResult) ? scrollResult : []);
-            const byMessage = new Map<number, { chunkIndex: number; payload: any }>();
-            for (const p of points) {
-                const payload = p?.payload ?? p;
-                const mi = payload?.message_index;
-                if (typeof mi !== 'number' || mi === anchor) continue;
-                const ci = typeof payload?.chunk_index === 'number' ? payload.chunk_index : 1;
-                const cur = byMessage.get(mi);
-                if (!cur || ci < cur.chunkIndex) byMessage.set(mi, { chunkIndex: ci, payload });
+    while (stash.size < shortfall && fetches < maxFetches && fetches < anchored.length) {
+        // Read together as many groups as are still needed if each yields a
+        // passage: never one read more than the walk one by one would make.
+        const wave = anchored.slice(fetches, fetches + Math.min(shortfall - stash.size, maxFetches - fetches, ADJACENT_READ_CONCURRENCY));
+        fetches += wave.length;
+        const waveTurns = await Promise.allSettled(wave.map(group => readAdjacentTurns(
+            qdrant, collectionName, group.taskId, group.chunks[0].message_index as number, chunkPointTimestamps.get(group.chunks[0]), memo,
+        )));
+        for (const [i, group] of wave.entries()) {
+            const read = waveTurns[i];
+            try {
+                const derived = read.status === 'fulfilled' ? adjacentPassageChunk(group, read.value) : undefined;
+                if (derived) stash.set(group, derived);
+            } catch {
+                // Non-blocking: a group without an adjacent passage stays as measured.
             }
-            // Prefer the longer qualifying neighbor; both directions are the
-            // same distance from the anchor, so length is the only criterion.
-            let best: { message_index: number; payload: any; excerpt: string; harnessKind: HarnessTurnKind | null; agentKind: AgentReportKind | null } | undefined;
-            for (const mi of [anchor + 1, anchor - 1]) {
-                const turn = byMessage.get(mi);
-                if (!turn) continue;
-                const role = String(turn.payload?.role ?? 'unknown');
-                if (role !== 'user' && role !== 'assistant') continue;
-                const excerpt = excerptFromStart(String(turn.payload?.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS);
-                // #4939: the excerpt is cut FROM THE START (`excerptFromStart`), so
-                // the anchored classifier applies to it — a neighbouring compaction
-                // summary must not be promoted as the group's representative, and
-                // the stored chunk must carry the kind it was judged by.
-                // #5367: a neighbour the transcript marked as harness-written (a
-                // command body) opens with no envelope — its carried kind is the
-                // only thing that tells it.
-                const harnessKind = effectiveHarnessTurnKindOf(turn.payload?.harness_turn_kind, excerpt);
-                // #4992: same contract for the agent REPORT — a neighbouring cycle
-                // report must not be promoted as the group's representative either.
-                const agentKind = effectiveAgentReportKind(excerpt, role);
-                // #4992 (iii): an assistant neighbour is NOT skipped. Decision
-                // ai-01 of 2026-12-14 removed the adjacent-promotion skip with
-                // the malus: the promoted chunk is composed as on `main`, and
-                // the q4 rubric judges the role it carries.
-                if (!isPassageChunk({
-                    snippet: excerpt,
-                    chunk_type: 'message_exchange',
-                    role,
-                    tool_continuation_status: 'not_tool_result',
-                    harness_turn_kind: harnessKind,
-                    agent_report_kind: agentKind,
-                } as GroupedTask['chunks'][number])) continue;
-                if (!best || excerpt.length > best.excerpt.length) {
-                    best = { message_index: mi, payload: turn.payload, excerpt, harnessKind, agentKind };
-                }
-            }
-            if (!best) continue;
-            const rep = group.chunks[0];
-            stash.set(group, {
-                score: group.best_score,
-                relevance: rep?.relevance ?? group.relevance,
-                snippet: best.excerpt,
-                machine_output_kind: null,
-                harness_turn_kind: best.harnessKind,
-                agent_report_kind: best.agentKind,
-                tool_continuation_status: 'not_tool_result',
-                chunk_type: 'message_exchange',
-                role: String(best.payload?.role ?? 'unknown'),
-                relative_time: best.payload?.timestamp ?? rep?.relative_time ?? '',
-                message_position: undefined,
-                message_index: best.message_index,
-                drill_down: buildDrillDown(group.taskId, best.message_index, group.conversation_stats?.total_messages),
-                tool_name: undefined,
-                has_error: undefined,
-            });
-        } catch {
-            // Non-blocking: a group without an adjacent passage stays as measured.
         }
     }
     return stash.size;
@@ -3161,6 +3310,9 @@ export const searchTasksByContentTool = {
             // skipped entirely when real passage candidates already cover it.
             const poolForSlots = passageSlotPool?.filter(g => pgJoinTaskIds === null || pgJoinTaskIds.has(g.taskId)) ?? [];
             const adjacentStash = new Map<GroupedTask, GroupedTask['chunks'][number]>();
+            // #5801: a group the pre-pass read and did not promote keeps its
+            // anchor, so the context expansion reuses that read.
+            const adjacentTurnMemo: AdjacentTurnMemo = new Map();
             if (isPassageSlotsEnabled()) {
                 const topGroups = groupedResults.slice(0, PASSAGE_SLOT_WINDOW);
                 const needNow = PASSAGE_SLOT_MIN - topGroups.filter(isPassageGroup).length;
@@ -3182,6 +3334,7 @@ export const searchTasksByContentTool = {
                             qdrant,
                             collectionName,
                             adjacentStash,
+                            adjacentTurnMemo,
                         );
                     }
                 }
@@ -3241,7 +3394,7 @@ export const searchTasksByContentTool = {
             // to each retained task's best chunk. Runs after every filter/prune stage
             // so no fetch is wasted; non-blocking on failure; rollback via
             // SEARCH_CONTEXT_EXPANSION=0.
-            const contextAttached = await attachConversationContext(groupedResults, qdrant, collectionName);
+            const contextAttached = await attachConversationContext(groupedResults, qdrant, collectionName, adjacentTurnMemo);
 
             // Cross-machine analysis
             const allHosts = filteredResults.map(r => r.metadata.host_os);
