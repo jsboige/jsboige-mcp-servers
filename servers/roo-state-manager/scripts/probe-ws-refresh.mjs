@@ -22,8 +22,23 @@ export function divergenceSince(reflog, indexedHead, currentHead) {
   return entries[index - 1].ms;
 }
 
+/**
+ * Time after `since` the loop spent on other watched workspaces (#5655): passes
+ * run one at a time, so a queued workspace is not late for it. Reads the pass in
+ * flight (`run_started_at`), else the last finished one.
+ */
+export function busyMsAfter(others, since, now) {
+  return others.reduce((total, other) => {
+    const inFlight = Date.parse(other?.run_started_at ?? '');
+    const start = Number.isFinite(inFlight) ? inFlight : Date.parse(other?.last_run?.started_at ?? '');
+    const end = Number.isFinite(inFlight) ? now : Date.parse(other?.last_run?.finished_at ?? '');
+    const busy = end - Math.max(start, since);
+    return busy > 0 ? total + busy : total;
+  }, 0);
+}
+
 /** Return a machine-readable verdict without modifying the workspace or state. */
-export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleMs, factor, isAlive }) {
+export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleMs, factor, isAlive, others = [] }) {
   if (!armed) return result(0, 'disabled');
   if (!lease) return result(2, 'no-lease');
   if (!Number.isInteger(lease.pid) || lease.pid <= 0 || !Number.isFinite(lease.timestamp)) return result(2, 'invalid-lease');
@@ -34,7 +49,7 @@ export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleM
   if (!Number.isFinite(state.announced_delay_s) || state.announced_delay_s <= 0) return result(3, 'missing-announced-delay');
   const since = divergenceSince(reflog, state.indexed_head, head);
   if (since === null) return result(3, 'indexed-head-not-in-reflog');
-  if (now - since > factor * state.announced_delay_s * 1000) return result(2, 'no-progress');
+  if (now - since - busyMsAfter(others, since, now) > factor * state.announced_delay_s * 1000) return result(2, 'no-progress');
   return result(0, 'within-delay');
 }
 
@@ -83,8 +98,7 @@ function splitList(value) {
   return (value ?? '').split(';').map(entry => entry.trim()).filter(Boolean);
 }
 
-function probeWorkspace(workspace, statePath, leasePath, lease, factor) {
-  const state = readJson(statePath);
+function probeWorkspace(workspace, state, others, leasePath, lease, factor) {
   let head = null;
   let reflog = '';
   try {
@@ -94,7 +108,7 @@ function probeWorkspace(workspace, statePath, leasePath, lease, factor) {
     }
   } catch { /* Missing HEAD/reflog is reported as undetermined, never green. */ }
   // Keep this threshold in sync with WS_REFRESH_LEASE_STALE_MS in ws-refresh-loop.ts.
-  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive });
+  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive, others });
   return { ...verdict, workspace, message: formatVerdict(verdict, leasePath, lease, state, head) };
 }
 
@@ -113,8 +127,9 @@ export function main(args = process.argv.slice(2)) {
   const leasePath = join(dir, 'ws-refresh-loop.lock');
   const lease = readJson(leasePath);
   const legacyPath = join(dir, 'ws-refresh-state.json');
-  return combineVerdicts(workspaces.map(workspace =>
-    probeWorkspace(workspace, statePathFor(workspace, workspaces.length, legacyPath), leasePath, lease, factor)));
+  const states = workspaces.map(workspace => readJson(statePathFor(workspace, workspaces.length, legacyPath)));
+  return combineVerdicts(workspaces.map((workspace, i) =>
+    probeWorkspace(workspace, states[i], states.filter((_, j) => j !== i), leasePath, lease, factor)));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

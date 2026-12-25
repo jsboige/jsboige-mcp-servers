@@ -7,7 +7,14 @@
  */
 import { createHash } from 'crypto';
 import { basename, dirname, join, resolve } from 'path';
-import { defaultWsRefreshStatePath, readWsRefreshState, writeWsRefreshState } from './ws-refresh-loop.js';
+import {
+	defaultWsRefreshStatePath,
+	readWsRefreshState,
+	writeWsRefreshState,
+	type WsRefreshCheckDeps,
+	type WsRefreshLoopConfig,
+} from './ws-refresh-loop.js';
+import type { WsIndexWriterReport } from './ws-index-writer.js';
 
 export interface WsRefreshTarget {
 	workspaceRoot: string;
@@ -74,4 +81,47 @@ export function adoptWsRefreshState(
 		})
 		.sort((a, b) => String(b.state.updated_at).localeCompare(String(a.state.updated_at)));
 	if (freshest && freshest.path !== statePath) writeWsRefreshState(statePath, freshest.state);
+}
+
+export interface WsRefreshWiring {
+	pollSeconds: number;
+	writerIdentity: (workspaceRoot: string) => string;
+	runWriter: (target: WsRefreshTarget & { writer: string }) => Promise<WsIndexWriterReport>;
+	signal?: (writer: string) => WsRefreshCheckDeps['signal'];
+	log: (message: string) => void;
+	/** Test seam; defaults to the per-seat state file. */
+	legacyStatePath?: string;
+}
+
+/**
+ * The loop configuration for the declared targets: one check per workspace, and
+ * the adoption of each workspace's state once the host lease is held. The host
+ * only injects the writer, the signal and the logger.
+ */
+export function buildWsRefreshLoopConfig(targets: WsRefreshTarget[], wiring: WsRefreshWiring): WsRefreshLoopConfig {
+	const legacyPath = wiring.legacyStatePath ?? defaultWsRefreshStatePath();
+	const checks = targets.map(({ workspaceRoot, hashPathPrefix }) => {
+		const writer = wiring.writerIdentity(workspaceRoot);
+		const tag = `[${workspaceRoot}]`;
+		return {
+			workspaceRoot,
+			writer,
+			hashPathPrefix,
+			pollSeconds: wiring.pollSeconds,
+			statePath: wsRefreshStatePathFor(workspaceRoot, targets.length, legacyPath),
+			runWriter: () => wiring.runWriter({ workspaceRoot, hashPathPrefix, writer }),
+			signal: wiring.signal?.(writer),
+			log: (message: string) =>
+				wiring.log(targets.length > 1 && !message.endsWith(tag) ? `${message} ${tag}` : message),
+		};
+	});
+	const [first, ...moreWorkspaces] = checks;
+	return {
+		...first,
+		moreWorkspaces,
+		// Best effort: the historical file names a single workspace, so at most one
+		// record moves. One that cannot be read or moved stays where it is (the
+		// loop logs the failure), and its open escalation is then closed by hand.
+		onLeaseHeld: () => checks.forEach((check) => adoptWsRefreshState(check.workspaceRoot, check.statePath, legacyPath)),
+	};
 }

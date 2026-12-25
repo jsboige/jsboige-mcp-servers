@@ -33,6 +33,9 @@
  *    A commit becomes served at worst one poll after it lands, plus one
  *    incremental run. With several watched workspaces (#5655) the last run
  *    time of each of the others is added, since a commit can wait behind them.
+ *    That figure is a snapshot: another workspace's catch-up can exceed it, so
+ *    `run_started_at` marks the pass in flight and the independent probe
+ *    credits a queued workspace with the time the loop spent elsewhere.
  *    `last_refresh_ms` measures detection→served so the SLO is checkable
  *    against reality.
  *  - STATE = a local JSON file (atomic tmp+rename), per seat: the loop only
@@ -91,6 +94,8 @@ export interface WsRefreshState {
 	announced_delay_s: number | null;
 	/** detection→served of the last successful refresh, in ms. */
 	last_refresh_ms: number | null;
+	/** Set while a writer pass over this workspace is in flight; null/absent otherwise. */
+	run_started_at?: string | null;
 	updated_at: string;
 	/** The open `[DEGRADED]` escalation of the current failure episode; null/absent = none. */
 	degraded_escalation?: WsRefreshEscalation | null;
@@ -412,6 +417,11 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	state.workspace_root = deps.workspaceRoot;
 	state.writer = deps.writer;
 	state.poll_seconds = deps.pollSeconds;
+	// One pass at a time: a marker found here is left over (final write lost).
+	if (state.run_started_at) {
+		state.run_started_at = null;
+		writeWsRefreshState(statePath, state);
+	}
 
 	const head = await readHead(deps.workspaceRoot);
 	if (head === null) {
@@ -440,7 +450,15 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	const startedIso = now().iso;
 	log(`[WsRefresh] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
 	try {
+		state.run_started_at = startedIso;
+		try {
+			writeWsRefreshState(statePath, state);
+		} catch (error) {
+			// The marker only informs the probe — never a reason to skip the pass.
+			log(`[WsRefresh] in-flight marker not written: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		const report = await deps.runWriter();
+		state.run_started_at = null;
 		const finished = now();
 		const run: WsRefreshRunRecord = {
 			started_at: startedIso,
@@ -488,6 +506,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	} catch (error) {
+		state.run_started_at = null;
 		const finished = now();
 		const message = error instanceof Error ? error.message : String(error);
 		state.consecutive_failures += 1;
@@ -577,7 +596,20 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 		config.log?.(`[WsRefresh] state adoption failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	const targets: WsRefreshCheckDeps[] = [config, ...(config.moreWorkspaces ?? [])];
-	const lastRunMs = (target: WsRefreshCheckDeps) =>
+	// No pass runs yet, so an in-flight marker found now was left by a host that
+	// died mid-pass. All are dropped before the first one starts: the probe would
+	// otherwise credit that time to the workspaces queued behind it.
+	for (const target of targets) {
+		const statePath = target.statePath ?? defaultWsRefreshStatePath();
+		const state = readWsRefreshState(statePath);
+		if (!state?.run_started_at) continue;
+		try {
+			writeWsRefreshState(statePath, { ...state, run_started_at: null });
+		} catch (error) {
+			config.log?.(`[WsRefresh] stale in-flight marker not cleared: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	const lastRunMs =(target: WsRefreshCheckDeps) =>
 		readWsRefreshState(target.statePath ?? defaultWsRefreshStatePath())?.last_run?.elapsed_ms ?? 0;
 	const checkDeps = targets.length === 1 ? targets : targets.map((target) => ({
 		...target,
@@ -659,7 +691,7 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 					// checkWsRefreshOnce already catches its own writer errors; this
 					// belt is for the seams themselves (state file unwritable…), and
 					// keeps one workspace from holding back the others (#5655).
-					config.log?.(
+					(deps.log ?? config.log)?.(
 						`[WsRefresh] tick crashed: ${error instanceof Error ? error.message : String(error)} [${deps.workspaceRoot}]`
 					);
 				}

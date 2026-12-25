@@ -607,7 +607,7 @@ class RooStateManagerServer {
             if (process.env.WS_INDEX_REFRESH_ENABLED !== 'true') {
                 return; // default off — not a warning, the loop is opt-in per seat
             }
-            const { parseWsRefreshTargets, wsRefreshStatePathFor, adoptWsRefreshState } =
+            const { parseWsRefreshTargets, buildWsRefreshLoopConfig } =
                 await import('./services/code-index/ws-refresh-targets.js');
             const { targets, error: configError } = parseWsRefreshTargets(process.env);
             if (configError) {
@@ -649,35 +649,24 @@ class RooStateManagerServer {
                 );
                 return;
             }
-            const checks = targets.map(({ workspaceRoot, hashPathPrefix }) => {
-                const writer = resolveWsWriterIdentity(workspaceRoot, stateMachineId);
-                return {
+            const config = buildWsRefreshLoopConfig(targets, {
+                pollSeconds,
+                writerIdentity: (workspaceRoot) => resolveWsWriterIdentity(workspaceRoot, stateMachineId),
+                runWriter: ({ workspaceRoot, hashPathPrefix, writer }) => runWsIndexWriter({
+                    client: getQdrantClient() as any,
                     workspaceRoot,
                     writer,
                     hashPathPrefix,
-                    pollSeconds,
-                    statePath: wsRefreshStatePathFor(workspaceRoot, targets.length),
-                    runWriter: () => runWsIndexWriter({
-                        client: getQdrantClient() as any,
-                        workspaceRoot,
-                        writer,
-                        hashPathPrefix,
-                        dryRun: false, // the loop IS the live writer — never dry here
-                        embeddingModelId: getCodebaseEmbeddingModel(),
-                        embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
-                        embed: embedCodebaseTexts,
-                    }),
-                    signal: createWsRefreshDashboardSignal(writer),
-                    log: (message: string) =>
-                        logger.info(targets.length > 1 ? `${message} [${workspaceRoot}]` : message),
-                };
+                    dryRun: false, // the loop IS the live writer — never dry here
+                    embeddingModelId: getCodebaseEmbeddingModel(),
+                    embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
+                    embed: embedCodebaseTexts,
+                }),
+                signal: createWsRefreshDashboardSignal,
+                log: (message) => logger.info(message),
             });
-            const [first, ...moreWorkspaces] = checks;
-            startWsRefreshLoopWithRetry({
-                ...first,
-                moreWorkspaces,
-                onLeaseHeld: () => checks.forEach((check) => adoptWsRefreshState(check.workspaceRoot, check.statePath)),
-            });
+            startWsRefreshLoopWithRetry(config);
+            const checks = [config, ...(config.moreWorkspaces ?? [])];
             logger.info(
                 `🔄 [WsRefresh] boucle armée sur ${checks.map((c) => `${c.workspaceRoot} (writer ${c.writer})`).join(', ')} ` +
                 `(poll ${pollSeconds}s)`

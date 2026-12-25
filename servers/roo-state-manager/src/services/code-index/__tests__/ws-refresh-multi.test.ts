@@ -7,7 +7,7 @@
  * that follows its workspace when the list changes shape.
  */
 import { describe, test, expect, afterEach, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import type { WsIndexWriterReport } from '../ws-index-writer.js';
@@ -19,7 +19,13 @@ import {
 	type WsRefreshCheckDeps,
 	type WsRefreshState,
 } from '../ws-refresh-loop.js';
-import { adoptWsRefreshState, parseWsRefreshTargets, wsRefreshStatePathFor } from '../ws-refresh-targets.js';
+import {
+	adoptWsRefreshState,
+	buildWsRefreshLoopConfig,
+	parseWsRefreshTargets,
+	wsRefreshStatePathFor,
+	type WsRefreshWiring,
+} from '../ws-refresh-targets.js';
 // @ts-expect-error The independent Node CLI is plain JavaScript.
 import { combineVerdicts, statePathFor } from '../../../../scripts/probe-ws-refresh.mjs';
 
@@ -150,6 +156,146 @@ describe('ws-refresh loop with several workspaces (#5655)', () => {
 			cancel: () => {},
 		});
 		expect(seen).toEqual(['held', 'armed']);
+	});
+
+	test('the adoption hook never runs when another process holds the lease', () => {
+		const dir = tempDir();
+		const leasePath = join(dir, 'loop.lock');
+		writeFileSync(leasePath, JSON.stringify({ pid: process.pid === 4 ? 5 : 4, timestamp: Date.now() }));
+		let adopted = false;
+		expect(() => startWsRefreshLoop({
+			...target(dir, 'one', async () => report()),
+			leasePath,
+			onLeaseHeld: () => { adopted = true; },
+			schedule: () => 1,
+			cancel: () => {},
+		})).toThrow(/held by another process/);
+		expect(adopted).toBe(false);
+	});
+
+	test('a pass marks itself in flight, and the marker is gone once it settles', async () => {
+		const dir = tempDir();
+		const seen: Array<string | null | undefined> = [];
+		const statePath = join(dir, 'one.json');
+		const targets = [target(dir, 'one', async () => {
+			seen.push(readWsRefreshState(statePath)?.run_started_at);
+			return report();
+		})];
+		const { round } = startOnManualTimers(dir, targets);
+		await round();
+
+		expect(seen).toEqual([expect.stringMatching(/^\d{4}-\d\d-\d\dT/)]);
+		expect(readWsRefreshState(statePath)?.run_started_at).toBeNull();
+	});
+
+	test('markers left by a dead host are dropped before the first pass, on every workspace', async () => {
+		const dir = tempDir();
+		const seen: Array<string | null | undefined> = [];
+		let targets: WsRefreshCheckDeps[] = [];
+		targets = [
+			target(dir, 'first', async () => {
+				seen.push(readWsRefreshState(targets[1].statePath!)?.run_started_at);
+				return report();
+			}),
+			target(dir, 'died-mid-pass', async () => report()),
+		];
+		writeWsRefreshState(targets[1].statePath!, {
+			workspace_root: targets[1].workspaceRoot, writer: 'seat:x', poll_seconds: 120, indexed_head: null,
+			last_run: null, last_error: null, consecutive_failures: 0, retry_not_before_ms: 0,
+			announced_delay_s: null, last_refresh_ms: null, updated_at: '2026-12-01T00:00:00Z',
+			run_started_at: '2026-12-01T00:00:00Z',
+		});
+		const { round } = startOnManualTimers(dir, targets);
+		await round();
+
+		expect(seen).toEqual([null]);
+	});
+});
+
+describe('buildWsRefreshLoopConfig — the host wiring (#5655)', () => {
+	function wiring(dir: string, overrides: Partial<WsRefreshWiring> = {}): WsRefreshWiring {
+		return {
+			pollSeconds: 120,
+			writerIdentity: (workspaceRoot) => `seat:${workspaceRoot}`,
+			runWriter: async () => report(),
+			log: () => {},
+			legacyStatePath: join(dir, 'ws-refresh-state.json'),
+			...overrides,
+		};
+	}
+
+	const two = (dir: string) => [
+		{ workspaceRoot: join(dir, 'a'), hashPathPrefix: 'prefix-a' },
+		{ workspaceRoot: join(dir, 'b'), hashPathPrefix: 'prefix-b' },
+	];
+
+	test('every declared workspace is refreshed, with its own writer, prefix and state file', async () => {
+		const dir = tempDir();
+		const targets = two(dir);
+		const calls: unknown[] = [];
+		const config = buildWsRefreshLoopConfig(targets, wiring(dir, {
+			runWriter: async (run) => { calls.push(run); return report(); },
+		}));
+		const checks = [config, ...(config.moreWorkspaces ?? [])];
+		expect(new Set(checks.map((c) => c.statePath)).size).toBe(2);
+
+		const queue: Array<() => void> = [];
+		startWsRefreshLoop({
+			...config,
+			readHead: async () => HEAD,
+			moreWorkspaces: config.moreWorkspaces?.map((c) => ({ ...c, readHead: async () => HEAD })),
+			leasePath: join(dir, 'loop.lock'),
+			schedule: (fn) => { queue.push(fn); return queue.length; },
+			cancel: () => {},
+		});
+		queue.shift()!();
+		await vi.waitFor(() => expect(queue.length).toBe(1));
+
+		expect(calls).toEqual(targets.map((t) => ({ ...t, writer: `seat:${t.workspaceRoot}` })));
+		for (const check of checks) {
+			expect(readWsRefreshState(check.statePath!)).toMatchObject({ workspace_root: check.workspaceRoot, indexed_head: HEAD });
+		}
+	});
+
+	test('log lines name the workspace once, and only when there are several', () => {
+		const dir = tempDir();
+		const logs: string[] = [];
+		const targets = two(dir);
+		const several = buildWsRefreshLoopConfig(targets, wiring(dir, { log: (m) => logs.push(m) }));
+		several.moreWorkspaces![0].log!('pass done');
+		several.moreWorkspaces![0].log!(`tick crashed [${targets[1].workspaceRoot}]`);
+		buildWsRefreshLoopConfig([targets[0]], wiring(dir, { log: (m) => logs.push(m) })).log!('pass done');
+
+		expect(logs).toEqual([
+			`pass done [${targets[1].workspaceRoot}]`,
+			`tick crashed [${targets[1].workspaceRoot}]`,
+			'pass done',
+		]);
+	});
+
+	test('a state that cannot be adopted is logged, and the loop still arms', () => {
+		const dir = tempDir();
+		const logs: string[] = [];
+		const config = buildWsRefreshLoopConfig(two(dir), wiring(dir, { log: (m) => logs.push(m) }));
+		// The single-workspace record names the second target, whose new path is blocked.
+		const blocked = config.moreWorkspaces![0];
+		writeWsRefreshState(join(dir, 'ws-refresh-state.json'), {
+			workspace_root: blocked.workspaceRoot, writer: 'seat:x', poll_seconds: 120, indexed_head: HEAD,
+			last_run: null, last_error: null, consecutive_failures: 0, retry_not_before_ms: 0,
+			announced_delay_s: null, last_refresh_ms: null, updated_at: '2026-12-01T00:00:00Z',
+		});
+		mkdirSync(blocked.statePath!, { recursive: true });
+
+		let armed = 0;
+		startWsRefreshLoop({
+			...config,
+			leasePath: join(dir, 'loop.lock'),
+			schedule: () => { armed++; return 1; },
+			cancel: () => {},
+		});
+
+		expect(armed).toBe(1);
+		expect(logs.some((m) => m.includes('state adoption failed'))).toBe(true);
 	});
 });
 
