@@ -598,6 +598,26 @@ describe('plan-block-backfill — what is refused, and why (#5616)', () => {
     expect(block.reason).toContain('8 of the block\'s 8 rows elsewhere');
   });
 
+  test('row-held-elsewhere, in the head: a row the store holds above is not planned again', async () => {
+    // The transcript's rows 0 and 1 are the head; the store holds row 1 at its
+    // top, out of order and out of the window of a local transposition.
+    // Planning both rows would write row 1 twice.
+    const { rows, file } = await referenceRows([
+      line(0, 0), line(1, 11), line(2, 2), line(3, 3), line(4, 4), line(5, 5),
+      line(6, 6), line(7, 7), line(8, 8), line(9, 9), line(10, 10),
+    ]);
+
+    const { report } = await plan(rows, [2, 3, 4, 5, 6, 7, 8, 9, 10, 1], { transcriptPath: file });
+
+    expect(report.refusedByRefusal['row-held-elsewhere']).toBe(1);
+    expect(report.plannedBlocks).toBe(0);
+    expect(report.rowsToInsert).toBe(0);
+    expect(report.missingRows).toBe(1);
+    expect(report.accountingGap).toBe(-1);
+    const [block] = report.blocks;
+    expect(block).toMatchObject({ afterSeq: -1, beforeSeq: 0, status: 'refused', refusal: 'row-held-elsewhere', rows: 2 });
+  });
+
   test('ambiguous-head: the row stored at seq 0 occurs twice in the transcript — the head\'s length is not proven', async () => {
     // The SAME row twice (role, instant and text): the embedding takes the first
     // copy, the head it leaves is ambiguous by construction.
@@ -735,8 +755,11 @@ describe('plan-block-backfill — it fails closed, and it writes nothing', () =>
   });
 
   test('the source holds no write path at all — not an upsert, not a writer, not an apply flag', async () => {
+    // Reads names in the source: a write under a name absent from this list is not seen.
     const source = await fs.readFile(path.join(HERE, '..', 'plan-block-backfill.ts'), 'utf-8');
 
+    expect(source).not.toMatch(/from '(?:node:)?(?:fs|fs\/promises|pg)'/);
+    expect(source).not.toMatch(/\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+[a-z_"]/);
     expect(source).not.toMatch(/\bupsertMessages\b/);
     expect(source).not.toMatch(/\bgetUnifiedStoreWriter\b/);
     expect(source).not.toMatch(/\binsertMessages\b/);

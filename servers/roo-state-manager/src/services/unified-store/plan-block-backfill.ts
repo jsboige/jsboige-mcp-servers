@@ -951,6 +951,13 @@ export async function planBlockBackfill(
         report.refusedRows += rows;
         report.refusedByRefusal[refusal]++;
       };
+      // Same rule for the head and for a median block: inserting a row the
+      // store already holds elsewhere would write it twice.
+      const refuseHeldElsewhere = () =>
+        refuse(
+          'row-held-elsewhere',
+          `the store holds ${heldElsewhere} of the block's ${rows} rows elsewhere, out of order — an insertion cannot put the session back in order, nothing was planned`
+        );
 
       if (run.right === null) {
         // The rows past the last anchor: the missing END (#5266). Not a block,
@@ -981,6 +988,8 @@ export async function planBlockBackfill(
             'ambiguous-head',
             `the row stored at seq 0 occurs ${edgeTwins} times in the transcript — the head's length is not proven, nothing was planned`
           );
+        } else if (heldElsewhere > 0) {
+          refuseHeldElsewhere();
         }
       } else if (beforeSeq <= afterSeq) {
         refuse(
@@ -997,10 +1006,7 @@ export async function planBlockBackfill(
             ' — the block\'s place among them is not proven, nothing was planned'
         );
       } else if (heldElsewhere > 0) {
-        refuse(
-          'row-held-elsewhere',
-          `the store holds ${heldElsewhere} of the block's ${rows} rows elsewhere, out of order — an insertion cannot put the session back in order, nothing was planned`
-        );
+        refuseHeldElsewhere();
       }
 
       if (entry.status === 'planned') {
