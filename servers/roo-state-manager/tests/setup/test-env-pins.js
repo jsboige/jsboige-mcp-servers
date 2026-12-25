@@ -20,7 +20,11 @@
  * SCOPE — the read gates of `pg-read-gates.ts`, the root flag they all depend
  * on (`UNIFIED_STORE_PG_URL`), and the pacer captured at module load
  * (`VectorIndexer.ts:195` — a seat value would make every embedding test pace
- * itself against a production rate).
+ * itself against a production rate). Plus the one host-level loop a seat's
+ * `.env` arms at server start: the workspace refresh loop (#5789). With
+ * `WS_INDEX_REFRESH_ENABLED=true` and its targets, every suite that initializes
+ * the server took the refresh lease under `homedir()`, mocked to `/mock/home`,
+ * i.e. `<drive>:\mock` on Windows.
  */
 
 export const PINNED_TEST_ENV_KEYS = Object.freeze([
@@ -34,6 +38,7 @@ export const PINNED_TEST_ENV_KEYS = Object.freeze([
   'UNIFIED_STORE_HARMONIZATION_PG_PRIMARY',
   'UNIFIED_STORE_INVENTORY_PG_PRIMARY',
   'EMBEDDING_OPS_PER_MINUTE',
+  'WS_INDEX_REFRESH_ENABLED',
 ]);
 
 /**
