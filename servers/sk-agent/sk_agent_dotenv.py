@@ -31,6 +31,7 @@ spaces: no inline comment is stripped).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -42,6 +43,13 @@ log = logging.getLogger("sk-agent.dotenv")
 DOTENV_NAME = ".env"
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _UNQUOTED_SAFE_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./\-]{1,}$")
+# Values that are not a key: the dataclass default and the template
+# placeholders (same pattern as sk_agent_schemas, not imported so that this
+# module stays loadable on its own).
+_NOT_A_KEY = ("", "no-key")
+_PLACEHOLDER_RE = re.compile(r"^YOUR_[A-Z][A-Z0-9_]+_HERE$")
+# (config path, name) already warned about by this process.
+_warned: set[tuple[str, str]] = set()
 
 
 def _unescape_double(inner: str) -> str:
@@ -132,6 +140,44 @@ def read_dotenv(dotenv_path: str | os.PathLike) -> dict[str, str]:
     return parse_dotenv(text)
 
 
+def shadowed_key_names(
+    config_path: str | os.PathLike,
+    dotenv_path: str | os.PathLike | None = None,
+) -> list[str]:
+    """Names whose ``.env`` value differs from a plaintext key that names them.
+
+    Looks at the two files only, never at the environment, so the answer is the
+    same before and after a host restart. Covers ``models[]``, ``embeddings``
+    and ``qdrant`` entries that carry both ``api_key_env`` and a plaintext
+    ``api_key``. Returns sorted names, never a value.
+    """
+    path = Path(dotenv_path) if dotenv_path is not None else dotenv_path_for(config_path)
+    values = read_dotenv(path)
+    if not values:
+        return []
+    try:
+        raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    models = raw.get("models")
+    entries = list(models) if isinstance(models, list) else []
+    entries += [raw.get("embeddings"), raw.get("qdrant")]
+    names: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name, plain = entry.get("api_key_env"), entry.get("api_key")
+        if not isinstance(name, str) or not isinstance(plain, str):
+            continue
+        if plain in _NOT_A_KEY or _PLACEHOLDER_RE.match(plain):
+            continue
+        if name in values and values[name] != plain:
+            names.add(name)
+    return sorted(names)
+
+
 def load_config_dotenv(
     config_path: str | os.PathLike,
     environ: MutableMapping[str, str] | None = None,
@@ -143,6 +189,10 @@ def load_config_dotenv(
     its value (an empty exported value counts as set). Returns the names that
     were set, sorted; never a value. Without a ``.env`` file, returns ``[]``
     and changes nothing.
+
+    A name whose ``.env`` value differs from the plaintext key of an entry that
+    names it is warned about once per process: the variable takes priority, so
+    a stale ``.env`` silently replaces a working key.
     """
     target = os.environ if environ is None else environ
     path = Path(dotenv_path) if dotenv_path is not None else dotenv_path_for(config_path)
@@ -161,4 +211,14 @@ def load_config_dotenv(
             path.name,
             ", ".join(loaded),
         )
+    for name in shadowed_key_names(config_path, path):
+        key = (str(config_path), name)
+        if key not in _warned:
+            _warned.add(key)
+            log.warning(
+                "%s: the value in %s differs from the plaintext api_key of the "
+                "configuration entry naming it; the variable takes priority",
+                name,
+                path.name,
+            )
     return loaded
