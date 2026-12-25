@@ -203,6 +203,14 @@ l'étape 5 tourne, sur le build approuvé, sans noyau ni appel de modèle ; un b
 l'approbation est refusé (`refused-pr-resume-build-changed`). La ligne d'origine du grain, déjà
 `done`, se retire d'abord de la file.
 
+**Commit posé à la main sur la branche de livraison (ms#2213).** La reprise recoupe la branche
+à partir d'`origin/main` (`checkout -B`). Les commits qu'elle porte en plus — un rescellement
+d'opérateur, ou simplement ceux de la tentative précédente — sont d'abord gardés sur
+`<branche>-preserved-<sha10>`, listés dans la trace (`pr.preserved.commits`) et annoncés d'une
+ligne sur stdout. Ils ne sont **pas** rejoués dans la livraison : le geste manuel se refait
+après la reprise. Si git ne peut ni les lister ni écrire la référence, la branche n'est pas
+touchée (`pr-branch-failed`). Rien ne supprime ces références.
+
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 
 Mesuré sur CoursIA#29955 (o136) : le producteur conteste le même majeur à chaque tour et en
