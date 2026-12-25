@@ -11234,6 +11234,11 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                         f"{len(rebased.get('commits') or [])} commit(s) de {rebased.get('author')} "
                         f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
                         f"{', '.join(rebased.get('files') or [])}).\n")
+        conf = (entry.get("integration") or {}).get("conformance") or {}
+        if conf.get("stale_vs_spec"):
+            # ms#2304: `with_fresh_conformance` only rewrites the lines of an entry this run
+            # wrote; a kept entry that the spec has moved past is said here.
+            section += "\n".join(conformance_pr_lines(conf)) + "\n"
         body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
         body_file.write_text(with_fresh_conformance(body, entry.get("integration")) + section,
                              encoding="utf-8")
