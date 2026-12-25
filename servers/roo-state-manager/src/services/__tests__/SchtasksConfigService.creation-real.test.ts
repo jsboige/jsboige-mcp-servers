@@ -132,3 +132,103 @@ describe.skipIf(!isWindows)('SchtasksConfigService — real creation path (#5326
     60_000,
   );
 });
+
+/**
+ * #5326 — a later apply on a task that exists. The real APPLY_SCRIPT runs with the
+ * scheduler cmdlets replaced by functions that drop a marker file when called, so
+ * nothing on the machine is read or written.
+ */
+describe.skipIf(!isWindows)('SchtasksConfigService — definition owned by the installer (#5326)', () => {
+  let root: string;
+
+  const wrote = (kind: 'rewritten' | 'disabled') => fs.existsSync(path.join(root, `${kind}.marker`));
+
+  async function newService(listedTask: string): Promise<SchtasksConfigService> {
+    fs.writeFileSync(
+      path.join(root, 'scripts', 'scheduling', 'fleet-schtasks.json'),
+      JSON.stringify({
+        version: 1,
+        tasks: {
+          [listedTask]: {
+            installer: 'scripts/install-fixture-schtask.ps1',
+            runLevel: 'Limited',
+            requiresElevation: false,
+            dryRunArgs: ['-DryRun'],
+          },
+        },
+      }),
+    );
+    const marker = (kind: string) => path.join(root, `${kind}.marker`).replace(/'/g, "''");
+    const fakes = [
+      "function Get-ScheduledTask { [pscustomobject]@{ State = 'Ready'; Actions = @([pscustomobject]@{ Execute = 'installed.exe'; Arguments = '-File installed.ps1'; WorkingDirectory = '' }); Principal = [pscustomobject]@{ RunLevel = 'Limited' } } }",
+      "function New-ScheduledTaskAction { 'action' }",
+      `function Set-ScheduledTask { Set-Content -LiteralPath '${marker('rewritten')}' -Value x }`,
+      `function Disable-ScheduledTask { Set-Content -LiteralPath '${marker('disabled')}' -Value x }`,
+    ].join('\n');
+    const { PowerShellExecutor: RealExecutor } = await vi.importActual<
+      typeof import('../PowerShellExecutor.js')
+    >('../PowerShellExecutor.js');
+    const real = new RealExecutor({ powershellPath: resolveSchtasksInterpreter(), roosyncBasePath: root });
+    const executor = {
+      executeScript: async (script: string, args: string[], options?: Record<string, unknown>) => {
+        const source = fs.readFileSync(script, 'utf-8');
+        const patched = source.replace("$ErrorActionPreference = 'Stop'", (line) => `${line}\n${fakes}`);
+        if (patched === source) throw new Error('fake scheduler not injected');
+        const copy = path.join(root, 'apply-fake-scheduler.ps1');
+        fs.writeFileSync(copy, patched);
+        return real.executeScript(copy, args, options);
+      },
+    } as any;
+    return new SchtasksConfigService(executor, undefined, root);
+  }
+
+  const source = (state: SchtaskConfig['state'] = 'Ready'): SchtaskConfig => ({
+    taskName: 'Claude-Fixture',
+    taskPath: '\\',
+    execute: 'wscript.exe',
+    arguments: '//B source.vbs',
+    state,
+  });
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'schtasks-owned-real-'));
+    fs.mkdirSync(path.join(root, 'scripts', 'scheduling'), { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['real apply', false],
+    ['dry-run', true],
+  ])('%s: a listed task keeps its action', async (_label, dryRun) => {
+    const service = await newService('Claude-Fixture');
+
+    const result = await service.apply([source()], dryRun);
+
+    expect(result, JSON.stringify(result)).toMatchObject({ success: true, modified: 0, skipped: 1 });
+    expect(result.changes[0].kept).toEqual(['execute', 'arguments']);
+    expect(wrote('rewritten')).toBe(false);
+  }, 60_000);
+
+  it('a listed task still follows the source enabled state', async () => {
+    const service = await newService('Claude-Fixture');
+
+    const result = await service.apply([source('Disabled')]);
+
+    expect(result, JSON.stringify(result)).toMatchObject({ success: true, modified: 1 });
+    expect(result.changes[0].details).toContain('state: disabled');
+    expect(wrote('disabled')).toBe(true);
+    expect(wrote('rewritten')).toBe(false);
+  }, 60_000);
+
+  it('a task the manifest does not list is rewritten from the source', async () => {
+    const service = await newService('Claude-Other');
+
+    const result = await service.apply([source()]);
+
+    expect(result, JSON.stringify(result)).toMatchObject({ success: true, modified: 1 });
+    expect(wrote('rewritten')).toBe(true);
+  }, 60_000);
+});

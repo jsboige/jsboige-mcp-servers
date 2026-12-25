@@ -239,6 +239,41 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     expect(probeArgs[2]).toContain('-DryRun');
   });
 
+  it('a later apply leaves a listed task definition to its installer', async () => {
+    writeManifest({ 'Claude-Fixture': entry() });
+    probes = [{ action: 'skipped', kept: ["execute: 'a' -> 'b'", 'arguments updated'] }];
+
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
+
+    expect(probeArgs[0]).toContain('-KeepAction');
+    expect(installerArgs).toEqual([]);
+    expect(result).toMatchObject({ success: true, created: 0, modified: 0, skipped: 1 });
+    expect(result.changes[0].kept).toEqual(['execute', 'arguments']);
+    expect(result.changes[0].details).toBe(
+      `differs from the source inventory on execute, arguments (${INSTALLER} owns this definition, kept)`,
+    );
+  });
+
+  it('protects a listed task even when creation is not requested', async () => {
+    writeManifest({ 'Claude-Fixture': entry() });
+    probes = [{ action: 'skipped', kept: [] }];
+
+    const result = await service.apply([task('Claude-Fixture')]);
+
+    expect(probeArgs[0]).toContain('-KeepAction');
+    expect(result.changes[0]).toEqual({ taskName: 'Claude-Fixture', action: 'skipped', details: undefined });
+  });
+
+  it('a task the manifest does not list is still updated from the source', async () => {
+    writeManifest({ 'Claude-Other': entry() });
+    probes = [{ action: 'updated', changes: ['arguments updated'] }];
+
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
+
+    expect(probeArgs[0]).not.toContain('-KeepAction');
+    expect(result).toMatchObject({ success: true, modified: 1 });
+  });
+
   it('reports an invisible task as such, not as missing, and runs no installer', async () => {
     writeManifest({ 'Claude-Fixture': entry() });
     probes = [{ action: 'invisible', elevated: false }];

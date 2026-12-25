@@ -8,7 +8,9 @@
  *
  * Issue #5326 - apply creates a missing task by running the installer that the
  * fleet manifest names for it (see SchtasksFleetManifest). It never builds a task
- * itself, never elevates and never lowers a run level.
+ * itself, never elevates and never lowers a run level. A task the manifest lists
+ * keeps its installer's action on every later apply; only its enabled state follows
+ * the source inventory.
  *
  * Reuses PowerShellExecutor for PowerShell execution.
  * @module SchtasksConfigService
@@ -126,6 +128,8 @@ export interface SchtasksChange {
   taskName: string;
   action: 'created' | 'updated' | 'skipped' | 'missing' | 'error';
   details?: string;
+  /** #5326 — action fields that differ from the source and were left to the task's installer */
+  kept?: string[];
 }
 
 /** What APPLY_SCRIPT found for one task */
@@ -137,6 +141,8 @@ interface TaskProbe {
   /** The script's own action word; absent when its output could not be parsed */
   reported?: string;
   changes?: string[];
+  /** Differences the script was told to leave alone (-KeepAction) */
+  kept?: string[];
   elevated?: boolean;
   runLevel?: string;
 }
@@ -152,7 +158,8 @@ param(
     [string]$Arguments,
     [string]$WorkingDirectory,
     [string]$State,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$KeepAction
 )
 $ErrorActionPreference = 'Stop'
 
@@ -208,6 +215,14 @@ try {
         $changes += "workingDirectory updated"
     }
 
+    # #5326 — the action of a task its installer owns is reported, never rewritten
+    $kept = @()
+    if ($KeepAction) {
+        $kept = $changes
+        $changes = @()
+        $needsUpdate = $false
+    }
+
     $stateChange = $null
     if ($State -eq 'Disabled' -and $existing.State -ne 'Disabled') {
         $stateChange = 'state: disabled'
@@ -221,9 +236,9 @@ try {
         if ($needsUpdate -or $null -ne $stateChange) {
             $planned = @($changes)
             if ($null -ne $stateChange) { $planned += $stateChange }
-            @{ action = 'would-update'; taskName = $TaskName; changes = $planned; runLevel = "$($existing.Principal.RunLevel)" } | ConvertTo-Json -Compress
+            @{ action = 'would-update'; taskName = $TaskName; changes = $planned; kept = $kept; runLevel = "$($existing.Principal.RunLevel)" } | ConvertTo-Json -Compress
         } else {
-            @{ action = 'would-skip'; taskName = $TaskName; runLevel = "$($existing.Principal.RunLevel)" } | ConvertTo-Json -Compress
+            @{ action = 'would-skip'; taskName = $TaskName; kept = $kept; runLevel = "$($existing.Principal.RunLevel)" } | ConvertTo-Json -Compress
         }
         exit 0
     }
@@ -238,9 +253,9 @@ try {
         } else {
             Enable-ScheduledTask -TaskName $TaskName
         }
-        @{ action = 'updated'; taskName = $TaskName; changes = @($stateChange) } | ConvertTo-Json -Compress
+        @{ action = 'updated'; taskName = $TaskName; changes = @($stateChange); kept = $kept } | ConvertTo-Json -Compress
     } else {
-        @{ action = 'skipped'; taskName = $TaskName } | ConvertTo-Json -Compress
+        @{ action = 'skipped'; taskName = $TaskName; kept = $kept } | ConvertTo-Json -Compress
     }
 } catch {
     @{ action = 'error'; taskName = $TaskName; error = $_.Exception.Message } | ConvertTo-Json -Compress
@@ -447,22 +462,26 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
     installed: Set<string>,
     createMissing: boolean,
   ): Promise<SchtasksChange> {
+    // A listed task's installer owns its definition: read before any write
+    const entry = findFleetSchtaskEntry(this.rooRoot, task.taskName);
     // Registered moments ago by an installer this apply ran: read it, never rewrite it
-    if (installed.size > 0) {
-      const entry = findFleetSchtaskEntry(this.rooRoot, task.taskName);
-      if (entry && installed.has(path.resolve(this.rooRoot!, entry.installer))) {
-        return this.verifyCreated(task, entry);
-      }
+    if (entry && installed.has(path.resolve(this.rooRoot!, entry.installer))) {
+      return this.verifyCreated(task, entry);
     }
 
-    const probe = await this.applySingleTask(task, dryRun);
+    const probe = await this.applySingleTask(task, dryRun, !!entry);
     if (probe.action === 'missing') {
       return createMissing
         ? this.createMissingTask(task, probe, dryRun, installed)
         : { taskName: probe.taskName, action: 'missing', details: 'Task not found (creation not requested)' };
     }
     if (probe.action === 'invisible') return this.reportInvisibleTask(probe.taskName);
-    return { taskName: probe.taskName, action: probe.action, details: probe.details };
+    const { taskName, action, details } = probe;
+    if (!entry || !probe.kept?.length) return { taskName, action, details };
+
+    const kept = this.changedFields(probe.kept);
+    const note = `differs from the source inventory on ${kept.join(', ')} (${entry.installer} owns this definition, kept)`;
+    return { taskName, action, details: details ? `${details}; ${note}` : note, kept };
   }
 
   /**
@@ -527,10 +546,14 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
       return fail(`${entry.installer} registered the task with RunLevel ${probe.runLevel}, the manifest says Highest`);
     }
 
-    // 'execute: a -> b', 'arguments updated', 'state: disabled' → the field names
-    const differs = [...new Set((probe.changes ?? []).map((c) => c.split(/[: ]/)[0]))];
+    const differs = this.changedFields(probe.changes ?? []);
     const note = differs.length > 0 ? `; differs from the source inventory on ${differs.join(', ')} (installer's values kept)` : '';
     return { taskName, action: 'created', details: `created by ${entry.installer}${note}` };
+  }
+
+  /** 'execute: a -> b', 'arguments updated', 'state: disabled' → the field names */
+  private changedFields(changes: string[]): string[] {
+    return [...new Set(changes.map((c) => c.split(/[: ]/)[0]))];
   }
 
   /** The task exists but this token may not read it: neither missing nor updatable here. */
@@ -561,7 +584,7 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
    * #2406 P1-a — `dryRun` runs the SAME script with -DryRun: the machine state
    * is read and diffed, no Set-/Enable-/Disable-ScheduledTask is ever invoked.
    */
-  private async applySingleTask(task: SchtaskConfig, dryRun?: boolean): Promise<TaskProbe> {
+  private async applySingleTask(task: SchtaskConfig, dryRun?: boolean, keepAction?: boolean): Promise<TaskProbe> {
     // #2406 P1-c — développe les placeholders vers les chemins LOCAUX avant
     // l'exécution : le package est portable, la commande ne l'est pas.
     const localExecute = this.normalizer.denormalizeEmbeddedPaths(task.execute || '');
@@ -587,6 +610,9 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
       if (dryRun) {
         args.push('-DryRun');
       }
+      if (keepAction) {
+        args.push('-KeepAction');
+      }
 
       const result = await this.executor.executeScript(scriptPath, args, { timeout: 15000 });
 
@@ -599,7 +625,7 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
       }
 
       try {
-        const parsed = PowerShellExecutor.parseJsonOutput<{ action: string; taskName: string; changes?: string[]; error?: string; elevated?: boolean; runLevel?: string }>(result.stdout);
+        const parsed = PowerShellExecutor.parseJsonOutput<{ action: string; taskName: string; changes?: string[]; kept?: string[]; error?: string; elevated?: boolean; runLevel?: string }>(result.stdout);
         // Map action to a known set of values.
         // #2406 P1-a — dry-run emissions ('would-update'/'would-skip') map onto
         // the same counters (modified/skipped); the result carries dryRun=true so
@@ -620,6 +646,7 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
           details: parsed.changes?.join('; ') || parsed.error,
           reported: parsed.action,
           changes: parsed.changes,
+          kept: parsed.kept,
           elevated: parsed.elevated,
           runLevel: parsed.runLevel,
         };
