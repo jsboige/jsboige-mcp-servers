@@ -2157,6 +2157,16 @@ async function readAdjacentTurnsByIndex(qdrant: any, collectionName: string, tas
  *     there.
  * There is no unbounded last step: it would bring back the walk of the task
  * and the other session's turn.
+ *
+ * The payload carries no session id, so two limits remain on a pooled task id
+ * whose sessions overlap in time: the point that "goes on" may belong to
+ * another session and hide a neighbour that follows a pause, and a turn of
+ * another session numbered like the neighbour wins when it is the closest in
+ * time.
+ *
+ * At most six requests run at once for one anchor (three per open side). A
+ * request that fails leaves its side without a turn and the other side as
+ * read; only the first request failing fails the read.
  */
 async function readAdjacentTurnsInTime(qdrant: any, collectionName: string, taskId: string, anchor: number, anchorMs: number): Promise<AdjacentTurns> {
     type Side = 'before' | 'after';
@@ -2184,14 +2194,20 @@ async function readAdjacentTurnsInTime(qdrant: any, collectionName: string, task
         let from = 0;
         for (const to of ADJACENT_WINDOWS_MS) {
             const range = ring(side, from, to);
-            const [anyPart, firstPart, conversationGoesOn] = await Promise.all([
+            // Settled, not raced: none is left running once the side has answered,
+            // and a neighbour one request found is not lost to another's failure.
+            const [anyPart, firstPart, conversationGoesOn] = await Promise.allSettled([
                 read({ must: [task, ...neighbourIn(side, range)] }),
                 // The first window's first parts were read by the caller.
                 from ? read({ must: [task, ...neighbourIn(side, range)], must_not: [LATER_PARTS] }) : [],
                 exists({ must: [task, { key: 'timestamp', range }, { key: 'message_index', range: side === 'before' ? { lte: anchor - 2 } : { gte: anchor + 2 } }] }),
             ]);
-            const turn = pickTurn([...firstPart, ...anyPart], neighbour(side), anchorMs);
-            if (turn || conversationGoesOn) return turn;
+            const seen = [firstPart, anyPart].flatMap(r => (r.status === 'fulfilled' ? r.value : []));
+            const turn = pickTurn(seen, neighbour(side), anchorMs);
+            if (turn) return turn;
+            // A failed request says nothing about this ring: stop rather than widen on a store that struggles.
+            if (anyPart.status !== 'fulfilled' || firstPart.status !== 'fulfilled' || conversationGoesOn.status !== 'fulfilled') return undefined;
+            if (conversationGoesOn.value) return undefined;
             if (!from && to < lastWindow && !(await exists({ must: [task,
                 { key: 'timestamp', range: ring(side, to, lastWindow) },
                 { key: 'message_index', range: side === 'before' ? { lte: anchor - 1 } : { gte: anchor + 1 } },
@@ -2209,7 +2225,7 @@ async function readAdjacentTurnsInTime(qdrant: any, collectionName: string, task
     });
     const turns: AdjacentTurns = {};
     await Promise.all(sides.map(async (side) => {
-        turns[side] = pickTurn(firstParts, neighbour(side), anchorMs) ?? await readOpenSide(side);
+        turns[side] = pickTurn(firstParts, neighbour(side), anchorMs) ?? await readOpenSide(side).catch(() => undefined);
     }));
     return turns;
 }
@@ -2389,7 +2405,7 @@ export async function collectAdjacentPassageCandidates(
     while (stash.size < shortfall && fetches < maxFetches && fetches < anchored.length) {
         // Read together as many groups as are still needed if each yields a
         // passage: never one read more than the walk one by one would make.
-        const wave = anchored.slice(fetches, fetches + Math.min(shortfall - stash.size, maxFetches - fetches, ADJACENT_READ_CONCURRENCY));
+        const wave = anchored.slice(fetches, fetches + Math.ceil(Math.min(shortfall - stash.size, maxFetches - fetches, ADJACENT_READ_CONCURRENCY)));
         fetches += wave.length;
         const waveTurns = await Promise.allSettled(wave.map(group => readAdjacentTurns(
             qdrant, collectionName, group.taskId, group.chunks[0].message_index as number, chunkPointTimestamps.get(group.chunks[0]), memo,

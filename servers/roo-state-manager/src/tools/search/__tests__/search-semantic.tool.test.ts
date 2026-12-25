@@ -3657,6 +3657,9 @@ describe('#5801 adjacent turns read around the anchor timestamp', () => {
 		turn('pooled', 6, -100 * DAY, 'after, from the session of April'),
 		turn('pooled', 4, -60, 'before, from the session of the anchor'),
 		turn('pooled', 6, 30, 'after, from the session of the anchor'),
+		// Numbered like a neighbour, closer in time, on the wrong side of the anchor.
+		turn('pooled', 4, 20, 'numbered 4, written after the anchor'),
+		turn('pooled', 6, -20, 'numbered 6, written before the anchor'),
 	];
 
 	test('a turn of another session numbered alike is not returned', async () => {
@@ -3715,6 +3718,47 @@ describe('#5801 adjacent turns read around the anchor timestamp', () => {
 
 		const ctx = (await search()).results[0].conversation_context;
 		expect(ctx.after_turn).toMatchObject({ message_index: 6, timestamp: at(8 * 3600), excerpt: 'the turn after, eight hours later' });
+	});
+
+	test('the last turn of a task is found after a pause, with nothing behind it', async () => {
+		mockQdrantClient.query.mockResolvedValue([anchorHit('tail', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([
+			turn('tail', 4, -3, 'the turn before'),
+			turn('tail', 6, 30 * 3600, 'the last turn, thirty hours later'),
+		]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.after_turn).toMatchObject({ message_index: 6, excerpt: 'the last turn, thirty hours later' });
+	});
+
+	test('a request that fails does not lose the turns the others found', async () => {
+		// The turn after has no first part: its side is read again, beside a look
+		// further along the conversation, which fails here.
+		const parts = [4, 3].map(part => turn('flaky', 6, 30, `after, part ${part}`, { chunk_index: part }));
+		const over = scrollOver([turn('flaky', 4, -2, 'the turn before'), ...parts]);
+		mockQdrantClient.query.mockResolvedValue([anchorHit('flaky', 5)]);
+		mockQdrantClient.scroll.mockImplementation(async (collection: string, opts: any) => {
+			if (opts.with_payload === false) throw new Error('timeout');
+			return over(collection, opts);
+		});
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn.excerpt).toBe('after, part 3');
+	});
+
+	test('a side that cannot be read leaves the other side as read', async () => {
+		const over = scrollOver([turn('half', 4, -2, 'the turn before'), turn('half', 6, 3600, 'the turn after, an hour later')]);
+		mockQdrantClient.query.mockResolvedValue([anchorHit('half', 5)]);
+		let calls = 0;
+		mockQdrantClient.scroll.mockImplementation(async (collection: string, opts: any) => {
+			if (calls++ > 0) throw new Error('timeout');
+			return over(collection, opts);
+		});
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn).toBeUndefined();
 	});
 
 	test('a hole stops the search: the conversation goes on past a turn that was never indexed', async () => {
@@ -3814,6 +3858,22 @@ describe('#5801 adjacent turns read around the anchor timestamp', () => {
 			expect([...stash.keys()].map((g: any) => g.taskId)).toEqual(['a', 'c']);
 			expect(qdrant.seen.reads).toEqual(['a', 'b', 'c']);
 			expect(qdrant.seen.mostInFlight).toBe(2);
+		});
+
+		test('stops at the fetch budget when no group yields a passage', async () => {
+			const qdrant = countingQdrant(() => false);
+			const targets = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(target);
+			const promoted = await collectAdjacentPassageCandidates(targets, 2, qdrant as any, 'coll', new Map());
+			expect(promoted).toBe(0);
+			// shortfall + 3 reads, two at a time, then one.
+			expect(qdrant.seen.reads).toEqual(['a', 'b', 'c', 'd', 'e']);
+			expect(qdrant.seen.mostInFlight).toBe(2);
+		});
+
+		test('a shortfall that is not a whole number still reads, as the walk one by one did', async () => {
+			const qdrant = countingQdrant(() => true);
+			expect(await collectAdjacentPassageCandidates([target('a'), target('b')], 0.5, qdrant as any, 'coll', new Map())).toBe(1);
+			expect(qdrant.seen.reads).toEqual(['a']);
 		});
 
 		test('a read already made in the search is not made again', async () => {
