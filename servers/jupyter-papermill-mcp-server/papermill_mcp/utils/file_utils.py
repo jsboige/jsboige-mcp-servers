@@ -1411,9 +1411,12 @@ class FileUtils:
 
         ``metadata.kernelspec`` and ``metadata.coursia.id`` are refused:
         ``set_notebook_kernelspec`` and ``set_notebook_coursia_id`` own them.
+        So are the members under them and the object holding ``coursia.id``
+        (``metadata.coursia``); the other members of ``coursia`` are written.
         An empty ``set``, a non-object ``metadata`` and a path whose parent
         exists and is not an object are refused too. A missing file, a refusal
-        and a dry run write nothing, and an identity call rewrites nothing.
+        and a dry run write nothing, an identity call rewrites nothing, and
+        no call ever writes into the objects of ``set`` themselves.
 
         Args:
             path: Notebook file to rewrite
@@ -1470,7 +1473,9 @@ class FileUtils:
                         f"metadata.{key}: the value is not JSON-serializable "
                         f"in UTF-8: {e}"
                     ) from e
-            edits.append((key, tuple(key.split(".")), value))
+            # A private copy: the caller's object is never written to, neither
+            # by a later key of the same call (``a`` then ``a.b``) nor on a dry run.
+            edits.append((key, tuple(key.split(".")), copy.deepcopy(value)))
 
         path = Path(path)
         data = path.read_bytes()
@@ -1523,12 +1528,17 @@ class FileUtils:
             key: copy.deepcopy(held(parsed["metadata"], parts))
             for key, parts, _ in edits
         }
-        after = {key: value for key, _, value in edits}
+        # Each key reports the value asked for IT: when a later key of the
+        # call edits inside the object of an earlier one, ``after`` still
+        # holds what that earlier key asked.
+        after = {key: copy.deepcopy(value) for key, _, value in edits}
 
         # An independent model of what the file must become -- the splice
         # never consults it: the original notebook, deep-copied, with the
-        # same dotted updates applied in the order of the call. This is also
-        # where a parent that is not an object is refused, before any splice.
+        # same dotted updates applied in the order of the call, each on its
+        # own copy of the value (an object given to two keys is written to
+        # both, not to one through the other). This is also where a parent
+        # that is not an object is refused, before any splice.
         expected = copy.deepcopy(parsed)
         for _, parts, value in edits:
             target: Any = expected["metadata"]
@@ -1548,7 +1558,7 @@ class FileUtils:
             if value is None:
                 target.pop(parts[-1], None)
             else:
-                target[parts[-1]] = value
+                target[parts[-1]] = copy.deepcopy(value)
 
         created: List[str] = []
         spliced = text

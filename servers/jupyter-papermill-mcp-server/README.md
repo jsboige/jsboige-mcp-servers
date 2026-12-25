@@ -42,7 +42,7 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le membre avant et après sans rien écrire (roo-extensions#5528)
 - `set_notebook_metadata` - Écrire des membres de `metadata` par chemin en points (`cost`, `papermill.output_path`, `execution_signature`, …)
   - La valeur remplace le membre ; `null` le retire ; membre absent : ajouté en tête de son objet, objets parents absents créés ; la valeur s'écrit telle quelle, jamais calculée
-  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture : `kernelspec` et `coursia.id` (outils propres), `set` vide, parent non objet, ambiguïté
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture : `kernelspec` et `coursia.id` (outils propres : le membre, ses sous-membres et l'objet `coursia` qui le contient — `coursia.autre` s'écrit), `set` vide, parent non objet, ambiguïté
   - Résultat : `changed`, `would_change`, `created` (clés ajoutées), `before` / `after` par clé, `reason` ; `dry_run=True` n'écrit rien (roo-extensions#5714)
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)

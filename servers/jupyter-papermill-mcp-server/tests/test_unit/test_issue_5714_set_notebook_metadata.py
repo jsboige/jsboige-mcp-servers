@@ -332,6 +332,53 @@ class TestSplice:
         assert result["before"] == {"a.b": None, "a": None}
         assert json.loads(path.read_bytes())["metadata"]["a"] == "flat"
 
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.asyncio
+    async def test_the_call_never_writes_into_the_set_of_the_caller(
+        self, service, tmp_path, dry_run
+    ):
+        """A parent then its child: the caller's object is left as it was."""
+        path, text = _write(tmp_path)
+        asked = {
+            "papermill": {"output_path": "new.ipynb"},
+            "papermill.output_path": "other.ipynb",
+        }
+
+        result = await service.set_notebook_metadata(str(path), set=asked, dry_run=dry_run)
+
+        assert asked == {
+            "papermill": {"output_path": "new.ipynb"},
+            "papermill.output_path": "other.ipynb",
+        }
+        # Each key is reported as it was asked, not as a later key left its object
+        assert result["after"] == asked
+        assert result["after"]["papermill"] is not asked["papermill"]
+        metadata = json.loads(path.read_bytes())["metadata"]
+        if dry_run:
+            assert path.read_bytes() == text.encode("utf-8")
+            assert metadata["papermill"] == {"input_path": "in.ipynb", "output_path": "out.ipynb"}
+        else:
+            # In the file, the first key replaced the whole object, the second
+            # set its member -- key after key, as asked
+            assert metadata["papermill"] == {"output_path": "other.ipynb"}
+
+    @pytest.mark.asyncio
+    async def test_an_object_given_to_two_keys_is_written_to_both(self, service, tmp_path):
+        """``x``, ``y`` then ``x.a``: ``y`` keeps the object it was given."""
+        path, _ = _write(tmp_path)
+        shared = {"a": 1}
+
+        result = await service.set_notebook_metadata(
+            str(path), set={"x": shared, "y": shared, "x.a": 2}
+        )
+
+        metadata = json.loads(path.read_bytes())["metadata"]
+        assert metadata["x"] == {"a": 2}
+        assert metadata["y"] == {"a": 1}
+        assert shared == {"a": 1}
+        assert result["after"] == {"x": {"a": 1}, "y": {"a": 1}, "x.a": 2}
+        assert result["created"] == ["x", "y"]
+
     @pytest.mark.asyncio
     async def test_an_empty_metadata_object_receives_the_member(self, service, tmp_path):
         notebook = _notebook()
