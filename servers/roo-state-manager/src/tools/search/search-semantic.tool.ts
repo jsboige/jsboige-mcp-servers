@@ -1455,8 +1455,68 @@ interface ToolContinuationDiagnostics {
     agentReportCarried: Partial<Record<AgentReportKind, number>>;
 }
 
+/**
+ * Part 1 of each split message read so far, by point id; `null` = looked up and
+ * not readable. Shared by the refill pre-pass and `classifyToolContinuations`,
+ * so a parent is read from Qdrant once per search (#5791).
+ */
+type ContinuationParents = Map<string, Record<string, any> | null>;
+
+async function readContinuationParents(
+    parentIds: string[], qdrant: any, collectionName: string, parentPayloads: ContinuationParents
+): Promise<void> {
+    const missing = [...new Set(parentIds)].filter(id => !parentPayloads.has(id));
+    if (missing.length === 0) return;
+    for (const id of missing) parentPayloads.set(id, null);
+    try {
+        const points = await qdrant.retrieve(collectionName, {
+            ids: missing,
+            // #2609 review (MAJOR 1): 'chunk_type' is required to classify the
+            // parent with the SAME classifier as every other chunk.
+            // #4992: 'role' — the agent-report classifier never reads the form
+            // alone; the parent's role is what tells a report from a human turn.
+            // #5367: 'harness_turn_kind' — a harness-written user turn (command
+            // body, skill body, …) is a property of the WHOLE message and its
+            // part 1 carries the kind; without it a continuation of a command body
+            // could only be certified human prose.
+            // #4992 (iv): 'source' — the authorship bin of a continuation is its
+            // parent's, source included. One message, one provenance: the source
+            // read here is the one stored on the parent point, never the one the
+            // continuation fragment carries.
+            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind', 'source'] },
+            with_vector: false,
+        });
+        for (const point of points ?? []) {
+            if (point.payload?.chunk_index !== 1) continue;
+            parentPayloads.set(String(point.id), point.payload);
+        }
+    } catch (error) {
+        console.warn('[WARN] #2609: tool-output continuation provenance unavailable:', error instanceof Error ? error.message : String(error));
+    }
+}
+
+/** Part-1 point id of a raw ANN point that is part 2+ of a split message, else null. */
+function continuationParentId(payload: any): string | null {
+    return typeof payload?.original_chunk_id === 'string'
+        && typeof payload?.chunk_index === 'number' && payload.chunk_index > 1
+        && payload?.chunk_type !== 'tool_interaction'
+        ? splitChunkId(payload.original_chunk_id, 1)
+        : null;
+}
+
+/** Text of a part 1; empty proves nothing and leaves its continuations unresolved. */
+function continuationParentText(parent: Record<string, any>): string {
+    return String(parent.content ?? parent.content_summary ?? '');
+}
+
+/** The one verdict on a part 1, shared by the refill pre-pass and the final filter. */
+function continuationParentMachineKind(parent: Record<string, any>): MachineOutputKind | null {
+    const text = continuationParentText(parent);
+    return text ? classifyMachineOutput(parent.chunk_type, text) : null;
+}
+
 async function classifyToolContinuations(
-    results: RawSearchResult[], qdrant: any, collectionName: string
+    results: RawSearchResult[], qdrant: any, collectionName: string, parentPayloads: ContinuationParents
 ): Promise<ToolContinuationDiagnostics> {
     const candidates = results.filter(r =>
         r.originalChunkId && (r.chunkIndex ?? 1) > 1
@@ -1476,112 +1536,93 @@ async function classifyToolContinuations(
         parents.set(parentId, siblings);
     }
 
-    try {
-        const points = await qdrant.retrieve(collectionName, {
-            ids: [...parents.keys()],
-            // #2609 review (MAJOR 1): 'chunk_type' is required to classify the
-            // parent with the SAME classifier as every other chunk.
-            // #4992: 'role' — the agent-report classifier never reads the form
-            // alone; the parent's role is what tells a report from a human turn.
-            // #5367: 'harness_turn_kind' — a harness-written user turn (command
-            // body, skill body, …) is a property of the WHOLE message and its
-            // part 1 carries the kind; without it a continuation of a command body
-            // could only be certified human prose.
-            // #4992 (iv): 'source' — the authorship bin of a continuation is its
-            // parent's, source included. One message, one provenance: the source
-            // read here is the one stored on the parent point, never the one the
-            // continuation fragment carries.
-            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind', 'source'] },
-            with_vector: false,
-        });
-        for (const point of points ?? []) {
-            if (point.payload?.chunk_index !== 1) continue;
-            const original = String(point.payload?.content ?? point.payload?.content_summary ?? '');
-            // #2609 review (MAJOR 1): the parent is classified with the SAME
-            // classifier as any other chunk. The marker-only test could not see a
-            // dense JSON parent nor an <environment_details> block, so those
-            // continuations were certified 'not_tool_result' (i.e. human) and the
-            // golden gates counted them as human-authored passages. An empty parent
-            // proves nothing: it stays unresolved ('unknown', fail-closed).
-            const parentKind = original ? classifyMachineOutput(point.payload?.chunk_type, original) : null;
-            // #4992: a harness envelope and an agent REPORT are properties of the
-            // WHOLE message, and only its first part opens with them. Provenance
-            // resolved the parent as "not machine output" and stopped there, so a
-            // continuation of a compaction summary was certified human-authored
-            // prose (measured live 07/12: part 3 of a compaction summary of the
-            // #4992 bench task was returned as the TOP passage, with no kind).
-            // The continuation inherits the kind the parent was recognised by,
-            // under the same policy switch as every other consumer.
-            const parentHarnessKind = original ? effectiveHarnessTurnKindOf(point.payload?.harness_turn_kind, original) : null;
-            const parentAgentReportKind = original ? effectiveAgentReportKind(original, point.payload?.role) : null;
-            // #4992 (a)/(iii): authorship is a property of the WHOLE message as
-            // well: the continuation is judged on its parent's role (part 1 of
-            // the same message) — a continuation carries no role of its own to
-            // consult. The kind is CARRIED for provenance only: no score change,
-            // so the rendered output stays that of `main`. When a stronger class
-            // already recognised the parent (machine output, harness envelope,
-            // agent report) the chunk is already labelled once.
-            const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
-                ? effectiveAssistantTurnKind(point.payload?.role)
-                : null;
-            for (const result of parents.get(String(point.id)) ?? []) {
-                if (!original) continue;
-                // 'not_tool_result' is reserved for a PROVEN non-machine parent
-                // (the classifier returned null). Any recognised machine output is
-                // 'tool_result'; its exact kind travels in machineOutputKind.
-                result.toolContinuationStatus = parentKind === null ? 'not_tool_result' : 'tool_result';
-                if (parentKind) result.machineOutputKind = parentKind;
-                // #4992: carried kinds. A chunk already recognised by its own
-                // opening keeps its own kind (and the malus it already paid).
-                if (parentHarnessKind && !result.harnessTurnKind) {
-                    result.harnessTurnKind = parentHarnessKind;
-                    result.score *= HARNESS_TURN_MALUS_FACTOR;
-                    result.relevance = interpretScore(result.score);
-                    diagnostics.harnessCarried[parentHarnessKind] = (diagnostics.harnessCarried[parentHarnessKind] ?? 0) + 1;
-                }
-                if (parentAgentReportKind && !result.agentReportKind) {
-                    result.agentReportKind = parentAgentReportKind;
-                    result.score *= AGENT_REPORT_MALUS_FACTOR;
-                    result.relevance = interpretScore(result.score);
-                    diagnostics.agentReportCarried[parentAgentReportKind] = (diagnostics.agentReportCarried[parentAgentReportKind] ?? 0) + 1;
-                }
-                if (result.assistantTurnKind && (parentKind || parentHarnessKind || parentAgentReportKind)) {
-                    // ONE CLASS, ONE PROVENANCE, on this path too. Read alone, the
-                    // continuation's opening is prose written in the assistant role,
-                    // so it earned the authorship kind where the results were mapped;
-                    // its parent just proved a stronger origin (part 2+ of a split
-                    // cycle report is the measured case). The chunk is labelled by
-                    // that class alone, as its part 1 is.
-                    result.assistantTurnKind = null;
-                } else if (parentAssistantKind && !result.assistantTurnKind
-                    && !result.machineOutputKind && !result.harnessTurnKind && !result.agentReportKind) {
-                    // Provenance only: the kind travels, the score does not move.
-                    // A continuation that earned a STRONGER class of its own at the
-                    // mapping (its own opening reads as a report, a compaction
-                    // summary, or machine output) keeps that class alone — one
-                    // chunk, one non-human origin, counted once. Inheriting the
-                    // parent's authorship kind here would label the chunk twice
-                    // and inflate `assistant_turn_provenance.carried` (P2 of the
-                    // independent review of ms#2174).
-                    result.assistantTurnKind = parentAssistantKind;
-                }
-                // #4992 (iv): authorship is a property of the WHOLE message on
-                // this path too — a continuation carries no opening of its own
-                // to test, so its bin is the parent's (part 1), read from the
-                // parent's role and content. Source, role and content are the
-                // parent's THREE TOGETHER: mixing the fragment's source with the
-                // parent's role promoted a parent text on the strength of another
-                // message's provenance (P3 of the NanoClaw review of ms#2185).
-                // In practice the two agree — `splitChunk` spreads the
-                // message-level `source` and `role` into every part — but the
-                // parent is the reference, and a parent whose source was not
-                // retrieved stays `indeterminate` (fail-closed).
-                result.authorshipBin = effectiveAuthorshipBin(point.payload?.source, point.payload?.role, original);
-                diagnostics.classified++;
+    await readContinuationParents([...parents.keys()], qdrant, collectionName, parentPayloads);
+    for (const [parentId, siblings] of parents) {
+        const payload = parentPayloads.get(parentId);
+        if (!payload) continue;
+        const original = continuationParentText(payload);
+        // #2609 review (MAJOR 1): the parent is classified with the SAME
+        // classifier as any other chunk. The marker-only test could not see a
+        // dense JSON parent nor an <environment_details> block, so those
+        // continuations were certified 'not_tool_result' (i.e. human) and the
+        // golden gates counted them as human-authored passages. An empty parent
+        // proves nothing: it stays unresolved ('unknown', fail-closed).
+        const parentKind = continuationParentMachineKind(payload);
+        // #4992: a harness envelope and an agent REPORT are properties of the
+        // WHOLE message, and only its first part opens with them. Provenance
+        // resolved the parent as "not machine output" and stopped there, so a
+        // continuation of a compaction summary was certified human-authored
+        // prose (measured live 07/12: part 3 of a compaction summary of the
+        // #4992 bench task was returned as the TOP passage, with no kind).
+        // The continuation inherits the kind the parent was recognised by,
+        // under the same policy switch as every other consumer.
+        const parentHarnessKind = original ? effectiveHarnessTurnKindOf(payload.harness_turn_kind, original) : null;
+        const parentAgentReportKind = original ? effectiveAgentReportKind(original, payload.role) : null;
+        // #4992 (a)/(iii): authorship is a property of the WHOLE message as
+        // well: the continuation is judged on its parent's role (part 1 of
+        // the same message) — a continuation carries no role of its own to
+        // consult. The kind is CARRIED for provenance only: no score change,
+        // so the rendered output stays that of `main`. When a stronger class
+        // already recognised the parent (machine output, harness envelope,
+        // agent report) the chunk is already labelled once.
+        const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
+            ? effectiveAssistantTurnKind(payload.role)
+            : null;
+        for (const result of siblings) {
+            if (!original) continue;
+            // 'not_tool_result' is reserved for a PROVEN non-machine parent
+            // (the classifier returned null). Any recognised machine output is
+            // 'tool_result'; its exact kind travels in machineOutputKind.
+            result.toolContinuationStatus = parentKind === null ? 'not_tool_result' : 'tool_result';
+            if (parentKind) result.machineOutputKind = parentKind;
+            // #4992: carried kinds. A chunk already recognised by its own
+            // opening keeps its own kind (and the malus it already paid).
+            if (parentHarnessKind && !result.harnessTurnKind) {
+                result.harnessTurnKind = parentHarnessKind;
+                result.score *= HARNESS_TURN_MALUS_FACTOR;
+                result.relevance = interpretScore(result.score);
+                diagnostics.harnessCarried[parentHarnessKind] = (diagnostics.harnessCarried[parentHarnessKind] ?? 0) + 1;
             }
+            if (parentAgentReportKind && !result.agentReportKind) {
+                result.agentReportKind = parentAgentReportKind;
+                result.score *= AGENT_REPORT_MALUS_FACTOR;
+                result.relevance = interpretScore(result.score);
+                diagnostics.agentReportCarried[parentAgentReportKind] = (diagnostics.agentReportCarried[parentAgentReportKind] ?? 0) + 1;
+            }
+            if (result.assistantTurnKind && (parentKind || parentHarnessKind || parentAgentReportKind)) {
+                // ONE CLASS, ONE PROVENANCE, on this path too. Read alone, the
+                // continuation's opening is prose written in the assistant role,
+                // so it earned the authorship kind where the results were mapped;
+                // its parent just proved a stronger origin (part 2+ of a split
+                // cycle report is the measured case). The chunk is labelled by
+                // that class alone, as its part 1 is.
+                result.assistantTurnKind = null;
+            } else if (parentAssistantKind && !result.assistantTurnKind
+                && !result.machineOutputKind && !result.harnessTurnKind && !result.agentReportKind) {
+                // Provenance only: the kind travels, the score does not move.
+                // A continuation that earned a STRONGER class of its own at the
+                // mapping (its own opening reads as a report, a compaction
+                // summary, or machine output) keeps that class alone — one
+                // chunk, one non-human origin, counted once. Inheriting the
+                // parent's authorship kind here would label the chunk twice
+                // and inflate `assistant_turn_provenance.carried` (P2 of the
+                // independent review of ms#2174).
+                result.assistantTurnKind = parentAssistantKind;
+            }
+            // #4992 (iv): authorship is a property of the WHOLE message on
+            // this path too — a continuation carries no opening of its own
+            // to test, so its bin is the parent's (part 1), read from the
+            // parent's role and content. Source, role and content are the
+            // parent's THREE TOGETHER: mixing the fragment's source with the
+            // parent's role promoted a parent text on the strength of another
+            // message's provenance (P3 of the NanoClaw review of ms#2185).
+            // In practice the two agree — `splitChunk` spreads the
+            // message-level `source` and `role` into every part — but the
+            // parent is the reference, and a parent whose source was not
+            // retrieved stays `indeterminate` (fail-closed).
+            result.authorshipBin = effectiveAuthorshipBin(payload.source, payload.role, original);
+            diagnostics.classified++;
         }
-    } catch (error) {
-        console.warn('[WARN] #2609: tool-output continuation provenance unavailable:', error instanceof Error ? error.message : String(error));
     }
 
     for (const result of candidates) {
@@ -2661,6 +2702,7 @@ export const searchTasksByContentTool = {
             // stays as the fallback when even that window is consumed by the filters, so
             // a decision query may spend up to three bounded rounds instead of one.
             const ANN_REFILL_MAX_ROUNDS = exclude_tool_results ? 3 : 1;
+            const ANN_REFILL_GROWTH = 4;
             const ANN_MAX_OFFSET = 10000;
             // Payload whitelist shared by the first window and the refill windows, so both
             // read exactly the same fields.
@@ -2711,18 +2753,32 @@ export const searchTasksByContentTool = {
             // #2609 review (MAJOR 2): measure the residual the machine-output filter
             // leaves behind and, when the requested budget cannot be filled from the
             // window just fetched, repair it with a BOUNDED number of extra ANN windows
-            // (ANN_REFILL_MAX_ROUNDS). The pre-pass below uses the SAME classifier as the
-            // mapping phase, so the measured residual and the applied filter cannot
-            // diverge.
-            const countSurvivingCandidates = (points: any[]): any[] => points.filter(p =>
-                !(exclude_tool_results && chunk_type !== 'tool_interaction'
-                    && classifyMachineOutput(p.payload?.chunk_type, String(p.payload?.content || p.payload?.content_summary || '')))
-            );
+            // (ANN_REFILL_MAX_ROUNDS). The pre-pass below applies BOTH exclusions of the
+            // final filter — the fragment's own class and, for part 2+ of a split
+            // message, the class of its part 1 — so the measured residual and the
+            // applied filter cannot diverge. #5791: with the fragment alone, 24
+            // continuations of tool output counted as survivors, no refill was spent and
+            // the final filter then emptied the page (0 results, 25/12).
+            const parentPayloads: ContinuationParents = new Map();
+            const filtersMachineOutput = exclude_tool_results && chunk_type !== 'tool_interaction';
+            const keepSurvivingCandidates = async (points: any[]): Promise<any[]> => {
+                if (!filtersMachineOutput) return points;
+                const prose = points.filter(p =>
+                    !classifyMachineOutput(p.payload?.chunk_type, String(p.payload?.content || p.payload?.content_summary || '')));
+                await readContinuationParents(
+                    prose.map(p => continuationParentId(p.payload)).filter((id): id is string => id !== null),
+                    qdrant, collectionName, parentPayloads);
+                return prose.filter(p => {
+                    const parentId = continuationParentId(p.payload);
+                    const parent = parentId === null ? null : parentPayloads.get(parentId);
+                    return !(parent && continuationParentMachineKind(parent));
+                });
+            };
             let rawPointsAll = rawPoints;
             let candidatesFetched = rawPoints.length;
             let refillWindows = 0;
             for (let round = 0; round < ANN_REFILL_MAX_ROUNDS; round++) {
-                const surviving = countSurvivingCandidates(rawPointsAll);
+                const surviving = await keepSurvivingCandidates(rawPointsAll);
                 const distinctTasks = new Set(surviving.map(p => String(p.payload?.task_id ?? 'unknown'))).size;
                 // #2609 q4: depth is chosen by PASSAGE availability, not by task count
                 // alone. A page that can only be filled with bare requests is not
@@ -2743,16 +2799,22 @@ export const searchTasksByContentTool = {
                 const refillOffset = effectiveOffset + candidatesFetched;
                 if (!budgetShort || !windowExhausted || !filterConsumed) break;
                 if (refillOffset > ANN_MAX_OFFSET) break;
+                // #5791: each refill is ANN_REFILL_GROWTH times wider than the window
+                // before it, up to the candidate budget. A query whose neighbourhood is
+                // tool output keeps about 2 % of its candidates: at a constant width the
+                // three rounds read 192 candidates and returned 0 of the 4 groups asked,
+                // where the prose sits past rank 500 (measured live 25/12).
+                const refillLimit = Math.min(diversifyLimit * ANN_REFILL_GROWTH ** (round + 1), ANN_MAX_CANDIDATES);
                 const refillRaw = await withRetry(() => searchQdrant.query(collectionName, {
                     query: { nearest: queryVector },
-                    limit: diversifyLimit,
+                    limit: refillLimit,
                     offset: refillOffset,
                     filter: filter,
                     params: {
                         // #2609 q4 audit: the ef grows with the offset for recall, but
                         // never past the candidate budget — the growth past 1200 was a
                         // latency-only cost with no measured recall gain.
-                        hnsw_ef: Math.min(Math.max(128, diversifyLimit + refillOffset), ANN_MAX_CANDIDATES),
+                        hnsw_ef: Math.min(Math.max(128, refillLimit + refillOffset), ANN_MAX_CANDIDATES),
                         exact: false,
                         quantization: { rescore: true }
                     },
@@ -2917,7 +2979,7 @@ export const searchTasksByContentTool = {
             }).filter((result: RawSearchResult | null): result is RawSearchResult => result !== null);
 
             const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled() || isAuthorshipBinsEnabled())
-                ? await classifyToolContinuations(results, qdrant, collectionName)
+                ? await classifyToolContinuations(results, qdrant, collectionName, parentPayloads)
                 : { classified: 0, unresolved: [] as string[], harnessCarried: {}, agentReportCarried: {} };
             // #4992: the kinds a continuation inherited from its parent are counted
             // on the same report as the kinds recognised on the chunk's own opening.

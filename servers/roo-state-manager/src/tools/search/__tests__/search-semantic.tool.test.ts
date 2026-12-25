@@ -2273,6 +2273,68 @@ describe('helper functions (indirect via handler)', () => {
 			expect(parsed.results).toHaveLength(2);
 		});
 
+		test('#5791 — continuations of tool output do not count as survivors: the refill still runs', async () => {
+			// Measured live 25/12: 48 candidates, 24 fragments of tool output and 24
+			// continuations whose part 1 is tool output. The pre-pass counted the 24
+			// continuations, no refill was spent, and the final filter emptied the page.
+			const continuations = Array.from({ length: 24 }, (_unused, i) => ({
+				score: 0.9 - i * 0.001,
+				payload: {
+					task_id: 'task-cont-' + i, chunk_type: 'message_exchange', host_os: 'h1',
+					original_chunk_id: 'split-' + i, chunk_index: 2,
+					content: 'The arbitration table goes on here with its rows, and nothing in this fragment alone says that a tool printed it for the agent.',
+				},
+			}));
+			const parentById = new Map(continuations.map(c => [splitChunkId(c.payload.original_chunk_id, 1), c]));
+			mockQdrantClient.retrieve.mockImplementation(async (_collection: string, args: any) => args.ids
+				.filter((id: string) => parentById.has(id))
+				.map((id: string) => ({ id, payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'user', content: '[tool_result] Result: ' + JSON.stringify({ ok: true }) } })));
+			const prose = [
+				{ score: 0.5, payload: { task_id: 'task-prose-a', chunk_type: 'message_exchange', content: 'The human decision about the coordination cadence stays available for the synthesis, with its rationale and the interval that was rejected.', host_os: 'h1' } },
+				{ score: 0.49, payload: { task_id: 'task-prose-b', chunk_type: 'message_exchange', content: 'Another human decision about the coordination load is recorded in this passage, including the alternatives that were weighed and dropped.', host_os: 'h1' } },
+			];
+			mockQdrantClient.query
+				.mockResolvedValueOnce(continuations)
+				.mockResolvedValueOnce(prose)
+				.mockResolvedValue([]);
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'cadence', max_results: 2, exclude_tool_results: true },
+				makeCache(), mockEnsureCache, defaultFallback
+			);
+			const parsed = JSON.parse(getTextContent(result));
+			expect(mockQdrantClient.query.mock.calls[1]?.[1]?.offset).toBe(24);
+			// The refill is wider than the window that kept nothing (24 x 4).
+			expect(mockQdrantClient.query.mock.calls[1]?.[1]?.limit).toBe(96);
+			expect(parsed.results.map((r: any) => r.taskId).sort()).toEqual(['task-prose-a', 'task-prose-b']);
+			expect(parsed.current_machine.recall_budget.refill_windows).toBe(1);
+			expect(parsed.current_machine.recall_budget.excluded_by_provenance).toBe(24);
+			// Part 1 of each split message is read once, then reused by the final filter.
+			const requestedIds = mockQdrantClient.retrieve.mock.calls.flatMap((c: any[]) => c[1].ids);
+			expect(requestedIds).toHaveLength(24);
+			expect(new Set(requestedIds).size).toBe(24);
+		});
+
+		test('#5791 — continuations of prose still count: no refill is spent for them', async () => {
+			const continuations = Array.from({ length: 24 }, (_unused, i) => ({
+				score: 0.9 - i * 0.001,
+				payload: {
+					task_id: 'task-cont-' + i, chunk_type: 'message_exchange', host_os: 'h1',
+					original_chunk_id: 'split-' + i, chunk_index: 2,
+					content: 'Decision number ' + i + ' goes on in the second part of a long human message, with its rationale and the alternatives that were weighed and dropped.',
+				},
+			}));
+			mockQdrantClient.retrieve.mockImplementation(async (_collection: string, args: any) => args.ids
+				.map((id: string) => ({ id, payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'user', content: 'We decided to keep the cadence as it is, for the reasons listed below in this long message.' } })));
+			mockQdrantClient.query.mockResolvedValue(continuations);
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'cadence', max_results: 2, exclude_tool_results: true },
+				makeCache(), mockEnsureCache, defaultFallback
+			);
+			const parsed = JSON.parse(getTextContent(result));
+			expect(mockQdrantClient.query).toHaveBeenCalledTimes(1);
+			expect(parsed.results).toHaveLength(2);
+		});
+
 		test('no refill window is spent when the first window was not exhausted', async () => {
 			const toolOutputSample = '[tool_result] Result: ' + JSON.stringify({ ok: true });
 			mockQdrantClient.query.mockResolvedValue([
