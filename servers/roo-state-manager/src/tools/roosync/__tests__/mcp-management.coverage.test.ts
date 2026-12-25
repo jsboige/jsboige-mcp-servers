@@ -66,12 +66,13 @@ vi.mock('child_process', () => ({
   exec: mockExecCmd,
 }));
 
-vi.mock('os', () => ({
-  default: { homedir: () => '/home/test', tmpdir: () => '/tmp', hostname: () => 'seat-a' },
-  homedir: () => '/home/test',
-  tmpdir: () => '/tmp',
-  hostname: () => 'seat-a',
-}));
+// #5789 — le Logger crée son dossier sous tmpdir() dès sa construction :
+// '/tmp' désigne <lecteur>:\tmp sous Windows.
+vi.mock('os', async () => {
+  const realTmp = (await vi.importActual<typeof import('os')>('os')).tmpdir();
+  const osMock = { homedir: () => '/home/test', tmpdir: () => realTmp, hostname: () => 'seat-a' };
+  return { default: osMock, ...osMock };
+});
 
 vi.mock('../../../services/roosync/HeartbeatService.js', () => ({
   HeartbeatServiceError: class extends Error {
