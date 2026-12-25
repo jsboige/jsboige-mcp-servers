@@ -152,7 +152,7 @@ from sk_agent_config import (
     expand_env_placeholders,
     is_self_referential_mcp,
 )
-from sk_agent_dotenv import load_config_dotenv
+from sk_agent_dotenv import load_config_dotenv, shadowed_key_names
 from sk_context_condensation import (
     CondensationConfig,
     CondensationMetrics,
@@ -6672,6 +6672,10 @@ async def diagnostics() -> str:
             result["config_file"] = f"parse_error: {exc}"
     else:
         result["config_file"] = "missing"
+
+    # #5673: names whose .env value would replace a different plaintext key at
+    # the next start. Names only, never a value.
+    result["dotenv_shadowed_keys"] = shadowed_key_names(config_path)
 
     # Config provenance (#4289): compare the config the manager SERVES
     # (loaded once at init, never re-read) with the one on DISK (read just
