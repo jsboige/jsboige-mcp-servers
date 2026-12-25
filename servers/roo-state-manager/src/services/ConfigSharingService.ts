@@ -318,8 +318,8 @@ export class ConfigSharingService implements IConfigSharingService {
     const plannedValidations: Array<{ target: string; success: boolean; details?: any }> = [];
     // #3111 — résumé de la cible workspace-template, remonté dans ApplyConfigResult
     let workspaceTemplateResult: ApplyConfigResult['workspaceTemplate'];
-    // #5326 — tasks created (or that a dry run would create), returned to the caller
-    const createdSchtasks: string[] = [];
+    // #5326 — tasks created (or that a dry run would create) or left to their installer
+    const schtasksNotes: string[] = [];
 
     try {
       // 1. Localiser la version source
@@ -490,10 +490,10 @@ export class ConfigSharingService implements IConfigSharingService {
               const applyResult = await schtasksService.apply(inventory.tasks, options.dryRun, { createMissing: hasSchtasksTarget });
               filesApplied += applyResult.modified + applyResult.created;
               this.logger.info(`Schtasks applied: ${applyResult.modified} modified, ${applyResult.created} created, ${applyResult.skipped} skipped, ${applyResult.missing.length} missing`);
-              // #5326 — a created task keeps its installer's definition: say what differs
-              for (const change of applyResult.changes.filter(c => c.action === 'created')) {
+              // #5326 — an installer-owned task keeps its definition: say what differs
+              for (const change of applyResult.changes.filter(c => c.action === 'created' || c.kept)) {
                 this.logger.info(`Schtasks ${change.taskName}: ${change.details}`);
-                createdSchtasks.push(`${change.taskName}: ${change.details}`);
+                schtasksNotes.push(`${change.taskName}: ${change.details}`);
               }
               if (applyResult.errors.length > 0) {
                 errors.push(...applyResult.errors);
@@ -1000,7 +1000,7 @@ export class ConfigSharingService implements IConfigSharingService {
             filesApplied: 0, // 0 car rien n'a été écrit
             errors,
             dryRunDetails: details, // Champ hypothétique ajouté au résultat pour le rapport
-            schtasks: createdSchtasks.length > 0 ? createdSchtasks : undefined,
+            schtasks: schtasksNotes.length > 0 ? schtasksNotes : undefined,
             validation: dryRunValidation,
             workspaceTemplate: workspaceTemplateResult
         } as any;
@@ -1021,7 +1021,7 @@ export class ConfigSharingService implements IConfigSharingService {
       errors,
       validation,
       workspaceTemplate: workspaceTemplateResult,
-      schtasks: createdSchtasks.length > 0 ? createdSchtasks : undefined
+      schtasks: schtasksNotes.length > 0 ? schtasksNotes : undefined
     };
   }
 
