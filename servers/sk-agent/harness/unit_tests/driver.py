@@ -279,20 +279,37 @@ def card_temperature():
         return None
 
 
+def windows_memory():
+    """The MEMORYSTATUSEX of a Windows host, or None when the call fails."""
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (n, ctypes.c_ulonglong) for n in ("tp", "ap", "tc", "ac", "tv", "av", "ax")]
+
+    status = Status()
+    status.length = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return status
+
+
+def free_commit():
+    """GiB that Windows can still commit, or None: other systems overcommit and are not asked.
+
+    Windows can run out of commit charge while physical memory is still free.
+    """
+    if sys.platform != "win32":
+        return None
+    status = windows_memory()
+    return status.ac / 2**30 if status else None
+
+
 def free_memory():
-    """GiB that a new process can use, or None when the host does not say."""
+    """GiB of physical memory that a new process can use, or None when the host does not say."""
     if sys.platform == "win32":
-        import ctypes
-
-        class Status(ctypes.Structure):
-            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
-                (n, ctypes.c_ulonglong) for n in ("tp", "ap", "tc", "ac", "tv", "av", "ax")]
-
-        status = Status()
-        status.length = ctypes.sizeof(Status)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return None
-        return status.ap / 2**30
+        status = windows_memory()
+        return status.ap / 2**30 if status else None
     try:
         found = re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text("ascii"), re.M)
     except OSError:
@@ -339,6 +356,9 @@ def host_ready(args):
     free = free_memory()
     if free is not None and free < args.min_free_gb:
         return False, "free RAM %.1f GiB" % free
+    commit = free_commit()
+    if commit is not None and commit < args.min_free_commit_gb:
+        return False, "free commit %.1f GiB" % commit
     load = processor_load()
     if load is not None and load > args.max_load:
         return False, "processors at %.0f %%" % load
@@ -615,6 +635,8 @@ def main(argv=None):
     parser.add_argument("--ledger", help="default: <work>/ledger.jsonl")
     parser.add_argument("--max-temp", type=int, default=80)
     parser.add_argument("--min-free-gb", type=float, default=4.0)
+    parser.add_argument("--min-free-commit-gb", type=float, default=12.0,
+                        help="commit charge left on Windows; physical memory can look fine while it runs out")
     parser.add_argument("--max-load", type=float, default=85, help="percent of the processors in use")
     parser.add_argument("--no-guard", dest="guard", action="store_false")
     args = parser.parse_args(argv)

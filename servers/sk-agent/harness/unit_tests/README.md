@@ -99,7 +99,8 @@ tokens; it is off by default.
   commit, never the working copy (which may hold secrets).
 - Outside requests come first: with one in flight, the driver keeps at most two.
 - It waits when the local card reaches 80 °C, when free memory drops below 4 GiB, or when
-  more than 85 % of the processors are in use. A value that cannot be read hides none of
-  the others.
+  more than 85 % of the processors are in use. On Windows it also waits when less than
+  12 GiB of commit charge is left (`--min-free-commit-gb`): that charge can run out while
+  physical memory is still free. A value that cannot be read hides none of the others.
 - Its containers have a low processor weight: an engine or a proxy on the same Docker is
   served first.
