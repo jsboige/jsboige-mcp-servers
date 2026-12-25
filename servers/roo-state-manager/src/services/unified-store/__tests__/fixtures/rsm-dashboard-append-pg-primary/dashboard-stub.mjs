@@ -47,6 +47,7 @@
  *     (follow-up ms#1919) — see `buildDashboardMarkdown` below.
  */
 import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { parseDashboardMarkdown } from './dashboard-markdown.js';
 
 const journal = (line) => {
@@ -77,6 +78,17 @@ const PG_AHEAD_STAMP = '2026-11-24T11:30:00.000Z';
 
 let reads = 0;
 
+// #5139 — the TARGET of the harness. `RSM_APPEND_TEST_TARGET_DIR` (a
+// directory) makes the path KEY-derived (`<dir>/<key>.md`), exactly as the
+// served `getDashboardPath(key)` does — a witness can then show WHICH key was
+// written (and that no alias key appeared next to the canonical one). Unset
+// (the #4915 harness), the path stays the flat env target, byte for byte.
+function targetPath(key) {
+  const dir = process.env.RSM_APPEND_TEST_TARGET_DIR;
+  if (dir) return path.join(dir, `${key}.md`);
+  return process.env.RSM_APPEND_TEST_TARGET ?? '';
+}
+
 export function buildDashboardKey(type, machineId, workspace) {
   return workspace ? `${type}-${machineId}-${workspace}` : `${type}-${machineId}`;
 }
@@ -94,7 +106,7 @@ export function createEmptyDashboard(type, key, author) {
 
 export async function readDashboardFile(key) {
   reads += 1;
-  const target = process.env.RSM_APPEND_TEST_TARGET ?? '';
+  const target = targetPath(key);
 
   if (process.env.RSM_APPEND_TEST_RETIRED === 'reread' && reads > 1) {
     // Same null, two different stories: a CONFIRMED retirement (the CLI must
@@ -148,9 +160,9 @@ export async function readDashboardFile(key) {
   return parseDashboardMarkdown(readFileSync(target, 'utf8').replace(/\r\n/g, '\n'), key);
 }
 
-export function getDashboardPath() {
+export function getDashboardPath(key) {
   journal('path');
-  return process.env.RSM_APPEND_TEST_TARGET;
+  return targetPath(key);
 }
 
 export function buildDashboardMarkdown(dashboard, exportStamp) {
@@ -193,4 +205,46 @@ export async function acquireAppendLock(key, holder) {
 export async function releaseAppendLock(key) {
   journal(`lock:release:${key}`);
   return true;
+}
+
+// ── #5139 — the machine-key guard, TWIN ────────────────────────────────────
+// The CLI imports that guard from the SERVED build (ms#2426): a vintage that
+// predates it must not break the CLI — the guard then fails OPEN and the seat
+// says so. This twin keeps the #4915 harness honest: it ADMITS the canonical
+// ids (no WARN on stderr — an escalation is never lost) and refuses anything
+// else with a SENTINEL word, so a test can prove the CLI reports the MODULE's
+// word and not one of its own.
+//
+// The REAL guard is exercised by rsm-dashboard-append-machine-key.test.ts,
+// which re-exports the served module's own functions: no verdict is copied
+// there either.
+const ADMISSIBLE_MACHINES = [
+  'myia-ai-01',
+  'myia-po-2023',
+  'myia-po-2024',
+  'myia-po-2025',
+  'myia-po-2026',
+  'myia-po-2027',
+  'myia-po-2028',
+  'myia-web1',
+  'myia-web2',
+];
+
+export function machineIdsAdmissibleForKey() {
+  return new Set(ADMISSIBLE_MACHINES);
+}
+
+export function machineKeyRefusal(rawMachineId, admissible) {
+  const id = String(rawMachineId).toLowerCase();
+  if (admissible.has(id)) return null;
+  return {
+    form: 'unknown',
+    rawMachineId,
+    refusedKey: `machine-${id}`,
+    knownMachineIds: [...admissible].sort(),
+  };
+}
+
+export function machineKeyRefusalMessage(refusal) {
+  return `TEMOIN-REFUS #5139: ${refusal.rawMachineId} -> ${refusal.refusedKey}`;
 }

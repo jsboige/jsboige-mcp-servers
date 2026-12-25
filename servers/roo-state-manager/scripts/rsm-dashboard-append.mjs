@@ -304,6 +304,13 @@ const {
   buildDashboardMarkdown,
   acquireAppendLock,
   releaseAppendLock,
+  // #5139 — the alias guard, from the SERVED build: the CLI must refuse
+  // exactly what the MCP tool refuses, with the same word. A vintage that
+  // predates the guard simply does not export these names (see the guard
+  // below, which then fails OPEN and says so).
+  machineKeyRefusal,
+  machineIdsAdmissibleForKey,
+  machineKeyRefusalMessage,
 } = await import(buildUrl('tools/roosync/dashboard.js'));
 
 // Same bound as the G-B lot 1 write halves, same call-time convention.
@@ -511,6 +518,43 @@ async function warmDashboardPgGate() {
 }
 
 const machineId = machineArg.trim().toLowerCase();
+
+// #5139 — a `machine` key that is not canonical is REFUSED, fail-closed,
+// BEFORE buildDashboardKey: no lock is taken, no half is read, nothing is
+// written, and no parasite key can appear next to the canonical one (8 alias
+// keys were inventoried in the shared store on 05/12, one of them written
+// after the server-side guard landed).
+//
+// Same verdict and same message as the MCP tool: the guard is IMPORTED from
+// the served build — the very module the server runs — not copied here, so
+// the two surfaces cannot drift apart silently.
+//
+// The id examined is the one this CLI puts in the key: it is lower-cased
+// first (line above), so a case spelling never reaches the key
+// (`MYIA-PO-2023` → `machine-myia-po-2023`, the canonical key). The refusal
+// therefore covers exactly what would create an alias key: a short alias
+// (`ai-01`) or a typo (`myia-po-204`).
+//
+// Fail-OPEN when the served build predates the guard (#4915: an escalation is
+// never lost): the seat says so and the escalation goes out.
+if (!dashboardTarget) {
+  const guardLoaded =
+    typeof machineKeyRefusal === 'function' &&
+    typeof machineIdsAdmissibleForKey === 'function' &&
+    typeof machineKeyRefusalMessage === 'function';
+  if (guardLoaded) {
+    const refusal = machineKeyRefusal(machineId, machineIdsAdmissibleForKey());
+    if (refusal) {
+      console.error(machineKeyRefusalMessage(refusal));
+      process.exit(2);
+    }
+  } else {
+    console.error(
+      'WARN: [MACHINE-KEY #5139] garde non chargée — repli OUVERT (code=MACHINE_KEY_GUARD_EXPORT_ABSENT)'
+    );
+  }
+}
+
 // #4090: --dashboard selects the fleet surface; absent it stays the machine
 // escalation key by construction (#3761). Message ids stay machine-prefixed
 // in both modes so authorship and filtering keep working downstream.
