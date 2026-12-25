@@ -1245,7 +1245,15 @@ function trimTrailingBlanks(lines: string[], idx: number): number {
 	return idx;
 }
 
-/** Fallback when no declaration owns the anchor: the blank-line-delimited window around it (±15 lines, snapped to blanks). */
+/**
+ * Fallback when no declaration owns the anchor: the blank-line-delimited window around it (±15 lines, snapped to blanks).
+ *
+ * A paragraph of ONE line is a fragment, not a passage: it takes in the paragraph above and the one
+ * below, inside the same ±15 bound. Measured 2026-12-25 (roo-extensions#5818, bench #2609 scenario 3):
+ * deep in a long handler no declaration sits within the backward walk, and a statement written between
+ * two blank lines — `const pgHits = await unifiedStoreReader.joinFromQdrant(…)` — was served as a block
+ * of one line, cut from the comment that announces it and from the code that uses its result.
+ */
 function blankLineWindow(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } {
 	let s = anchorIdx;
 	const stopUp = Math.max(0, anchorIdx - 15);
@@ -1253,6 +1261,23 @@ function blankLineWindow(lines: string[], anchorIdx: number): { startIdx: number
 	let e = anchorIdx;
 	const stopDown = Math.min(lines.length - 1, anchorIdx + 15);
 	while (e < stopDown && lines[e + 1] !== undefined && lines[e + 1].trim() !== '') e++;
+	if (s === e) {
+		// Cross the blank run; a bound reached on the way means no paragraph to take in on that side.
+		let up = s;
+		while (up > stopUp && lines[up - 1].trim() === '') up--;
+		if (up > stopUp) {
+			up--;
+			while (up > stopUp && lines[up - 1].trim() !== '') up--;
+			s = up;
+		}
+		let down = e;
+		while (down < stopDown && lines[down + 1].trim() === '') down++;
+		if (down < stopDown) {
+			down++;
+			while (down < stopDown && lines[down + 1].trim() !== '') down++;
+			e = down;
+		}
+	}
 	return { startIdx: s, endIdx: e };
 }
 
