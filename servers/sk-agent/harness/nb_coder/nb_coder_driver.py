@@ -2088,6 +2088,28 @@ def atem_answer(text: str) -> dict | None:
     return None
 
 
+_SURPLUS_CLOSERS_RE = re.compile(r"[\s\]\}]*\Z")
+
+
+def _cells_before_surplus_closers(s: str) -> dict | None:
+    """The `{"cells": [...]}` object opening `s` when only closing brackets follow it, else None.
+
+    Measured 25/12 on CoursIA#34725 (SERRE-26): the stage-2 build closed its answer object,
+    then wrote `]}`, and its format repair did the same. Dropping closers loses nothing; any
+    other trailing text keeps the answer refused."""
+    decoder = json.JSONDecoder(strict=False)
+    for text in (s, _escape_lone_backslashes(s)):
+        try:
+            obj, end = decoder.raw_decode(text)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(obj, dict) and _cell_list(obj.get("cells"))
+                and _SURPLUS_CLOSERS_RE.match(text, end)):
+            return obj
+        return None
+    return None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -2124,7 +2146,8 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
         obj = atem_answer(text)
         return (obj, "") if obj is not None else (None, ATEM_CALL_ERROR)
     err = ""
-    for cand in _json_candidates(text):
+    cands = _json_candidates(text)
+    for cand in cands:
         try:
             obj = _loads_answer(cand)
         except json.JSONDecodeError as exc:
@@ -2134,6 +2157,11 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
                        f"près de : {cand[lo:exc.pos + 80]!r}")
             continue
         if isinstance(obj, dict):
+            return obj, ""
+    # Only once no candidate decodes as written.
+    for cand in cands:
+        obj = _cells_before_surplus_closers(cand)
+        if obj is not None:
             return obj, ""
     return None, err or "aucun objet JSON dans la réponse"
 
