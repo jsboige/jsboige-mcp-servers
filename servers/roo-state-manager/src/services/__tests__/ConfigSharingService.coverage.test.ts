@@ -591,10 +591,35 @@ describe('ConfigSharingService — #833 C3 coverage complement', () => {
       const result = await (service as any).applyConfig({ version: 'latest', targets: ['schtasks'] });
 
       expect(schtasksMock.apply).toHaveBeenCalledTimes(1);
+      expect(schtasksMock.apply).toHaveBeenCalledWith(expect.any(Array), undefined, { createMissing: true });
       expect(result.success).toBe(false);
       const joined = result.errors.join(' | ');
       expect(joined).toContain('Claude-Worker');
-      expect(joined).toContain('P1-b');
+      expect(joined).toContain('fleet-schtasks.json');
+    });
+
+    it('never asks to create tasks on an apply without targets (#5326)', async () => {
+      fsMock.existsSync.mockImplementation((p: string) =>
+        p.includes('configs') || p.includes('latest.json') || p.includes('manifest.json') || p.includes('schtasks-inventory.json'),
+      );
+      fsMock.readFile.mockImplementation(async (p: string) => {
+        if (p.includes('latest.json')) return JSON.stringify({ path: '/mock/cfg' });
+        if (p.includes('manifest.json')) return JSON.stringify({ version: '1.0.0', description: 'd', author: 'a', files: [] });
+        if (p.includes('schtasks-inventory.json')) {
+          return JSON.stringify({ tasks: [{ taskName: 'Claude-Worker', taskPath: '\\', execute: 'pwsh.exe', arguments: '', state: 'Ready' }] });
+        }
+        return Buffer.from('{}');
+      });
+      inventoryMock.getMachineInventory.mockResolvedValue({ paths: { rooExtensions: '/roo-ext', mcpSettings: '/mock/mcp.json' } });
+      schtasksMock.apply.mockResolvedValue({
+        processed: 1, modified: 0, skipped: 0, created: 0,
+        missing: ['Claude-Worker'], success: false, dryRun: false, errors: [], changes: [],
+      });
+
+      const result = await (service as any).applyConfig({ version: 'latest' });
+
+      expect(schtasksMock.apply).toHaveBeenCalledWith(expect.any(Array), undefined, { createMissing: false });
+      expect(result.errors.join(' | ')).toContain('not created without the explicit "schtasks" target');
     });
 
     it('succeeds when the schtasks apply is fully skipped (nothing missing, no errors)', async () => {

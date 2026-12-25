@@ -646,7 +646,8 @@ export async function roosyncConfig(args: ConfigArgs) {
           backupPath: result.backupPath,
           errors: result.errors,
           validation: result.validation,
-          workspaceTemplate: result.workspaceTemplate
+          workspaceTemplate: result.workspaceTemplate,
+          schtasks: result.schtasks
         };
       }
 
