@@ -110,6 +110,18 @@ def test_split_csharp_tells_comments_strings_and_code_apart():
     assert code.count("\n") == src.count("\n")
 
 
+def test_split_csharp_ends_each_string_where_the_language_does():
+    """After the literal, the comment is a comment and `tail` is code again."""
+    for literal in (r'@"C:\dir\"', '@"dit ""oui"" ici"', '$"{d["k"]} fin"', r'$@"C:\{a}\"',
+                    r'@$"C:\{a}\"', r'"une \" chaine"', '""', '"""a "b" c"""',
+                    '""""a """ b""""', '$$"""a {{b}} c"""'):
+        src = f"var x = {literal}; // suite\nvar tail = 1;\n"
+        code, comm, strs = H.split_csharp(src)
+        assert strs.strip() == literal
+        assert comm.strip() == "// suite", literal
+        assert "var tail = 1;" in code, literal
+
+
 def test_the_gate_measures_and_publishes_its_findings(tmp_path):
     src = tmp_path / "src.ipynb"
     dst = tmp_path / "dst.ipynb"

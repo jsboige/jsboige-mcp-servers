@@ -178,6 +178,10 @@ def split_rust(src: str) -> tuple[str, str, str]:
     return "".join(code), "".join(comm), "".join(strs)
 
 
+# The opening of a C# string: its prefix, then one quote, or three and more for a raw one.
+_CS_STRING_OPEN_RE = re.compile(r'(@\$|\$@|@|\$*)("{3,}|")')
+
+
 def _csharp_plain_end(src: str, i: int) -> int:
     """Index just after the closing quote of the plain string opening at `i`."""
     n, j = len(src), i + 1
@@ -256,25 +260,15 @@ def split_csharp(src: str) -> tuple[str, str, str]:
             j = src.find("*/", i + 2)
             j = n if j < 0 else j + 2
             put(1, src[i:j])
-        elif src.startswith('"""', i):
-            # raw string literal (C# 11): the closing quotes may be longer than the opening
-            j = src.find('"""', i + 3)
-            j = n if j < 0 else j + 3
-            put(2, src[i:j])
-        elif c == '"':
-            j = _csharp_plain_end(src, i)
-            put(2, src[i:j])
-        elif c == "@" and src.startswith('@"', i + 1):
-            j = _csharp_string_end(src, i + 1, verbatim=True, interpolated=False)
-            put(2, src[i:j])
-        elif c == "@" and src.startswith('@$"', i + 1):
-            j = _csharp_string_end(src, i + 3, verbatim=True, interpolated=True)
-            put(2, src[i:j])
-        elif c == "$" and src.startswith('$@"', i + 1) and src.startswith('"', i + 3):
-            j = _csharp_string_end(src, i + 3, verbatim=True, interpolated=True)
-            put(2, src[i:j])
-        elif c == "$" and src.startswith('$"', i + 1):
-            j = _csharp_string_end(src, i + 1, verbatim=False, interpolated=True)
+        elif m := _CS_STRING_OPEN_RE.match(src, i):
+            prefix, quotes = m.groups()
+            if len(quotes) > 1 and "@" not in prefix:
+                # raw string literal (C# 11): closed by as many quotes as it was opened with
+                j = src.find(quotes, m.end())
+                j = n if j < 0 else j + len(quotes)
+            else:
+                j = _csharp_string_end(src, m.start(2), verbatim="@" in prefix,
+                                       interpolated="$" in prefix)
             put(2, src[i:j])
         elif c == "'" and (m := re.match(r"'(?:\\.|[^\\'])'", src[i:])):
             j = i + m.end()
