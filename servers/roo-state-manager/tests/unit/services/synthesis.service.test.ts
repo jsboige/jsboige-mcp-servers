@@ -4,7 +4,7 @@
  * Tests structurels avec configurations valides et patterns existants
  */
 
-import { describe, it, expect, beforeEach, beforeAll, vi } from 'vitest';
+import { describe, it, expect, beforeEach, beforeAll, afterAll, vi } from 'vitest';
 
 // Mock complet du service OpenAI avec structure ConversationAnalysis - AVANT les imports pour ESM
 const { mockOpenAIClient } = vi.hoisted(() => ({
@@ -93,8 +93,17 @@ import { LLMService, LLMServiceOptions, LLMModelConfig } from '../../../src/serv
 import { SynthesisOrchestratorService, SynthesisOrchestratorOptions } from '../../../src/services/synthesis/SynthesisOrchestratorService.js';
 import dotenv from 'dotenv';
 import path from 'path';
+import { mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 
 describe('Synthesis Services - Phase 1 Structure Validation', () => {
+
+    // Batch synthesis writes real files, so keep them under the OS temp directory:
+    // on Windows a '/test/...' path resolves to the root of the current drive.
+    const synthesisRoot = mkdtempSync(path.join(tmpdir(), 'rsm-synthesis-test-'));
+    const synthesisDir = path.join(synthesisRoot, 'synthesis');
+    const batchesDir = path.join(synthesisRoot, 'batches');
+    afterAll(() => rmSync(synthesisRoot, { recursive: true, force: true }));
 
     // Configurations de test valides
     const createValidLLMConfig = (): LLMServiceOptions => ({
@@ -124,7 +133,7 @@ describe('Synthesis Services - Phase 1 Structure Validation', () => {
     });
 
     const createValidOrchestratorOptions = (): SynthesisOrchestratorOptions => ({
-        synthesisOutputDir: '/test/synthesis',
+        synthesisOutputDir: synthesisDir,
         maxContextSize: 50000,
         maxConcurrency: 3,
         defaultLlmModel: 'test-gpt-4'
@@ -222,6 +231,10 @@ describe('Synthesis Services - Phase 1 Structure Validation', () => {
 
             // Vérifier taskIds initialisé comme tableau vide
             expect(batchTask.taskIds).toEqual(['test-task-1', 'test-task-2']);
+
+            // The batch writes in the background: wait for it, or it recreates the
+            // temp directory after afterAll has removed it.
+            await vi.waitFor(() => expect(['completed', 'failed']).toContain(batchTask.status), { timeout: 10000 });
         });
     });
 
@@ -386,8 +399,8 @@ describe('Synthesis Services - Phase 1 Structure Validation', () => {
         beforeEach(() => {
             // Configuration Phase 2 avec options r?elles
             const contextOptions = {
-                synthesisBaseDir: '/test/synthesis',
-                condensedBatchesDir: '/test/batches',
+                synthesisBaseDir: synthesisDir,
+                condensedBatchesDir: batchesDir,
                 maxContextSizeBeforeCondensation: 50000,
                 defaultMaxDepth: 5
             };
@@ -586,8 +599,8 @@ describe('Synthesis Services - Phase 1 Structure Validation', () => {
 
                 beforeEach(() => {
                     const contextOptions = {
-                        synthesisBaseDir: '/test/synthesis',
-                        condensedBatchesDir: '/test/batches',
+                        synthesisBaseDir: synthesisDir,
+                        condensedBatchesDir: batchesDir,
                         maxContextSizeBeforeCondensation: 50000,
                         defaultMaxDepth: 5
                     };
