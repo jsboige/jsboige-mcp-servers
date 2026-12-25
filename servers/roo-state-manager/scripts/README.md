@@ -16,6 +16,15 @@ Ce répertoire contient les scripts consolidés et paramétrables qui remplacent
 
 ---
 
+## 💥 Preuves Crashpad (roo-extensions#5481)
+
+Deux outils **en lecture seule**, sans collecte distante — détail (quel outil répond à quelle question) plus bas, § « 🪟 Crashpad ».
+
+- `crashpad-dumps.mjs --json` : l'inventaire **brut** des dumps d'un siège — classes, versions VS Code / Electron, plages de temps, ce qui n'a pas pu être lu. ⚠️ **Ce fichier porte les annotations lues (dont la pile `v8-oom-stack`) : il ne doit pas circuler.**
+- `crashpad-compare.mjs --a <r1.json> --b <r2.json> [--json] [--out <fichier>]` : la comparaison de **deux rapports sauvegardés** (siège affecté / siège témoin) — **c'est celui-ci qui est exportable**. Une valeur absente d'un côté s'écrit `not measured`, jamais « no difference » ; `--out` n'écrase jamais un fichier existant.
+
+---
+
 ## 🚀 Scripts Principaux
 
 ### 1. 🧪 `roo-tests.ps1` - Tests Unifiés
@@ -387,6 +396,86 @@ Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 1. **Intégration continue** : Scripts compatibles CI/CD
 2. **Monitoring** : Métriques et rapports standardisés
 3. **Extensibilité** : Architecture modulaire et évolutive
+
+---
+
+## 🪟 Crashpad — which tool answers which question (roo-extensions#5481)
+
+The full page: [`../docs/CRASHPAD-EVIDENCE.md`](../docs/CRASHPAD-EVIDENCE.md).
+
+Read-only instruments for the grey-screen differential. Run from this directory
+with `node`; they never write to VS Code, never restart anything, never upload.
+They read at most 256 KB per dump, so the cost stays local and bounded.
+
+| Question | Tool | Command |
+|----------|------|---------|
+| What crashed on THIS seat, of which process type, with which VS Code / Electron / extension versions, and when? | `crashpad-dumps.mjs` | `node scripts/crashpad-dumps.mjs --json > report.json` |
+| How do two SAVED reports differ — versions side by side, dumps by class, time ranges, unreadable inputs? | `crashpad-compare.mjs` | `node scripts/crashpad-compare.mjs --a reportA.json --b reportB.json` |
+| Renderer, extension host and window logs (a renderer OOM can be silent there) | `read_vscode_logs` MCP tool | `(?i)` is NOT a flag of its regex engine: it is read as a literal with a warning — use `[Rr]enderer`-style classes |
+| Available / committed memory and its system limit, memory per process, GPU counters, Windows events (boots, shutdowns, WER) | The **Maintenance** workspace probes | [Maintenance#633](https://github.com/jsboige/Maintenance/issues/633), [Maintenance#634](https://github.com/jsboige/Maintenance/issues/634) |
+
+**Not in these two scripts**: memory, GPU and Windows events are out of this
+slice. The Maintenance probes already collect them; do not build a second
+instrument here.
+
+### Save one report per seat
+
+```bash
+node scripts/crashpad-dumps.mjs --json > report-po-affected.json
+# an ISO date, or YYYY-MM-DD (UTC midnight); --max-files caps the list, newest kept
+node scripts/crashpad-dumps.mjs --since 2026-12-01 --json > report-po-control.json
+```
+
+`status: "measured"` means the directory was read, possibly with zero dump.
+`status: "unmeasured"` means it was not. An unreadable or empty directory, a
+file left out by `--since`, and a dump that could not be parsed are NOT
+evidence of "no crash".
+
+### Compare the two reports
+
+```bash
+node scripts/crashpad-compare.mjs --a report-po-affected.json --b report-po-control.json
+node scripts/crashpad-compare.mjs --a report-po-affected.json --b report-po-control.json \
+    --label-a po-affected --label-b po-control --json --out comparison.json
+```
+
+- The governing rule: **a value missing on one side prints `not measured`,
+  never "no difference"**. A class absent from a MEASURED side is `0`; on an
+  unmeasured side it is `not measured`. Versions of one kind are compared only
+  when both sides measured a version of that kind.
+- A capped list (`--max-files`) or a `--since` window is named on the side that
+  carries it, and `collectedTheSameWay` turns false: a count difference may be a
+  collection difference.
+- Instants are compared in UTC only; each side also lists the local UTC offsets
+  its dumps carried, so a two-seat comparison never shifts an instant.
+- A difference is only a difference when both sides were counted exactly: a dump
+  that could not be read makes the class counts lower bounds, so the delta is
+  `not measured` and the reason is named.
+
+### Exportability (criterion 4)
+
+The comparison carries derived facts only: no annotation value, no dump name,
+no reports directory, no conversation text. A value taken from a dump is
+printed **only when it has a known shape** — a class of the vocabulary, a
+version, an extension id; any other value is **counted, never printed** (bounding
+or redacting it would not be enough: a secret fits in 200 characters). Home
+directories are replaced with `<home>` for ANY user, in `\`, `/` and `%5C` forms,
+including inside error messages and labels. Nothing on stderr ever echoes a
+path. `--out` writes UTF-8 without BOM, never overwrites an existing file and
+never targets an input. A saved comparison can be pasted into an issue; sharing
+it stays a human decision.
+
+The **raw inventory** produced by `crashpad-dumps.mjs --json` is NOT exportable:
+it carries the annotations it read, including the `v8-oom-stack` one, which can
+hold a file path or text shaped like a conversation. It stays on the seat.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Comparison produced (a side may still be `not measured`) |
+| 1 | An input file cannot be read, or an internal failure: nothing was compared |
+| 2 | Usage error, a file that is not an inventory saved by `crashpad-dumps.mjs --json`, or `--out` that could not be written |
 
 ---
 
