@@ -7,6 +7,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 /** Manifest path, relative to the roo-extensions root */
 export const FLEET_SCHTASKS_MANIFEST = 'scripts/scheduling/fleet-schtasks.json';
@@ -23,10 +24,26 @@ export interface FleetSchtaskEntry {
 }
 
 /**
+ * Root the manifest and its installers are read from. Apply runs those installers, so the
+ * root is never guessed from the working directory: it is ROO_EXTENSIONS_PATH when set,
+ * else the checkout that holds this module. Undefined when neither has the manifest.
+ */
+export function resolveFleetRoot(
+  moduleDir: string = path.dirname(fileURLToPath(import.meta.url)),
+): string | undefined {
+  if (process.env.ROO_EXTENSIONS_PATH) return process.env.ROO_EXTENSIONS_PATH;
+  for (let dir = moduleDir; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, FLEET_SCHTASKS_MANIFEST))) return dir;
+    if (path.dirname(dir) === dir) return undefined;
+  }
+}
+
+/**
  * Entry of a task, or undefined when there is no manifest or the task is not listed.
  * Throws on a manifest that cannot be parsed: a broken file must not read as an empty one.
  */
-export function findFleetSchtaskEntry(rooRoot: string, taskName: string): FleetSchtaskEntry | undefined {
+export function findFleetSchtaskEntry(rooRoot: string | undefined, taskName: string): FleetSchtaskEntry | undefined {
+  if (!rooRoot) return undefined;
   const manifestPath = path.join(rooRoot, FLEET_SCHTASKS_MANIFEST);
   if (!fs.existsSync(manifestPath)) return undefined;
 

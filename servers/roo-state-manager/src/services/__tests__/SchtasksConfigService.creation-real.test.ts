@@ -88,7 +88,7 @@ describe.skipIf(!isWindows)('SchtasksConfigService — real creation path (#5326
     async () => {
       const service = await newService('Highest');
 
-      const result = await service.apply([fixtureTask]);
+      const result = await service.apply([fixtureTask], false, { createMissing: true });
 
       const interpreter = path.win32.basename(resolveSchtasksInterpreter()).replace(/\.exe$/i, '');
       expect(result.success, JSON.stringify(result)).toBe(false);
@@ -107,7 +107,7 @@ describe.skipIf(!isWindows)('SchtasksConfigService — real creation path (#5326
     async () => {
       const service = await newService('Limited');
 
-      const result = await service.apply([fixtureTask], true);
+      const result = await service.apply([fixtureTask], true, { createMissing: true });
 
       expect(result.success, JSON.stringify(result)).toBe(true);
       expect(result.created).toBe(1);
@@ -122,7 +122,7 @@ describe.skipIf(!isWindows)('SchtasksConfigService — real creation path (#5326
     async () => {
       const service = await newService('Limited');
 
-      const result = await service.apply([fixtureTask]);
+      const result = await service.apply([fixtureTask], false, { createMissing: true });
 
       expect(ran('install')).toBe(true);
       expect(result.success, JSON.stringify(result)).toBe(false);

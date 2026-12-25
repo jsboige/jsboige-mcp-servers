@@ -318,6 +318,8 @@ export class ConfigSharingService implements IConfigSharingService {
     const plannedValidations: Array<{ target: string; success: boolean; details?: any }> = [];
     // #3111 — résumé de la cible workspace-template, remonté dans ApplyConfigResult
     let workspaceTemplateResult: ApplyConfigResult['workspaceTemplate'];
+    // #5326 — tasks created (or that a dry run would create), returned to the caller
+    const createdSchtasks: string[] = [];
 
     try {
       // 1. Localiser la version source
@@ -484,21 +486,26 @@ export class ConfigSharingService implements IConfigSharingService {
             const inventoryRaw = await fs.readFile(schtasksStatePath, 'utf-8');
             const inventory = JSON.parse(inventoryRaw) as { tasks: SchtaskConfig[] };
             if (inventory.tasks && Array.isArray(inventory.tasks) && inventory.tasks.length > 0) {
-              const applyResult = await schtasksService.apply(inventory.tasks, options.dryRun);
+              // #5326 — creating runs installers: only when the target is named, never by apply-all
+              const applyResult = await schtasksService.apply(inventory.tasks, options.dryRun, { createMissing: hasSchtasksTarget });
               filesApplied += applyResult.modified + applyResult.created;
               this.logger.info(`Schtasks applied: ${applyResult.modified} modified, ${applyResult.created} created, ${applyResult.skipped} skipped, ${applyResult.missing.length} missing`);
               // #5326 — a created task keeps its installer's definition: say what differs
               for (const change of applyResult.changes.filter(c => c.action === 'created')) {
                 this.logger.info(`Schtasks ${change.taskName}: ${change.details}`);
+                createdSchtasks.push(`${change.taskName}: ${change.details}`);
               }
               if (applyResult.errors.length > 0) {
                 errors.push(...applyResult.errors);
               }
               // #2406 P1-a — no silent success: tasks absent from this machine
-              // with no installer in the fleet manifest are named and fail the
-              // apply. Applies to dry-run too — the real apply would fail.
+              // and not created are named and fail the apply. Applies to
+              // dry-run too — the real apply would fail.
               if (applyResult.missing.length > 0) {
-                errors.push(`Schtasks: ${applyResult.missing.length} task(s) missing on this machine and not listed in scripts/scheduling/fleet-schtasks.json, so not created: ${applyResult.missing.join(', ')}`);
+                const why = hasSchtasksTarget
+                  ? 'not listed in scripts/scheduling/fleet-schtasks.json, so not created'
+                  : 'not created without the explicit "schtasks" target';
+                errors.push(`Schtasks: ${applyResult.missing.length} task(s) missing on this machine and ${why}: ${applyResult.missing.join(', ')}`);
               }
             } else {
               this.logger.info('Schtasks inventory empty, nothing to apply');
@@ -993,6 +1000,7 @@ export class ConfigSharingService implements IConfigSharingService {
             filesApplied: 0, // 0 car rien n'a été écrit
             errors,
             dryRunDetails: details, // Champ hypothétique ajouté au résultat pour le rapport
+            schtasks: createdSchtasks.length > 0 ? createdSchtasks : undefined,
             validation: dryRunValidation,
             workspaceTemplate: workspaceTemplateResult
         } as any;
@@ -1012,7 +1020,8 @@ export class ConfigSharingService implements IConfigSharingService {
       filesApplied,
       errors,
       validation,
-      workspaceTemplate: workspaceTemplateResult
+      workspaceTemplate: workspaceTemplateResult,
+      schtasks: createdSchtasks.length > 0 ? createdSchtasks : undefined
     };
   }
 

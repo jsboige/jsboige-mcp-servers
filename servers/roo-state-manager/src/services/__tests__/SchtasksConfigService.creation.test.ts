@@ -8,6 +8,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { SchtasksConfigService, type SchtaskConfig } from '../SchtasksConfigService';
+import { resolveFleetRoot } from '../SchtasksFleetManifest';
 
 vi.mock('@vibesync/core/utils/logger', () => ({
   createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
@@ -79,10 +80,20 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it('runs no installer unless creation is requested', async () => {
+    writeManifest({ 'Claude-Fixture': entry() });
+    probes = [missing(true)];
+
+    const result = await service.apply([task('Claude-Fixture')]);
+
+    expect(installerArgs).toEqual([]);
+    expect(result).toMatchObject({ success: false, created: 0, missing: ['Claude-Fixture'] });
+  });
+
   it('keeps the missing report when there is no manifest', async () => {
     probes = [missing()];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(result.missing).toEqual(['Claude-Fixture']);
     expect(result.success).toBe(false);
@@ -94,7 +105,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Other': entry() });
     probes = [missing()];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(result.missing).toEqual(['Claude-Fixture']);
     expect(installerArgs).toEqual([]);
@@ -104,7 +115,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry() });
     probes = [missing()];
 
-    const result = await service.apply([task('Claude-Fixture')], true);
+    const result = await service.apply([task('Claude-Fixture')], true, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun']]);
     expect(result).toMatchObject({ success: true, created: 1, dryRun: true });
@@ -116,7 +127,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'claude-fixture': entry() }); // task names are case-insensitive
     probes = [missing(), present()];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun'], ['-Install']]);
     expect(result).toMatchObject({ success: true, created: 1, modified: 0 });
@@ -128,7 +139,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry() });
     probes = [missing(), present({ action: 'would-update', changes: ["execute: 'a' -> 'b'", 'arguments updated'] })];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(result).toMatchObject({ success: true, created: 1, modified: 0 });
     expect(result.changes[0].details).toContain("differs from the source inventory on execute, arguments (installer's values kept)");
@@ -141,7 +152,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry({ runLevel: 'Highest', requiresElevation: true }) });
     probes = [missing(false)];
 
-    const result = await service.apply([task('Claude-Fixture')], dryRun);
+    const result = await service.apply([task('Claude-Fixture')], dryRun, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun']]);
     expect(result).toMatchObject({ success: false, created: 0, missing: [] });
@@ -153,7 +164,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry({ runLevel: 'Highest', requiresElevation: false }) });
     probes = [missing(false)];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun']]);
     expect(result.success).toBe(false);
@@ -163,7 +174,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry({ runLevel: 'Highest', requiresElevation: true }) });
     probes = [missing(true), present({ runLevel: 'Highest' })];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun'], ['-Install']]);
     expect(result).toMatchObject({ success: true, created: 1 });
@@ -173,7 +184,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry({ runLevel: 'Highest', requiresElevation: true }) });
     probes = [missing(true), present({ runLevel: 'Limited' })];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(result).toMatchObject({ success: false, created: 0 });
     expect(result.errors[0]).toContain('RunLevel Limited');
@@ -184,7 +195,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     probes = [missing()];
     installerResult = () => ({ success: false, stdout: 'pwsh is required', stderr: '', exitCode: 1, executionTime: 1 });
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun']]);
     expect(result.success).toBe(false);
@@ -200,7 +211,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry({ dryRunArgs }) });
     probes = [missing()];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([]);
     expect(result.success).toBe(false);
@@ -211,7 +222,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry() });
     probes = [missing(), missing()];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(result).toMatchObject({ success: false, created: 0 });
     expect(result.errors[0]).toContain('still missing');
@@ -221,7 +232,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry(), 'Claude-Fixture-Fast': entry() });
     probes = [missing(), present(), present({ action: 'would-update', changes: ['arguments updated'] })];
 
-    const result = await service.apply([task('Claude-Fixture'), task('Claude-Fixture-Fast')]);
+    const result = await service.apply([task('Claude-Fixture'), task('Claude-Fixture-Fast')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([['-DryRun'], ['-Install']]);
     expect(result).toMatchObject({ success: true, created: 2, modified: 0 });
@@ -232,7 +243,7 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     writeManifest({ 'Claude-Fixture': entry() });
     probes = [{ action: 'invisible', elevated: false }];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(installerArgs).toEqual([]);
     expect(result).toMatchObject({ success: false, missing: [] });
@@ -244,10 +255,43 @@ describe('SchtasksConfigService — creation from the fleet manifest (#5326)', (
     fs.writeFileSync(path.join(root, 'scripts', 'scheduling', 'fleet-schtasks.json'), '{ broken');
     probes = [missing()];
 
-    const result = await service.apply([task('Claude-Fixture')]);
+    const result = await service.apply([task('Claude-Fixture')], false, { createMissing: true });
 
     expect(result).toMatchObject({ success: false, missing: [] });
     expect(result.errors).toHaveLength(1);
     expect(installerArgs).toEqual([]);
+  });
+});
+
+describe('resolveFleetRoot — installers never come from the working directory (#5326)', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'schtasks-root-'));
+    vi.stubEnv('ROO_EXTENSIONS_PATH', '');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('walks up from the module to the checkout that holds the manifest', () => {
+    const moduleDir = path.join(root, 'mcps', 'build', 'services');
+    fs.mkdirSync(moduleDir, { recursive: true });
+    fs.mkdirSync(path.join(root, 'scripts', 'scheduling'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'scripts', 'scheduling', 'fleet-schtasks.json'), '{}');
+
+    expect(resolveFleetRoot(moduleDir)).toBe(root);
+  });
+
+  it('finds nothing when no folder above the module has the manifest', () => {
+    expect(resolveFleetRoot(root)).toBeUndefined();
+  });
+
+  it('honours ROO_EXTENSIONS_PATH', () => {
+    vi.stubEnv('ROO_EXTENSIONS_PATH', root);
+
+    expect(resolveFleetRoot(os.tmpdir())).toBe(root);
   });
 });

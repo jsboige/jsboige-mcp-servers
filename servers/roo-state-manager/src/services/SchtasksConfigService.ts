@@ -24,11 +24,11 @@ import {
   FLEET_SCHTASKS_MANIFEST,
   findFleetSchtaskEntry,
   formatInstallCommand,
+  resolveFleetRoot,
   resolveSchtasksInterpreter,
   unsafeDryRunReason,
   type FleetSchtaskEntry,
 } from './SchtasksFleetManifest.js';
-import { findRooExtensionsRoot } from '../utils/repo-root.js';
 import { createLogger, type Logger } from '@vibesync/core/utils/logger';
 
 /**
@@ -257,14 +257,14 @@ export class SchtasksConfigService {
   private executor: PowerShellExecutor;
   private normalizer: ConfigNormalizationService;
   private interpreter: string;
-  private rooRoot: string;
+  private rooRoot: string | undefined;
 
   constructor(executor?: PowerShellExecutor, normalizer?: ConfigNormalizationService, rooRoot?: string) {
     this.logger = createLogger('SchtasksConfigService');
     this.interpreter = resolveSchtasksInterpreter();
     this.executor = executor ?? new PowerShellExecutor({ powershellPath: this.interpreter });
     // #5326 — where the fleet manifest and its installers are read from
-    this.rooRoot = rooRoot ?? findRooExtensionsRoot();
+    this.rooRoot = rooRoot ?? resolveFleetRoot();
     // #2406 P1-c — portabilité : collect templatise les chemins (→ %ROO_ROOT% /
     // %USERPROFILE%), apply les développe vers les chemins de la machine locale.
     // Injectable pour tester un contexte D:\ → C:\ sans dépendre du poste.
@@ -367,9 +367,15 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
    *
    * @param tasks - Task configurations to apply
    * @param dryRun - If true, show what would change without modifying
+   * @param options.createMissing - Create absent tasks by their fleet installer (#5326);
+   *   without it an absent task is only reported as missing
    * @returns Apply result with changes made
    */
-  public async apply(tasks: SchtaskConfig[], dryRun?: boolean): Promise<SchtasksApplyResult> {
+  public async apply(
+    tasks: SchtaskConfig[],
+    dryRun?: boolean,
+    options: { createMissing?: boolean } = {},
+  ): Promise<SchtasksApplyResult> {
     this.logger.info(`Applying ${tasks.length} scheduled task configs`, { dryRun });
 
     const result: SchtasksApplyResult = {
@@ -396,7 +402,7 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
         // #2406 P1-a — dry-run goes through the SAME read path as the real apply
         // (APPLY_SCRIPT -DryRun): real machine state, real diff, zero mutation.
         // No more blanket "would set ..." that ignored the machine entirely.
-        const change = await this.applyTask(task, !!dryRun, installed);
+        const change = await this.applyTask(task, !!dryRun, installed, !!options.createMissing);
         result.changes.push(change);
 
         switch (change.action) {
@@ -435,17 +441,26 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
   }
 
   /** One task of an apply: update it in place, or create it when it is missing (#5326). */
-  private async applyTask(task: SchtaskConfig, dryRun: boolean, installed: Set<string>): Promise<SchtasksChange> {
+  private async applyTask(
+    task: SchtaskConfig,
+    dryRun: boolean,
+    installed: Set<string>,
+    createMissing: boolean,
+  ): Promise<SchtasksChange> {
     // Registered moments ago by an installer this apply ran: read it, never rewrite it
     if (installed.size > 0) {
       const entry = findFleetSchtaskEntry(this.rooRoot, task.taskName);
-      if (entry && installed.has(path.resolve(this.rooRoot, entry.installer))) {
+      if (entry && installed.has(path.resolve(this.rooRoot!, entry.installer))) {
         return this.verifyCreated(task, entry);
       }
     }
 
     const probe = await this.applySingleTask(task, dryRun);
-    if (probe.action === 'missing') return this.createMissingTask(task, probe, dryRun, installed);
+    if (probe.action === 'missing') {
+      return createMissing
+        ? this.createMissingTask(task, probe, dryRun, installed)
+        : { taskName: probe.taskName, action: 'missing', details: 'Task not found (creation not requested)' };
+    }
     if (probe.action === 'invisible') return this.reportInvisibleTask(probe.taskName);
     return { taskName: probe.taskName, action: probe.action, details: probe.details };
   }
@@ -466,12 +481,14 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
       return {
         taskName,
         action: 'missing',
-        details: `Task not found and not listed in ${path.join(this.rooRoot, FLEET_SCHTASKS_MANIFEST)}`,
+        details: this.rooRoot
+          ? `Task not found and not listed in ${path.join(this.rooRoot, FLEET_SCHTASKS_MANIFEST)}`
+          : `Task not found and no ${FLEET_SCHTASKS_MANIFEST} next to this server (set ROO_EXTENSIONS_PATH)`,
       };
     }
 
     const fail = (details: string): SchtasksChange => ({ taskName, action: 'error', details });
-    const installer = path.resolve(this.rooRoot, entry.installer);
+    const installer = path.resolve(this.rooRoot!, entry.installer);
     if (!fs.existsSync(installer)) return fail(`installer not found: ${installer}`);
     const refusal = unsafeDryRunReason(installer, entry.dryRunArgs);
     if (refusal) return fail(`${refusal}; installer not run: ${installer}`);
@@ -520,7 +537,7 @@ if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json
   private reportInvisibleTask(taskName: string): SchtasksChange {
     const entry = findFleetSchtaskEntry(this.rooRoot, taskName);
     const reinstall = entry
-      ? ` To reinstall it, run in an elevated shell: ${formatInstallCommand(this.interpreter, path.resolve(this.rooRoot, entry.installer), entry.installArgs)}`
+      ? ` To reinstall it, run in an elevated shell: ${formatInstallCommand(this.interpreter, path.resolve(this.rooRoot!, entry.installer), entry.installArgs)}`
       : '';
     return {
       taskName,
