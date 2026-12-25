@@ -105,6 +105,20 @@ Clean up a conversation thread.
 
 Check/install LibreOffice for document conversion.
 
+#### `unit_tests_workflow(repo, path, functions?, ref?, model?, reviewer?, timeout?, test_dir?)`
+
+Write the missing unit tests of a Python file that has just been committed. A small
+self-hosted model writes them (`model`, a model entry of this configuration, default
+`frognano-4b`); execution decides what is kept. Each delivered test passes twice on
+the real code, in a sandbox without network, and fails on at least one modified
+version of the function. Nothing is written in the repository: the answer carries the
+file and where to put it. The tests that failed on the real code are read by the agent
+`reviewer` (default `analyst`); only those it does not set aside come back in
+`to_review`, where a defect of the function sometimes shows.
+
+Needs on the seat: Docker (the sandbox image is built at the first call). The harness
+is [`harness/unit_tests`](harness/unit_tests/README.md), standard library only.
+
 ### Deprecated Aliases (backward compat)
 
 These still work but delegate to `call_agent`:
