@@ -175,6 +175,47 @@ def test_import_roots_are_sorted_and_deduplicated():
     assert bs.import_roots(NB) == ["matplotlib.pyplot", "numpy", "scipy.stats"]
 
 
+# ---- CoursIA #34786, review of 25/12: the imports are read by `ast`, not by a line pattern ----
+
+def test_a_multiple_import_line_gives_every_module():
+    assert bs.import_roots(notebook(code("import os, numpy"))) == ["numpy", "os"]
+
+
+def test_an_aliased_multiple_import_line_gives_every_module():
+    assert bs.import_roots(notebook(code("import numpy as np, pandas as pd"))) == ["numpy", "pandas"]
+
+
+def test_two_imports_on_one_line_give_both_roots():
+    assert bs.import_roots(notebook(code("import os; import numpy"))) == ["numpy", "os"]
+
+
+def test_an_import_nested_in_a_block_is_read():
+    assert bs.import_roots(notebook(code("if True:\n    import numpy"))) == ["numpy"]
+
+
+def test_a_docstring_line_is_prose_not_an_import():
+    assert bs.import_roots(notebook(code('"""from the paper of Shannon"""'))) == []
+
+
+def test_the_magics_are_removed_before_the_cell_is_parsed():
+    assert bs.import_roots(notebook(code("%%time\n%matplotlib inline\nimport numpy"))) == ["numpy"]
+
+
+def test_a_relative_import_is_local_not_a_third_party_root():
+    assert bs.import_roots(notebook(code("from . import helpers\nfrom ..pkg import thing"))) == []
+
+
+def test_an_unanalysable_cell_is_a_named_refusal_not_a_silence():
+    nb = notebook(code("import numpy"), code("import scipy\ndef f(:\n    pass"))
+    with pytest.raises(bs.SpecError, match="cellule 1 non analysable"):
+        bs.import_roots(nb)
+
+
+def test_an_unanalysable_cell_without_an_import_does_not_block_the_spec():
+    nb = notebook(code("import numpy"), code("def f(:\n    pass"))
+    assert bs.import_roots(nb) == ["numpy"]
+
+
 # ---- the four measured detections ---------------------------------------------------------------
 
 def test_alea_cites_the_literal_seeds_with_their_cells():

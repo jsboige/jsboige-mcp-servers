@@ -68,6 +68,7 @@ entries only. Rust mode is unchanged (`std seulement`).
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -84,7 +85,12 @@ EXO = re.compile(r"(?i)exercice|\bexo\b|todo\s+etudiant|completer")
 OPEN_EXO = re.compile(
     r"(?i)todo|[aà] compl[eé]ter|completer|compl[eé]tez|[aà] faire\b|votre code|your code|NotImplemented"
     r"|(?m:^\s*pass\s*(?:#.*)?$)|(?m:^\s*\.\.\.\s*$)|(?m:=\s*None\s*(?:#.*)?$)|(?m:return None)")
-IMPORT_ROOT = re.compile(r"(?m)^\s*(?:from|import)\s+([\w\.]+)")
+# An IPython magic (`%matplotlib inline`, `%%time`) or a shell escape (`!pip install x`) is not
+# Python: it is removed before the cell is parsed (CoursIA #34786 review, 25/12).
+MAGIC_LINE = re.compile(r"^[ \t]*[%!]")
+# A line that declares an import. A cell that cannot be parsed but holds no such line cannot hide
+# a third-party root: the refusal is named only where an import could have been read.
+IMPORT_LINE = re.compile(r"(?m)^[ \t]*(?:from|import)[ \t]+[\w\.]+")
 
 # A literal seed handed to a generator. Keyword forms included (`default_rng(seed=42)`).
 SEED = re.compile(
@@ -228,8 +234,63 @@ def render_row(row: dict) -> str:
     return f"| {row['index']} | {span} | {row['archetype']} | {row['equivalent']} |"
 
 
+def _strip_magics(src: str) -> str:
+    """Replace every IPython magic / shell-escape line by a `pass` at the same indentation."""
+    out = []
+    for line in src.splitlines():
+        if MAGIC_LINE.match(line):
+            out.append(line[: len(line) - len(line.lstrip())] + "pass")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _cell_imports(src: str) -> tuple[list[str], str | None]:
+    """The modules a cell imports, read by `ast`; the error message when the cell is not analysable.
+
+    The magics are removed only when the raw source does not parse: a line of a docstring that
+    begins with `!` is prose, not a shell escape.
+    """
+    err = ""
+    for text in (src, _strip_magics(src)):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError as exc:
+            err = f"{exc.__class__.__name__}: {exc.msg} (ligne {exc.lineno})"
+            continue
+        roots: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                # `level > 0` is a relative import: a local module, never a third-party root.
+                roots.add(node.module)
+        return sorted(roots), None
+    return [], err
+
+
 def import_roots(nb: dict) -> list[str]:
-    return sorted({m for _, c in code_cells(nb) for m in IMPORT_ROOT.findall(cell_source(c))})
+    """The modules the source imports, read by `ast` (CoursIA #34786, review of 25/12).
+
+    A pattern on the line start read one module per `import` line and mistook a docstring line for
+    an import: `import os, numpy` gave `os` alone, `import numpy as np, pandas as pd` gave `numpy`
+    alone, an import nested in a block gave nothing, and `from the paper of Shannon` gave `of` and
+    `the`. `ast` reads the statement: every module of a multiple import, an import inside a block,
+    and prose that is prose. A cell that stays unparsable is a named refusal — the spec may not
+    claim that a source has no third-party root because one cell could not be read. The refusal is
+    named only where the cell declares an import: a cell that holds none cannot hide a root.
+    """
+    roots: set[str] = set()
+    for i, c in code_cells(nb):
+        src = cell_source(c)
+        names, err = _cell_imports(src)
+        if err:
+            if IMPORT_LINE.search(src):
+                raise SpecError(f"cellule {i} non analysable — imports illisibles : {err} ; "
+                                "corriger la source ou l'analyser à la main (refus nommé, pas de silence)")
+            continue
+        roots.update(names)
+    return sorted(roots)
 
 
 def detect_alea(nb: dict) -> dict:
@@ -379,7 +440,10 @@ def csharp_library_lines(spec: dict, nb: dict) -> tuple[list[dict], list[str]]:
     local = spec.get("local_roots", [])
     if not isinstance(local, list) or any(not isinstance(r, str) or not r.strip() for r in local):
         raise SpecError(f"{file}: local_roots is a list of import roots, got {local!r:.60}")
-    third_party = third_party_roots(nb, local)
+    try:
+        third_party = third_party_roots(nb, local)
+    except SpecError as exc:
+        raise SpecError(f"{file}: {exc}") from exc
     libs = spec.get("libraries")
     if not third_party and libs is None:
         return [], []
