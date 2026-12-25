@@ -1364,3 +1364,56 @@ describe('redactUrlCredentials — any scheme, and the userinfo ends at the LAST
     expect(redactUrlCredentials(url)).toBe(url);
   });
 });
+
+// Synthetic credentials only (rx#5751, residual): the textual fallback must
+// measure the userinfo with the same border as the parsed path.
+describe('redactUrlCredentials — the textual fallback and the authority border (rx#5751)', () => {
+  it('digests the WHOLE userinfo of a URL the parser rejects (invalid port, raw @ in the password)', () => {
+    // `new URL` rejects the port « abc »: the candidate takes the textual
+    // fallback, which used to cut at the FIRST @ and publish « ss-clear ».
+    const out = redactUrlCredentials('postgres://bob:p@ss-clear@host:abc/db');
+    expect(out).not.toMatch(/bob|ss-clear/);
+    expect(out).toMatch(/^postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host:abc\/db$/);
+    expect(redactUrlCredentials(out)).toBe(out);
+  });
+
+  it('gives the same userinfo the same marker on the parsed path and on the fallback', () => {
+    const marker = /<credentials:sha256=([0-9a-f]{16})>/;
+    const parsed = marker.exec(redactUrlCredentials('postgres://bob:p@ss-clear@host/db'));
+    const fallback = marker.exec(redactUrlCredentials('postgres://bob:p@ss-clear@host:abc/db'));
+    expect(parsed).not.toBeNull();
+    expect(fallback).not.toBeNull();
+    expect(fallback![1]).toBe(parsed![1]);
+  });
+
+  it('keeps two rejected URLs with different passwords distinguishable', () => {
+    const one = redactUrlCredentials('postgres://bob:one-clear@host:abc/db');
+    const two = redactUrlCredentials('postgres://bob:two-clear@host:abc/db');
+    expect(one).not.toBe(two);
+    expect(`${one}${two}`).not.toMatch(/one-clear|two-clear/);
+  });
+
+  it('digests a userinfo that itself contains "://" (the sequence does not close the authority)', () => {
+    const out = redactUrlCredentials('postgres://bob:pa://ss-clear@host/db');
+    expect(out).not.toMatch(/bob|ss-clear/);
+    expect(out).toMatch(/^postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host\/db$/);
+    expect(redactUrlCredentials(out)).toBe(out);
+  });
+
+  it('digests the userinfo of a scheme-relative URL that carries a password', () => {
+    const out = redactUrlCredentials('see //bob:pw-clear@host/db now');
+    expect(out).toMatch(/^see \/\/<credentials:sha256=[0-9a-f]{16}>@host\/db now$/);
+    expect(redactUrlCredentials(out)).toBe(out);
+  });
+
+  it('leaves a scheme-relative reference that carries no password alone', () => {
+    for (const s of ['//user@host', '//cdn.example.com/x.js', '///share', '//server/share']) {
+      expect(redactUrlCredentials(s), s).toBe(s);
+    }
+  });
+
+  it('leaves the scheme and the host readable through the fallback', () => {
+    const out = redactUrlCredentials('DATABASE_URL=postgres://bob:p@ss-clear@host:abc/db timeout=5');
+    expect(out).toMatch(/^DATABASE_URL=postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host:abc\/db timeout=5$/);
+  });
+});
