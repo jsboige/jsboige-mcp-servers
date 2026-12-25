@@ -46,6 +46,7 @@ import {
   readChannelMailboxFromPg,
   countChannelInboxFromPg,
   getChannelMessageFromPg,
+  lookupChannelMessageInPg,
   readWholeChannelFromPg,
   readChannelSweepRowsFromPg,
   mapRowToMessage,
@@ -1589,7 +1590,7 @@ export class MessageManager {
           { messageId: candidate }
         );
       }
-      const existing = await this.getMessage(candidate);
+      const existing = await this.getMessage(candidate, undefined, 'read', { outgoingKey: true });
       if (existing) {
         if (existing.from === from) {
           logger.info('[#3654] sendMessage absorbé — messageId explicite déjà persisté', {
@@ -2134,6 +2135,11 @@ export class MessageManager {
    *   workspace. `'archive'` = idem, plus la MACHINE du caller quand la moitié
    *   workspace de l'adresse ne se résout à rien (#4131 G-A, B8) — un message
    *   que personne ne peut archiver ne quitte jamais le store.
+   * @param options.outgoingKey L'id est la clé d'idempotence d'un message qui
+   *   PART, pas un message à lire (roo-extensions#5782). Sous PG primaire,
+   *   « absent de PG » est alors une réponse complète : aucun chemin G: n'est
+   *   lu, et un id déjà pris par un autre expéditeur est rendu tel quel,
+   *   puisque l'appelant compare `from`. PG muet → chemin habituel.
    * @returns Le message complet ou null si introuvable
    * @throws MessageManagerError ACCESS_DENIED si le message existe mais est adressé
    *   à un autre machine:workspace que celui du caller (po-2024)
@@ -2141,9 +2147,19 @@ export class MessageManager {
   async getMessage(
     messageId: string,
     callerId?: string,
-    accessScope: MessageAccessScope = 'read'
+    accessScope: MessageAccessScope = 'read',
+    options: { outgoingKey?: boolean } = {}
   ): Promise<Message | null> {
     logger.info(`Getting message: ${messageId}`);
+
+    if (options.outgoingKey && isChannelPgPrimary()) {
+      const keyReader = getChannelPgReader();
+      if (keyReader) {
+        const lookup = await lookupChannelMessageInPg(keyReader, messageId);
+        if (lookup.status === 'found') return lookup.message;
+        if (lookup.status === 'absent') return null;
+      }
+    }
 
     // #3151 Phase B — PG-primary lookup. null = PG unavailable OR unknown id;
     // both fall through to the GDrive paths (a miss is a miss on either side).

@@ -231,7 +231,7 @@ async function sendNewMessage(
   // PAS notre problème (#3654 demande « mon propre message réémis »).
   if (args.messageId) {
     const dedupStart = Date.now();
-    const existing = await messageManager.getMessage(args.messageId, from);
+    const existing = await messageManager.getMessage(args.messageId, from, 'read', { outgoingKey: true });
     const dedupMs = Date.now() - dedupStart;
     if (existing) {
       // Garde-fou cohérence : si l'existant n'est PAS du même expéditeur,
@@ -516,7 +516,7 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
   // envoi avec id auto si collision d'un autre expéditeur (le manager-layer
   // refait sa propre garde, idempotente même après restart serveur).
   if (args.messageId) {
-    const existing = await messageManager.getMessage(args.messageId, replyFrom);
+    const existing = await messageManager.getMessage(args.messageId, replyFrom, 'read', { outgoingKey: true });
     if (existing) {
       if (existing.from && existing.from !== replyFrom) {
         logger.warn('[#1170] messageId collision sur reply — id déjà utilisé par un autre expéditeur, envoi avec id auto', {

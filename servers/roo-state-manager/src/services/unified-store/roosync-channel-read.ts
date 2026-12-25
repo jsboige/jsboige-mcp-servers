@@ -559,17 +559,29 @@ export async function getChannelMessageFromPg(
   reader: IUnifiedStoreReader,
   messageId: string
 ): Promise<Message | null> {
+  const lookup = await lookupChannelMessageInPg(reader, messageId);
+  return lookup.status === 'found' ? lookup.message : null;
+}
+
+/**
+ * Same lookup, keeping apart the two cases `null` merges: PG answered and does
+ * not hold the id (`absent`), or PG did not answer (`unavailable`)
+ * (roo-extensions#5782).
+ */
+export async function lookupChannelMessageInPg(
+  reader: IUnifiedStoreReader,
+  messageId: string
+): Promise<{ status: 'found'; message: Message } | { status: 'absent' } | { status: 'unavailable' }> {
   try {
     const row = await withColdPoolResume(
       () => reader.getRooSyncMessageById(messageId),
       `channel:message:${messageId}`
     );
-    if (!row) return null;
-    return mapRowToMessage(row);
+    return row ? { status: 'found', message: mapRowToMessage(row) } : { status: 'absent' };
   } catch (error) {
     reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] message fetch failed — caller should fall back to GDrive', { error: String(error) });
-    return null;
+    return { status: 'unavailable' };
   }
 }
 
