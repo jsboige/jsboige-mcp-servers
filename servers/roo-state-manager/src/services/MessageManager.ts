@@ -45,6 +45,7 @@ import {
   planChannelInboxPage,
   readChannelMailboxFromPg,
   countChannelInboxFromPg,
+  countChannelUnreadPrioritiesFromPg,
   getChannelMessageFromPg,
   lookupChannelMessageInPg,
   readWholeChannelFromPg,
@@ -2069,6 +2070,91 @@ export class MessageManager {
     }
 
     return { total, unread, read };
+  }
+
+  /**
+   * #5431 volet 2 (a) — the UNREAD priority breakdown of the local mailbox.
+   *
+   * The background tick asks for it every minute: the notification footer
+   * needs the unread count and the URGENT/HIGH counts. It used to read 1,000
+   * unread rows per tick to derive them — a cost proportional to the backlog,
+   * and above 1,000 unread a LOWER bound rather than the truth. One aggregate
+   * row answers all three, next to the 50-row page the tick reads for the
+   * notification diff.
+   *
+   * @returns `{ unread, urgent, high }`, or null when neither PG nor the cache
+   *   can answer — the caller then falls back to the page's own numbers.
+   */
+  async getUnreadPriorityCounts(
+    machineId: string,
+    workspaceId?: string,
+    deep?: boolean
+  ): Promise<{ unread: number; urgent: number; high: number } | null> {
+    const pgReader = getChannelPgReader();
+    if (pgReader) {
+      if (isChannelPgPrimary() && channelPgBreakerOpen()) {
+        if (this.routeChannelPgUnavailable('inbox priority count', 'breaker-open') === 'cache-stale') {
+          return this.countUnreadPrioritiesInCache(this.inboxCache!, this.inboxFullCache, machineId, workspaceId);
+        }
+      } else {
+        const startedAt = Date.now();
+        const pgCounts = await countChannelUnreadPrioritiesFromPg(pgReader, machineId, workspaceId);
+        if (pgCounts !== null) {
+          noteChannelPgReadSuccess();
+          // The line the 24 h reading of the background tick counts (#5431
+          // closure): one per tick, with its duration — the page read logs
+          // its own.
+          logger.info(
+            `[channel-pg] unread priority counts served from PG in ${Date.now() - startedAt}ms ` +
+            `(${pgCounts.unread} unread, ${pgCounts.urgent} URGENT, ${pgCounts.high} HIGH)`
+          );
+          return pgCounts;
+        }
+        noteChannelPgReadFailure();
+        if (this.routeChannelPgUnavailable('inbox priority count', 'pg-failed') === 'cache-stale') {
+          return this.countUnreadPrioritiesInCache(this.inboxCache!, this.inboxFullCache, machineId, workspaceId);
+        }
+        logger.warn('[channel-pg] PG mailbox priority count failed — falling back to GDrive');
+      }
+    }
+
+    const { items, full } = await this.ensureInboxCache({ deep });
+    return this.countUnreadPrioritiesInCache(items, full, machineId, workspaceId);
+  }
+
+  /**
+   * The UNREAD priority breakdown from a cache snapshot (#5431 volet 2 (a)).
+   *
+   * Same snapshot, same recipient and status rules as `countInboxCacheFor`:
+   * a partial cache yields a partial count, and the footer says so (the
+   * "tranche récente du cache" scope note).
+   */
+  private countUnreadPrioritiesInCache(
+    items: MessageListItem[],
+    full: Map<string, Message>,
+    machineId: string,
+    workspaceId: string | undefined
+  ): { unread: number; urgent: number; high: number } {
+    let unread = 0;
+    let urgent = 0;
+    let high = 0;
+
+    for (const item of items) {
+      const fullMsg = full.get(item.id);
+      if (!fullMsg) continue;
+      if (!matchesRecipient(fullMsg.to, machineId, workspaceId)) continue;
+
+      const perReader = perReaderStatus(fullMsg, machineId, workspaceId);
+      const isUnreadForMachine =
+        perReader !== null ? perReader === 'unread' : fullMsg.status === 'unread';
+      if (!isUnreadForMachine) continue;
+
+      unread++;
+      if (fullMsg.priority === 'URGENT') urgent++;
+      else if (fullMsg.priority === 'HIGH') high++;
+    }
+
+    return { unread, urgent, high };
   }
 
   /**

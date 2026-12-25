@@ -80,6 +80,7 @@ function makeInterceptor(config: Partial<InterceptorConfig> = {}) {
     {
       readInbox: vi.fn().mockResolvedValue([]),
       getMessage: vi.fn().mockResolvedValue(null),
+      getUnreadPriorityCounts: vi.fn().mockResolvedValue({ unread: 0, urgent: 0, high: 0 }),
     } as any,
     new Map<string, StoredConversation>(),
     makeConfig(config)

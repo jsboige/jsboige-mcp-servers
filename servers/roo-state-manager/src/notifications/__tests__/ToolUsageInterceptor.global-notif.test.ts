@@ -62,6 +62,7 @@ function makeInterceptor(config: Partial<InterceptorConfig> = {}) {
     {
       readInbox: vi.fn().mockResolvedValue([]),
       getMessage: vi.fn().mockResolvedValue(null),
+      getUnreadPriorityCounts: vi.fn().mockResolvedValue({ unread: 0, urgent: 0, high: 0 }),
     } as any,
     new Map<string, StoredConversation>(),
     makeConfig(config)
@@ -225,6 +226,7 @@ test('inbox and global footers combine on one response', async () => {
         timestamp: '2026-01-01T10:00:00.000Z',
       }]),
       isInboxCachePartial: vi.fn().mockReturnValue(false),
+      getUnreadPriorityCounts: vi.fn().mockResolvedValue({ unread: 1, urgent: 0, high: 1 }),
     } as any,
     new Map<string, StoredConversation>(),
     makeConfig({ checkInbox: true })

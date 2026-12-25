@@ -248,11 +248,17 @@ export interface IUnifiedStoreReader {
    * Precondition: `machineId` is a BARE machine id. The caller
    * (`countChannelInboxFromPg`) keeps a composite id and a broadcast word on
    * the row-counting path, where the raw id is what gets compared.
+   *
+   * #5431 volet 2 (a) — `opts.withPriority` asks for the UNREAD-scoped
+   * URGENT/HIGH breakdown in the SAME aggregate row (the notification footer
+   * needs those numbers, and it must not read 1,000 rows to get them). The
+   * legacy call (no flag) keeps its exact SQL and its exact return shape.
    */
   countRooSyncMailbox(
     machineId: string,
-    workspaceId?: string
-  ): Promise<{ total: number; unread: number; read: number }>;
+    workspaceId?: string,
+    opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number; urgent?: number; high?: number }>;
   /**
    * #4731 lever 3 (b) — ONE page of the inbox, the window applied in SQL.
    *
@@ -468,7 +474,11 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async ping(): Promise<boolean> { return false; }
   isNull(): boolean { return true; }
   async getRooSyncMailbox(_machineId: string, _opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]> { return []; }
-  async countRooSyncMailbox(_machineId: string, _workspaceId?: string): Promise<{ total: number; unread: number; read: number }> {
+  async countRooSyncMailbox(
+    _machineId: string,
+    _workspaceId?: string,
+    _opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number }> {
     return { total: 0, unread: 0, read: 0 };
   }
   async getRooSyncMessageById(_id: string): Promise<RooSyncMessageRow | null> { return null; }
