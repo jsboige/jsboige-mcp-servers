@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CacheManager } from '../cache-manager.js';
 import { promises as fs } from 'fs';
+import path from 'path';
 
 vi.mock('../../services/ConfigDiffService.js', () => ({
 	ConfigDiffService: class MockConfigDiffService {
@@ -14,8 +15,13 @@ vi.mock('../../services/ConfigDiffService.js', () => ({
 	}
 }));
 
+// #5789 — the cache really writes: a literal '/tmp/...' is <drive>:\tmp on
+// Windows. `fs` and `os` are mocked globally.
+const realFs = await vi.importActual<typeof import('fs')>('fs');
+const realOs = await vi.importActual<typeof import('os')>('os');
+
 describe('CacheManager — Disk Persistence', () => {
-	const tmpDir = `/tmp/cache-test-${Date.now()}`;
+	const tmpDir = realFs.mkdtempSync(path.join(realOs.tmpdir(), 'rsm-test-cache-'));
 	let cm: CacheManager;
 
 	beforeEach(() => {
