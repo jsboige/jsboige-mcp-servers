@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { EnrichContentClassifier } from '../EnrichContentClassifier.js';
+import { EnrichContentClassifier } from '../../_archives/EnrichContentClassifier.js';
 
 describe('EnrichContentClassifier', () => {
 	const classifier = new EnrichContentClassifier();

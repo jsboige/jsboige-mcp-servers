@@ -10,6 +10,8 @@
  * - #5177: `author.machineId` is normalized before it is stamped — the
  *   canonical value is what gets persisted; an unknown machine is refused with
  *   a message naming `author.machineId`, and nothing is written.
+ * - #5753: a DATED instant of the first line is not a clock face — the post's
+ *   own clock in ISO silences the scan, a relayed dated time is never a title.
  *
  * @module tools/roosync/__tests__/dashboard-append-guards
  */
@@ -68,6 +70,18 @@ describe('roosync_dashboard append — #5515, #5016 (d), #5177', () => {
 
   it('#5515 — heure passée : rien', async () => {
     const content = `[DONE] ${clockLabel(-10)} — rapport de fin de cycle`;
+    const res = await roosyncDashboard({ action: 'append', type: 'workspace', tags: ['DONE'], content });
+    expect(res.success).toBe(true);
+    expect(res.warning ?? '').not.toContain('#5515');
+    expect(res.message ?? '').not.toContain('#5515');
+    expect(await persisted(content)).toBeDefined();
+  });
+
+  it('#5753 — l’horloge du post en instant daté + une échéance datée : rien, message écrit', async () => {
+    // Le cas du 24/12 (po-2027) : l’horloge lue en ISO, l’échéance de connexion
+    // citée avec sa date — l’avis #5515 ne doit nommer aucune des deux.
+    const iso = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const content = `[DONE] horloge lue ${iso} — relais : [LOGIN-DATE] 2027-01-16 14:41Z (23 j)`;
     const res = await roosyncDashboard({ action: 'append', type: 'workspace', tags: ['DONE'], content });
     expect(res.success).toBe(true);
     expect(res.warning ?? '').not.toContain('#5515');

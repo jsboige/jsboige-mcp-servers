@@ -1861,7 +1861,10 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
     seal then no longer describes what the reseal would bless.  In the
     metadata-only case the nav filter compares HEAD to the PARENT's twin
     (the attested blob carries the old metadata, and top-level keys must be
-    equal on both sides of the comparison)."""
+    equal on both sides of the comparison).  The attested blob is read back
+    on BOTH paths (#2265): an attestation whose blob is unreadable or whose
+    content is not ``content_python_sha`` is refused -- on the drift path
+    that check runs too, but the comparison base stays the parent's twin."""
     navf = _nav_filter()
     notebook = notebook.replace("\\", "/")
     out: dict = {"ok": False, "matched": False}
@@ -1898,25 +1901,29 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
                                  f"{attested_content[:12]})", "stale": True}
         # The parent's twin carries the ATTESTED CONTENT (canonicalised, its
         # top-level `metadata` excepted): the drift is metadata-only up to
-        # canonicalisation (a re-serialisation changes a blob too), and the
-        # attested blob itself is NOT read on this path. The comparison base is
-        # the parent's twin -- it carries the new metadata.
+        # canonicalisation (a re-serialisation changes a blob too). The
+        # comparison base is the parent's twin -- it carries the new metadata;
+        # the attested blob is still read back below (coherence check, #2265),
+        # but it is not the base of the comparison on this path.
         base_text, base_git = parent_text, parent_sha
     rc, target_sha = _git(worktree, "rev-parse", f"HEAD:{notebook}")
     if rc != 0 or not target_sha.strip():
         return out | {"why": f"cible absente à HEAD : {notebook}"}
+    # The attested blob is read back on BOTH paths (#2265): its content must
+    # be the attested content_python_sha, whatever base the comparison uses.
+    rc, attested_text = _git(worktree, "cat-file", "-p", attested_git)
+    if rc != 0:
+        return out | {"why": "blob attesté illisible (objet absent du dépôt)"}
+    try:
+        got_content = navf.content_sha(attested_text)
+    except ValueError as exc:
+        return out | {"why": f"blob attesté illisible : {exc}"}
+    if got_content != attested_content:
+        return out | {"why": f"attestation incohérente : contenu {got_content[:12]} "
+                             f"!= content_python_sha {attested_content[:12]}",
+                      "stale": True}
     if base_text is None:
-        rc, base_text = _git(worktree, "cat-file", "-p", attested_git)
-        if rc != 0:
-            return out | {"why": "blob attesté illisible (objet absent du dépôt)"}
-        try:
-            got_content = navf.content_sha(base_text)
-        except ValueError as exc:
-            return out | {"why": f"blob attesté illisible : {exc}"}
-        if got_content != attested_content:
-            return out | {"why": f"attestation incohérente : contenu {got_content[:12]} "
-                                 f"!= content_python_sha {attested_content[:12]}",
-                          "stale": True}
+        base_text = attested_text
     rc, head_text = _git(worktree, "show", f"HEAD:{py}")
     if rc != 0:
         return out | {"why": f"jumeau illisible à HEAD : {py}"}
@@ -1965,7 +1972,9 @@ def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
     with a Python member; the parent commit's twin IS the pair's latest
     attested twin (same git blob, or at least the same attested CONTENT after
     a notebook-metadata-only change -- a stale attestation is refused); the
-    target exists at HEAD; and the ONLY difference base twin -> HEAD twin is
+    attested blob reads back with the attested CONTENT (an unreadable or
+    incoherent attestation is refused, #2265); the target exists at HEAD; and
+    the ONLY difference base twin -> HEAD twin is
     one of the two canonical generated shapes (extended nav bar / final
     pointer), target = the Rust sister of this twin, no other cell, key,
     output, order or prose change
@@ -4005,10 +4014,14 @@ def _line_runs(line: str, spans: list[tuple[int, int, str]]) -> list[dict]:
     return runs
 
 
-def _runs_pattern(runs: list[dict], captured: int = -1, line: bool = True) -> str:
+def _runs_pattern(runs: list[dict], captured: int = -1, line: bool = True,
+                  indent: bool = False) -> str:
     """The regex of a run sequence: every `lit` escaped exactly (the captured
     one in group 1), `ws` at least one space, `wild` a non-capturing class.
-    A line pattern is anchored on its own line (`(?m:^…$)`, CRLF tolerated)."""
+    A line pattern is anchored on its own line (`(?m:^…$)`, CRLF tolerated).
+    `indent`: the FIRST line of a segment carries in the raw output the
+    leading indentation `_segments` stripped from the reference text -- the
+    anchor then reads `[ \t]*` before the runs. Nothing else is loosened."""
     parts = []
     for n, r in enumerate(runs):
         if r["kind"] == "wild":
@@ -4020,7 +4033,8 @@ def _runs_pattern(runs: list[dict], captured: int = -1, line: bool = True) -> st
         else:
             parts.append(re.escape(r["text"]))
     if line:
-        return r"(?m:^" + "".join(parts) + r"[ \t]*\r?$)"
+        return (r"(?m:^" + (r"[ \t]*" if indent else "") + "".join(parts)
+                + r"[ \t]*\r?$)")
     return "".join(parts)
 
 
@@ -4051,7 +4065,7 @@ def _mask_patterns(mid: str, seg_pattern: str, text: str,
             out.append({"id": f"{mid}_l{n}" if one else f"{mid}_l{n}p{q}",
                         "kind": "ligne" if one else "partie", "line": n,
                         "piece": runs[k]["text"].strip(),
-                        "pattern": _runs_pattern(runs, k)})
+                        "pattern": _runs_pattern(runs, k, indent=(n == 1))})
     pieces = _mask_pieces(text, spans)
     lits = [p for p in pieces if p["kind"] == "lit"]
     if not lits:
@@ -4094,8 +4108,21 @@ def _masked_segment(mid: str, cell: int, seg: dict, got: str, rs_txt: str, py_tx
                     f" -- la cellule reste comparée strictement ; premier écart : "
                     f"{_first_diff(seg['text'], got)}")}}
     pats = _mask_patterns(mid, seg["pattern"], py_n, spans)
-    if pats is None or any(_extract(py_txt, p["pattern"]) != p["piece"] for p in pats):
+    if pats is None:
         return None                    # generator limit: the strict measure stays
+    unread = [p["id"] for p in pats if _extract(py_txt, p["pattern"]) != p["piece"]]
+    if unread:
+        # A measure the reference side cannot read back is a generator limit,
+        # but the row that could not be applied is NAMED, not silently dropped
+        # to strict (issue #2254). When every row is a declared gap the caller
+        # still gets its None: its whole-segment reading is tried on it.
+        if all(_spec_one_row_kind(r) == "declared_gap" for r in mask_rows):
+            return None
+        return {"measures": [], "masked": None,
+                "divergence": {"id": mid, "cell": cell, "text": (
+                    f"ligne de tolérance non applicable{at} : la mesure {unread[0]} ne se "
+                    f"relit pas sur la sortie Python -- la cellule reste comparée "
+                    f"strictement ; premier écart : {_first_diff(seg['text'], got)}")}}
     failing = [p["id"] for p in pats if _extract(rs_txt, p["pattern"]) != p["piece"]]
     measures: list[dict] = []
     for p in pats:

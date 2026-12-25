@@ -211,7 +211,7 @@ export function looksLikeSecretValue(value: string): boolean {
  * pas (sinon `projectSettingsSafe` puis `formatValue` dégraderaient un marqueur
  * en digest, et les passes embarquées se masqueraient l'une l'autre).
  */
-function hasRedactionMarkers(value: string): boolean {
+export function hasRedactionMarkers(value: string): boolean {
   return (
     value.includes('<credentials@>') || // marqueurs hérités (anciens snapshots)
     value.includes('<redacted>') ||
@@ -239,8 +239,11 @@ function redactUrlCore(value: string, parsed: URL): string {
     const userinfoSecret = m ? m[1] : `${parsed.username}:${parsed.password}`;
     out = out.replace(/\/\/[^@/]+@/, `//<credentials:sha256=${secretDigest(userinfoSecret)}>@`);
   }
-  const sensitiveParams = [...parsed.searchParams.keys()].filter(
-    k => isSensitiveQueryParamName(k) || looksLikeSecretValue(parsed.searchParams.get(k) || '')
+  // Une valeur vide n'est pas un secret : c'est aussi ce qui reste d'un paramètre
+  // déjà masqué (la candidate s'arrête au `<` du marqueur). La digérer posait un
+  // second marqueur à chaque passe.
+  const sensitiveParams = [...parsed.searchParams.keys()].filter(k =>
+    parsed.searchParams.getAll(k).some(v => v !== '' && (isSensitiveQueryParamName(k) || looksLikeSecretValue(v)))
   );
   if (sensitiveParams.length > 0) {
     // Reconstruit la query en préservant l'ordre et les valeurs non sensibles,
@@ -252,8 +255,8 @@ function redactUrlCore(value: string, parsed: URL): string {
     const parts = parsed.search.slice(1).split('&').map(pair => {
       const eq = pair.indexOf('=');
       const k = eq >= 0 ? pair.slice(0, eq) : pair;
-      if (sensitive.has(k)) {
-        const decoded = parsed.searchParams.get(k) ?? (eq >= 0 ? pair.slice(eq + 1) : '');
+      if (sensitive.has(k) && eq >= 0 && eq < pair.length - 1) {
+        const decoded = parsed.searchParams.get(k) || pair.slice(eq + 1);
         return `${k}=<redacted:sha256=${secretDigest(decoded)}>`;
       }
       return pair;
@@ -272,7 +275,6 @@ function redactUrlCore(value: string, parsed: URL): string {
  * même discrimination par empreinte. Idempotent.
  */
 export function redactUrlCredentials(value: string): string {
-  if (hasRedactionMarkers(value)) return value;
   return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate) => {
     let url: URL;
     try {
@@ -288,6 +290,24 @@ export function redactUrlCredentials(value: string): string {
 }
 
 /**
+ * Masque la VALEUR d'une affectation : les segments EN CLAIR sont digérés, les
+ * marqueurs de redaction déjà posés sont conservés. Une valeur déjà masquée
+ * reste inchangée (idempotence) ; une valeur à moitié masquée perd son secret
+ * restant au lieu de rester claire (#5751).
+ */
+function maskAssignedValue(val: string): string {
+  // `Bearer <redacted:…>` : le secret est déjà masqué, le mot du schéma reste.
+  if (/^(bearer|basic|token|jwt|negotiate)$/i.test(val.replace(/<[^>]*>/g, '').trim())) return val;
+  if (!hasRedactionMarkers(val)) return `<redacted:sha256=${secretDigest(val)}>`;
+  return val
+    .split(/(<[^>]*>)/)
+    .map(part => (part.startsWith('<') || part.trim().length === 0
+      ? part
+      : `<redacted:sha256=${secretDigest(part)}>`))
+    .join('');
+}
+
+/**
  * Masque la VALEUR des affectations sensibles EMBARQUÉES dans une chaîne, en
  * conservant le NOM (review ms#1706) : `looksLikeSecretValue` est ancré en tête
  * de chaîne, donc un arg réel `-e API_KEY=sk-…` ou une commande Roo
@@ -300,18 +320,16 @@ export function redactUrlCredentials(value: string): string {
  * query-string de `redactValue` : deux secrets différents restent distinguables.
  */
 export function redactAssignedSecrets(value: string): string {
-  if (hasRedactionMarkers(value)) return value;
   let out = value;
   // Jeton `Bearer <tok>` au milieu de la chaîne (`-H "Authorization: Bearer …"`).
   out = out.replace(/(Bearer\s+)([A-Za-z0-9._-]{8,})/gi,
     (_m, lead: string, tok: string) => `${lead}<redacted:sha256=${secretDigest(tok)}>`);
   // Forme compacte NOM=VALEUR (args `KEY=sk-…`, `--flag=v`, `set KEY=v`) : la
-  // valeur est un token sans espace, borné par les séparateurs de shell. Une
-  // valeur déjà marquée (posée par redactUrlCredentials) n'est pas re-digérée.
+  // valeur est un token sans espace, borné par les séparateurs de shell.
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^\s"'`;|&]{6,})/g,
     (m, name: string, eq: string, val: string) =>
-      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val)) && !val.startsWith('<redacted:')
-        ? `${name}${eq}<redacted:sha256=${secretDigest(val)}>`
+      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val))
+        ? `${name}${eq}${maskAssignedValue(val)}`
         : m
   );
   // Forme en-tête « NOM: valeur » (`Authorization: xyz…`, sans Bearer) : nom
@@ -319,8 +337,8 @@ export function redactAssignedSecrets(value: string): string {
   // traité par la passe du dessus (sa valeur est le marqueur, pas un secret).
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(:\s+)([^\s"';|&]{6,})/g,
     (m, name: string, sep: string, val: string) =>
-      isSensitiveQueryParamName(name) && !/^Bearer$/i.test(val) && !val.startsWith('<redacted:')
-        ? `${name}${sep}<redacted:sha256=${secretDigest(val)}>`
+      isSensitiveQueryParamName(name)
+        ? `${name}${sep}${maskAssignedValue(val)}`
         : m
   );
   return out;
@@ -346,7 +364,7 @@ const SENSITIVE_QUERY_WORDS = new Set([
   'accesskey', 'accesstoken', 'privatekey', 'authkey',
 ]);
 
-function isSensitiveQueryParamName(key: string): boolean {
+export function isSensitiveQueryParamName(key: string): boolean {
   if (!key) return false;
   // Frontières : camelCase ('secretKey' → 'secret Key'), séparateurs non
   // alphanumériques ('x-api-key' → ['x','api','key']) ET transitions

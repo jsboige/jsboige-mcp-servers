@@ -11139,6 +11139,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             entry["error"] = str(exc)
             rec["verdict"], rec["pr"] = "pr-revision-read-failed", entry
             return
+        n_revised = len(pr_revision["cells"])
         cell_text = ", ".join(f"{c['idx']} ({c['cell_type']})" for c in pr_revision["cells"])
         gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
         repo_guards = (entry.get("integration") or {}).get("guards") or []
@@ -11146,7 +11147,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                                  for g in repo_guards if isinstance(g, dict)) or "non mesurées"
         composed = entry.get("revision_notebook") or {}
         section = (f"\n\n## Révision après livraison — {utcnow()}\n\n"
-                   f"- Cellules opérateur : {cell_text}.\n"
+                   f"- Cellules opérateur : {n_revised} — indices (base 0) {cell_text}.\n"
                    f"- Carnet poussé : la tête livrée `{pr_revision['head_sha'][:12]}` avec les "
                    f"seules cellules révisées remplacées (markdown tenu de la livraison : "
                    f"{len(composed.get('kept_delivered') or [])} ; cellules de code non révisées "
@@ -11176,7 +11177,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             rec["verdict"], rec["pr"] = "pr-revision-patch-failed", entry
             return
         comment = (f"[DELIVERED] lane {args.lane} -- PR #{number} -- paths: {nb_rel}\n\n"
-                   f"Révision après livraison : cellules {cell_text}. Vérificateur : "
+                   f"Révision après livraison : {n_revised} cellule(s) — indices (base 0) "
+                   f"{cell_text}. Vérificateur : "
                    f"{(rec.get('verify') or {}).get('verdict')} ; commit {entry['head_sha']}.")
         rc, output = gh(["api", f"repos/{slug}/issues/{args.issue}/comments", "-f",
                          f"body={comment}"], token, timeout=120)

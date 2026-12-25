@@ -307,6 +307,17 @@ describe('InventoryCollector — coverage complement (#833 C3)', () => {
     expect(vi.mocked(fsp.writeFile)).toHaveBeenCalled(); // saveToSharedState wrote the file (L709)
   });
 
+  // ---- rx#5736: the script needs about 25 s when every section runs; 30 s lost the whole inventory ----
+  it('gives the PowerShell collector at least 90 seconds', async () => {
+    vi.mocked(existsSync).mockImplementation((p: any) => String(p).includes('Get-MachineInventory.ps1'));
+    let execOptions: any;
+    h.execImpl = (_c, o, cb) => { execOptions = o; cb(new Error('stop here')); };
+
+    await collector.collectInventory(LOCAL, true);
+
+    expect(execOptions?.timeout).toBeGreaterThanOrEqual(90_000);
+  });
+
   // ---- collectInventory PS-exec: minimal rawInventory -> os.* fallbacks (L379-438 RIGHT branches) ----
   it('maps a minimal rawInventory via os.* fallbacks in the PowerShell path', async () => {
     vi.mocked(existsSync).mockImplementation((p: any) => {

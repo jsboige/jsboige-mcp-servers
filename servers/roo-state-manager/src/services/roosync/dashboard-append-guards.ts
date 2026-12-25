@@ -26,6 +26,21 @@
  *    it still closes EVERY earlier escalation of the lane — the advisory keeps
  *    that meaning and offers the template to copy.
  *
+ * 3. #5753 — a DATED instant of the first line is not a clock face. The #5515
+ *    guard reads the first `HH:MMZ` of the line and measures it on the 24 h
+ *    circle — a DATE cannot be measured that way. Measured 24/12 on po-2027:
+ *    the post `[DONE] c.61`, whose first line carried « horloge lue
+ *    2026-12-24T06:30:40Z », drew « [WARN #5515] heure « 14:41Z » en avance de
+ *    489 min 30 s » — « 14:41Z » being the login expiry relayed from the
+ *    pre-flight (« [LOGIN-DATE] 2027-01-16 14:41Z », 21 days later), not the
+ *    post's own time. The lane HAD read its clock (ISO, ignored by the #5515
+ *    rule). Two rules, both of them REMOVE advisories:
+ *    - a dated instant of the day, not ahead, is the post's own clock — the
+ *      lane read it, nothing more is asked of it;
+ *    - a clock face that belongs to a dated instant is that instant, never a
+ *      title time.
+ *    A dated instant that is ahead says nothing either: it is a relayed date.
+ *
  * No refusal here: a refusal is a separate decision, to be taken on a week of
  * measured rate. The advisories are pure (synchronous, no I/O) and the checks
  * follow the reader's grammar so that a post the reader understands is never
@@ -44,6 +59,16 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * `33:00Z`) and a digit prefix, the lookahead a suffix (`18:33Z9`).
  */
 const TITLE_TIME_RE = /(?<![0-9:])([01][0-9]|2[0-3]):([0-5][0-9])Z(?![0-9A-Za-z_:])/g;
+
+/**
+ * A DATED instant inside the first line (#5753): `YYYY-MM-DD`, `T` or a blank,
+ * `HH:MM` or `HH:MM:SS` (fractional seconds accepted), `Z`. The lanes that
+ * read their clock write it this way (« horloge lue 2026-12-24T06:30:40Z »); a
+ * relayed deadline is dated too (« [LOGIN-DATE] 2027-01-16 14:41Z »). A date
+ * is an INSTANT — the 24 h circle cannot measure it.
+ */
+const DATED_INSTANT_RE =
+  /(?<![0-9])(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[T ]([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?:\.\d{1,9})?Z(?![0-9A-Za-z_:])/g;
 
 export interface FutureTitleTimeCheck {
   /** The time as written in the first line, e.g. `18:33Z`. */
@@ -72,16 +97,50 @@ function formatAhead(seconds: number): string {
 /**
  * First `HH:MMZ` of the first content line that is more than 2 minutes ahead
  * of `now` (UTC clock face, 24 h circle). `null` when none is.
+ *
+ * #5753 — a DATED instant of the line is read as an instant, never on the
+ * 24 h circle:
+ * - a dated instant of the day that is not ahead is the post's own clock: the
+ *   lane read it at write time, the advisory has nothing left to say (an
+ *   instant older than a day is a citation, it does not silence the guard);
+ * - a clock face that belongs to a dated instant is that instant, not a title
+ *   time; a dated instant that is ahead is a relayed date — it says nothing.
  */
 export function checkFutureTitleTime(content: string, now: Date): FutureTitleTimeCheck | null {
   const firstLine = content.split(/\r?\n/, 1)[0] ?? '';
+  const instantMs = now.getTime();
+  const store = clockLabel(now);
+  // The dated instants of the line, with the span each one occupies.
+  const dated: { start: number; end: number; ms: number }[] = [];
+  for (const match of firstLine.matchAll(DATED_INSTANT_RE)) {
+    const start = match.index ?? 0;
+    dated.push({
+      start,
+      end: start + match[0].length,
+      ms: Date.UTC(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3]),
+        Number(match[4]),
+        Number(match[5]),
+        Number(match[6] ?? 0),
+      ),
+    });
+  }
+  // The post's own clock: read, written as an instant, and not ahead.
+  const ownClock = dated.find(
+    (d) => d.ms - instantMs <= FUTURE_TITLE_THRESHOLD_MS && d.ms - instantMs >= -DAY_MS,
+  );
+  if (ownClock) return null;
   const nowMs =
     now.getUTCHours() * 3600000 +
     now.getUTCMinutes() * 60000 +
     now.getUTCSeconds() * 1000 +
     now.getUTCMilliseconds();
-  const store = clockLabel(now);
   for (const match of firstLine.matchAll(TITLE_TIME_RE)) {
+    // A clock face inside a dated instant is that instant, not a title time.
+    const at = match.index ?? 0;
+    if (dated.some((d) => at >= d.start && at < d.end)) continue;
     const hh = Number(match[1]);
     const mm = Number(match[2]);
     const titleMs = hh * 3600000 + mm * 60000;

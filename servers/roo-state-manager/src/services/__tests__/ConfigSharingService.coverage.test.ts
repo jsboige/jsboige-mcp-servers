@@ -55,6 +55,7 @@ vi.mock('os', async () => {
 vi.mock('../ConfigNormalizationService', () => {
   const ConfigNormalizationService = vi.fn();
   (ConfigNormalizationService as any).prototype.normalize = vi.fn((c: any) => Promise.resolve(c));
+  (ConfigNormalizationService as any).prototype.maskSecrets = vi.fn();
   return { ConfigNormalizationService };
 });
 
@@ -343,16 +344,28 @@ describe('ConfigSharingService — #833 C3 coverage complement', () => {
       expect(files).toEqual([]);
     });
 
-    it('collects the file on the happy path (L1872-1885)', async () => {
+    it('collects the masked file on the happy path (#5751: read + mask + write, no raw copy)', async () => {
+      // fs.readFile(path, 'utf-8') returns a string: the real contract of the collector.
+      fsMock.readFile.mockResolvedValue(JSON.stringify({ mcpServers: {} }));
       const files = await (service as any).collectClaudeConfig('/tmp/cc');
       expect(files).toHaveLength(1);
       expect(files[0]).toMatchObject({ path: 'claude-config/.claude.json', type: 'claude_config', size: 123 });
       expect(files[0].hash).toMatch(HEX64);
-      expect(fsMock.copyFile).toHaveBeenCalled();
+      expect(fsMock.copyFile).not.toHaveBeenCalled();
+      expect(fsMock.writeFile).toHaveBeenCalledWith(expect.stringContaining('claude-config'), expect.any(String), 'utf-8');
     });
 
-    it('swallows a copy error and returns [] (L1886-1888 catch)', async () => {
-      fsMock.copyFile.mockRejectedValue(new Error('EACCES'));
+    it('never falls back to a raw copy when ~/.claude.json is not JSON (#5751)', async () => {
+      fsMock.readFile.mockResolvedValue('file-bytes'); // not JSON → collection skipped
+      const files = await (service as any).collectClaudeConfig('/tmp/cc');
+      expect(files).toEqual([]);
+      expect(fsMock.copyFile).not.toHaveBeenCalled();
+      expect(fsMock.writeFile).not.toHaveBeenCalled();
+    });
+
+    it('swallows a write error and returns [] (catch)', async () => {
+      fsMock.readFile.mockResolvedValue('{}');
+      fsMock.writeFile.mockRejectedValue(new Error('EACCES'));
       const files = await (service as any).collectClaudeConfig('/tmp/cc');
       expect(files).toEqual([]);
     });

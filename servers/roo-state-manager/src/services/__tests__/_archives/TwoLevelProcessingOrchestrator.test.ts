@@ -21,41 +21,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   TwoLevelProcessingOrchestrator,
   createTwoLevelProcessingOrchestrator
-} from '../TwoLevelProcessingOrchestrator.js';
+} from '../../_archives/TwoLevelProcessingOrchestrator.js';
 
-// Mock the enum/interface module BEFORE any import that uses it
-vi.mock('../../interfaces/UnifiedToolInterface.js', () => ({
-  ProcessingLevel: {
-    IMMEDIATE: 'immediate',
-    BACKGROUND: 'background',
-    MIXED: 'hybrid'
-  },
-  ToolCategory: {
-    DISPLAY: 'display',
-    SEARCH: 'search',
-    SUMMARY: 'summary',
-    EXPORT: 'export',
-    UTILITY: 'utility'
-  }
-}));
-
-vi.mock('../CacheAntiLeakManager.js', () => ({
+vi.mock('../../CacheAntiLeakManager.js', () => ({
   CacheAntiLeakManager: vi.fn()
-}));
-
-vi.mock('../../types/errors.js', () => ({
-  StateManagerError: class StateManagerError extends Error {
-    code: string;
-    service: string;
-    details: any;
-    constructor(message: string, code: string, service: string, details?: any) {
-      super(message);
-      this.name = 'StateManagerError';
-      this.code = code;
-      this.service = service;
-      this.details = details;
-    }
-  }
 }));
 
 // Local copies of enum values for use in assertions

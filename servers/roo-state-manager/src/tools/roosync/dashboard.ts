@@ -2046,6 +2046,127 @@ function knownFleetMachines(extraKnown: Iterable<string> = []): Set<string> {
   return known;
 }
 
+/**
+ * #5139 — clé `machine` alias : refus fail-closed à l'écriture (volet 2 du
+ * point 4 du 05/12 17:56Z).
+ *
+ * `buildDashboardKey('machine', …)` rend `machine-<id>` tel quel : un alias
+ * court (`ai-01`), une graphie de casse (`MYIA-PO-2023`) ou une faute de
+ * frappe (`myia-po-204`) créait une clé parasite à côté de la clé canonique
+ * — 8 alias relevés le 05/12 dans le store, dont un écrit le 03/12 par un
+ * processus qui écrivait encore `machineId: "ai-01"`.
+ *
+ * La garde refuse l'écriture et nomme la clé canonique dans le message :
+ * fail-closed — un alias ne doit jamais écrire en silence. Mêmes actions que
+ * la garde de workspace #5140 (`append` / `write` / `update`), avant
+ * `buildDashboardKey` — donc avant les verrous et la redirection #3782 — et
+ * avant le gate du stamp (#4135), pour que le refus nomme la clé canonique
+ * quel que soit le stamp fourni.
+ * `read` n'est pas concerné (filtre cross-machine légitime) ; `merge` /
+ * `scrub` / `delete` restent des gestes opérateur : le volet 1 (inventaire +
+ * `merge` des 8 paires existantes) doit rester possible.
+ *
+ * Admissibilité : la flotte (`FLEET_CANONICAL_MACHINES`, `ROO_FLEET_ROSTER`),
+ * la machine locale du process et les entrées machine-entière de
+ * `ROOSYNC_TRUSTED_CALLER_IDS` — exactement l'admissibilité du stamp
+ * d'auteur (#5177) : un siège hors roster écrit son propre tableau, un
+ * identifiant fantôme n'en crée pas.
+ */
+const MACHINE_KEY_PREFIX = 'machine-';
+
+/** Alias court d'une machine de la flotte (`ai-01`, `po-2024`, `web2`). */
+const SHORT_MACHINE_ALIAS = /^(?:ai-[0-9]+|po-[0-9]{4}|web[0-9]+)$/;
+
+/** Id de machine que retient `buildDashboardKey` (le préfixe `machine-` en moins). */
+export function foldedMachineId(machineId: string): string {
+  const normalized = normalizeMachineIdInput(machineId);
+  return normalized.startsWith(MACHINE_KEY_PREFIX)
+    ? normalized.slice(MACHINE_KEY_PREFIX.length)
+    : normalized;
+}
+
+export type MachineKeyRefusal =
+  | {
+      /** Alias ou graphie : la forme canonique se déduit sans ambiguïté. */
+      form: 'alias';
+      rawMachineId: string;
+      /** Clé qui aurait été écrite. */
+      refusedKey: string;
+      /** Machine canonique de la flotte. */
+      canonicalMachineId: string;
+    }
+  | {
+      /** Aucune forme canonique ne se déduit (faute de frappe, id inconnu). */
+      form: 'unknown';
+      rawMachineId: string;
+      refusedKey: string;
+      /** Machines admissibles, pour que l'appelant choisisse. */
+      knownMachineIds: string[];
+    };
+
+/**
+ * Machines qu'une écriture de tableau `machine` peut cibler : la flotte, la
+ * machine locale du process, les entrées machine-entière de
+ * `ROOSYNC_TRUSTED_CALLER_IDS` (même admissibilité que le stamp d'auteur).
+ */
+export function machineIdsAdmissibleForKey(): Set<string> {
+  return knownFleetMachines([
+    getLocalMachineId(),
+    ...(process.env.ROOSYNC_TRUSTED_CALLER_IDS ?? '')
+      .split(',')
+      .map((e) => e.trim())
+      .filter((e) => e.length > 0 && !e.includes(':'))
+      .map((e) => canonicalMachineId(e).toLowerCase()),
+  ]);
+}
+
+/**
+ * Verdict #5139 sur le `machineId` ciblé, ou `null` quand la clé s'écrit
+ * sans refus (forme canonique exacte).
+ *
+ * - `alias` : la forme canonique se déduit sans ambiguïté (alias court,
+ *   graphie de casse) — le message nomme la clé canonique ;
+ * - `unknown` : rien ne se déduit (faute de frappe : `myia-po-204`) — le
+ *   message nomme les machines admissibles, faute de clé canonique à
+ *   proposer.
+ */
+export function machineKeyRefusal(
+  rawMachineId: string,
+  admissible: ReadonlySet<string>
+): MachineKeyRefusal | null {
+  const folded = foldedMachineId(rawMachineId);
+  const id = folded.toLowerCase();
+  const refusedKey = `${MACHINE_KEY_PREFIX}${folded}`;
+  // Un nom vide n'est pas un alias : la garde de clé vide (#3537,
+  // `createEmptyDashboard`) le refuse déjà, en lançant — ne pas le préempter.
+  if (!folded) return null;
+  const canonical = SHORT_MACHINE_ALIAS.test(id)
+    ? `myia-${id}`
+    : canonicalMachineId(id).toLowerCase();
+  if (folded === canonical && admissible.has(canonical)) return null;
+  if (admissible.has(canonical)) {
+    return { form: 'alias', rawMachineId, refusedKey, canonicalMachineId: canonical };
+  }
+  return { form: 'unknown', rawMachineId, refusedKey, knownMachineIds: [...admissible].sort() };
+}
+
+/** Clé rendue par un refus #5139 : la canonique quand elle existe, la refusée sinon. */
+export function machineKeyRefusalResultKey(refusal: MachineKeyRefusal): string {
+  return refusal.form === 'alias'
+    ? `${MACHINE_KEY_PREFIX}${refusal.canonicalMachineId}`
+    : refusal.refusedKey;
+}
+
+/** Message de refus #5139 — la clé canonique y est nommée. */
+export function machineKeyRefusalMessage(refusal: MachineKeyRefusal): string {
+  if (refusal.form === 'alias') {
+    const canonicalKey = `${MACHINE_KEY_PREFIX}${refusal.canonicalMachineId}`;
+    return `⛔ REFUSÉ (#5139): machine '${refusal.rawMachineId}' est un alias de '${refusal.canonicalMachineId}' — l'écriture aurait créé la clé '${refusal.refusedKey}' ; écrire sur la clé canonique '${canonicalKey}'.`;
+  }
+  const known = refusal.knownMachineIds.join(', ');
+  return `⛔ REFUSÉ (#5139): machine '${refusal.rawMachineId}' n'est pas une machine de la flotte (connues : ${known}) — l'écriture aurait créé la clé '${refusal.refusedKey}' ; écrire sur la clé canonique d'une machine connue.`;
+}
+
 export type AuthorMachineCheck =
   | { ok: true; value: string; corrected: boolean }
   | { ok: false; message: string };
@@ -9416,6 +9537,27 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
   return { fallbackReason: 'failover-active (no served-model line)' };
 }
 
+// #5106 — the third hub notice has no line of its own: a model glues it to the preceding
+// summary or status line. The hub writes it with one of four fixed endings, taken from its
+// own recogniser `SERVING_NOTICE_SEGMENT` in claudish `packages/cli/src/fork/failover.ts`
+// (`.` before `s` also matches the U+2019 apostrophe a model retypes). A complete ending at
+// the end of the text is required: an opener alone may be a quotation or ordinary text.
+const SERVING_NOTICE_TAIL = /^\[claudish\] You are serving this session as [^\r\n]*?(?:Capability note: [^\r\n]*?is weaker than the nominal [A-Za-z]+ model; the inherited context may reflect the nominal.s stronger output\.|Capability note: [^\r\n]*?is stronger than the nominal [A-Za-z]+ model\.|Capability is roughly equivalent; continue the work as normal\.|Capability is roughly equivalent to the nominal [A-Za-z]+ model.s\.)\s*$/;
+
+export function stripTrailingSessionNotice(text: string): string {
+  const opener = '[claudish] You are serving this session as ';
+  const start = text.lastIndexOf(opener);
+  if (start < 0) return text;
+  const prefix = text.slice(0, start);
+  const line = prefix.slice(prefix.lastIndexOf('\n') + 1);
+  // Do not mistake a quoted example for a hub notice.
+  if ((line.match(/`/g)?.length ?? 0) % 2 !== 0 ||
+      (line.match(/"/g)?.length ?? 0) % 2 !== 0 ||
+      /['“‘]$/.test(line)) return text;
+  if (!SERVING_NOTICE_TAIL.test(text.slice(start))) return text;
+  return prefix.trimEnd();
+}
+
 /**
  * #5106 — remove the hub's failover banner — and, since R3, its "Nominal model
  * restored" notice — from an LLM output and return the facts a failover banner
@@ -9426,6 +9568,9 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
  * A status can carry MORE THAN ONE notice (a banner a previous regeneration kept,
  * plus a restored notice after a later call — measured back-to-back, 09/12): every
  * block is stripped, and the FIRST failover banner's facts are the telemetry.
+ * The "You are serving this session as …" notice is stripped here too, so that every
+ * path (status and summary) goes through one function; it runs after the banner blocks
+ * so that a banner following it cannot keep it in place.
  */
 export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
   let content = text;
@@ -9435,7 +9580,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
   for (let round = 0; round < 4; round++) {
     const lines = content.split('\n');
     const start = lines.findIndex(line => HUB_NOTICE_START.test(line));
-    if (start === -1) return { content, notice };
+    if (start === -1) break;
     const restored = RESTORED_NOTICE_START.test(lines[start]);
     // The block runs from its opening line through every row that belongs to it and
     // stops at the first real content row (`## heading`, `---`, an ordinary status
@@ -9456,7 +9601,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
     while (after.length > 0 && after[0].trim() === '') after.shift();
     content = [...before, ...after].join('\n');
   }
-  return { content, notice };
+  return { content: stripTrailingSessionNotice(content), notice };
 }
 
 /**
@@ -10913,6 +11058,37 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
 
   const resolvedMachineId = args.machineId ?? getLocalMachineId();
   const resolvedWorkspace = args.workspace ?? getLocalWorkspaceId();
+
+  // #5139 — clé `machine` alias : refus fail-closed AVANT le gate du stamp
+  // (#4135) et avant buildDashboardKey, les verrous et la redirection #3782 —
+  // une écriture sous un alias court, une graphie de casse ou une faute de
+  // frappe ne crée pas de clé parasite ; la clé canonique est nommée dans le
+  // message. AVANT le gate : la forme de la CIBLE ne dépend pas du stamp
+  // (l'identité assertionnée serait l'id aliasé lui-même, que le gate refuse
+  // d'un tout autre motif) ; refuser la cible d'abord rend le refus
+  // déterministe et nommable — rien n'est écrit, donc aucun stamp à attester.
+  if (
+    (args.action === 'append' || args.action === 'write' || args.action === 'update') &&
+    args.type === 'machine'
+  ) {
+    const refusal = machineKeyRefusal(resolvedMachineId, machineIdsAdmissibleForKey());
+    if (refusal) {
+      logger.warn('[#5139] écriture refusée — clé de machine non canonique', {
+        action: args.action,
+        form: refusal.form,
+        rawMachineId: refusal.rawMachineId,
+        refusedKey: refusal.refusedKey,
+      });
+      return {
+        success: false,
+        action: args.action,
+        key: machineKeyRefusalResultKey(refusal),
+        type: 'machine',
+        request: requestEcho,
+        message: machineKeyRefusalMessage(refusal),
+      };
+    }
+  }
 
   // #4135 — gate du stamp d'auteur (mirror #3591 sur le chemin dashboard).
   // TOUTE action qui écrit un stamp passe par `assertStampsMachine` : une
@@ -12666,6 +12842,22 @@ async function handleAppend(
               expectedKeys: targetVerdict.expectedKeys,
             });
             crossPostResults.push({ key: refusedResultKey(targetVerdict), ok: false, error: refusalMsg });
+            continue;
+          }
+        }
+        // #5139 — mêmes règles que l'écriture primaire, par cible : un
+        // cross-post sous alias court ne crée pas (ni ne réécrit) de clé
+        // machine parasite.
+        if (target.type === 'machine') {
+          const targetRefusal = machineKeyRefusal(targetMachineId, machineIdsAdmissibleForKey());
+          if (targetRefusal) {
+            const refusalMsg = machineKeyRefusalMessage(targetRefusal);
+            logger.warn('[#5139] cross-post refusé — clé de machine non canonique', {
+              form: targetRefusal.form,
+              rawMachineId: targetRefusal.rawMachineId,
+              refusedKey: targetRefusal.refusedKey,
+            });
+            crossPostResults.push({ key: machineKeyRefusalResultKey(targetRefusal), ok: false, error: refusalMsg });
             continue;
           }
         }
