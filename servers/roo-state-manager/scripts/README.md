@@ -454,13 +454,15 @@ node scripts/crashpad-compare.mjs --a report-po-affected.json --b report-po-cont
 
 ### Exportability (criterion 4)
 
-The comparison carries derived facts only: no annotation value, no dump name,
-no reports directory, no conversation text. A value taken from a dump is
-printed **only when it has a known shape** — a class of the vocabulary, a
-version, an extension id; any other value is **counted, never printed** (bounding
-or redacting it would not be enough: a secret fits in 200 characters). Home
-directories are replaced with `<home>` for ANY user, in `\`, `/` and `%5C` forms,
-including inside error messages and labels. Nothing on stderr ever echoes a
+The comparison carries derived facts: no dump name, no reports directory, no
+conversation text. A value taken from a dump is printed **only when it has a
+known shape** — a class of the vocabulary, a version, an extension folder with
+its version; any other value is **counted, never printed** (bounding or redacting
+it would not be enough: a secret fits in 200 characters). The `publisher.name` of
+an extension is copied from the dump: read that line before sharing a report. A
+side that could not be read is named by its error code only. Home directories are
+replaced with `<home>` for ANY user, in `\`, `/` and `%5C` forms, labels
+included. Nothing on stderr ever echoes a
 path. `--out` writes UTF-8 without BOM, never overwrites an existing file and
 never targets an input. A saved comparison can be pasted into an issue; sharing
 it stays a human decision.

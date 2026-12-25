@@ -314,7 +314,8 @@ describe('crashpad-compare — "not measured", never "no difference"', () => {
         expect(JSON.stringify(c)).not.toContain('someone-else');
         const text = formatComparisonText(c);
         expect(text).toContain('## Seat control — not measured');
-        expect(text).toContain("inventory unmeasured: ENOENT: no such file or directory, scandir '<home>'");
+        expect(text).toContain('inventory unmeasured: ENOENT\n');
+        expect(text).not.toContain('scandir');
         expect(text).toContain('Comparable: no — at least one side is not measured: no class difference is computed');
         expect(text).toContain('| renderer-v8-oom | 7 | not measured | not measured |');
         for (const kind of ['vscode', 'electron', 'extensionFolder']) expect(text).toContain(`${kind}: not measured`);
@@ -493,6 +494,40 @@ describe('crashpad-compare — exportable report (criterion 4)', () => {
         expect(c.sides.a.versions.extensionFolder.list).toEqual(['anthropic.claude-code-2.1.341-win32-x64']);
         expect(c.sides.a.versions.valuesNotPrinted).toBe(2);
         expect(c.sides.a.limits.join('\n')).toContain('2 version or extension value(s) had no known shape');
+    });
+
+    it('COUNTS a token that takes the look of a version or of an extension', () => {
+        const crafted = affectedInventory({
+            dumps: [
+                oom(T0, '1.2.3-ZZsecretTOKEN1234567890abcd', 'sk-live.abc123def456'),
+                oom(T0 + DAY, '1.2.3+ZZsecretTOKEN', 'sk-live.abc123-9zzSecret'),
+            ],
+        });
+        const c = compareReports(crafted, controlInventory());
+        const text = JSON.stringify(c) + formatComparisonText(c);
+        expect(text).not.toMatch(/secret|sk-live/i);
+        expect(c.sides.a.versions.valuesNotPrinted).toBe(4);
+    });
+
+    it('still prints the pre-releases and the platform folders a seat really carries', () => {
+        const versions = ['1.151.0-insider', '1.150.0-beta.10', '44.0.0-nightly.20261201'];
+        const folders = ['ms-python.python-2026.18.0-win32-x64', 'eamodio.gitlens-17.8.1', 'ms-toolsai.jupyter-2026.9.1100000000-darwin-arm64'];
+        const inventory = affectedInventory({ dumps: versions.map((v, i) => oom(T0 + i * DAY, v, folders[i])) });
+        const side = compareReports(inventory, controlInventory()).sides.a.versions;
+        expect(side.vscode.list).toEqual([...versions].sort());
+        expect(side.extensionFolder.list).toEqual([...folders].sort());
+        expect(side.valuesNotPrinted).toBeUndefined();
+    });
+
+    it('names a side that could not be read by its error code, never by what the file carried', () => {
+        const unread = (extra: Record<string, unknown>) => ({ status: 'unmeasured', error: null, dumps: [], ...extra });
+        const text = (b2: unknown) => formatComparisonText(compareReports(a, b2));
+        expect(text(unread({ error: "EACCES: permission denied, scandir 'D:\\Dumps\\client-name'" }))).toContain('inventory unmeasured: EACCES\n');
+        expect(text(unread({ error: "EACCES: permission denied, scandir 'D:\\Dumps\\client-name'" }))).not.toContain('client-name');
+        expect(text(unread({ error: 'no-directory: pass --dir (APPDATA is not set)' }))).toContain('inventory unmeasured: no-directory\n');
+        expect(text(unread({ error: MARKER }))).toContain('inventory unmeasured: unrecognised error\n');
+        expect(text(unread({ error: MARKER }))).not.toContain(MARKER);
+        expect(text(unread({ status: MARKER }))).not.toContain(MARKER);
     });
 
     it('never lets a class name reach a prototype', () => {

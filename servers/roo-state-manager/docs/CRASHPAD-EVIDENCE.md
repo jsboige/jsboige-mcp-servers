@@ -37,11 +37,17 @@ extension folder, or text shaped like a conversation. **That file must not
 travel** — not in an issue, not in a chat, not in a pull request.
 
 What travels is the **comparison**: `crashpad-compare.mjs` reads two saved
-inventories and writes a report made of derived facts only. A value taken from a
-dump is printed **only when it has a known shape** — a class of the vocabulary
-below, a version, an extension id; anything else is **counted, never printed**.
-Bounding or redacting a raw value would not be enough: a secret fits in 200
-characters.
+inventories and writes a report made of derived facts. A value taken from a dump
+is printed **only when it has a known shape** — a class of the vocabulary below,
+a version (digits, with a pre-release word of a closed list), an extension folder
+(`publisher.name-version`, with an optional platform); anything else is
+**counted, never printed**. Bounding or redacting a raw value would not be
+enough: a secret fits in 200 characters.
+
+**Residual limit**: `publisher.name` is copied from the dump, because which
+extension was in the stack is the question asked. A dump fabricated on purpose
+could put a word of its own there. Read that line before the report leaves the
+seat.
 
 The known classes: `renderer`, `renderer-v8-oom`, `utility`, `utility-network`,
 `browser`, `gpu-process`, `extension-host`, `node`, `ptyhost`, `zygote`,
@@ -62,10 +68,11 @@ counts a class outside this list without printing it.
    class counts of that side are lower bounds and the difference between them is
    `not measured`, with the reason named. A class nobody carries on a measured
    side is `0`, not `not measured`.
-3. **The report is exportable** (criterion 4): it carries derived facts only. No
-   annotation value, no dump file name, no reports directory and no conversation
-   text reaches it; personal paths (any user's home, including inside an error
-   message) are replaced with `<home>`, and every derived value is bounded to a
+3. **The report is exportable** (criterion 4): it carries derived facts and the
+   values that have a known shape (above). No other annotation value, no dump file
+   name, no reports directory and no conversation text reaches it; a side that
+   could not be read is named by its error code only, personal paths (any user's
+   home) are replaced with `<home>`, and every derived value is bounded to a
    single line. Time is compared as instants in UTC, never as local clock text.
    **Nothing on stderr ever echoes a path**: an error names the side and the
    reason.

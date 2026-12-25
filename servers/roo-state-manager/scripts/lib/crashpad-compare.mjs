@@ -11,7 +11,7 @@
  * the same way are not comparable; the comparison says so instead of ranking.
  *
  * WHAT MAKES IT EXPORTABLE (review of 24/12, finding F1): the report carries
- * DERIVED facts only, and a value taken from a dump is printed ONLY when it has
+ * derived facts, and a value taken from a dump is printed ONLY when it has
  * a KNOWN SHAPE — a class of the vocabulary below, a version, an extension id.
  * Anything else (a crafted annotation carrying a secret or a conversation
  * text) is COUNTED, never printed. Bounding or redacting a raw value is not
@@ -69,17 +69,20 @@ const CLASS_VOCABULARY = new Set([
 ]);
 
 /**
- * A version: digits and dots, with an optional pre-release/build suffix. A
- * value that is not a version shape is not printed.
+ * A version: digits and dots, with an optional pre-release suffix taken from a
+ * CLOSED list. A free suffix would let a token travel as a version
+ * (`1.2.3-<token>`), so any other suffix makes the value unprintable.
  */
-const VERSION_RE = /^\d{1,6}(?:\.\d{1,6}){0,3}(?:[-+][0-9A-Za-z][0-9A-Za-z.+-]{0,31})?$/;
+const VERSION_RE = /^\d{1,6}(?:\.\d{1,6}){0,3}(?:-(?:insider|exploration|alpha|beta|rc|nightly|dev|preview|pre)(?:\.?\d{1,8}){0,3})?$/i;
 
 /**
- * An extension id as it appears in an OOM stack: `publisher.name` with an
- * optional `-version` suffix. A value that is not an extension id is not
- * printed.
+ * An extension folder as VS Code names it: `publisher.name-version`, with an
+ * optional platform. The version is REQUIRED: without it any `word.word` value
+ * would pass, a token included. `publisher.name` is the one free part of the
+ * report (which extension was in the stack is the question asked): see the
+ * residual limit in docs/CRASHPAD-EVIDENCE.md.
  */
-const EXTENSION_RE = /^[a-z0-9][a-z0-9-]{0,63}\.[a-z0-9][a-z0-9-]{0,63}(?:-[0-9][0-9A-Za-z.+-]{0,31})?$/i;
+const EXTENSION_RE = /^[a-z0-9][a-z0-9-]{0,63}\.[a-z0-9][a-z0-9-]{0,63}-\d{1,8}(?:\.\d{1,10}){1,3}(?:-(?:win32|linux|alpine|darwin)-(?:x64|arm64|armhf|ia32)|-web|-universal)?$/i;
 
 /**
  * A home directory of ANY user, in `\`, `/` or `%5C` separators, with or
@@ -104,8 +107,8 @@ const DRIVE_BEFORE_RE = /([A-Za-z](?::|%3[aA]))$/;
 /** A derived string is bounded: the report must never grow with an input. */
 const MAX_VALUE_LENGTH = 200;
 
-/** A message (the reader's error) keeps more room than a class or a version. */
-const MAX_MESSAGE_LENGTH = 400;
+/** The code that opens the reader's error: an errno, or the reader's own words. */
+const READER_ERROR_RE = /^(E[A-Z0-9]{2,14}|ERROR|no-directory)(?=:|$)/;
 
 /** Characters that would break the report's table or line layout. */
 const LAYOUT_RE = /[\r\n\t|]/g;
@@ -164,18 +167,17 @@ function unmeasured(inventory, why) {
 }
 
 /**
- * Why an inventory measures nothing. Single line, bounded, and never a path:
- * the reader's error message can contain the directory it tried to read.
+ * Why an inventory measures nothing. Only the CODE of the reader's error is
+ * kept: its message quotes the directory it tried to read, and a directory
+ * outside a home would not be redacted.
  */
 function whyUnmeasured(inventory) {
     if (!inventory || typeof inventory !== 'object') return 'no inventory in the input';
-    const error = typeof inventory.error === 'string' ? inventory.error : 'unknown error';
-    const bounded = sanitizedString(error, MAX_MESSAGE_LENGTH).value;
-    if (inventory.status === 'unmeasured') return `inventory unmeasured: ${bounded}`;
-    if (inventory.status !== 'measured') {
-        const status = typeof inventory.status === 'string' ? inventory.status : 'unknown';
-        return `unknown inventory status: ${sanitizedString(status, 80).value}`;
+    if (inventory.status === 'unmeasured') {
+        const code = READER_ERROR_RE.exec(typeof inventory.error === 'string' ? inventory.error : '');
+        return `inventory unmeasured: ${code ? code[1] : 'unrecognised error'}`;
     }
+    if (inventory.status !== 'measured') return 'unknown inventory status';
     if (!Array.isArray(inventory.dumps)) return 'the inventory carries no "dumps" list: nothing was listed';
     return null;
 }

@@ -211,13 +211,13 @@ function main() {
 
 /**
  * An internal failure is a failure of the tool, not of the operator: it is
- * reported in one line, WITHOUT a stack trace (a stack can quote a path and a
- * value), and it exits 1 like an unreadable input: nothing was compared.
+ * reported in one line by the NAME of the error only (a message or a stack can
+ * quote a path and a value), and it exits 1 like an unreadable input: nothing
+ * was compared.
  */
 try {
     process.exitCode = main();
 } catch (err) {
-    const reason = err && typeof err.message === 'string' ? err.message.slice(0, 200) : 'unknown failure';
-    console.error(`internal failure: ${reason.replace(/[\r\n]+/g, ' ')}`);
+    console.error(`internal failure: ${err instanceof Error ? err.constructor.name : 'unknown'}`);
     process.exitCode = UNREADABLE_INPUT_EXIT;
 }
