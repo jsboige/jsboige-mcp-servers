@@ -107,3 +107,41 @@ storeSuite('#2428 — PG listConversations honours the date window before the ca
     );
   }, TEST_TIMEOUT_MS);
 });
+
+// roo-extensions#5830 — same gate, same reader: the list tool's `source`
+// argument now rides the WHERE as a harness allow-list. Measured on two PG
+// seats (26/12): `source: 'roo'` rendered Claude rows because the tier never
+// received the filter. A small cap is enough here — the assertion is on the
+// harness of every returned row, not on coverage.
+storeSuite('roo-extensions#5830 — PG listConversations honours the harness allow-list', () => {
+  let reader: PgUnifiedStoreReader;
+
+  beforeAll(async () => {
+    reader = new PgUnifiedStoreReader({ connectionString: PG_URL!, connectionTimeoutMillis: 15_000 });
+    await reader.init();
+  }, TEST_TIMEOUT_MS);
+
+  afterAll(async () => {
+    await reader?.close();
+  }, TEST_TIMEOUT_MS);
+
+  test('a claude allow-list returns claude rows only; roo+zoo returns none of them', async () => {
+    const claudeRows = await reader.listConversations({ harness: ['claude'], limit: 200 });
+    expect(claudeRows.length).toBeGreaterThan(0);
+    for (const row of claudeRows) expect(row.harness).toBe('claude');
+
+    const rooRows = await reader.listConversations({ harness: ['roo', 'zoo'], limit: 200 });
+    expect(rooRows.length).toBeGreaterThan(0);
+    for (const row of rooRows) expect(['roo', 'zoo']).toContain(row.harness);
+  }, TEST_TIMEOUT_MS);
+
+  test('control: no allow-list keeps the mixed population, and the cap still binds', async () => {
+    const rows = await reader.listConversations({ limit: 200 });
+    const harnesses = new Set(rows.map(row => row.harness));
+    expect(harnesses.has('claude')).toBe(true);
+    expect(harnesses.has('roo') || harnesses.has('zoo')).toBe(true);
+
+    const capped = await reader.listConversations({ harness: ['claude'], limit: 5 });
+    expect(capped.length).toBeLessThanOrEqual(5);
+  }, TEST_TIMEOUT_MS);
+});
