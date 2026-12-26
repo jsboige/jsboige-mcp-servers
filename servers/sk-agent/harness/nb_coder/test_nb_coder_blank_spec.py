@@ -19,6 +19,7 @@ import json
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -292,6 +293,22 @@ def test_an_import_after_a_character_python_does_not_know_is_refused():
 def test_a_character_python_does_not_know_on_another_line_does_not_stop_the_reading():
     # the reading stops where the text leaves Python; a later line is read as usual
     assert bs.import_roots(notebook(code("x = a $ b\nimport numpy"))) == ["numpy"]
+
+
+def test_an_invalid_escape_sequence_is_read_the_same_whatever_the_warnings_filter():
+    # `"\l"` is not an escape sequence: Python 3.12+ warns (a DeprecationWarning on 3.11) and
+    # refuses under a filter set to error. Measured 26/12 on the CoursIA tree: 24 such
+    # warnings on the stderr of one reading. The cell runs, so its imports are read, quietly.
+    cell = 'path = "C:\\lib"\nimport numpy'
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert bs.import_roots(notebook(code(cell))) == ["numpy"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert bs.import_roots(notebook(code(cell))) == ["numpy"]
+    assert [w for w in caught
+            if issubclass(w.category, (SyntaxWarning, DeprecationWarning))
+            and "escape" in str(w.message)] == []
 
 
 # ---- the four measured detections ---------------------------------------------------------------

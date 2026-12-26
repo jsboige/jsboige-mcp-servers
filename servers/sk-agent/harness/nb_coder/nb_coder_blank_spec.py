@@ -76,6 +76,7 @@ import subprocess
 import sys
 import textwrap
 import tokenize
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -364,6 +365,20 @@ def _unread_text(src: str, unread: int) -> str:
     return "" if end < 0 else rest[end + 3:]
 
 
+def _parse(text: str) -> ast.AST:
+    """`ast.parse` on a cell, without the warning of an invalid escape sequence.
+
+    Python 3.12 and later warn on `"\\l"` where 3.11 said nothing (a DeprecationWarning then),
+    and a warnings filter set to error turns that warning into the `SyntaxError` the callers
+    refuse on: the same cell would then read one way on 3.11 and another on 3.12, or under
+    `-W error`. What Python executes is a backslash and a letter: the reader reads that, and
+    says nothing about it.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", (SyntaxWarning, DeprecationWarning))
+        return ast.parse(text)
+
+
 def _fragment_imports(src: str) -> tuple[set[str], str]:
     """What a cell that no form reads as a module imports, and why an import of it stayed unread.
 
@@ -401,7 +416,7 @@ def _fragment_imports(src: str) -> tuple[set[str], str]:
                 parts.append(toks[j].string)
             j += 1
         try:
-            tree = ast.parse(" ".join(parts))
+            tree = _parse(" ".join(parts))
         except SyntaxError as exc:
             return roots, f"instruction d'import illisible : {exc.__class__.__name__}: {exc.msg}"
         roots |= _roots_of(tree)
@@ -442,7 +457,7 @@ def _cell_imports(src: str) -> tuple[list[str], str | None]:
     err = ""
     for text in _parse_candidates(src):
         try:
-            tree = ast.parse(text)
+            tree = _parse(text)
         except SyntaxError as exc:
             if not err:
                 err = f"{exc.__class__.__name__}: {exc.msg} (ligne {exc.lineno})"
