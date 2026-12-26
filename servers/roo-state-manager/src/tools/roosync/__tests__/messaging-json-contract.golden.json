@@ -59,6 +59,15 @@
   "read": "number",
   "page": "null",
   "per_page": "null",
+  "truncation": {
+   "served_rows": "number",
+   "rows_in_selection": "number",
+   "served_chars": "number",
+   "budget_chars": "null",
+   "unread_not_shown": "number",
+   "resume": {"page":"number","per_page":"number"},
+   "resume_stable": "boolean"
+  },
   "messages": [
    {
     "id": "string",
@@ -81,6 +90,15 @@
   "read": "number",
   "page": "number",
   "per_page": "number",
+  "truncation": {
+   "served_rows": "number",
+   "rows_in_selection": "number",
+   "served_chars": "number",
+   "budget_chars": "null",
+   "unread_not_shown": "number",
+   "resume": {"page":"number","per_page":"number"},
+   "resume_stable": "boolean"
+  },
   "messages": [
    {
     "id": "string",

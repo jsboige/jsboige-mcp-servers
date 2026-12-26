@@ -151,6 +151,15 @@
  * ("schema/properties/messageEnd/exclusiveMinimum must be number"). Now
  * `{"type":"integer","minimum":1}`: inputSchema 5 165 → 5 141 (-24), everything else
  * unchanged. FROZEN_TOTAL follows: 41 913 → 41 889 (-24).
+ *
+ * DELIBERATE RAISE — roo-extensions#5342 (bounded `inbox` read, messaging family),
+ * 2026-12-26, by the coordinator's GO of 2026-12-25 18:02Z: `roosync_messages` publishes
+ * one more read parameter, `maxChars` (same name and meaning as the dashboard family),
+ * with the truncation pointer stated in its description. Measured: description
+ * unchanged (260), inputSchema 2 989 → 3 177 (+188), properties 33 → 34. The schema is
+ * paid once per session; the reply it bounds was up to 98 KB of JSON on a default read
+ * and 424 KB on `deep:true` over 1 000 messages. FROZEN_TOTAL follows: 41 889 → 42 077
+ * (+188).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -190,7 +199,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
     roosync_inventory: { description: 353, inputSchema: 1144, properties: 10 },
     roosync_mcp_management: { description: 177, inputSchema: 857, properties: 9 },
-    roosync_messages: { description: 260, inputSchema: 2989, properties: 33 },
+    roosync_messages: { description: 260, inputSchema: 3177, properties: 34 },
     roosync_search: { description: 173, inputSchema: 1356, properties: 15 },
     roosync_storage_management: { description: 208, inputSchema: 1049, properties: 9 },
 };
@@ -202,7 +211,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * raise of `conversation_browser` and the #5342 raise of `roosync_dashboard` (see
  * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 41_889;
+const FROZEN_TOTAL = 42_077;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

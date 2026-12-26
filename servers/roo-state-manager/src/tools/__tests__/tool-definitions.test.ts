@@ -1168,7 +1168,7 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(Object.keys(propsOf(roosyncMessagesDefinition))).toEqual([
             'action', 'to', 'subject', 'body', 'priority', 'tags', 'thread_id', 'reply_to', 'message_id', 'messageId',
             'new_content', 'reason', 'auto_destruct', 'destruct_after_read_by', 'destruct_after', 'attachments',
-            'status', 'limit', 'page', 'per_page', 'mark_as_read', 'deep', 'workspace', 'to_machine', 'from',
+            'status', 'limit', 'page', 'per_page', 'maxChars', 'mark_as_read', 'deep', 'workspace', 'to_machine', 'from',
             'before_date', 'subject_contains', 'tag', 'uuid', 'filename', 'targetPath', 'as', 'format',
         ]);
     });
@@ -1246,6 +1246,11 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(p.tag?.description).toContain('bulk only');
         expect(p.as?.description).toContain('ROOSYNC_TRUSTED_CALLER_IDS');
         expect(p.format?.description).toContain('default markdown');
+        // #5342 — the inbox bound: same parameter as the dashboard family, bounded rows + truncation.
+        expect(p.maxChars?.description).toContain('markdown default 8000');
+        expect(p.maxChars?.description).toContain('json none');
+        expect(p.maxChars?.description).toContain('0 = no limit');
+        expect(p.maxChars?.description).toContain('truncation block');
     });
 
     // The notes — read section by section, so a token of one tool cannot be served by another.
