@@ -19,6 +19,7 @@ import json
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,13 @@ NB = notebook(
 
 SPEC = {"file": "search-07", "title": "Parité C# : Search-07-Demo", "grain": "parite-csharp/search",
         "parent": 26070, "source": SRC, "target": CS, "objet": "Porter le carnet.",
-        "notes": ["Note propre au carnet.", {"clause": "culture"}]}
+        "notes": ["Note propre au carnet.", {"clause": "culture"}],
+        "libraries": [
+            {"roots": ["numpy", "scipy"], "package": "MathNet.Numerics", "version": "5.0.0",
+             "license": "MIT", "verdict": "natif", "precedent": "#26800"},
+            {"roots": ["matplotlib"], "package": "PlotSvg", "version": "2.3.0",
+             "license": "MIT", "verdict": "natif"},
+        ]}
 
 
 def ctx(lang="csharp") -> "bs.Context":
@@ -169,6 +176,141 @@ def test_import_roots_are_sorted_and_deduplicated():
     assert bs.import_roots(NB) == ["matplotlib.pyplot", "numpy", "scipy.stats"]
 
 
+# ---- CoursIA #34786, review of 25/12: the imports are read by `ast`, not by a line pattern ----
+
+def test_a_multiple_import_line_gives_every_module():
+    assert bs.import_roots(notebook(code("import os, numpy"))) == ["numpy", "os"]
+
+
+def test_an_aliased_multiple_import_line_gives_every_module():
+    assert bs.import_roots(notebook(code("import numpy as np, pandas as pd"))) == ["numpy", "pandas"]
+
+
+def test_two_imports_on_one_line_give_both_roots():
+    assert bs.import_roots(notebook(code("import os; import numpy"))) == ["numpy", "os"]
+
+
+def test_an_import_nested_in_a_block_is_read():
+    assert bs.import_roots(notebook(code("if True:\n    import numpy"))) == ["numpy"]
+
+
+def test_a_docstring_line_is_prose_not_an_import():
+    assert bs.import_roots(notebook(code('"""from the paper of Shannon"""'))) == []
+
+
+def test_the_magics_are_removed_before_the_cell_is_parsed():
+    assert bs.import_roots(notebook(code("%%time\n%matplotlib inline\nimport numpy"))) == ["numpy"]
+
+
+def test_a_relative_import_is_local_not_a_third_party_root():
+    assert bs.import_roots(notebook(code("from . import helpers\nfrom ..pkg import thing"))) == []
+
+
+def test_an_unanalysable_cell_whose_import_was_read_is_not_refused():
+    # the cell is no module (`def f(:` is broken), but the tokenizer read `import scipy`: none of
+    # its imports stayed unread, the root is handed back. The refusal goes to an unread import
+    nb = notebook(code("import numpy"), code("import scipy\ndef f(:\n    pass"))
+    assert bs.import_roots(nb) == ["numpy", "scipy"]
+
+
+# ---- review of 26/12: a cell is a fragment as often as it is a module ----
+
+def test_a_fragment_cell_is_read_not_refused():
+    # a cell that opens with the body of a block the reader cannot see is not a module:
+    # `ast.parse` refuses it as one, the tokenizer reads its logical lines
+    assert bs.import_roots(notebook(code("  x = a | b\nimport z\nimport a"))) == ["a", "z"]
+
+
+def test_a_fragment_cell_keeps_every_root_of_its_imports():
+    assert bs.import_roots(notebook(code("  x = 1\nimport numpy as np, pandas as pd"))) \
+        == ["numpy", "pandas"]
+
+
+def test_a_fragment_cell_that_declares_no_import_stays_silent():
+    assert bs.import_roots(notebook(code("  x = a | b"))) == []
+
+
+def test_an_unanalysable_cell_without_an_import_does_not_block_the_spec():
+    nb = notebook(code("import numpy"), code("def f(:\n    pass"))
+    assert bs.import_roots(nb) == ["numpy"]
+
+
+# ---- review of 26/12, third round: an import that stayed unread is refused, never dropped ----
+
+def test_an_import_statement_that_ast_refuses_makes_the_cell_unreadable():
+    # the tokenizer isolates `import os; import numpy +` and `ast` refuses it: « no import » for
+    # that cell would drop two roots to the BCL without a word
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable — imports illisibles"):
+        bs.import_roots(notebook(code("  x=1\nimport os; import numpy +")))
+
+
+def test_the_refusal_is_decided_on_the_keyword_wherever_it_opens_a_statement():
+    # `if True: import numpy; f(` declares an import; no line of the cell starts with the keyword
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable — imports illisibles"):
+        bs.import_roots(notebook(code("if True: import numpy; f(")))
+
+
+def test_a_cell_holding_an_unreadable_import_never_reaches_the_body_without_a_library_line():
+    nb = notebook(code("if True: import numpy; f("))
+    spec = {k: v for k, v in SPEC.items() if k != "libraries"}
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.render_body(spec, measure(nb=nb), ctx())
+
+
+def test_an_import_in_the_text_the_tokenizer_stopped_before_is_refused():
+    # the unindent of `except` is inconsistent: the tokenizer stops there and never sees line 4
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.import_roots(notebook(code("try:\n    x = 1\n except ImportError:\n    import numpy")))
+
+
+def test_a_keyword_that_opens_no_statement_is_not_an_import():
+    # `raise … from None` and `yield from` stand where no import can: neither is read, neither refuses
+    assert bs.import_roots(notebook(code('except ValueError:\n    raise ImportError("x") from None'))) == []
+    assert bs.import_roots(notebook(code("def g(:\n    yield from xs"))) == []
+
+
+def test_a_keyword_in_a_comment_or_an_unterminated_string_is_prose():
+    assert bs.import_roots(notebook(code("# import numpy\nx = ("))) == []
+    assert bs.import_roots(notebook(code('"""Intro\nfrom the paper of Shannon'))) == []
+    assert bs.import_roots(notebook(code('s = "import numpy'))) == []
+
+
+def test_an_import_after_an_unterminated_string_on_the_next_line_is_refused():
+    # Python 3.11 does not stop on an unterminated string: the quote comes as an ERRORTOKEN and
+    # what follows is read as code. The reading stops there too, so that the answer of a cell does
+    # not depend on the version of the interpreter (the CI runs 3.11, the seat 3.14).
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.import_roots(notebook(code('s = "abc\nimport numpy')))
+
+
+def test_an_import_after_a_character_python_does_not_know_is_refused():
+    # `x = a $ import numpy`: the `$` is not Python, so the keyword may open a statement after it;
+    # reading it as prose would drop the root without a word
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.import_roots(notebook(code("x = a $ import numpy")))
+
+
+def test_a_character_python_does_not_know_on_another_line_does_not_stop_the_reading():
+    # the reading stops where the text leaves Python; a later line is read as usual
+    assert bs.import_roots(notebook(code("x = a $ b\nimport numpy"))) == ["numpy"]
+
+
+def test_an_invalid_escape_sequence_is_read_the_same_whatever_the_warnings_filter():
+    # `"\l"` is not an escape sequence: Python 3.12+ warns (a DeprecationWarning on 3.11) and
+    # refuses under a filter set to error. Measured 26/12 on the CoursIA tree: 24 such
+    # warnings on the stderr of one reading. The cell runs, so its imports are read, quietly.
+    cell = 'path = "C:\\lib"\nimport numpy'
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert bs.import_roots(notebook(code(cell))) == ["numpy"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert bs.import_roots(notebook(code(cell))) == ["numpy"]
+    assert [w for w in caught
+            if issubclass(w.category, (SyntaxWarning, DeprecationWarning))
+            and "escape" in str(w.message)] == []
+
+
 # ---- the four measured detections ---------------------------------------------------------------
 
 def test_alea_cites_the_literal_seeds_with_their_cells():
@@ -213,9 +355,98 @@ def test_libraries_without_a_bcl_equivalent_are_cited_with_their_cells():
     found = dict(bs.detect_no_equivalent(nb))
     assert found["scipy `entropy` / `rel_entr`"] == [0]
     assert found["networkx"] == [1] and found["mpmath"] == [2] and found["torch"] == [3]
+    # CoursIA #34786: the « Sans équivalent BCL » bullet is kept for a C# `from_scratch` accrétion only.
     text = bs.no_equivalent_bullet(bs.detect_no_equivalent(nb), bs.LANGS["csharp"])
     assert "réimplémentation fidèle" in text and "jamais une substitution" in text
     assert bs.no_equivalent_bullet([], bs.LANGS["csharp"]) is None
+    body = bs.render_body({**SPEC, "from_scratch": True}, measure(nb=nb), ctx())
+    assert "Sans équivalent BCL (mesuré)" in body and "réimplémentation fidèle" in body
+
+
+# ---- CoursIA #34786: the SOTA library first; a dependency without a qualified line blocks the spec -----
+
+def test_a_third_party_root_without_a_libraries_line_is_refused_a_qualifier_d_abord():
+    spec = {k: v for k, v in SPEC.items() if k != "libraries"}
+    with pytest.raises(bs.SpecError, match="search-07: à qualifier d'abord — racines tierces sans ligne"):
+        bs.render_body(spec, measure(), ctx())
+
+
+def test_a_third_party_root_no_line_covers_is_refused_and_local_roots_is_the_escape():
+    nb = notebook(code("import numpy as np"), code("import polars as pl"))
+    libs = [{"roots": ["numpy"], "package": "MathNet.Numerics", "version": "5.0.0",
+             "license": "MIT", "verdict": "natif"}]
+    with pytest.raises(bs.SpecError, match="racines tierces sans ligne qualifiée : polars"):
+        bs.render_body({**SPEC, "libraries": libs}, measure(nb=nb), ctx())
+    body = bs.render_body({**SPEC, "libraries": libs, "local_roots": ["polars"]}, measure(nb=nb), ctx())
+    assert "Racines tierces mesurées dans la source : `numpy`." in body and "polars" not in body.split("## Bibliothèques")[1].split("## Amorce")[0]
+
+
+def test_a_source_with_no_third_party_root_needs_no_libraries_line():
+    nb = notebook(code("import math\nfrom pathlib import Path"), code("print(math.pi)"))
+    spec = {k: v for k, v in SPEC.items() if k != "libraries"}
+    body = bs.render_body(spec, measure(nb=nb), ctx())
+    assert "Racines tierces mesurées dans la source : aucune" in body
+    assert "sans objet — aucune dépendance tierce" in body
+    assert "BCL seule" not in body and "BCL seulement" not in body
+
+
+def test_a_library_line_needs_package_version_license_and_verdict():
+    for missing in ("package", "version", "license", "verdict"):
+        lib = {k: v for k, v in SPEC["libraries"][0].items() if k != missing}
+        with pytest.raises(bs.SpecError, match=f"libraries\\[0\\] missing {missing}"):
+            bs.render_body({**SPEC, "libraries": [lib]}, measure(), ctx())
+
+
+@pytest.mark.parametrize("bad", ["*", "latest", "5.x", "à épingler", "5.0.0 latest"])
+def test_a_library_version_must_be_pinned(bad):
+    spec = {**SPEC, "libraries": [{**SPEC["libraries"][0], "version": bad}]}
+    with pytest.raises(bs.SpecError, match="version must be pinned"):
+        bs.render_body(spec, measure(), ctx())
+
+
+def test_the_libraries_lines_must_be_a_non_empty_list():
+    for libs in ([], {}, "numpy"):
+        with pytest.raises(bs.SpecError, match="requires a non-empty list of qualified lines"):
+            bs.render_body({**SPEC, "libraries": libs}, measure(), ctx())
+
+
+def test_a_from_scratch_entry_keeps_the_bcl_only_wording_and_adds_no_nuget_section():
+    body = bs.render_body({**SPEC, "from_scratch": True}, measure(), ctx())
+    assert "BCL seule ; aucun NuGet" in body and "BCL seulement" not in body
+    assert "## Bibliothèques NuGet" not in body
+    assert "sans objet — BCL seule" in body
+    assert "Sans équivalent BCL (mesuré)" in body   # NB imports numpy/matplotlib/scipy → the from-scratch bullet stays
+    assert "MathNet.Numerics" not in body            # the libraries lines are ignored, not silently qualified
+
+
+def test_a_standard_csharp_body_never_writes_bcl_only():
+    body = bs.render_body(SPEC, measure(), ctx())
+    assert "BCL seulement" not in body and "BCL seule" not in body
+    assert "réimplémentation fidèle" not in body and "Sans équivalent BCL" not in body
+
+
+def test_the_libraries_section_names_the_roots_the_version_and_the_precedent():
+    text = bs.libraries_section(SPEC["libraries"], ["matplotlib", "numpy", "scipy"])
+    assert "Racines tierces mesurées dans la source : `matplotlib`, `numpy`, `scipy`." in text
+    assert "| `numpy`, `scipy` | MathNet.Numerics | 5.0.0 | MIT | natif | #26800 |" in text
+    assert "| `matplotlib` | PlotSvg | 2.3.0 | MIT | natif | aucun |" in text
+    assert '`#r "nuget: PlotSvg, 2.3.0"`' in text
+    assert "à qualifier d'abord" in text and "dotnet-ecosystem-map.md" in text
+
+
+def test_the_amorce_section_is_the_rust_line_6_bis_for_csharp():
+    text = bs.amorce_section(SPEC["libraries"])
+    assert text.startswith("## Amorce du spécifieur\n\n")
+    assert "exécutée une fois sous `.net-csharp`" in text and "ligne 6 bis" in text
+    assert "ne part pas au codeur" in text
+    assert "- Types centraux :" in text and "- Premier appel :" in text and "Documentation d'API" in text
+    assert "sans objet — BCL seule" in bs.amorce_section([], bcl_only=True)
+
+
+def test_the_rust_mode_is_unchanged_by_the_csharp_library_rule():
+    body = bs.render_body({**SPEC, "lang": "rust", "target": RS, "allow_no_csharp": True}, measure(), ctx("rust"))
+    assert "std seulement ; aucune crate" in body
+    assert "## Bibliothèques NuGet" not in body and "## Amorce du spécifieur" not in body
 
 
 def test_siblings_of_the_same_language_exclude_the_target():
@@ -297,10 +528,17 @@ def test_body_shape_cites_the_blob_and_the_measures():
     assert "| 2 | `rng = np.random.default_rng(42)` | calcul |" in body
     assert "`default_rng(42)` (cellule 2)" in body
     assert "les cellules 3, 7 tracent" in body
-    assert "scipy `entropy` / `rel_entr` (cellule 6)" in body and "scipy `stats` (cellule 6)" in body
+    # the « Sans équivalent BCL … » bullet is a from_scratch accrétion only now (CoursIA #34786)
+    assert "scipy `entropy` / `rel_entr` (cellule 6)" not in body
     assert "`Search-01-A-CSharp.ipynb`" in body
     assert "- Note propre au carnet." in body and "CultureInfo.InvariantCulture" in body
-    assert "BCL seulement" in body
+    # CoursIA #34786: the NuGet library first, no BCL-only default, plus the specifier's amorce.
+    assert "## Bibliothèques NuGet" in body
+    assert "| `numpy`, `scipy` | MathNet.Numerics | 5.0.0 | MIT | natif | #26800 |" in body
+    assert "| `matplotlib` | PlotSvg | 2.3.0 | MIT | natif | aucun |" in body
+    assert '`#r "nuget: MathNet.Numerics, 5.0.0"`' in body
+    assert "## Amorce du spécifieur" in body and "sous `.net-csharp`" in body and "ligne 6 bis" in body
+    assert "BCL seulement" not in body and "BCL seule" not in body and "réimplémentation fidèle" not in body
     assert "Dépendances mesurées : matplotlib.pyplot, numpy, scipy.stats" in body
     assert "`0123456789ab` (arbre `origin/main` = `abcdef1234`)" in body
     assert "sans solution et sans indice AJOUTÉ" in body
