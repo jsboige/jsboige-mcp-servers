@@ -3556,6 +3556,40 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(parsed.directory_prefix_warning).toMatch(/retried from 60/);
 		});
 
+		test('a widened retry that throws keeps the first bounded pool as the answer instead of returning the error', async () => {
+			// First pool: 2 candidates, both outside the prefix. Every later query (the
+			// widened one and its transport re-retry) fails on the transport. The
+			// classifier's /healthz probe is stubbed dead, so the mode is deterministic.
+			vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('probe refused')));
+			try {
+				mockQdrant.query
+					.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
+					.mockRejectedValue(Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' }));
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				expect(result.isError).not.toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				expect(parsed.results_count).toBe(0);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(3);
+				expect(mockQdrant.query.mock.calls[1][1].limit).toBe(500);
+				expect(mockQdrant.query.mock.calls[2][1].limit).toBe(500);
+				// The report is the one of the FIRST pool: no widened pool was served.
+				expect(parsed.directory_prefix_filter).toMatchObject({
+					query_limit: 60,
+					candidates_matched: 0,
+					candidates_filtered_out: 2,
+					retry_failed: { limit: 500, mode: 'qdrant_unreachable' },
+				});
+				expect(parsed.directory_prefix_filter.retried_from_query_limit).toBeUndefined();
+				expect(parsed.directory_prefix_warning).toMatch(/excluded all 2 candidate/);
+				expect(parsed.directory_prefix_warning).not.toMatch(/retried from/);
+				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) failed \(qdrant_unreachable\), result kept from the first pool/);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
 		test('a prefix that keeps 1 candidate of 10 (10 %) with limit 10 warns instead of answering silently (p30 shape)', async () => {
 			mockQdrant.query.mockResolvedValue({
 				points: [
