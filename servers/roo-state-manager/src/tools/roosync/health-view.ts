@@ -22,6 +22,7 @@ import { getEmbeddingShadowingStatus, type EmbeddingShadowingStatus } from '../.
 import * as os from 'os';
 import { getCallerContext } from '../../transport/caller-context.js';
 import { effectiveQdrantUrl } from '../../services/qdrant-url.js';
+import { knownFleetMachines } from '../../utils/fleet-machines.js';
 
 const logger = createLogger('HealthView');
 
@@ -66,6 +67,14 @@ export interface HealthViewResult {
     /** #4344 residual: concluded absent >7d (STALE_MACHINE_MS) — parked. */
     machinesStale: number;
     staleMachines: string[];
+    /**
+     * jsboige-mcp-servers#2478: author names seen on the dashboards that are
+     * neither in the registry nor in the fleet — old session stamps, not
+     * machines. Set aside (no count, no STALE: flag) and named here; the same
+     * list get-status answers, so both tools tell the same story (#2546).
+     * Absent when empty.
+     */
+    offFleetMachines?: Array<{ id: string; lastSeen: string }>;
     machinesTotal: number;
     flags: string[];
     /**
@@ -195,6 +204,8 @@ async function collectSystemHealth(): Promise<{
   unknownMachines: string[];
   // #4344 residual: the machines behind STALE flags.
   staleMachines: string[];
+  // jsboige-mcp-servers#2478: author names neither in the registry nor in the fleet.
+  offFleetMachines: Array<{ id: string; lastSeen: string }>;
 }> {
   // #2546: Unified machine presence — uses the same dashboard-activity utilities
   // and thresholds as get-status.ts to eliminate contradictory readings.
@@ -210,6 +221,9 @@ async function collectSystemHealth(): Promise<{
   const flags: string[] = [];
   const unknownMachines: string[] = [];
   const staleMachines: string[] = [];
+  // jsboige-mcp-servers#2478: author names the fleet does not know (see the
+  // set-aside loop below).
+  const offFleetMachines: Array<{ id: string; lastSeen: string }> = [];
   // #4344 review: one canonical stale set, keyed on the lowercase id so a machine
   // written in two cases (activity key vs registry id) is counted once. The list,
   // the count and the STALE: flags all derive from it below — get-status and
@@ -237,6 +251,7 @@ async function collectSystemHealth(): Promise<{
         return {
           onlineCount: 0, unknownCount: 0, staleCount: 0, totalCount: 0,
           flags: ['DASHBOARDS_DIR_MISSING'], lastSeenByMachine: {}, unknownMachines: [], staleMachines: [],
+          offFleetMachines: [],
         };
       }
 
@@ -287,10 +302,24 @@ async function collectSystemHealth(): Promise<{
       }
     }
 
+    // jsboige-mcp-servers#2478: an author seen on a dashboard that is neither
+    // in the registry nor in the fleet (canonical list + ROO_FLEET_ROSTER) is
+    // an old session's author stamp, not a machine (measured 26/12: four such
+    // names in the journal, none written since 08/10). Set aside once, named
+    // in the answer, classified nowhere — same treatment as get-status.
+    const fleet = knownFleetMachines(registryMachineIds);
+    for (const [machineId, lastSeenStr] of activity) {
+      const id = machineId.toLowerCase();
+      if (isKnownMachine(id) && !fleet.has(id)) {
+        offFleetMachines.push({ id: machineId, lastSeen: lastSeenStr });
+      }
+    }
+    const offFleetIds = new Set(offFleetMachines.map(entry => entry.id.toLowerCase()));
+
     const onlineMachines: string[] = [];
     for (const [machineId, lastSeenStr] of activity) {
       const id = machineId.toLowerCase();
-      if (!isKnownMachine(id)) continue;
+      if (!isKnownMachine(id) || offFleetIds.has(id)) continue;
 
       if (isRecentlyActive(lastSeenStr)) {
         onlineCount++;
@@ -338,8 +367,10 @@ async function collectSystemHealth(): Promise<{
 
     // #4344 review: the structured observability fields derive from the single
     // canonical set, so `machinesStale === staleMachines.length` always holds and
-    // every stale machine carries exactly one STALE: flag — including an
-    // activity-only ghost the registry does not list.
+    // every stale machine carries exactly one STALE: flag.
+    // jsboige-mcp-servers#2478: the set is registry membership plus FLEET
+    // machines outside the registry; an author name the fleet does not know is
+    // no longer classified here (it is named in `offFleetMachines`).
     for (const displayId of staleIds.values()) {
       staleMachines.push(displayId);
       flags.push(`STALE:${displayId}`);
@@ -357,10 +388,12 @@ async function collectSystemHealth(): Promise<{
       if (registrySet.has(key)) registryStaleCount++;
     }
 
-    // Machines with dashboard activity but outside the registry (test artifacts,
-    // retired machines) don't get a verdict — still surfaced for observability.
+    // Machines with dashboard activity but outside the registry (fleet members
+    // the registry does not carry yet) don't get a verdict — still surfaced for
+    // observability. jsboige-mcp-servers#2478: off-fleet author names were set
+    // aside above and stay out of this record too.
     for (const [machineId, lastSeen] of activity.entries()) {
-      if (!(machineId in lastSeenByMachine) && isKnownMachine(machineId)) {
+      if (!(machineId in lastSeenByMachine) && isKnownMachine(machineId) && !offFleetIds.has(machineId.toLowerCase())) {
         lastSeenByMachine[machineId] = lastSeen;
       }
     }
@@ -378,6 +411,7 @@ async function collectSystemHealth(): Promise<{
     lastSeenByMachine,
     unknownMachines,
     staleMachines,
+    offFleetMachines,
   };
 }
 
@@ -931,6 +965,7 @@ export async function roosyncHealthView(args: HealthViewArgs): Promise<HealthVie
       // distinct from unknown (no signal in the 8h window).
       machinesStale: systemHealth.staleCount,
       staleMachines: systemHealth.staleMachines,
+      ...(systemHealth.offFleetMachines.length > 0 ? { offFleetMachines: systemHealth.offFleetMachines } : {}),
       machinesTotal: systemHealth.totalCount,
       flags: systemHealth.flags,
       lastSeenByMachine: systemHealth.lastSeenByMachine,

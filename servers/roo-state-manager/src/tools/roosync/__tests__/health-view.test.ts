@@ -515,12 +515,15 @@ describe('roosyncHealthView orchestration + scoring', () => {
   });
 
   it('#4344 review: count, list and flags derive from one canonical stale set', async () => {
-    // Two stale machines, one on each side of the registry boundary — the shape
-    // the coordinator flagged: `machinesStale: 2` with `staleMachines: []`.
+    // Two stale FLEET machines, one on each side of the registry boundary — the
+    // shape the coordinator flagged: `machinesStale: 2` with `staleMachines: []`.
     //  - myia-po-2026: listed in the registry, last activity 9 days old, so it is
     //    classified by the registry loop.
-    //  - myia-po-2025-win32-x64: activity-only ghost, 30 days old, ABSENT from the
-    //    registry, so only the activity loop can see it.
+    //  - myia-po-2027: canonical fleet seat ABSENT from the registry, 30 days
+    //    old, so only the activity loop can see it (#4344 residual: still STALE).
+    //  - myia-po-2025-win32-x64: 30 days old too, but an author name the fleet
+    //    does not know. Until #2478 this line was the "activity-only ghost" and
+    // was STALE; it is now set aside — named, not classified.
     const dir = mkdtempSync(tmpdir() + '/health-view-4344-set-');
     tempDashboardsDir = dir;
     mkdirSync(dir + '/dashboards', { recursive: true });
@@ -531,6 +534,9 @@ describe('roosyncHealthView orchestration + scoring', () => {
       `## Intercom\n` +
       `### [${fresh}] myia-ai-01|roo-extensions\nfresh message\n` +
       `### [${nineDays}] myia-po-2026|roo-extensions\nnine days silent\n`
+    );
+    writeFileSync(dir + '/dashboards/workspace-fleet.md',
+      `## Intercom\n### [${thirtyDays}] myia-po-2027|roo-extensions\nfleet seat silent 30 days\n`
     );
     writeFileSync(dir + '/dashboards/workspace-ghost.md',
       `## Intercom\n### [${thirtyDays}] myia-po-2025-win32-x64|roo-extensions\nghost line\n`
@@ -550,29 +556,37 @@ describe('roosyncHealthView orchestration + scoring', () => {
     expect(result.systemHealth.staleMachines).toHaveLength(2);
     expect(result.systemHealth.machinesStale).toBe(result.systemHealth.staleMachines.length);
     expect(result.systemHealth.staleMachines).toEqual(
-      expect.arrayContaining(['myia-po-2026', 'myia-po-2025-win32-x64'])
+      expect.arrayContaining(['myia-po-2026', 'myia-po-2027'])
     );
-    // Exactly one STALE: flag per member — the activity-only ghost included,
-    // because get-status flags it and the two tools must agree (#2546).
+    // Exactly one STALE: flag per member — the fleet seat outside the registry
+    // included, because get-status flags it and the two tools must agree (#2546).
     const staleFlags = result.systemHealth.flags.filter(f => f.startsWith('STALE:'));
     expect(staleFlags).toHaveLength(2);
     expect(staleFlags).toEqual(
-      expect.arrayContaining(['STALE:myia-po-2026', 'STALE:myia-po-2025-win32-x64'])
+      expect.arrayContaining(['STALE:myia-po-2026', 'STALE:myia-po-2027'])
     );
+    // #2478: the off-fleet author name is named and classified nowhere.
+    expect(result.systemHealth.offFleetMachines).toEqual([
+      { id: 'myia-po-2025-win32-x64', lastSeen: thirtyDays },
+    ]);
+    expect(result.systemHealth.staleMachines).not.toContain('myia-po-2025-win32-x64');
+    expect(result.systemHealth.flags).not.toContain('STALE:myia-po-2025-win32-x64');
+    expect(result.systemHealth.lastSeenByMachine).not.toHaveProperty('myia-po-2025-win32-x64');
     // Presence arithmetic stays coherent: 1 online, 0 unknown, 2 stale.
     expect(result.systemHealth.machinesOnline).toBe(1);
     expect(result.systemHealth.machinesUnknown).toBe(0);
-    // ms#1569 blocking point 2: the ghost is observability, not a fleet member.
-    // Two registry machines -> the total is 2, NOT 3. It was 3 before this fix:
-    // the activity-only ghost inflated the denominator while `machinesStale`
-    // (correctly) counted it, so `total !== online + unknown + stale`.
+    // ms#1569 blocking point 2: a fleet seat outside the registry is
+    // observability, not a fleet member. Two registry machines -> the total is
+    // 2, NOT 3 (the activity-only id must not inflate the denominator).
     expect(result.systemHealth.machinesTotal).toBe(2);
   });
 
-  it('ms#1569: machinesTotal is registry-based — parity with get-status.total on the ghost case', async () => {
+  it('ms#1569 + #2478: machinesTotal is registry-based, and both tools set the off-fleet name aside alike', async () => {
     // The same fixture the coordinator flagged: 2 registry machines plus one
-    // activity-only -win32-x64 ghost. Both tools must report the SAME total
-    // (the registry), even though both surface the ghost as stale.
+    // -win32-x64 author name. Both tools report the SAME total (the registry).
+    // Until #2478 both listed the name as STALE; since #2478 neither does, and
+    // both name it in `offFleetMachines` — the two tools still tell the same
+    // story (#2546), only the story changed.
     const dir = mkdtempSync(tmpdir() + '/health-view-4344-parity-');
     tempDashboardsDir = dir;
     mkdirSync(dir + '/dashboards', { recursive: true });
@@ -606,9 +620,111 @@ describe('roosyncHealthView orchestration + scoring', () => {
     expect(health.systemHealth.machinesTotal).toBe(registry.length);
     expect(status.machines.total).toBe(registry.length);
     expect(health.systemHealth.machinesTotal).toBe(status.machines.total);
-    // ...while both still name the ghost as stale (the #4344 observability ask).
-    expect(health.systemHealth.staleMachines).toContain('myia-po-2025-win32-x64');
-    expect(status.machines.staleMachines).toContain('myia-po-2025-win32-x64');
+    // ...and the registry's stale machine is the only one either tool flags.
+    expect(health.systemHealth.staleMachines).toEqual(['myia-po-2026']);
+    expect(status.machines.staleMachines).toEqual(['myia-po-2026']);
+    // #2478: the off-fleet author name is named by both, classified by neither.
+    const setAside = [{ id: 'myia-po-2025-win32-x64', lastSeen: thirtyDays }];
+    expect(health.systemHealth.offFleetMachines).toEqual(setAside);
+    expect(status.offFleetMachines).toEqual(setAside);
+    expect(health.systemHealth.staleMachines).not.toContain('myia-po-2025-win32-x64');
+    expect(status.machines.staleMachines).not.toContain('myia-po-2025-win32-x64');
+    expect(health.systemHealth.flags).not.toContain('STALE:myia-po-2025-win32-x64');
+    expect(status.flags).not.toContain('STALE:myia-po-2025-win32-x64');
+    expect(health.systemHealth.lastSeenByMachine).not.toHaveProperty('myia-po-2025-win32-x64');
+    expect(status.machineLastSeen).not.toHaveProperty('myia-po-2025-win32-x64');
+  });
+
+  describe('#2478 — off-fleet author names: admission and absence', () => {
+    const GHOST = 'myia-po-2025-win32-x64';
+    let savedRoster: string | undefined;
+
+    beforeEach(() => {
+      savedRoster = process.env.ROO_FLEET_ROSTER;
+      delete process.env.ROO_FLEET_ROSTER;
+    });
+    afterEach(() => {
+      if (savedRoster === undefined) delete process.env.ROO_FLEET_ROSTER;
+      else process.env.ROO_FLEET_ROSTER = savedRoster;
+    });
+
+    /** One registry machine online + one 30-day-old line signed `ghost`. */
+    const writeFixture = (ghost: string): string => {
+      const dir = mkdtempSync(tmpdir() + '/health-view-2478-');
+      tempDashboardsDir = dir;
+      mkdirSync(dir + '/dashboards', { recursive: true });
+      const fresh = new Date().toISOString();
+      const thirtyDays = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+      writeFileSync(dir + '/dashboards/workspace-test.md',
+        `## Intercom\n### [${fresh}] myia-ai-01|roo-extensions\nfresh message\n`);
+      writeFileSync(dir + '/dashboards/workspace-ghost.md',
+        `## Intercom\n### [${thirtyDays}] ${ghost}|roo-extensions\nguest line\n`
+      );
+      return thirtyDays;
+    };
+
+    it('a name admitted by ROO_FLEET_ROSTER is a fleet machine: stale and flagged, not set aside', async () => {
+      // Closed-when box 4 of the issue: a machine added through the roster is
+      // not filtered. It is outside the registry and >7d old, so the #4344
+      // residual applies — STALE with its flag, in both tools.
+      process.env.ROO_FLEET_ROSTER = `myia-po-2029, ${GHOST}`;
+      const registry = ['myia-ai-01'];
+      const thirtyDays = writeFixture(GHOST);
+      mockGetSharedStatePath.mockReturnValue(tempDashboardsDir!);
+      mockGetRooSyncService.mockResolvedValue({
+        getKnownMachineIds: () => registry,
+        loadDashboard: async () => null,
+        loadPendingDecisions: async () => [],
+        getConfig: () => ({ machineId: 'myia-test-machine' }),
+        getHeartbeatService: () => ({ getAllSchedulerMetrics: () => new Map() }),
+      });
+      mockFetch.mockResolvedValue({ ok: true });
+      mockEmbeddingsCreate.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+
+      const health = await roosyncHealthView({});
+      const status = await roosyncGetStatus({});
+
+      expect(health.systemHealth.staleMachines).toEqual([GHOST]);
+      expect(health.systemHealth.flags).toContain(`STALE:${GHOST}`);
+      expect(health.systemHealth.lastSeenByMachine[GHOST]).toBe(thirtyDays);
+      expect(status.machines.staleMachines).toEqual([GHOST]);
+      expect(status.flags).toContain(`STALE:${GHOST}`);
+      // Nothing was set aside: the field is absent from both answers.
+      expect(health.systemHealth).not.toHaveProperty('offFleetMachines');
+      expect(status).not.toHaveProperty('offFleetMachines');
+    });
+
+    it('without any off-fleet name the field is absent from both answers', async () => {
+      // Box 3 of the issue: an off-fleet name absent >7d is no longer STALE.
+      // This is the control — a FLEET seat in the same position stays STALE.
+      const dir = mkdtempSync(tmpdir() + '/health-view-2478-clean-');
+      tempDashboardsDir = dir;
+      mkdirSync(dir + '/dashboards', { recursive: true });
+      const nineDays = new Date(Date.now() - 9 * 24 * 3600 * 1000).toISOString();
+      writeFileSync(dir + '/dashboards/workspace-test.md',
+        `## Intercom\n### [${nineDays}] myia-po-2026|roo-extensions\nnine days silent\n`
+      );
+      const registry = ['myia-po-2026'];
+      mockGetSharedStatePath.mockReturnValue(dir);
+      mockGetRooSyncService.mockResolvedValue({
+        getKnownMachineIds: () => registry,
+        loadDashboard: async () => null,
+        loadPendingDecisions: async () => [],
+        getConfig: () => ({ machineId: 'myia-test-machine' }),
+        getHeartbeatService: () => ({ getAllSchedulerMetrics: () => new Map() }),
+      });
+      mockFetch.mockResolvedValue({ ok: true });
+      mockEmbeddingsCreate.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+
+      const health = await roosyncHealthView({});
+      const status = await roosyncGetStatus({});
+
+      // Box 3, control half: a REGISTRY machine absent >7d is still STALE.
+      expect(health.systemHealth.staleMachines).toEqual(['myia-po-2026']);
+      expect(status.machines.staleMachines).toEqual(['myia-po-2026']);
+      expect(health.systemHealth).not.toHaveProperty('offFleetMachines');
+      expect(status).not.toHaveProperty('offFleetMachines');
+    });
   });
 
   it('ms#1569: a stale machine is named with the REGISTRY spelling in both tools', async () => {

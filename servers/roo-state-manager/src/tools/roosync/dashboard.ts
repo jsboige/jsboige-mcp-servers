@@ -43,6 +43,7 @@ import * as yaml from 'js-yaml';
 import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isSharedPathAccessible } from '../../utils/shared-state-path.js';
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
 import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
+import { knownFleetMachines } from '../../utils/fleet-machines.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
 import { refreshChatKeyEnvIfChanged } from '../../services/chat-key-refresh.js';
@@ -2020,30 +2021,6 @@ function normalizeWorkspaceInput(workspace: string): string {
     return value.slice(colon + 1);
   }
   return value;
-}
-
-/**
- * #5177 — machines canoniques de la flotte (`.claude/configs/fleet-manifest.json`
- * du dépôt parent, 23/12 : 9 sièges). `ROO_FLEET_ROSTER` (env du process)
- * étend la liste sans redéployer : une machine ajoutée au roster n'est pas
- * refusée.
- */
-const FLEET_CANONICAL_MACHINES: readonly string[] = [
-  'myia-ai-01', 'myia-po-2023', 'myia-po-2024', 'myia-po-2025',
-  'myia-po-2026', 'myia-po-2027', 'myia-po-2028', 'myia-web1', 'myia-web2',
-];
-
-function knownFleetMachines(extraKnown: Iterable<string> = []): Set<string> {
-  const known = new Set<string>(FLEET_CANONICAL_MACHINES);
-  for (const entry of (process.env.ROO_FLEET_ROSTER ?? '').split(',')) {
-    const id = entry.trim().toLowerCase();
-    if (id) known.add(id);
-  }
-  for (const entry of extraKnown) {
-    const id = String(entry ?? '').trim().toLowerCase();
-    if (id) known.add(id);
-  }
-  return known;
 }
 
 /**
