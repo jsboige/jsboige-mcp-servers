@@ -28,6 +28,10 @@
  *    files whose blocks all landed are cached and skipped.
  *  - 'partial' runs do NOT advance `indexed_head` either: a partially-written
  *    commit is not "served", and the retry only re-embeds the missing batches.
+ *  - A TRUNCATED pass is a 'success' for the writer (every block it planned
+ *    landed) but not for the loop: the per-pass block cap left files out. The
+ *    commit stays "not served" and the next tick goes on where the pass stopped,
+ *    without backoff; a pass cut short with nothing indexed is a failure.
  *  - ANNOUNCED DELAY: the SLO is derived, never declared out of thin air —
  *    `announced_delay_s = poll_seconds + ceil(last successful run seconds)`.
  *    A commit becomes served at worst one poll after it lands, plus one
@@ -76,6 +80,8 @@ export interface WsRefreshRunRecord {
 	points_written: number;
 	points_deleted: number;
 	elapsed_ms: number;
+	/** The per-pass block cap left files out: the next tick goes on. */
+	truncated?: boolean;
 	error?: string;
 }
 
@@ -337,7 +343,7 @@ export interface WsRefreshSignal {
 
 export interface WsRefreshCheckResult {
 	ran: boolean;
-	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'run-failed';
+	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'truncated' | 'run-failed';
 	head: string | null;
 	state: WsRefreshState;
 }
@@ -460,6 +466,8 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		const report = await deps.runWriter();
 		state.run_started_at = null;
 		const finished = now();
+		const truncated = report.status === 'success' && report.truncated === true;
+		const stuck = truncated && !report.files_indexed && !report.files_removed;
 		const run: WsRefreshRunRecord = {
 			started_at: startedIso,
 			finished_at: finished.iso,
@@ -467,15 +475,29 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			// 'dry_run' cannot come from the loop (dryRun: false) but a
 			// miswired injected writer returning one has written NOTHING —
 			// the commit is not served, so it counts as a failure here.
-			status: report.status === 'success' || report.status === 'partial' ? report.status : 'failed',
+			status: !stuck && (report.status === 'success' || report.status === 'partial') ? report.status : 'failed',
 			files_indexed: report.files_indexed ?? 0,
 			files_removed: report.files_removed ?? 0,
 			points_written: report.points_written ?? 0,
 			points_deleted: report.points_deleted ?? 0,
 			elapsed_ms: report.elapsed_ms ?? 0,
+			...(truncated ? { truncated: true } : {}),
 		};
 		state.last_run = run;
-		if (report.status === 'success') {
+		if (truncated && !stuck) {
+			state.consecutive_failures = 0;
+			state.retry_not_before_ms = 0;
+			state.last_error = null;
+			state.updated_at = finished.iso;
+			writeWsRefreshState(statePath, state);
+			log(
+				`[WsRefresh] ${head.slice(0, 10)} partly served: ${run.files_indexed} file(s) indexed before the ` +
+				`per-pass cap — the next tick goes on`
+			);
+			await settleDegradedEscalation(deps, statePath, state, now, log);
+			return { ran: true, reason: 'truncated', head, state };
+		}
+		if (report.status === 'success' && !stuck) {
 			// Only a full success advances the indexed HEAD — partial keeps the
 			// commit "not served", and the retry only re-embeds the missing
 			// batches (files whose blocks all landed are hash-cached).
@@ -496,13 +518,15 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			await settleDegradedEscalation(deps, statePath, state, now, log);
 			return { ran: true, reason: 'refreshed', head, state };
 		}
-		// 'partial' or 'failed' — do NOT advance indexed_head.
+		// 'partial', 'failed' or stuck at the cap — do NOT advance indexed_head.
 		state.consecutive_failures += 1;
 		state.retry_not_before_ms = now().ms + wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds) * 1000;
-		state.last_error = `run ${report.status}: ${report.files_failed?.map((f) => `${f.path} (${f.error})`).join('; ') || report.warnings?.slice(0, 3).join('; ') || 'no detail'}`;
+		state.last_error = stuck
+			? 'run stopped at the per-pass cap with no file indexed: the next file holds more blocks than one pass allows'
+			: `run ${report.status}: ${report.files_failed?.map((f) => `${f.path} (${f.error})`).join('; ') || report.warnings?.slice(0, 3).join('; ') || 'no detail'}`;
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
-		log(`[WsRefresh] run ${report.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		log(`[WsRefresh] run ${run.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
 		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	} catch (error) {
