@@ -5,8 +5,20 @@
  * the Epic baseline measured on 2026-06-16: 5 hits, all single-line
  * (`start_line == end_line`), all relevance "good" (0.84–0.88), ZERO hit on
  * the source file that implements the JOIN (the 5 hits were config baselines
- * and fixtures). Replayed verbatim to grade the V2 contract: the result must
- * be exploitable WITHOUT re-opening a grep.
+ * and fixtures). Kept verbatim in the scenario as a RECORDED measure; the
+ * contract it used to grade — the result must be exploitable WITHOUT
+ * re-opening a grep — is graded on the gate query below.
+ *
+ * Gate query (roo-extensions#5818, decision of ai-01 2026-12-25): the 16/06
+ * keyword bag no longer gates anything. Measured 2026-12-25, no block shape of
+ * the answer file exceeds 0.62 cosine against it, so neither ranking nor
+ * chunking can pass a gate on it — and a gate no lever can pass no longer
+ * measures a regression. The JOIN-block gate runs on a sentence, the one the
+ * answer line ranks 1st on inside its own file (0.7496 against 0.5863). The
+ * 16/06 query is recorded with NO gate on every measured pass: the answer
+ * line's place in the response and its raw rank in the collection
+ * (recorded-answer-measure.ts, recorded-answer-raw.ts) — the thermometer of a
+ * future lexical lever (`joinFromQdrant` literally carries two of its words).
  *
  * V2 delivered in layers:
  *   - #1180 (ranking): test/fixture/data maluses — confusable classes no
@@ -57,6 +69,8 @@ import { STORM_ACTIVE, STORM_GUARD_RESULT, runStormGuard } from '../storm-guard.
 import { assessIndexFreshness } from '../anchor-probe.js';
 import { resolveScenarioWorkspace } from '../resolve-workspace.js';
 import { probeKnownAnswerCoverage } from '../index-coverage.js';
+import { describeAnswerLineInResponse } from '../recorded-answer-measure.js';
+import { measureAnswerLineRaw } from '../recorded-answer-raw.js';
 import type { CheckResult } from '../verdict.js';
 import { writeVerdictArtifact } from '../verdict-artifact.js';
 import { handleCodebaseSearch } from '../../../src/tools/search/search-codebase.tool.js';
@@ -66,11 +80,14 @@ import { handleCodebaseSearch } from '../../../src/tools/search/search-codebase.
 // from the running checkout too — same rule, one home. History and rationale
 // (ai-01 triage #4105, worktree wording ms#1404) live in that module.
 
-// Epic #2609 baseline query, verbatim (2026-06-16 live measurement) — the
-// query is verbatim; the workspace now resolves from the running checkout.
+// The workspace resolves from the running checkout (never the 2026-06 baseline path).
 const SCENARIO_3_WORKSPACE = resolveScenarioWorkspace();
+// Epic #2609 baseline query, verbatim (2026-06-16 live measurement) — RECORDED,
+// no gate (see the header, roo-extensions#5818).
+const SCENARIO_3_QUERY_RECORDED = 'unified store Postgres join filters Qdrant semantic search results';
+// The GATE query: the sentence ai-01 measured on 2026-12-25.
 const SCENARIO_3_ARGS = {
-	query: 'unified store Postgres join filters Qdrant semantic search results',
+	query: 'join the Qdrant hits against the unified Postgres store to filter and enrich semantic search results',
 	workspace: SCENARIO_3_WORKSPACE,
 	limit: 15,
 	min_score: 0.5,
@@ -149,6 +166,66 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 			: '';
 		const parsed = JSON.parse(rawText);
 		const checks: CheckResult[] = [];
+
+		// ---- the known answer, located once: the executable `joinFromQdrant(` line of the CURRENT file ----
+		const KNOWN_ANSWER_REL = 'mcps/internal/servers/roo-state-manager/src/tools/search/search-semantic.tool.ts';
+		const KNOWN_ANSWER_FILE_RE = /search-semantic\.tool\.(ts|js)$/;
+		let neededStart = 0;
+		try {
+			const answerLines = readFileSync(join(SCENARIO_3_WORKSPACE!, KNOWN_ANSWER_REL), 'utf8').split(/\r?\n/);
+			const idx = answerLines.findIndex(l => !/^\s*(?:\/\/|\/\*|\*)/.test(l) && /(?:await\s+)?(?:\w+\.)?joinFromQdrant\s*\(/.test(l));
+			neededStart = idx >= 0 ? idx + 1 : 0;
+		} catch {
+			neededStart = 0;
+		}
+
+		// ---- recorded measure, NO GATE (roo-extensions#5818, decision of ai-01 2026-12-25) ----
+		// The 16/06 keyword bag gates nothing (header). It is recorded on every pass
+		// that gets this far, INCONCLUSIVE ones included: the answer line's place in
+		// the response, then its raw rank in the collection the response names —
+		// with the tool's own query, on a page wide enough to hold the line.
+		// `ok: true` by construction: a thermometer never turns a verdict.
+		let recordedLine = 'unmeasured: not run';
+		try {
+			const recordedResult = await handleCodebaseSearch({
+				query: SCENARIO_3_QUERY_RECORDED,
+				workspace: SCENARIO_3_WORKSPACE,
+				limit: SCENARIO_3_ARGS.limit,
+				min_score: SCENARIO_3_ARGS.min_score,
+			} as any);
+			const recordedText = recordedResult.content?.[0] && 'text' in recordedResult.content[0]
+				? (recordedResult.content[0] as { text: string }).text
+				: '';
+			let recordedParsed: unknown = null;
+			try {
+				recordedParsed = JSON.parse(recordedText);
+			} catch {
+				recordedParsed = null;
+			}
+			const inResponse = describeAnswerLineInResponse(recordedParsed, KNOWN_ANSWER_FILE_RE, neededStart);
+			const recordedAny = recordedParsed as any;
+			const raw = inResponse.state === 'unmeasured'
+				? 'raw: not measured (the recorded call served no semantic run)'
+				: await measureAnswerLineRaw({
+					query: SCENARIO_3_QUERY_RECORDED,
+					collection: String(recordedAny?.collection ?? ''),
+					answerFile: KNOWN_ANSWER_FILE_RE,
+					answerRel: KNOWN_ANSWER_REL,
+					answerLine: neededStart,
+					minScore: SCENARIO_3_ARGS.min_score,
+					pathPrefix: typeof recordedAny?.workspace_redirect?.path_prefix === 'string'
+						? recordedAny.workspace_redirect.path_prefix : '',
+				});
+			recordedLine = `response: ${inResponse.line} | ${raw}`;
+		} catch (err) {
+			recordedLine = `unmeasured: ${(err as Error).message}`;
+		}
+		console.log(`[recorded 16/06, no gate] ${recordedLine}`);
+		checks.push({
+			name: 'recorded measure (NO GATE): 2026-06-16 query — where the answer line stands today',
+			ok: true,
+			observed: recordedLine,
+		});
 
 		// ---- infra shapes are INCONCLUSIVE, never FAIL (ai-01 triage #4105, 2026-10-07) ----
 		// Grade the V2 contract on a real semantic run only:
@@ -330,7 +407,7 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 			}
 		}
 		const joinHit = (parsed.results || []).find((r: any) =>
-			/search-semantic\.tool\.(ts|js)$/.test(String(r.file_path || ''))
+			KNOWN_ANSWER_FILE_RE.test(String(r.file_path || ''))
 			&& hasExecutableJoinInDeclaredRange(r));
 		// The known-answer target is required on a healthy semantic run: a
 		// well-formed block elsewhere does not answer the JOIN query.
@@ -349,15 +426,8 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 		// of #4105, so it must record INCONCLUSIVE with its MEASURED numbers, never
 		// FAIL and never PASS. When coverage reaches the region, a red gate stays
 		// a FAIL: that is the scenario's own verdict (garde-fou 1 of the module).
-		const KNOWN_ANSWER_REL = 'mcps/internal/servers/roo-state-manager/src/tools/search/search-semantic.tool.ts';
-		let neededStart = 0;
-		try {
-			const answerLines = readFileSync(join(SCENARIO_3_WORKSPACE!, KNOWN_ANSWER_REL), 'utf8').split(/\r?\n/);
-			const idx = answerLines.findIndex(l => !/^\s*(?:\/\/|\/\*|\*)/.test(l) && /(?:await\s+)?(?:\w+\.)?joinFromQdrant\s*\(/.test(l));
-			neededStart = idx >= 0 ? idx + 1 : 0;
-		} catch {
-			neededStart = 0;
-		}
+		// KNOWN_ANSWER_REL and neededStart (the answer line of the CURRENT file)
+		// are located above, with the recorded measure.
 		const coverage = await probeKnownAnswerCoverage({
 			workspace: SCENARIO_3_WORKSPACE as string,
 			relPath: KNOWN_ANSWER_REL,
