@@ -161,6 +161,7 @@ def _config(
     max_chars: int = 200,
     corpus: str = CORPUS,
     call_timeout_s: float | None = None,
+    panel_max_tokens: int | None = None,
 ) -> TrioConfig:
     return TrioConfig.from_agents(
         [WRITER_AGENTS[role] for role in TRIO_ROLES],
@@ -169,6 +170,7 @@ def _config(
         max_chars=max_chars,
         corpus=corpus,
         call_timeout_s=call_timeout_s,
+        panel_max_tokens=panel_max_tokens,
     )
 
 
@@ -354,6 +356,26 @@ class TestSynthesisBound:
         assert last["text"] == oversized, "the refused answer stays in the trace, uncut"
         assert last["error"]["error_code"] == ERR_SYNTHESIS_OVER_CAP
         assert len(result["calls"]) == 10
+
+    def test_panel_calls_carry_no_cap_unless_one_is_set(self):
+        panel = FakePanel()
+        result = _run(panel)
+        panel_requests = [r for r in panel.requests if r.stage != STAGE_SYNTHESIS]
+        assert len(panel_requests) == N_WRITERS + N_CRITIQUES
+        assert all(r.max_tokens is None for r in panel_requests)
+        assert result["config"]["panel_max_tokens"] is None
+
+    def test_panel_cap_reaches_every_writer_and_critique_call(self):
+        panel = FakePanel()
+        result = _run(panel, _config(max_tokens=256, panel_max_tokens=16000))
+        assert result["status"] == "completed"
+        panel_requests = [r for r in panel.requests if r.stage != STAGE_SYNTHESIS]
+        assert len(panel_requests) == N_WRITERS + N_CRITIQUES
+        assert {r.max_tokens for r in panel_requests} == {16000}
+        synthesis_request = [r for r in panel.requests if r.stage == STAGE_SYNTHESIS][0]
+        assert synthesis_request.max_tokens == 256, "the synthesis keeps its own bound"
+        assert result["config"]["panel_max_tokens"] == 16000
+        assert {c["max_tokens"] for c in result["calls"][:-1]} == {16000}
 
     def test_synthesis_over_cap_error_class_is_typed(self):
         error = TrioSynthesisOverCapError("too long")
@@ -623,6 +645,47 @@ class TestTypedErrors:
         assert result["calls"][-1]["outcome"] == "error"
         assert result["calls"][-1]["text"] is None
 
+    def test_error_envelope_metadata_stays_in_the_call_record(self):
+        # Shape of sk_agent.call_agent when a model spends its whole output
+        # cap without writing an answer (#5436 pilot, writer-2).
+        envelope = {
+            "agent_used": WRITER_AGENTS["writer-2"],
+            "model_used": "model-b",
+            "usage": {"prompt_tokens": 3085, "completion_tokens": 4096},
+            "conversation_id": "conv-b",
+            "status": "error",
+            "error": "empty model response — agent.invoke produced no output",
+            "error_code": "empty_model_response",
+        }
+
+        def empty(request):
+            if request.stage == STAGE_WRITER and request.role == "writer-2":
+                return dict(envelope)
+            return None
+
+        result = _run(FakePanel(on_call=empty))
+        assert result["status"] == "error"
+        record = {r["role"]: r for r in result["responses"]}["writer-2"]
+        assert record["outcome"] == "error" and record["text"] is None
+        assert record["error"]["error_code"] == ERR_AGENT_ERROR
+        assert record["error"]["detail"] == {"error_code": "empty_model_response"}
+        assert record["model_used"] == "model-b"
+        assert record["usage"] == {"prompt_tokens": 3085, "completion_tokens": 4096}
+        assert record["conversation_id"] == "conv-b"
+        assert record["served_model"] is None, "absent from the envelope, not inferred"
+        assert record["metadata"] == envelope
+
+    def test_a_raised_failure_has_no_envelope_metadata(self):
+        def boom(request):
+            if request.stage == STAGE_WRITER and request.role == "writer-2":
+                raise RuntimeError("writer-2 exploded")
+            return None
+
+        result = _run(FakePanel(on_call=boom))
+        record = {r["role"]: r for r in result["responses"]}["writer-2"]
+        assert record["metadata"] == {}
+        assert record["model_used"] is None and record["usage"] is None
+
     def test_empty_answer_is_a_typed_error(self):
         def blank(request):
             if request.stage == STAGE_WRITER and request.role == "writer-1":
@@ -846,6 +909,10 @@ class TestConfigValidation:
             {"max_tokens": 10, "max_chars": 10, "call_timeout_s": 0},
             {"max_tokens": 10, "max_chars": 10, "call_timeout_s": -1},
             {"max_tokens": 10, "max_chars": 10, "call_timeout_s": True},
+            {"max_tokens": 10, "max_chars": 10, "panel_max_tokens": 0},
+            {"max_tokens": 10, "max_chars": 10, "panel_max_tokens": -1},
+            {"max_tokens": 10, "max_chars": 10, "panel_max_tokens": True},
+            {"max_tokens": 10, "max_chars": 10, "panel_max_tokens": 1.5},
         ],
     )
     def test_invalid_bounds_and_timeouts_are_refused(self, kwargs):
@@ -959,6 +1026,21 @@ class TestCallAgentAdapter:
         assert synth["conversation_id"] == f"conv-{SYNTH_AGENT}"
         assert synth["metadata"]["turn_index"] == 1
         assert synth["text"] == SYNTH_RESPONSE
+
+    def test_adapter_sends_the_panel_cap_through_agent_spec(self):
+        fake = FakeCallAgent()
+        adapter = make_call_agent_adapter(fake)
+        result = _run(adapter, _config(max_tokens=77, panel_max_tokens=16000))
+        assert result["status"] == "completed"
+        panel_calls = [c for c in fake.calls if c["agent"] in WRITER_AGENTS.values()]
+        assert len(panel_calls) == 9
+        for call in panel_calls:
+            assert json.loads(call["agent_spec"]) == {
+                "extends": call["agent"],
+                "sampling": {"max_tokens": 16000},
+            }
+        synth_call = [c for c in fake.calls if c["agent"] == SYNTH_AGENT][0]
+        assert json.loads(synth_call["agent_spec"])["sampling"] == {"max_tokens": 77}
 
     def test_adapter_passes_the_synthesis_prompt_verbatim(self):
         fake = FakeCallAgent()

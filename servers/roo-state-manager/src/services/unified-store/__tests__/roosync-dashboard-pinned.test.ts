@@ -194,7 +194,7 @@ describe('#5148 pinned view (pure)', () => {
     expect(view.blocks[0].ageDays).toBe(35);
   });
 
-  test('caps (#5057) : 4 Ko par bloc et 64 Ko pour la table par défaut, surchargeables', () => {
+  test('caps (#5057) : 4 Ko par bloc et 128 Ko pour la table par défaut, surchargeables', () => {
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES;
@@ -202,7 +202,7 @@ describe('#5148 pinned view (pure)', () => {
     // 4 KB, not 2: 6 lanes carry 6 to 10 questions, about 360 B each (23/12).
     expect(pinnedCaps(50 * 1024)).toEqual({
       maxBlockBytes: 4096,
-      maxDashboardBytes: 65536,
+      maxDashboardBytes: 131072,
       staleDays: 7,
     });
 
@@ -224,7 +224,7 @@ describe('#5148 pinned view (pure)', () => {
     process.env.ROOSYNC_PINNED_DASHBOARD_PCT = '250';
     process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES = '-5';
     expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(4096);
-    expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(65536);
+    expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(131072);
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES;

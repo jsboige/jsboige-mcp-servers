@@ -878,12 +878,20 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		payloadFields = readPayloadIndexFields(info);
 	} else {
 		const probe = await (deps.probeCollections ?? probeWorkspaceCollections)(deps.client, deps.workspaceRoot);
-		if (!probe.resolved) {
+		// #5825: a collection the probe reaches only through a GIT ANCESTOR belongs to
+		// another checkout (this worktree's main worktree, this submodule's
+		// superproject) and holds paths relative to THAT root. Writing this checkout's
+		// files there would corrupt its corpus, so for the writer such a probe means
+		// "nothing resolves for this path": bootstrap creates the path's own collection,
+		// or the run refuses — never a write into the ancestor's.
+		const ancestorOnly = probe.resolved_by === 'git-ancestor';
+		if (!probe.resolved || ancestorOnly) {
 			if (!deps.bootstrap) {
 				throw new Error(
 					`no served ws- collection resolves for ${deps.workspaceRoot} (probe: ${probe.existing.length} ` +
-					`variant(s) exist, content match: ${probe.content_match?.match ? probe.content_match.match.name : 'none'}). ` +
-					`The ws writer only writes into the collection codebase_search serves and NEVER bootstraps one ` +
+					`variant(s) exist, content match: ${probe.content_match?.match ? probe.content_match.match.name : 'none'}` +
+					(ancestorOnly ? `; the probe reached ${probe.resolved} only through a git ancestor (${probe.git_ancestry?.match?.root ?? '?'}) — another checkout's collection, never a write target for this path` : '') +
+					`). The ws writer only writes into the collection codebase_search serves and NEVER bootstraps one ` +
 					`without bootstrap: true (#4736 risks 1-2, #5197).`
 				);
 			}

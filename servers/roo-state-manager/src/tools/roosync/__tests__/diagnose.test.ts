@@ -59,7 +59,8 @@ vi.mock('os', async (importOriginal) => {
     uptime: vi.fn(() => 12345),
     totalmem: vi.fn(() => 16000000000),
     freemem: vi.fn(() => 8000000000),
-    tmpdir: vi.fn(() => '/tmp'),
+    // #5789 — tmpdir() reste le vrai : le Logger crée son dossier dessous dès sa
+    // construction, et '/tmp' désigne <lecteur>:\tmp sous Windows.
     homedir: vi.fn(() => '/home/test')
   };
 });

@@ -28,16 +28,17 @@ const { mockHostname } = vi.hoisted(() => ({
     // discriminable sans changer de process (mockReturnValue ré-armé au beforeEach).
     mockHostname: vi.fn().mockReturnValue('seat-a')
 }));
-vi.mock('os', () => ({
-    default: {
+// #5789 — le Logger crée son dossier sous tmpdir() dès sa construction :
+// '/tmp' désigne <lecteur>:\tmp sous Windows.
+vi.mock('os', async () => {
+    const realTmp = (await vi.importActual<typeof import('os')>('os')).tmpdir();
+    const osMock = {
         homedir: () => '/home/test',
-        tmpdir: () => '/tmp',
+        tmpdir: () => realTmp,
         hostname: mockHostname
-    },
-    homedir: () => '/home/test',
-    tmpdir: () => '/tmp',
-    hostname: mockHostname
-}));
+    };
+    return { default: osMock, ...osMock };
+});
 
 // Stub pour process.env.APPDATA
 const originalAppData = process.env.APPDATA;
