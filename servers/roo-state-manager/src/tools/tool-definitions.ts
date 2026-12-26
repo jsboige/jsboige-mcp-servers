@@ -818,6 +818,7 @@ export const roosyncMessagesDefinition = {
             limit: { type: 'number' },
             page: { type: 'number', description: '1-based' },
             per_page: { type: 'number' },
+            maxChars: { type: 'number', description: 'inbox: character budget (markdown default 8000, json none); 0 = no limit. Whole rows only; a cut read adds a truncation block before messages.' },
             mark_as_read: { type: 'boolean' },
             deep: { type: 'boolean', description: "inbox: scan the whole pool instead of the recent slice." },
             workspace: { type: 'string' },

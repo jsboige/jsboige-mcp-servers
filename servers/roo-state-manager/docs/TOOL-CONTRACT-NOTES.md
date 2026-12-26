@@ -385,6 +385,13 @@ Paths are relative to `servers/roo-state-manager/`.
   stay bulk-only.
 - `per_page` (roo-extensions#5710): on `inbox`, alone it returns page 1. `page` alone is
   ignored: it needs `per_page`. When both `per_page` and `limit` are given, `per_page` wins.
+- `maxChars` (roo-extensions#5342): the bound of an `inbox` read, same parameter and same
+  meaning as the dashboard family: character budget of the rows served — markdown default
+  8000, JSON no default, `0` = no limit. The read is cut at WHOLE rows only, never inside a
+  row or the JSON. A cut read carries a `truncation` block before `messages` (JSON) or a
+  notice before the table (markdown): rows served, rows in the selection, how many unread
+  rows are not shown, and the exact `page` / `per_page` call that returns the next slice
+  (`resume`). Without `page` / `per_page` / `limit` the read serves 100 rows.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
@@ -398,7 +405,9 @@ Paths are relative to `servers/roo-state-manager/`.
   amending an existing message is naturally convergent on an identical retry.
 - `deep` (#3292): on `inbox`, scan the ENTIRE pool instead of the cold-start recent
   slice. Default false: about 100 most recent messages are served synchronously and the
-  rest hydrate in the background.
+  rest hydrate in the background. `deep` decides how much is SCANNED, never how many
+  rows are PRINTED (#5342): without `limit` or `page` it serves the same 100 rows as the
+  plain read, with the truncation pointer; an explicit `limit` / `per_page` is honoured.
 - `from`, `subject_contains` (#3351): inbox and bulk filters, case-insensitive
   substrings.
 - `before_date` (#3351, #3996): bulk only (`bulk_mark_read`, `bulk_archive`), rejected on
