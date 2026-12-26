@@ -129,6 +129,8 @@ export const MessagesArgsSchema = z.object({
   limit: z.number().optional().describe('Max messages inbox'),
   page: z.number().optional().describe('Numero de page (1-based, requiert per_page)'),
   per_page: z.number().optional().describe('Messages par page (seul : page 1)'),
+  // #5342 — borne de la lecture inbox : meme parametre, meme sens que la famille dashboard.
+  maxChars: z.number().int().nonnegative().optional().describe('inbox: budget de caracteres servis (markdown defaut 8000, json sans defaut, 0 = pas de limite). Coupe par lignes entieres ; un resultat coupe porte un bloc truncation avec le nombre de non-lus non montres et l appel page/per_page de la tranche suivante'),
   mark_as_read: z.boolean().optional().describe('Marquer comme lu (mode message, defaut: false)'),
   deep: z.boolean().optional().describe('#3292 inbox: scanner TOUT le pool au lieu de la slice recente au cold-start (defaut: false = ~100 recents servis synchronement, hydratation du reste en arriere-plan)'),
   workspace: z.string().optional().describe('Override workspace filter (#1498). Identifiant de workspace SEUL — la machine reste la vôtre (ou to_machine). Passer "machine:workspace" ici produit une identité-valise inconnue de la flotte (#3177)'),
@@ -385,6 +387,7 @@ export async function roosyncMessages(args: MessagesArgs) {
         limit: args.limit,
         page: args.page,
         per_page: args.per_page,
+        maxChars: args.maxChars,
         workspace: args.workspace,
         to_machine: args.to_machine,
         format: args.format,

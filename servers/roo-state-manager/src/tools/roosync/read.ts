@@ -77,6 +77,11 @@ interface RooSyncReadArgs {
   /** Messages per page (alone: page 1) */
   per_page?: number;
 
+  /** #5342: character budget of the inbox read (markdown default 8000, json no
+   *  default, 0 = no limit). Rows are never cut; a cut read says what it left out
+   *  (truncation block) and the page/per_page call that serves the next slice. */
+  maxChars?: number;
+
   /** #3292: parse the ENTIRE inbox pool instead of the cold-start recent slice.
    *  Default (false): a cold start serves the ~100 most recent messages synchronously
    *  and hydrates the rest in the background — unread messages are recent in practice.
@@ -114,6 +119,96 @@ interface RooSyncReadArgs {
 
   /** Output format for inbox mode: "json" returns structured data, "markdown" returns formatted table (défaut) */
   format?: 'json' | 'markdown';
+}
+
+/** #5342 — rows an inbox read serves when the caller gave neither page/per_page nor limit. */
+export const DEFAULT_INBOX_READ_ROWS = 100;
+
+/** #5342 — inbox characters a markdown read serves unless `maxChars` says otherwise. */
+export const DEFAULT_READ_INBOX_CHARS = 8000;
+
+/**
+ * #5342 — what an inbox read left out of the selection. Present only when
+ * something was left out (whole rows omitted by page/limit/default window or by
+ * the character budget), and placed BEFORE `messages`: a cut output keeps its
+ * first keys (#5042). Names follow the JSON of this family (snake_case).
+ */
+export interface InboxReadTruncation {
+  /** Rows served by this call. */
+  served_rows: number;
+  /** Rows of the whole selection (status + filters, before the window). */
+  rows_in_selection: number;
+  /** Characters served, whole rows only (see `inboxRowCost`). */
+  served_chars: number;
+  /** null = no character budget on this read (JSON without maxChars, or maxChars 0). */
+  budget_chars: number | null;
+  /** Unread rows of the selection that this call did not show. */
+  unread_not_shown: number;
+  /** Same call with this `page` / `per_page` serves the next slice; null = nothing left after this call.
+   *  `page: 1` = the window came back empty over a non-empty selection (the selection shrank under
+   *  the pointer): start of the selection, same window size. */
+  resume: { page: number; per_page: number } | null;
+}
+
+/** #5342 — the JSON shape of one inbox row (keys and order frozen by the golden test). */
+function inboxJsonItem(msg: MessageListItem) {
+  return {
+    id: msg.id,
+    from: msg.from,
+    subject: msg.subject,
+    priority: msg.priority,
+    status: msg.status,
+    timestamp: msg.timestamp,
+    preview: msg.preview,
+    // #5819 : les deux marques sont portées par MessageListItem.
+    destroyed_at: msg.destroyed_at || null,
+    auto_destruct: msg.auto_destruct || null
+  };
+}
+
+/** #5342 — one markdown table row. Subject capped at 120 here; JSON is never capped. */
+function inboxMarkdownRow(msg: MessageListItem): string {
+  // #3174: 25 chars gutted any subject behind a constant prefix ("Worker
+  // Report - " alone eats 16). 120 keeps every real fleet subject intact
+  // while bounding a pathological one.
+  const maxSubjectLength = 120;
+  let shortSubject = msg.subject.length > maxSubjectLength ? msg.subject.substring(0, maxSubjectLength) + '...' : msg.subject;
+  // Auto-destruct indicator (#629, porté par la ligne de liste depuis #5819)
+  if (msg.destroyed_at) {
+    shortSubject = `💀 ${shortSubject}`;
+  } else if (msg.auto_destruct) {
+    shortSubject = `⏳ ${shortSubject}`;
+  }
+  return `| ${msg.id} | ${msg.from} | ${msg.to} | ${shortSubject} | ${getPriorityIcon(msg.priority)} ${msg.priority} | ${getStatusIcon(msg.status)} ${msg.status} | ${formatDate(msg.timestamp)} |\n`;
+}
+
+/**
+ * #5342 — characters one served row costs against the budget: the exact
+ * markdown line, or the compact serialization of the JSON projection.
+ */
+function inboxRowCost(msg: MessageListItem, format: 'json' | 'markdown'): number {
+  return format === 'json' ? JSON.stringify(inboxJsonItem(msg)).length : inboxMarkdownRow(msg).length;
+}
+
+/**
+ * #5342 — notice of a cut read: what was served, what is missing, the next call.
+ * `unreadSelection`: the selection is `status:"unread"`, which shrinks every
+ * time a row is marked read — the pointer computed on one call then skips rows
+ * (or aims past the end), so the notice says to start over instead.
+ */
+function buildInboxTruncationNotice(t: InboxReadTruncation, unreadSelection = false): string {
+  let notice = `> **${t.served_rows} message(s) servi(s) sur ${t.rows_in_selection}** (${t.served_chars} caractères`;
+  if (t.budget_chars !== null) notice += `, plafond ${t.budget_chars}`;
+  notice += `). ${t.unread_not_shown} non-lu(s) non montré(s).\n`;
+  if (t.resume) {
+    notice += `> Suite : même appel avec \`page:${t.resume.page}, per_page:${t.resume.per_page}\``;
+    if (t.budget_chars !== null) notice += ' (ou `maxChars:0` pour lever le plafond)';
+    notice += '.\n';
+  }
+  if (unreadSelection) {
+    notice += `> Avec \`status:"unread"\`, marquer des messages lus décale la liste : dans ce cas, refaire le même appel au lieu de suivre le pointeur.\n`;
+  }
+  return notice;
 }
 
 /**
@@ -165,7 +260,15 @@ async function readInboxMode(
   // PG window) all want both values, and dropped a lone `per_page` in silence.
   const page = args.page ?? (perPage !== undefined && perPage > 0 ? 1 : undefined);
 
-  logger.info('📬 Reading inbox', { machineId: effectiveMachineId, workspaceId: effectiveWorkspaceId, status, limit, page, perPage });
+  // #5342 — the read is bounded, in rows and in characters. The window of rows is
+  // an explicit page/per_page, an explicit limit, or DEFAULT_INBOX_READ_ROWS:
+  // `deep` decides how much is SCANNED, never how much is PRINTED. The character
+  // budget (`maxChars`, cut at whole rows) is applied to the window further down.
+  const paged = page !== undefined && perPage !== undefined && perPage > 0;
+  const windowStart = paged ? (page! - 1) * perPage! : 0;
+  const windowSize = paged ? perPage! : (limit !== undefined && limit > 0 ? limit : DEFAULT_INBOX_READ_ROWS);
+
+  logger.info('📬 Reading inbox', { machineId: effectiveMachineId, workspaceId: effectiveWorkspaceId, status, limit, page, perPage, maxChars: args.maxChars });
 
   // #2307 Phase 4: Run cleanup BEFORE listing to prevent phantom-message race.
   // Previously fire-and-forget AFTER listing — autoArchiveOld could move files
@@ -207,6 +310,10 @@ async function readInboxMode(
 
   let counts: { total: number; unread: number; read: number };
   let messages: MessageListItem[];
+  // #5342 — rows of the whole selection (status + filters, before the window) and
+  // how many of them are unread: what the truncation block reports against.
+  let rowsInSelection: number;
+  let unreadInSelection: number;
   if (hasFilters) {
     const fullSet = await messageManager.readInbox(
       effectiveMachineId, status, undefined, effectiveWorkspaceId,
@@ -214,24 +321,25 @@ async function readInboxMode(
     );
     const unread = fullSet.filter(m => m.status === 'unread').length;
     counts = { total: fullSet.length, unread, read: fullSet.length - unread };
-    // #638 pagination semantics mirrored client-side: page/per_page first,
-    // then limit, then everything.
-    if (page !== undefined && perPage !== undefined && perPage > 0) {
-      const startIdx = (page - 1) * perPage;
-      messages = fullSet.slice(startIdx, startIdx + perPage);
-    } else if (limit) {
-      messages = fullSet.slice(0, limit);
-    } else {
-      messages = fullSet;
-    }
+    rowsInSelection = fullSet.length;
+    unreadInSelection = unread;
+    // #638 window semantics: page/per_page first, then limit, then the default
+    // number of rows (the character budget cuts this window further down).
+    messages = fullSet.slice(windowStart, windowStart + windowSize);
   } else {
     // Get counts from cache (single scan, no double-read — #638 perf fix).
     // deep propagates so counts and listing always derive from the same pool (#3292).
     counts = await messageManager.getFilteredCount(effectiveMachineId, 'all', effectiveWorkspaceId, args.deep);
+    // The unfiltered counts cover every status, the list only the one asked for.
+    rowsInSelection = status === 'all' ? counts.total : counts[status];
+    unreadInSelection = status === 'read' ? 0 : counts.unread;
 
-    // Read messages with pagination
+    // Read messages with pagination. #5342: without page/per_page the row cap is
+    // passed as `limit`, so the SQL window and the cache slice stop at the same
+    // number of rows on every path (deep included).
     messages = await messageManager.readInbox(
-      effectiveMachineId, status, limit, effectiveWorkspaceId, page, perPage, args.deep
+      effectiveMachineId, status, paged ? undefined : windowSize,
+      effectiveWorkspaceId, paged ? page : undefined, paged ? perPage : undefined, args.deep
     );
   }
 
@@ -303,6 +411,65 @@ Votre inbox est vide pour le moment.
 **Filtre :** ${status}`;
   }
 
+  // #5342 — the character budget, applied on WHOLE rows of the window: a row is
+  // never cut, and the JSON stays parseable whatever the budget. The first row of
+  // a non-empty window is always served, whatever its size, so a read always
+  // advances. JSON keeps no default budget (programs read it); markdown gets
+  // DEFAULT_READ_INBOX_CHARS; maxChars:0 = no limit on either format.
+  const outputFormat: 'json' | 'markdown' = args.format === 'json' ? 'json' : 'markdown';
+  const budget = args.maxChars ?? (outputFormat === 'json' ? 0 : DEFAULT_READ_INBOX_CHARS);
+  const rowCosts = messages.map(msg => inboxRowCost(msg, outputFormat));
+  let servedCount = messages.length;
+  if (budget > 0) {
+    let used = 0;
+    servedCount = 0;
+    for (let i = 0; i < messages.length; i++) {
+      if (i > 0 && used + rowCosts[i] > budget) break;
+      used += rowCosts[i];
+      servedCount++;
+    }
+  }
+  const served = messages.slice(0, servedCount);
+  const servedChars = rowCosts.slice(0, servedCount).reduce((a, b) => a + b, 0);
+  let truncation: InboxReadTruncation | undefined;
+  if (messages.length === 0) {
+    // #5342 — an empty window over a NON-empty selection is a cut read, never
+    // "nothing left for me". How it is reached: `status:"unread"`, a first
+    // slice served, then marked read, then the resume pointer followed — the
+    // selection shrank under the pointer (60 unread, 40 served and marked:
+    // `page:2, per_page:40` now aims past the 20 left, which start at row 1).
+    // Say what remains and point back at page 1. A page past the end of a
+    // stable selection gets the same block: just as true (those rows are in
+    // the selection and were not served here), and the two cannot be told
+    // apart from inside one call. An EMPTY selection leaves nothing out.
+    if (rowsInSelection > 0) {
+      truncation = {
+        served_rows: 0,
+        rows_in_selection: rowsInSelection,
+        served_chars: 0,
+        budget_chars: budget > 0 ? budget : null,
+        unread_not_shown: unreadInSelection,
+        resume: { page: 1, per_page: windowSize }
+      };
+    }
+  } else if (servedCount < rowsInSelection) {
+    const nextOffset = windowStart + servedCount;
+    const servedUnread = served.filter(m => m.status === 'unread').length;
+    truncation = {
+      served_rows: servedCount,
+      rows_in_selection: rowsInSelection,
+      served_chars: servedChars,
+      budget_chars: budget > 0 ? budget : null,
+      unread_not_shown: Math.max(0, unreadInSelection - servedUnread),
+      // `page: 2, per_page: nextOffset` is the window [nextOffset, 2·nextOffset):
+      // it starts exactly at the row after the last one served, and the next
+      // call's own resume moves it again — each row served once, no gap.
+      resume: nextOffset > 0 && nextOffset < rowsInSelection
+        ? { page: 2, per_page: nextOffset }
+        : null
+    };
+  }
+
   // JSON format: return structured data without markdown formatting
   if (args.format === 'json') {
     return JSON.stringify({
@@ -315,18 +482,8 @@ Votre inbox est vide pour le moment.
       per_page: perPage ?? null,
       ...(hasFilters ? { filters_applied: { from: fromFilter ?? null, subject_contains: subjectFilter ?? null, priority: priorityFilter ?? null } } : {}),
       ...(partialView ? { partial: true, note: 'Cold start: recent slice only — full pool hydrating in background. Pass deep:true for the complete scan.' } : {}),
-      messages: messages.map(msg => ({
-        id: msg.id,
-        from: msg.from,
-        subject: msg.subject,
-        priority: msg.priority,
-        status: msg.status,
-        timestamp: msg.timestamp,
-        preview: msg.preview,
-        // #5819 : les deux marques sont désormais portées par MessageListItem.
-        destroyed_at: msg.destroyed_at || null,
-        auto_destruct: msg.auto_destruct || null
-      }))
+      ...(truncation ? { truncation } : {}),
+      messages: served.map(msg => inboxJsonItem(msg))
     }, null, 2);
   }
 
@@ -351,10 +508,12 @@ Votre inbox est vide pour le moment.
 
   // Pagination info
   if (page !== undefined && perPage !== undefined) {
-    // The unfiltered counts cover every status, the list only the one asked for.
-    const listed = status === 'all' ? counts.total : counts[status];
-    const totalPages = Math.ceil(listed / perPage);
+    const totalPages = Math.ceil(rowsInSelection / perPage);
     result += `**Page :** ${page}/${totalPages} (${perPage}/page)\n`;
+  }
+  // #5342 — a cut read says what it left out BEFORE the rows it served.
+  if (truncation) {
+    result += buildInboxTruncationNotice(truncation, status === 'unread');
   }
   result += '\n';
 
@@ -364,6 +523,9 @@ Votre inbox est vide pour le moment.
     // false negative measured 2026-09-06 (0/0 served next to 421 unreads).
     if (partialView && counts.total === 0) {
       result += `_Zéro dans la tranche récente pour le filtre "${status}" — le pool complet n'a pas été scanné : \`deep: true\` pour mesurer réellement._\n`;
+    } else if (truncation) {
+      // #5342: the selection is NOT empty — the notice above says what remains.
+      result += `_Cette page est vide, mais ${truncation.rows_in_selection} message(s) restent dans la sélection._\n`;
     } else {
       result += `_Aucun message pour le filtre "${status}" sur cette page._\n`;
     }
@@ -376,27 +538,15 @@ Votre inbox est vide pour le moment.
   result += `| ID | De | À | Sujet | Priorité | Status | Date |\n`;
   result += `|----|----|----|----|----------|--------|------|\n`;
 
-  for (const msg of messages) {
-    const fullId = msg.id;
-    // #3174: 25 chars gutted any subject behind a constant prefix ("Worker
-    // Report - " alone eats 16). 120 keeps every real fleet subject intact
-    // while bounding a pathological one.
-    const maxSubjectLength = 120;
-    let shortSubject = msg.subject.length > maxSubjectLength ? msg.subject.substring(0, maxSubjectLength) + '...' : msg.subject;
-    // Auto-destruct indicator (#629, porté par la ligne de liste depuis #5819)
-    if (msg.destroyed_at) {
-      shortSubject = `💀 ${shortSubject}`;
-    } else if (msg.auto_destruct) {
-      shortSubject = `⏳ ${shortSubject}`;
-    }
-    result += `| ${fullId} | ${msg.from} | ${msg.to} | ${shortSubject} | ${getPriorityIcon(msg.priority)} ${msg.priority} | ${getStatusIcon(msg.status)} ${msg.status} | ${formatDate(msg.timestamp)} |\n`;
+  for (const msg of served) {
+    result += inboxMarkdownRow(msg);
   }
 
   result += `\n---\n\n`;
 
   // Aperçu du message le plus récent
-  if (messages.length > 0) {
-    const latest = messages[0];
+  if (served.length > 0) {
+    const latest = served[0];
     result += `**📋 Aperçu du message le plus récent :**\n\n`;
     result += `**De :** ${latest.from}\n`;
     result += `**Sujet :** ${latest.subject}\n`;

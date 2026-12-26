@@ -417,12 +417,15 @@ describe.sequential('roosyncRead', () => {
 
       // 3 matchs filtrés, per_page 3 → page 2 = slice vide. Si la pagination
       // s'appliquait au pool NON filtré, la page 2 montrerait sender-2.
+      // #5342 : une fenêtre vide sur une sélection NON vide dit ce qui reste
+      // (bloc de troncature) — elle ne se lit plus « Aucun message pour le filtre ».
       const result = await roosyncRead({
         mode: 'inbox', from: 'sender-1', page: 2, per_page: 3
       });
       const text = (result.content[0] as any).text as string;
 
-      expect(text).toContain('Aucun message pour le filtre');
+      expect(text).toContain('0 message(s) servi(s) sur 3');
+      expect(text).toContain('Cette page est vide, mais 3 message(s) restent dans la sélection.');
       expect(text).not.toContain('sender-2');
       expect(text).toContain('3 message');
     });
