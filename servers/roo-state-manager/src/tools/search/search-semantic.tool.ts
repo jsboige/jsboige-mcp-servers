@@ -62,6 +62,16 @@ interface CircuitBreakerNotice {
 }
 
 /**
+ * #5823: closes every degraded banner. Text mode matches titles and first
+ * instructions, not message content, so a semantic-style query that degrades
+ * comes back empty or off-topic; the caller must not read that page as absence
+ * (4 MISS of roo-extensions#5564 were read exactly that way).
+ */
+export const TEXT_FALLBACK_NOT_ABSENCE =
+    ' Text mode matches titles and first instructions only: 0 results or off-topic hits below are NOT evidence of absence. ' +
+    'To search message content now, use conversation_browser or Grep.';
+
+/**
  * #1496: Inject fallback metadata into a CallToolResult's JSON payload.
  * When semantic search falls back to text, agents need to know so they don't
  * treat text results as semantic (cf #1407, #1451 — regressions masked for days).
@@ -87,6 +97,7 @@ function injectFallbackMeta(
         const block = content[payloadIndex] as { type: 'text'; text: string };
         const enriched = {
             ...JSON.parse(block.text),
+            semantic_degraded: true,
             fallback_used: true,
             fallback_reason: reason,
             original_search_mode: 'semantic',
@@ -2610,7 +2621,8 @@ export const searchTasksByContentTool = {
         const now = Date.now();
         if (lastEmbeddingFailureTime > 0 && (now - lastEmbeddingFailureTime) < EMBEDDING_CIRCUIT_BREAKER_TTL_MS) {
             const remainingMs = EMBEDDING_CIRCUIT_BREAKER_TTL_MS - (now - lastEmbeddingFailureTime);
-            console.warn(`[WARN] #1232: Embedding circuit breaker active, skipping semantic search (${Math.ceil(remainingMs / 1000)}s remaining). Using text fallback.`);
+            const remainingSec = Math.ceil(remainingMs / 1000);
+            console.warn(`[WARN] #1232: Embedding circuit breaker active, skipping semantic search (${remainingSec}s remaining). Using text fallback.`);
             try {
                 const fallbackResult = await fallbackHandler(
                     textFallbackArgs,
@@ -2618,10 +2630,28 @@ export const searchTasksByContentTool = {
                 );
                 // #1496/#4880: Tag fallback results so callers know semantic was skipped,
                 // and name the component whose breaker is open.
-                return injectFallbackMeta(fallbackResult, 'embedding_circuit_breaker_active', {
+                const enriched = injectFallbackMeta(fallbackResult, 'embedding_circuit_breaker_active', {
                     component: 'embedding',
                     remainingMs,
                 });
+                // #5823: the readable warning leads, same #4287 convention as the Qdrant
+                // breaker below. This path used to return the bare payload — the
+                // roosync_search dispatcher passes a non-error result through untouched,
+                // so an open embedding breaker surfaced as `fallback_used: true` buried in
+                // a JSON block of 0 results, with no banner at all.
+                return {
+                    ...enriched,
+                    content: [
+                        {
+                            type: 'text' as const,
+                            text: `⚠️ SEMANTIC DEGRADED — embedding backend was recently unreachable or failing; this search was NOT attempted ` +
+                                  `(circuit breaker active, ${remainingSec}s remaining). Results are TEXT search only. ` +
+                                  `Run roosync_search(action: "diagnose") to inspect the embedding endpoint, or wait for the breaker to expire.` +
+                                  TEXT_FALLBACK_NOT_ABSENCE
+                        },
+                        ...(enriched.content ?? []),
+                    ],
+                };
             } catch (fallbackError) {
                 return {
                     isError: false,
@@ -2658,7 +2688,8 @@ export const searchTasksByContentTool = {
                             type: 'text' as const,
                             text: `⚠️ SEMANTIC DEGRADED — qdrant (vector store) was recently too slow or failed; this search was NOT attempted ` +
                                   `(circuit breaker active, ${remainingSec}s remaining). Results are TEXT search only. ` +
-                                  `Run roosync_search(action: "diagnose") to inspect the collection, or wait for the breaker to expire.`
+                                  `Run roosync_search(action: "diagnose") to inspect the collection, or wait for the breaker to expire.` +
+                                  TEXT_FALLBACK_NOT_ABSENCE
                         },
                         ...(enriched.content ?? []),
                     ],

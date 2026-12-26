@@ -786,6 +786,14 @@ runs instead.
 - `reset_circuit_breaker`: resets the embeddings circuit breaker if armed — `diagnose`
   action only (#2634); the reset reports the previous state (see
   `services/task-indexer/VectorIndexer.ts`).
+- `action: "semantic"` degrades to text when the embedding or vector backend is down, and the
+  response then ALWAYS leads with a readable `⚠️ SEMANTIC DEGRADED` banner (#4287, #4438, #4880);
+  the structured block follows with `semantic_degraded: true`, `fallback_used: true`,
+  `fallback_reason` (#1496) and `circuit_*` when a breaker short-circuited the search. Before
+  roo-extensions#5823 the embedding-breaker short-circuit returned the bare payload (0 results,
+  `fallback_used: true` buried in the JSON, no banner). Text mode matches titles and first
+  instructions only: an empty or off-topic page under the banner is NOT evidence of absence —
+  use `conversation_browser` or Grep for message content, or retry once the breaker has expired.
 - Secrets are masked at the exit of the tool (roo-extensions#5699), with the masker of the
   dashboards and the messages: `<redacted…>` in a result means the source carried a value
   of that form, or a value this server holds in its environment.

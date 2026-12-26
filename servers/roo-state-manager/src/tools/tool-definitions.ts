@@ -159,7 +159,7 @@ export const roosyncSearchDefinition = {
     inputSchema: {
         type: 'object',
         properties: {
-            action: { type: 'string', enum: ['semantic', 'text', 'diagnose'], description: 'semantic=Qdrant vector+auto-fallback, text=cache search, diagnose=index health' },
+            action: { type: 'string', enum: ['semantic', 'text', 'diagnose'], description: 'semantic=Qdrant vector search; when the embedding or vector backend is down the call degrades to text and the response LEADS with a "⚠️ SEMANTIC DEGRADED" banner (payload fallback_used: true), text=cache search, diagnose=index health' },
             search_query: { type: 'string', description: 'Required for semantic/text' },
             conversation_id: { type: 'string' },
             max_results: { type: 'number' },
