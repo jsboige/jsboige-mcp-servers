@@ -1,0 +1,255 @@
+{
+ "inbox.empty.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "messages": []
+ },
+ "inbox.list.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "page": "null",
+  "per_page": "null",
+  "messages": [
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'MEDIUM'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   },
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'LOW'",
+    "status": "'read'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   },
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'HIGH'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   }
+  ]
+ },
+ "inbox.limit.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "page": "null",
+  "per_page": "null",
+  "messages": [
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'MEDIUM'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   }
+  ]
+ },
+ "inbox.paged.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "page": "number",
+  "per_page": "number",
+  "messages": [
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'LOW'",
+    "status": "'read'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   }
+  ]
+ },
+ "inbox.status.unread.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "page": "null",
+  "per_page": "null",
+  "messages": [
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'MEDIUM'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   },
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'HIGH'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   }
+  ]
+ },
+ "inbox.filter.match.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "page": "null",
+  "per_page": "null",
+  "filters_applied": {"from":"string","subject_contains":"null","priority":"null"},
+  "messages": [
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'MEDIUM'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   },
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'HIGH'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   }
+  ]
+ },
+ "inbox.filter.nomatch.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "filters_applied": {"from":"string","subject_contains":"null","priority":"null"},
+  "messages": []
+ },
+ "inbox.list.partial.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "page": "null",
+  "per_page": "null",
+  "partial": "boolean",
+  "note": "string",
+  "messages": [
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'MEDIUM'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   },
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'LOW'",
+    "status": "'read'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   },
+   {
+    "id": "string",
+    "from": "string",
+    "subject": "string",
+    "priority": "'HIGH'",
+    "status": "'unread'",
+    "timestamp": "string",
+    "preview": "string",
+    "destroyed_at": "null",
+    "auto_destruct": "null"
+   }
+  ]
+ },
+ "inbox.filter.nomatch.partial.json": {
+  "machine_id": "string",
+  "workspace_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "filters_applied": {"from":"string","subject_contains":"null","priority":"null"},
+  "partial": "boolean",
+  "note": "string",
+  "messages": []
+ },
+ "stats.json": {
+  "machine_id": "string",
+  "total": "number",
+  "unread": "number",
+  "read": "number",
+  "oldest_unread": "string",
+  "by_priority": {"MEDIUM":"number","LOW":"number","HIGH":"number"},
+  "by_sender": {"sender-alpha":"number","sender-beta":"number"},
+  "pool_files": {
+   "total": "number",
+   "d0_7": "number",
+   "d7_30": "number",
+   "d30_90": "number",
+   "d90_plus": "number",
+   "undated": "number"
+  },
+  "rotation": {"running":"boolean","config":"null","lastRun":"null"},
+  "rotation_seat_state": "null",
+  "channel_reconcile": {"running":"boolean","config":"null","lastRun":"null"},
+  "channel_reconcile_seat_state": "null"
+ },
+ "inbox.unknownParam.throws": "throws",
+ "inbox.bulkOnlyParam.throws": "throws",
+ "send.fromIsNotSender.throws": "throws"
+}

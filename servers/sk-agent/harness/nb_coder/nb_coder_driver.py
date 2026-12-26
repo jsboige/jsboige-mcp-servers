@@ -10419,6 +10419,38 @@ def set_aside_own_commits(repo: Path, branch: str, since: str) -> dict:
     return {"ok": True, "branch": branch, "kept": kept, "head": head, "commits": len(authors)}
 
 
+def keep_reset_dropped(repo: Path, branch: str) -> dict | None:
+    """Before `checkout -B <branch>`, keep what it would drop under a ref of its own
+    (ms#2213: a `--verify-from` resume dropped an operator's hand-made reseal attestation).
+
+    None = nothing to drop: no such branch, or HEAD already holds all of it. Else
+    {"ok": True, "kept", "commits"}, the commits reachable from `<branch>-preserved-<head>`.
+    Every dropped commit is listed, the previous attempt's own included: the trace does not
+    record which commits a run made, so author and subject are what tell a hand-made one
+    apart. {"ok": False, "reason"} = git could not read the branch, or would not write the
+    ref (one of that name holding another commit is never moved): the caller must not
+    reset."""
+    rc, head = _git(repo, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
+    if rc != 0:
+        return {"ok": False, "reason": f"branch unreadable: {head[:160]}"}
+    if not head:
+        return None
+    rc, out = _git(repo, "log", "--format=%h %an: %s", f"HEAD..{head}")
+    if rc != 0:
+        return {"ok": False, "reason": f"log unreadable: {out[:160]}"}
+    if not out:
+        return None
+    kept = f"{branch}-preserved-{head[:10]}"
+    ref = f"refs/heads/{kept}"
+    rc, msg = _git(repo, "update-ref", ref, head, "")     # "": only if it does not exist
+    if rc != 0:
+        # an earlier resume that stopped after this write left it at the same head
+        at_rc, at = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+        if at_rc != 0 or at != head:
+            return {"ok": False, "reason": f"{kept} not written: {msg[:160]}"}
+    return {"ok": True, "kept": kept, "commits": out.splitlines()}
+
+
 def leave_kept_branch(wt_path: Path, branch: str, head: str) -> dict | None:
     """Detach the grain's worktree at `head` when it stands on commits set aside.
 
@@ -11010,6 +11042,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             return
     else:
         revision_nb = None
+    if pr_resume:
+        # ms#2213: the branch may hold commits this resume does not replay (an operator's
+        # hand-made reseal attestation). A revision needs no such step: it proved above
+        # that the branch already sits at HEAD.
+        preserved = keep_reset_dropped(wt_path, branch)
+        if preserved:
+            entry["preserved"] = preserved
+            if not preserved["ok"]:
+                entry["error"] = (f"`checkout -B {branch}` could drop commits that cannot be "
+                                  f"kept ({preserved['reason']}): branch not reset")
+                rec["verdict"], rec["pr"] = "pr-branch-failed", entry
+                return
+            # their subjects are in the trace: a redirected stdout may not encode them
+            print(f"[stage5] {len(preserved['commits'])} commit(s) of {branch} not carried "
+                  f"over by this resume, kept on {preserved['kept']}", flush=True)
     rc, out = _git(wt_path, "checkout", "-B" if pr_resume or pr_revision else "-b", branch)
     if rc != 0:
         entry["error"] = out[:300]
@@ -11262,6 +11309,11 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                         f"{len(rebased.get('commits') or [])} commit(s) de {rebased.get('author')} "
                         f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
                         f"{', '.join(rebased.get('files') or [])}).\n")
+        conf = (entry.get("integration") or {}).get("conformance") or {}
+        if conf.get("stale_vs_spec"):
+            # ms#2304: `with_fresh_conformance` only rewrites the lines of an entry this run
+            # wrote; a kept entry that the spec has moved past is said here.
+            section += "\n".join(conformance_pr_lines(conf)) + "\n"
         body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
         body_file.write_text(with_fresh_conformance(body, entry.get("integration")) + section,
                              encoding="utf-8")

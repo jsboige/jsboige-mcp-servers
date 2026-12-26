@@ -231,13 +231,17 @@ export function hasRedactionMarkers(value: string): boolean {
 function redactUrlCore(value: string, parsed: URL): string {
   let out = value;
   if (parsed.username || parsed.password) {
-    // le userinfo est le premier '//x@' — sûr car url.username/password le
-    // confirment. L'empreinte (non réversible) du userinfo garde la
-    // discrimination : deux credentials différents => deux marqueurs
-    // différents, sans jamais exposer le raw.
-    const m = /\/\/([^@/]+)@/.exec(out);
-    const userinfoSecret = m ? m[1] : `${parsed.username}:${parsed.password}`;
-    out = out.replace(/\/\/[^@/]+@/, `//<credentials:sha256=${secretDigest(userinfoSecret)}>@`);
+    // Le userinfo s'arrête au DERNIER '@' de l'autorité : un '@' cru dans un
+    // mot de passe est toléré par WHATWG (il ne sépare que le dernier) et le
+    // prendre comme frontière ne masquait qu'un FRAGMENT du mot de passe —
+    // le reste sortait en clair (#5751). L'empreinte (non réversible) du
+    // userinfo garde la discrimination : deux credentials différents => deux
+    // marqueurs différents, sans jamais exposer le raw.
+    const span = userinfoSpan(out);
+    const userinfoSecret = span ? out.slice(span.start, span.end) : `${parsed.username}:${parsed.password}`;
+    if (span) {
+      out = out.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfoSecret)}>` + out.slice(span.end);
+    }
   }
   // Une valeur vide n'est pas un secret : c'est aussi ce qui reste d'un paramètre
   // déjà masqué (la candidate s'arrête au `<` du marqueur). La digérer posait un
@@ -267,15 +271,42 @@ function redactUrlCore(value: string, parsed: URL): string {
 }
 
 /**
- * Masque les credentials des URLs http(s) EMBARQUÉES dans une chaîne quelconque
+ * Étendue du userinfo dans une URL : de la fin du "scheme://" au DERNIER '@'
+ * de l'autorité (avant le premier '/', '?' ou '#'). `null` si l'autorité n'a
+ * pas d'userinfo. WHATWG sépare l'userinfo par le dernier '@' : un '@' cru
+ * dans un mot de passe ne le coupe pas (#5751).
+ */
+function userinfoSpan(value: string): { start: number; end: number } | null {
+  const schemeAt = value.indexOf('://');
+  if (schemeAt < 0) return null;
+  const start = schemeAt + 3;
+  let authorityEnd = value.length;
+  for (const ch of ['/', '?', '#']) {
+    const i = value.indexOf(ch, start);
+    if (i !== -1 && i < authorityEnd) authorityEnd = i;
+  }
+  const at = value.lastIndexOf('@', authorityEnd - 1);
+  if (at < start) return null;
+  return { start, end: at };
+}
+
+/**
+ * Masque les credentials des URLs EMBARQUÉES dans une chaîne quelconque
  * (review ms#1706) — indépendant du chemin : la branche `BASE_URL` de
  * `redactValue` ne couvre que les chemins finissant par BASE_URL, donc un
  * serveur de transport `url` (dont la `command` EST l'URL) ou une URL glissée
  * dans un arg publiait son userinfo brut. Mêmes marqueurs que `redactValue`,
  * même discrimination par empreinte. Idempotent.
+ *
+ * #5751 : le schéma n'est plus restreint à http(s). Une URL de base de
+ * données ou de broker (`postgres://`, `mysql://`, `mongodb+srv://`, `redis://`,
+ * `amqp://`) porte son credential dans le userinfo, sous un nom de clé
+ * souvent anodin (`DATABASE_URL`) : limitée à http(s), elle sortait en clair
+ * dans le paquet collecté. Schéma reconnu : celui de la RFC 3986
+ * (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
  */
 export function redactUrlCredentials(value: string): string {
-  return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate) => {
+  return value.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+/gi, (candidate) => {
     let url: URL;
     try {
       url = new URL(candidate);

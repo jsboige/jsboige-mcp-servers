@@ -3593,6 +3593,325 @@ describe('#2609 V3 result quality', () => {
 	});
 });
 
+// ============================================================
+// #5801 — adjacent turns read in time windows around the anchor.
+// The scroll double evaluates the filter it receives over in-memory
+// points, in the order given (Qdrant pages in id order, unrelated to
+// time): each test asserts WHICH turn comes back, not the request shape.
+// ============================================================
+describe('#5801 adjacent turns read around the anchor timestamp', () => {
+	const T0 = Date.parse('2026-08-07T10:00:00.000Z');
+	const at = (seconds: number) => new Date(T0 + seconds * 1000).toISOString();
+	const DAY = 86_400;
+
+	// must / should / must_not, match.value, range on numbers and ISO dates, nested filters.
+	const matchesFilter = (payload: any, cond: any): boolean => {
+		if (cond.must || cond.should || cond.must_not) {
+			return (cond.must ?? []).every((c: any) => matchesFilter(payload, c))
+				&& (!cond.should?.length || cond.should.some((c: any) => matchesFilter(payload, c)))
+				&& !(cond.must_not ?? []).some((c: any) => matchesFilter(payload, c));
+		}
+		const value = payload[cond.key];
+		if (cond.match) return value === cond.match.value;
+		if (!cond.range || value === undefined) return false;
+		const n = (x: any) => (typeof x === 'string' ? Date.parse(x) : x);
+		const v = n(value);
+		const r = cond.range;
+		return (r.gt === undefined || v > n(r.gt)) && (r.gte === undefined || v >= n(r.gte))
+			&& (r.lt === undefined || v < n(r.lt)) && (r.lte === undefined || v <= n(r.lte));
+	};
+	const scrollOver = (points: any[]) => async (_collection: string, opts: any) => ({
+		points: points.filter(p => matchesFilter(p, opts.filter)).slice(0, opts.limit).map(p => ({ payload: p })),
+	});
+	const turn = (task_id: string, message_index: number, seconds: number, content: string, extra: any = {}) =>
+		({ task_id, message_index, role: 'user', chunk_index: 1, timestamp: at(seconds), content, ...extra });
+	const anchorHit = (task_id: string, message_index: number, score = 0.85) =>
+		({ score, payload: { task_id, content: `the cadence decision passage of ${task_id}`, host_os: 'h1', message_index, total_messages: 900, timestamp: at(0) } });
+
+	const search = async (args: Partial<SearchTasksByContentArgs> = {}) => {
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'cadence decision', ...args },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+		return JSON.parse(getTextContent(result));
+	};
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		delete process.env.SEARCH_CONTEXT_EXPANSION;
+		delete process.env.SEARCH_ADJACENT_TIME_WINDOW;
+	});
+
+	afterEach(() => {
+		delete process.env.SEARCH_ADJACENT_TIME_WINDOW;
+	});
+
+	// A task id pooled by folder holds several sessions, each numbering its
+	// messages from 1 (measured: message 3406 twice in one task, 88 days apart).
+	const POOLED = [
+		turn('pooled', 4, 88 * DAY, 'before, from the session of November'),
+		turn('pooled', 6, -100 * DAY, 'after, from the session of April'),
+		turn('pooled', 4, -60, 'before, from the session of the anchor'),
+		turn('pooled', 6, 30, 'after, from the session of the anchor'),
+		// Numbered like a neighbour, closer in time, on the wrong side of the anchor.
+		turn('pooled', 4, 20, 'numbered 4, written after the anchor'),
+		turn('pooled', 6, -20, 'numbered 6, written before the anchor'),
+	];
+
+	test('a turn of another session numbered alike is not returned', async () => {
+		mockQdrantClient.query.mockResolvedValue([anchorHit('pooled', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver(POOLED));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn).toMatchObject({ message_index: 4, timestamp: at(-60), excerpt: 'before, from the session of the anchor' });
+		expect(ctx.after_turn).toMatchObject({ message_index: 6, timestamp: at(30), excerpt: 'after, from the session of the anchor' });
+		// One request when both neighbours carry their first part close by.
+		expect(mockQdrantClient.scroll).toHaveBeenCalledTimes(1);
+	});
+
+	test('SEARCH_ADJACENT_TIME_WINDOW=0 reads by index alone, as before (rollback flag)', async () => {
+		process.env.SEARCH_ADJACENT_TIME_WINDOW = '0';
+		mockQdrantClient.query.mockResolvedValue([anchorHit('pooled', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver(POOLED));
+
+		const ctx = (await search()).results[0].conversation_context;
+		// The defect the window removes: the first point seen wins, whatever its session.
+		expect(ctx.before_turn.excerpt).toBe('before, from the session of November');
+		expect(ctx.after_turn.excerpt).toBe('after, from the session of April');
+		expect(JSON.stringify(mockQdrantClient.scroll.mock.calls[0][1].filter)).not.toContain('timestamp');
+	});
+
+	test('an anchor without a timestamp keeps the request of before', async () => {
+		// Nothing to bound the read with: one request by index, and its result.
+		const { timestamp: _dropped, ...payload } = anchorHit('pooled', 5).payload;
+		mockQdrantClient.query.mockResolvedValue([{ score: 0.85, payload }]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver(POOLED));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('before, from the session of November');
+		expect(ctx.after_turn.excerpt).toBe('after, from the session of April');
+		expect(mockQdrantClient.scroll).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(mockQdrantClient.scroll.mock.calls[0][1].filter)).not.toContain('timestamp');
+	});
+
+	test('a neighbour is not lost when the other one fills the page', async () => {
+		// 15 parts of the turn before, last part first: by index alone the
+		// 12-point page is all "before" and the turn after never shows.
+		const parts = Array.from({ length: 15 }, (_, i) => turn('split', 4, -20, `before, part ${15 - i}`, { chunk_index: 15 - i }));
+		mockQdrantClient.query.mockResolvedValue([anchorHit('split', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([...parts, turn('split', 6, 5, 'the turn after')]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.after_turn).toMatchObject({ message_index: 6, excerpt: 'the turn after' });
+		expect(ctx.before_turn.excerpt).toBe('before, part 1');
+	});
+
+	test('a neighbour indexed without its first parts is still returned', async () => {
+		// Measured: a message of 23 parts with parts 3 to 23 only in the index.
+		const parts = [5, 4, 3].map(part => turn('gap', 6, 112, `after, part ${part}`, { chunk_index: part }));
+		mockQdrantClient.query.mockResolvedValue([anchorHit('gap', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([turn('gap', 4, -2, 'the turn before'), ...parts]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn).toMatchObject({ message_index: 6, excerpt: 'after, part 3' });
+	});
+
+	test('a neighbour that follows a pause is found further away', async () => {
+		mockQdrantClient.query.mockResolvedValue([anchorHit('pause', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([
+			turn('pause', 4, -3, 'the turn before'),
+			turn('pause', 6, 8 * 3600, 'the turn after, eight hours later'),
+			turn('pause', 7, 8 * 3600 + 20, 'the conversation goes on'),
+		]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.after_turn).toMatchObject({ message_index: 6, timestamp: at(8 * 3600), excerpt: 'the turn after, eight hours later' });
+	});
+
+	test('the last turn of a task is found after a pause, with nothing behind it', async () => {
+		mockQdrantClient.query.mockResolvedValue([anchorHit('tail', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([
+			turn('tail', 4, -3, 'the turn before'),
+			turn('tail', 6, 30 * 3600, 'the last turn, thirty hours later'),
+		]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.after_turn).toMatchObject({ message_index: 6, excerpt: 'the last turn, thirty hours later' });
+	});
+
+	test('a request that fails does not lose the turns the others found', async () => {
+		// The turn after has no first part: its side is read again, beside a look
+		// further along the conversation, which fails here.
+		const parts = [4, 3].map(part => turn('flaky', 6, 30, `after, part ${part}`, { chunk_index: part }));
+		const over = scrollOver([turn('flaky', 4, -2, 'the turn before'), ...parts]);
+		mockQdrantClient.query.mockResolvedValue([anchorHit('flaky', 5)]);
+		mockQdrantClient.scroll.mockImplementation(async (collection: string, opts: any) => {
+			if (opts.with_payload === false) throw new Error('timeout');
+			return over(collection, opts);
+		});
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn.excerpt).toBe('after, part 3');
+	});
+
+	test('a side that cannot be read leaves the other side as read', async () => {
+		const over = scrollOver([turn('half', 4, -2, 'the turn before'), turn('half', 6, 3600, 'the turn after, an hour later')]);
+		mockQdrantClient.query.mockResolvedValue([anchorHit('half', 5)]);
+		let calls = 0;
+		mockQdrantClient.scroll.mockImplementation(async (collection: string, opts: any) => {
+			if (calls++ > 0) throw new Error('timeout');
+			return over(collection, opts);
+		});
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn).toBeUndefined();
+	});
+
+	test('a hole stops the search: the conversation goes on past a turn that was never indexed', async () => {
+		mockQdrantClient.query.mockResolvedValue([anchorHit('hole', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([
+			turn('hole', 4, -3, 'the turn before'),
+			turn('hole', 7, 40, 'two turns after the anchor'),
+			// Another session of the pooled id, a day later: not this anchor's neighbour.
+			turn('hole', 6, DAY, 'a turn numbered 6, a day later'),
+		]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn).toBeUndefined();
+		// First parts, then any part and the look further along: no wider window.
+		expect(mockQdrantClient.scroll).toHaveBeenCalledTimes(3);
+	});
+
+	test('the end of a task is concluded without walking every window', async () => {
+		mockQdrantClient.query.mockResolvedValue([anchorHit('last', 5)]);
+		mockQdrantClient.scroll.mockImplementation(scrollOver([turn('last', 4, -3, 'the turn before')]));
+
+		const ctx = (await search()).results[0].conversation_context;
+		expect(ctx.before_turn.excerpt).toBe('the turn before');
+		expect(ctx.after_turn).toBeUndefined();
+		expect(mockQdrantClient.scroll).toHaveBeenCalledTimes(4);
+		// No request is left without a time range: none walks the whole task.
+		for (const [, opts] of mockQdrantClient.scroll.mock.calls) {
+			expect(JSON.stringify(opts.filter)).toContain('"timestamp"');
+		}
+	});
+
+	test('the groups are read together, each keeps its own turns and the page its order', async () => {
+		const tasks = ['g1', 'g2', 'g3', 'g4', 'g5', 'g6'];
+		mockQdrantClient.query.mockResolvedValue(tasks.map((task, i) => anchorHit(task, 5, 0.9 - i * 0.05)));
+		const points = tasks.flatMap(task => [turn(task, 4, -10, `before of ${task}`), turn(task, 6, 10, `after of ${task}`)]);
+		let inFlight = 0;
+		let mostInFlight = 0;
+		mockQdrantClient.scroll.mockImplementation(async (collection: string, opts: any) => {
+			mostInFlight = Math.max(mostInFlight, ++inFlight);
+			await new Promise(resolve => setTimeout(resolve, 5));
+			inFlight--;
+			return scrollOver(points)(collection, opts);
+		});
+
+		const parsed = await search({ max_results: 6 });
+		expect(parsed.results.map((r: any) => r.taskId)).toEqual(tasks);
+		for (const r of parsed.results) {
+			expect(r.conversation_context.before_turn.excerpt).toBe(`before of ${r.taskId}`);
+			expect(r.conversation_context.after_turn.excerpt).toBe(`after of ${r.taskId}`);
+		}
+		expect(mostInFlight).toBeGreaterThan(1);
+		expect(mostInFlight).toBeLessThanOrEqual(4);
+	});
+
+	describe('promotion pre-pass', () => {
+		const PASSAGE = 'Arbitrage : option (b) — run apparié, GO budget. Cap 15 dollars, seuil limit_remaining < 60 dollars, triplet avant/après à poster sur le dashboard global.';
+		const target = (taskId: string) => ({
+			taskId, task_title: taskId, workspace: undefined, host_os: 'h1',
+			best_score: 0.5, relevance: 'good', source: undefined, model: undefined,
+			chunks: [{
+				score: 0.5, relevance: 'weak', snippet: 'Demande courte.',
+				chunk_type: 'message_exchange' as any, role: 'user' as const, relative_time: 'now',
+				message_position: undefined, message_index: 1, tool_name: undefined, has_error: undefined,
+			}],
+		} as any);
+		const countingQdrant = (passageFor: (taskId: string) => boolean) => {
+			const seen = { reads: [] as string[], inFlight: 0, mostInFlight: 0 };
+			return {
+				seen,
+				scroll: async (_collection: string, opts: any) => {
+					const taskId = opts.filter.must[0].match.value;
+					seen.reads.push(taskId);
+					seen.mostInFlight = Math.max(seen.mostInFlight, ++seen.inFlight);
+					await new Promise(resolve => setTimeout(resolve, 5));
+					seen.inFlight--;
+					return { points: [{ payload: { message_index: 2, role: 'user', chunk_index: 1, content: passageFor(taskId) ? PASSAGE : 'court' } }] };
+				},
+			};
+		};
+
+		test('reads no group the walk one by one would not read', async () => {
+			const qdrant = countingQdrant(() => true);
+			const stash = new Map<any, any>();
+			const promoted = await collectAdjacentPassageCandidates([target('a'), target('b'), target('c')], 1, qdrant as any, 'coll', stash);
+			expect(promoted).toBe(1);
+			expect(qdrant.seen.reads).toEqual(['a']);
+		});
+
+		test('reads together the groups it needs, in order, within the fetch budget', async () => {
+			// Shortfall 2: a and b together; b yields nothing, so c follows; d is not needed.
+			const qdrant = countingQdrant(taskId => taskId !== 'b');
+			const targets = [target('a'), target('b'), target('c'), target('d')];
+			const stash = new Map<any, any>();
+			const promoted = await collectAdjacentPassageCandidates(targets, 2, qdrant as any, 'coll', stash);
+			expect(promoted).toBe(2);
+			expect([...stash.keys()].map((g: any) => g.taskId)).toEqual(['a', 'c']);
+			expect(qdrant.seen.reads).toEqual(['a', 'b', 'c']);
+			expect(qdrant.seen.mostInFlight).toBe(2);
+		});
+
+		test('stops at the fetch budget when no group yields a passage', async () => {
+			const qdrant = countingQdrant(() => false);
+			const targets = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(target);
+			const promoted = await collectAdjacentPassageCandidates(targets, 2, qdrant as any, 'coll', new Map());
+			expect(promoted).toBe(0);
+			// shortfall + 3 reads, two at a time, then one.
+			expect(qdrant.seen.reads).toEqual(['a', 'b', 'c', 'd', 'e']);
+			expect(qdrant.seen.mostInFlight).toBe(2);
+		});
+
+		test('a shortfall that is not a whole number still reads, as the walk one by one did', async () => {
+			const qdrant = countingQdrant(() => true);
+			expect(await collectAdjacentPassageCandidates([target('a'), target('b')], 0.5, qdrant as any, 'coll', new Map())).toBe(1);
+			expect(qdrant.seen.reads).toEqual(['a']);
+		});
+
+		test('a read already made in the search is not made again', async () => {
+			const qdrant = countingQdrant(() => false);
+			const memo = new Map();
+			await collectAdjacentPassageCandidates([target('a')], 1, qdrant as any, 'coll', new Map(), memo);
+			await collectAdjacentPassageCandidates([target('a')], 1, qdrant as any, 'coll', new Map(), memo);
+			expect(qdrant.seen.reads).toEqual(['a']);
+		});
+
+		test('a read that failed is not kept: the next one reads again', async () => {
+			const qdrant = countingQdrant(() => true);
+			const scroll = qdrant.scroll;
+			let failures = 1;
+			qdrant.scroll = async (collection: string, opts: any) => {
+				if (failures-- > 0) throw new Error('qdrant away');
+				return scroll(collection, opts);
+			};
+			const memo = new Map();
+			expect(await collectAdjacentPassageCandidates([target('a')], 1, qdrant as any, 'coll', new Map(), memo)).toBe(0);
+			expect(await collectAdjacentPassageCandidates([target('a')], 1, qdrant as any, 'coll', new Map(), memo)).toBe(1);
+		});
+	});
+});
+
 describe('#2609 V3 cross-conversation quality — graded passage de-rank', () => {
 	const PASSAGE = 'Arbitrage : option (b) — run apparié, GO budget. Cap 15 dollars, seuil limit_remaining < 60 dollars, triplet avant/après à poster sur le dashboard global.';
 
