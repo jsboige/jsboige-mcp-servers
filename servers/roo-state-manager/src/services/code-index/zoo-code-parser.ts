@@ -34,6 +34,19 @@
  * file's stale points — "0 blocks" is read as a legitimate rewrite — so a
  * load failure returned as [] would delete the stored corpus for that file.
  * The writer catches the throw, skips the file and keeps its points.
+ *
+ * Deliberate divergence (four, roo-extensions#5818 point 7): a Python module
+ * also carries its preamble — everything its first top-level def/class
+ * follows (module docstring, imports, module-level constants), the whole
+ * module when it defines nothing — as `module_preamble` blocks. Zoo's Python
+ * query captures no node there: measured 25/12 on three scripts of the
+ * roo-extensions workspace, lines 1-128, 1-52 and 1-96 were in no chunk,
+ * docstring included (roo-extensions, 26/12: 157 tracked .py files; the
+ * preamble of the 152 that define something weighs 388 kB, 9.8 % of their
+ * text). ADDITIVE by construction: the Zoo blocks are minted exactly
+ * as before and keep their segmentHashes, so a replanned file reuses its
+ * stored points and lands only the new ones. Set the preamble blocks aside
+ * and the parity goldens stay byte-equal (zoo-code-parser.test.ts).
  */
 import { createHash } from 'crypto';
 import { createRequire } from 'module';
@@ -43,7 +56,7 @@ import {
 	Language,
 	Query,
 } from 'web-tree-sitter';
-import type { Node } from 'web-tree-sitter';
+import type { Node, Tree } from 'web-tree-sitter';
 // ESM runtime (package "type": "module"): no global require — the codebase
 // convention (server-config.ts) is a module-scoped createRequire.
 const require = createRequire(import.meta.url);
@@ -335,5 +348,127 @@ export async function parseZooCodeContent(
 		// Nodes smaller than MIN_BLOCK_CHARS are ignored (Zoo).
 	}
 
+	// Divergence four: the Python module preamble opens the file.
+	if (ext === '.py' && tree) {
+		results.unshift(
+			...pythonModulePreambleBlocks(tree, normalized.split('\n'), absWriterPath, hash, seenSegmentHashes),
+		);
+	}
+
 	return results;
+}
+
+// ─── Python module preamble (deliberate divergence four, #5818 point 7) ─────
+
+/** Block type of the Python module preamble; oversized lines land as `<type>_segment`. */
+export const PYTHON_MODULE_PREAMBLE_TYPE = 'module_preamble';
+
+/** Top-level node types the preamble stops before. */
+const PYTHON_DEFINITION_TYPES: ReadonlySet<string> = new Set([
+	'function_definition',
+	'class_definition',
+	'decorated_definition', // its start row is the first decorator line
+]);
+
+/**
+ * 0-based rows [first, last] of the preamble: the non-blank lines before the
+ * first top-level definition, or the whole module when there is none. Null
+ * when nothing but blank lines sits before the definition.
+ */
+function pythonPreambleRows(root: Node, lines: string[]): [number, number] | null {
+	const definition = root.children.find((child) => child !== null && PYTHON_DEFINITION_TYPES.has(child.type));
+	const before = definition ? definition.startPosition.row : lines.length;
+	let first = 0;
+	while (first < before && lines[first].trim() === '') first++;
+	if (first === before) return null;
+	let last = before - 1;
+	while (last > first && lines[last].trim() === '') last--;
+	return [first, last];
+}
+
+/**
+ * Line-aligned chunks of one run of lines, at most MAX_BLOCK_CHARS × 1.15
+ * each: the greedy shape of Zoo's _chunkTextByLines, without its
+ * re-balancing pass. On that pass Zoo's chunker (chunkTextByLinesZoo) moves
+ * the DECLARED split back and leaves the content where it was — measured
+ * 26/12: 12 lines of 100 characters come out as chunks declared 1-10 and
+ * 11-12 that hold 11 and 1 lines (2 045 of 20 000 random line patterns). It
+ * stays that way there because the stored corpus embeds it. A preamble has no
+ * stored twin: its chunks carry the range their content holds, and a tail
+ * under MIN_BLOCK_CHARS joins the last chunk instead of being dropped (up to
+ * 49 characters past the cap; declared ranges stay exact). Two edges of the
+ * minimum rule remain: a run under MIN_BLOCK_CHARS sitting just before an
+ * oversized line is dropped, exactly as the Zoo chunker drops it. Neither
+ * edge opens on the measured corpus (26/12: no oversized preamble line in the
+ * 157 tracked .py files, so 0 segments). The segmentHash formulas are Zoo's,
+ * so a chunk equal to a block already minted for the same lines deduplicates
+ * through `seenSegmentHashes`.
+ */
+function chunkPreambleLines(
+	lines: string[],
+	firstRow: number, // 0-based file row of lines[0]
+	filePath: string,
+	fileHash: string,
+	seenSegmentHashes: Set<string>,
+): ZooCodeBlock[] {
+	const chunks: ZooCodeBlock[] = [];
+	const maxChars = MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR;
+	const suffixChars: number[] = new Array(lines.length + 1).fill(0);
+	for (let i = lines.length - 1; i >= 0; i--) {
+		suffixChars[i] = suffixChars[i + 1] + lines[i].length + (i < lines.length - 1 ? 1 : 0);
+	}
+	const push = (type: string, startLine: number, endLine: number, content: string, hashInput: string): void => {
+		const segmentHash = createHash('sha256').update(hashInput).digest('hex');
+		if (seenSegmentHashes.has(segmentHash)) return;
+		seenSegmentHashes.add(segmentHash);
+		chunks.push({ file_path: filePath, identifier: null, type, start_line: startLine, end_line: endLine, content, segmentHash, fileHash });
+	};
+	let start = 0;
+	let length = 0;
+	const flush = (end: number): void => {
+		if (end >= start && length >= MIN_BLOCK_CHARS) {
+			const content = lines.slice(start, end + 1).join('\n');
+			const startLine = firstRow + start + 1;
+			const endLine = firstRow + end + 1;
+			push(PYTHON_MODULE_PREAMBLE_TYPE, startLine, endLine, content,
+				`${filePath}-${startLine}-${endLine}-${content.length}-${content.slice(0, 100)}`);
+		}
+		start = end + 1;
+		length = 0;
+	};
+	for (let i = 0; i < lines.length; i++) {
+		const lineLength = lines[i].length + (i < lines.length - 1 ? 1 : 0);
+		if (lineLength > maxChars) {
+			flush(i - 1);
+			for (let offset = 0; offset < lines[i].length; offset += MAX_BLOCK_CHARS) {
+				const segment = lines[i].slice(offset, offset + MAX_BLOCK_CHARS);
+				const line = firstRow + i + 1;
+				push(`${PYTHON_MODULE_PREAMBLE_TYPE}_segment`, line, line, segment,
+					`${filePath}-${line}-${line}-${offset}-${segment.length}-${segment.slice(0, 100)}`);
+			}
+			start = i + 1;
+			length = 0;
+			continue;
+		}
+		if (length > 0 && length + lineLength > maxChars && suffixChars[i] >= MIN_BLOCK_CHARS) {
+			flush(i - 1);
+		}
+		length += lineLength;
+	}
+	if (start < lines.length) flush(lines.length - 1);
+	return chunks;
+}
+
+function pythonModulePreambleBlocks(
+	tree: Tree,
+	lines: string[],
+	absWriterPath: string,
+	fileHash: string,
+	seenSegmentHashes: Set<string>,
+): ZooCodeBlock[] {
+	const rows = pythonPreambleRows(tree.rootNode, lines);
+	if (!rows) return [];
+	const preambleLines = lines.slice(rows[0], rows[1] + 1);
+	if (preambleLines.join('\n').length < MIN_BLOCK_CHARS) return [];
+	return chunkPreambleLines(preambleLines, rows[0], absWriterPath, fileHash, seenSegmentHashes);
 }
