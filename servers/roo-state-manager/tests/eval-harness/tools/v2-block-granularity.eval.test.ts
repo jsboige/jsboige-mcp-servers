@@ -69,7 +69,7 @@ import { STORM_ACTIVE, STORM_GUARD_RESULT, runStormGuard } from '../storm-guard.
 import { assessIndexFreshness } from '../anchor-probe.js';
 import { resolveScenarioWorkspace } from '../resolve-workspace.js';
 import { probeKnownAnswerCoverage } from '../index-coverage.js';
-import { describeAnswerLineInResponse } from '../recorded-answer-measure.js';
+import { describeAnswerLineInResponse, reReadAbsentAnswer } from '../recorded-answer-measure.js';
 import { measureAnswerLineRaw } from '../recorded-answer-raw.js';
 import type { CheckResult } from '../verdict.js';
 import { writeVerdictArtifact } from '../verdict-artifact.js';
@@ -184,6 +184,7 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 		// that gets this far, INCONCLUSIVE ones included: the answer line's place in
 		// the response, then its raw rank in the collection the response names —
 		// with the tool's own query, on a page wide enough to hold the line.
+		// A target the collection does not hold reads unmeasured, never absent.
 		// `ok: true` by construction: a thermometer never turns a verdict.
 		let recordedLine = 'unmeasured: not run';
 		try {
@@ -205,7 +206,7 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 			const inResponse = describeAnswerLineInResponse(recordedParsed, KNOWN_ANSWER_FILE_RE, neededStart);
 			const recordedAny = recordedParsed as any;
 			const raw = inResponse.state === 'unmeasured'
-				? 'raw: not measured (the recorded call served no semantic run)'
+				? { line: 'raw: not measured (the recorded call served no semantic run)', answerLineIndexed: null }
 				: await measureAnswerLineRaw({
 					query: SCENARIO_3_QUERY_RECORDED,
 					collection: String(recordedAny?.collection ?? ''),
@@ -216,7 +217,7 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 					pathPrefix: typeof recordedAny?.workspace_redirect?.path_prefix === 'string'
 						? recordedAny.workspace_redirect.path_prefix : '',
 				});
-			recordedLine = `response: ${inResponse.line} | ${raw}`;
+			recordedLine = `response: ${reReadAbsentAnswer(inResponse, raw.answerLineIndexed).line} | ${raw.line}`;
 		} catch (err) {
 			recordedLine = `unmeasured: ${(err as Error).message}`;
 		}

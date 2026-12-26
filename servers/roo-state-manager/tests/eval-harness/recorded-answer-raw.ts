@@ -18,13 +18,21 @@
  * throws to the caller and nothing grades: the decision logic is pure and lives
  * in recorded-answer-measure.ts. A daily bench pays for this on every run, so
  * both queries carry a server-side budget on a client that lets it elapse.
+ *
+ * The file query also says whether the collection can return the answer line
+ * at all (`answerLineIndexed`, ai-01 review of ms#2465): a file it holds no
+ * chunk of, or a line beyond the last chunk, is a target outside the indexed
+ * corpus — the response's "absent" is then not a ranking fact. As the gate's
+ * coverage probe (index-coverage.ts), this reads the collection the response
+ * named and no other: a line held only by the supplement collection reads
+ * outside.
  */
 
 import { getCodebaseEmbeddingQueryClient, getCodebaseEmbeddingModel } from '../../src/services/code-index/embedding-client.js';
 import { getQdrantClient } from '../../src/services/qdrant.js';
 import { directoryPrefixSegments, filePathMatchesDirectoryPrefix } from '../../src/tools/search/search-codebase.tool.js';
 import { filePathSpellings } from './index-coverage.js';
-import { formatScore, rankAnswerLineInPage } from './recorded-answer-measure.js';
+import { formatScore, rankAnswerLineInPage, unindexedAnswerReason } from './recorded-answer-measure.js';
 
 /** Wide page of the raw-rank probe: above the 2026-12-25 reading (beyond 3 000), with headroom. */
 export const RAW_RANK_PAGE = 5000;
@@ -51,12 +59,27 @@ export interface RawAnswerLineArgs {
 	pathPrefix: string;
 }
 
+export interface RawAnswerLineReading {
+	/** the one-line reading */
+	line: string;
+	/**
+	 * Whether `collection` can return the answer line at all, as the exact
+	 * per-file query read it: false when it holds no chunk of the answer file
+	 * or none covering the line — the target is outside the indexed corpus
+	 * (reReadAbsentAnswer); true when it holds the line; null when the answer
+	 * line was not located or the query gave no reading.
+	 */
+	answerLineIndexed: boolean | null;
+}
+
 /**
  * Where the answer line's chunk stands for `query` in `collection`.
- * Returns the one-line reading; every failure reads `unmeasured`, never throws.
+ * Returns the one-line reading and whether the index can return the line at
+ * all; every failure reads `unmeasured`, never throws.
  */
-export async function measureAnswerLineRaw(args: RawAnswerLineArgs): Promise<string> {
-	if (!(args.answerLine > 0)) return 'raw: unmeasured: the answer line is not located in the current file';
+export async function measureAnswerLineRaw(args: RawAnswerLineArgs): Promise<RawAnswerLineReading> {
+	const unmeasured = (why: string): RawAnswerLineReading => ({ line: `raw: unmeasured: ${why}`, answerLineIndexed: null });
+	if (!(args.answerLine > 0)) return unmeasured('the answer line is not located in the current file');
 
 	let vector: number[];
 	try {
@@ -66,11 +89,11 @@ export async function measureAnswerLineRaw(args: RawAnswerLineArgs): Promise<str
 		});
 		const raw = embedding.data?.[0]?.embedding;
 		if (!Array.isArray(raw) || raw.length === 0 || !raw.every(Number.isFinite)) {
-			return 'raw: unmeasured: empty or malformed embedding';
+			return unmeasured('empty or malformed embedding');
 		}
 		vector = raw;
 	} catch (err) {
-		return `raw: unmeasured: embedder — ${(err as Error).message}`;
+		return unmeasured(`embedder — ${(err as Error).message}`);
 	}
 
 	const prefix = args.pathPrefix.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
@@ -118,6 +141,33 @@ export async function measureAnswerLineRaw(args: RawAnswerLineArgs): Promise<str
 		params: { hnsw_ef: 256, exact: true },
 	});
 
+	// 3. Can the collection return the line at all? Decided on the answer file's
+	//    page alone: no chunk of the file, or none covering the line, and the
+	//    response's "absent" is not a ranking fact (reReadAbsentAnswer). A page
+	//    read to its cap cannot say it: unknown is not outside.
+	const filePoints: any[] | null = typeof file === 'string' ? null : file.points;
+	const fileRank = filePoints === null ? null : rankAnswerLineInPage(filePoints, args.answerFile, args.answerLine).fileRank;
+	const outside = filePoints !== null && fileRank === null && filePoints.length < FILE_PAGE
+		? unindexedAnswerReason(filePoints, args.answerFile, args.answerLine)
+		: null;
+	if (outside !== null && filePoints !== null) {
+		const lastEnd = filePoints.reduce<number | null>((last, p) => {
+			const end = p?.payload?.endLine;
+			return typeof end === 'number' && (last === null || end > last) ? end : last;
+		}, null);
+		return {
+			answerLineIndexed: false,
+			line: outside === 'no chunk of the answer file'
+				? `raw: unmeasured: ${outside} — the target is outside the indexed corpus`
+				: `raw: unmeasured: ${outside}: line ${args.answerLine} (${filePoints.length} chunk(s) read, the last ends at line ${lastEnd ?? 'n/a'}) — the answer line is outside the indexed corpus`,
+		};
+	}
+	// No reading (the query failed, or the page was read to its cap) is null:
+	// neither outside nor read.
+	const answerLineIndexed = filePoints === null || (fileRank === null && filePoints.length >= FILE_PAGE)
+		? null
+		: fileRank !== null;
+
 	const wideLine = typeof wide === 'string'
 		? `raw rank ${wide}`
 		: (() => {
@@ -134,5 +184,5 @@ export async function measureAnswerLineRaw(args: RawAnswerLineArgs): Promise<str
 					? `rank ${r.fileRank} of ${r.fileChunks} in its file, cosine ${formatScore(r.score)} (exact)`
 					: `no chunk of the answer file covers the line (${r.fileChunks} chunk(s) read)`;
 			})();
-	return `raw: ${wideLine}; ${fileLine}`;
+	return { line: `raw: ${wideLine}; ${fileLine}`, answerLineIndexed };
 }

@@ -12,14 +12,18 @@
  * RECORDED measure of a future lexical lever (`joinFromQdrant` literally
  * carries two of its words).
  *
- * Two readings, both pure so CI pins them (tests/unit/eval-harness):
+ * Four pure functions, so CI pins them (tests/unit/eval-harness):
  *   - `describeAnswerLineInResponse`: what the caller gets today — the answer
  *     line's hit among the tool's results, or ABSENT with the best hit of the
  *     answer file;
  *   - `rankAnswerLineInPage`: where the line's chunk stands in a page of points
- *     ordered by score (the live half, recorded-answer-raw.ts, fetches it).
+ *     ordered by score (the live half, recorded-answer-raw.ts, fetches it);
+ *   - `unindexedAnswerReason`: why the answer file's page cannot return the
+ *     line (no chunk of the file, none covering the line), null when it can;
+ *   - `reReadAbsentAnswer`: ABSENT re-read as UNMEASURED on that reason — a
+ *     target outside the indexed corpus is not a ranking fact.
  *
- * Neither returns a verdict: the bench records the line with `ok: true`.
+ * None returns a verdict: the bench records the line with `ok: true`.
  */
 
 export type AnswerLineState = 'present' | 'absent' | 'unmeasured';
@@ -101,6 +105,25 @@ export function describeAnswerLineInResponse(response: unknown, answerFile: RegE
 	};
 }
 
+/**
+ * Re-read a response that says ABSENT once the index has been asked (ai-01,
+ * review of ms#2465). `absent` is a ranking fact — the index holds the answer
+ * line and the page cut it — and the response alone cannot tell it from a
+ * target the index does not hold. `answerLineIndexed` is what the live half's
+ * exact per-file query read (recorded-answer-raw.ts): false re-reads ABSENT as
+ * UNMEASURED; true, and null when that query gave no reading (unknown is not
+ * outside), leave the reading untouched. PRESENT is never re-read: the
+ * response is the reading.
+ */
+export function reReadAbsentAnswer(reading: AnswerLineReading, answerLineIndexed: boolean | null): AnswerLineReading {
+	if (reading.state !== 'absent' || answerLineIndexed !== false) return reading;
+	return {
+		state: 'unmeasured',
+		rank: null,
+		line: 'unmeasured: the index holds nothing that could return the answer line — the target is outside the indexed corpus (see raw)',
+	};
+}
+
 /** One point of a Qdrant page, as much as the readings use. */
 export interface RankedPoint {
 	score?: number;
@@ -146,4 +169,18 @@ export function rankAnswerLineInPage(points: RankedPoint[], answerFile: RegExp, 
 		}
 	}
 	return reading;
+}
+
+/** Why the answer file's page cannot return the answer line. */
+export type UnindexedAnswerReason = 'no chunk of the answer file' | 'no chunk of the answer file covers the line';
+
+/**
+ * Say whether the index can return `answerLine` at all, from the answer
+ * file's page as the live half's exact per-file query returned it
+ * (recorded-answer-raw.ts): null when it can, the reason when it cannot —
+ * the collection holds no chunk of the file, or none covering the line.
+ */
+export function unindexedAnswerReason(points: RankedPoint[], answerFile: RegExp, answerLine: number): UnindexedAnswerReason | null {
+	if (rankAnswerLineInPage(points, answerFile, answerLine).fileRank !== null) return null;
+	return points.length === 0 ? 'no chunk of the answer file' : 'no chunk of the answer file covers the line';
 }
