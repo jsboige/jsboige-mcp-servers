@@ -346,6 +346,45 @@ describe('checkWsRefreshOnce — bookkeeping', () => {
 		expect(result.state.last_error).toMatch(/doc\.md/);
 	});
 
+	// #5655: the writer says 'success' when every block it PLANNED landed, even
+	// when the per-pass cap left files out (984 files, 12 indexed, truncated).
+	test('a TRUNCATED pass does not advance indexed_head and goes on at the next tick', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const reports = [
+			syntheticReport({ truncated: true, files_indexed: 12 }),
+			syntheticReport({ truncated: true, files_indexed: 12 }),
+			syntheticReport({ files_indexed: 4 }),
+		];
+		const deps: WsRefreshCheckDeps = { ...fx.deps, runWriter: async () => reports.shift()! };
+		const first = await checkWsRefreshOnce(deps);
+		expect(first.reason).toBe('truncated');
+		expect(first.state.indexed_head).toBeNull();
+		expect(first.state.consecutive_failures).toBe(0);
+		expect(first.state.retry_not_before_ms).toBe(0);
+		expect(readWsRefreshState(fx.statePath)?.last_run).toMatchObject({ status: 'success', truncated: true });
+		const second = await checkWsRefreshOnce(deps);
+		expect(second.reason).toBe('truncated');
+		const third = await checkWsRefreshOnce(deps);
+		expect(third.reason).toBe('refreshed');
+		expect(third.state.indexed_head).toBe('a'.repeat(40));
+		expect(third.state.last_run?.truncated).toBeUndefined();
+		expect((await checkWsRefreshOnce(deps)).reason).toBe('unchanged');
+	});
+
+	test('a pass cut short with NO file indexed is a failure with a backoff, never an endless loop', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const deps: WsRefreshCheckDeps = {
+			...fx.deps,
+			runWriter: async () => syntheticReport({ truncated: true, files_indexed: 0, points_written: 0 }),
+		};
+		const result = await checkWsRefreshOnce(deps);
+		expect(result.reason).toBe('run-failed');
+		expect(result.state.indexed_head).toBeNull();
+		expect(result.state.last_run?.status).toBe('failed');
+		expect(result.state.last_error).toMatch(/more blocks than one pass allows/);
+		expect((await checkWsRefreshOnce(deps)).reason).toBe('backoff');
+	});
+
 	test('no HEAD (not a git workspace) stays idle and never calls the writer', async () => {
 		const fx = unitFixture({ head: null });
 		let calls = 0;
