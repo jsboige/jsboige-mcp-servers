@@ -99,3 +99,28 @@ async def test_trio_tools_call_timeout_reaches_the_agent_call(monkeypatch):
     await sk_agent._trio_jobs[json.loads(submitted)["job_id"]].wait(timeout=5)
 
     assert seen and set(seen) == {901}
+
+
+@pytest.mark.asyncio
+async def test_trio_tools_panel_cap_reaches_the_panel_calls(monkeypatch):
+    specs = []
+
+    async def fake_call_agent(**kwargs):
+        specs.append((kwargs["agent"], kwargs.get("agent_spec")))
+        return json.dumps({"response": "answer", "model_used": "fake"})
+
+    monkeypatch.setattr(sk_agent, "call_agent", fake_call_agent)
+    submitted = await sk_agent.trio_submit(
+        "task", ["a", "b", "c"], "s", 200, 2000, panel_max_tokens=16000
+    )
+    job_id = json.loads(submitted)["job_id"]
+    await sk_agent._trio_jobs[job_id].wait(timeout=5)
+    result = json.loads(await sk_agent.trio_result(job_id))
+
+    assert result["status"] == "completed"
+    assert result["config"]["panel_max_tokens"] == 16000
+    panel = [json.loads(spec) for agent, spec in specs if agent != "s"]
+    assert len(panel) == 9
+    assert {spec["sampling"]["max_tokens"] for spec in panel} == {16000}
+    synthesis = [json.loads(spec) for agent, spec in specs if agent == "s"]
+    assert [spec["sampling"]["max_tokens"] for spec in synthesis] == [200]
