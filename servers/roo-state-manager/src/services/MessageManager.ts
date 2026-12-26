@@ -2084,6 +2084,10 @@ export class MessageManager {
    *
    * @returns `{ unread, urgent, high }`, or null when neither PG nor the cache
    *   can answer — the caller then falls back to the page's own numbers.
+   * @throws `SharedStoreInaccessibleError` on a PG-primary host whose in-memory
+   *   inbox cache is not warm and whose PG cannot answer (#4131 B16: failing
+   *   closed, no GDrive fan-out). The caller catches it and keeps the page's
+   *   own numbers.
    */
   async getUnreadPriorityCounts(
     machineId: string,

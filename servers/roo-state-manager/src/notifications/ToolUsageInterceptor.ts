@@ -53,11 +53,14 @@ const BACKGROUND_CHECK_INITIAL_DELAY_MS = 5_000;
  * filter in SQL instead of transferring the whole mailbox.
  *
  * #5431 volet 2 (a) — 50 rows, not 1,000. The page is only the base of the
- * id-diff (which ids the tick has not announced yet); the numbers the footer
- * displays come from ONE aggregate row (`getUnreadPriorityCounts`). Reading
- * 1,000 rows every minute was the cost the issue measured — 26 400 background
- * reads/day on ai-01 (17/12) — and above 1,000 unread the counts derived
- * from that page were a lower bound, not the truth.
+ * id-diff (which ids the tick has not announced yet). The numbers the footer
+ * displays come from ONE aggregate row (`getUnreadPriorityCounts`), asked for
+ * ONLY when the page comes back FULL: a page that is not full holds every
+ * unread message, so its own numbers are already the truth and the aggregate
+ * would be a second query for the same figures (measured on ai-01, 25/12).
+ * Reading 1,000 rows every minute was the cost the issue measured — 26 400
+ * background reads/day on ai-01 (17/12) — and above 1,000 unread the counts
+ * derived from that page were a lower bound, not the truth.
  *
  * Trade-off, as decided on the issue: if more than 50 messages arrive within
  * one minute, the overflow gets no push notification from the tick — the page
@@ -299,19 +302,24 @@ export class ToolUsageInterceptor {
           BACKGROUND_UNREAD_PAGE_SIZE
         );
 
-        // #5431 volet 2 (a) — the exact counts, from ONE aggregate row. The
-        // page above is only the diff base (the 50 newest unread); the footer
-        // needs the real unread total and the URGENT/HIGH breakdown, which a
-        // 50-row page cannot give. A failure here costs the tick its counts,
-        // never its notifications: the page's own numbers are the fallback.
+        // #5431 volet 2 (a) — the exact counts, from ONE aggregate row — but
+        // ONLY when the page above came back FULL. A page that is not full
+        // holds every unread message, so its own numbers are already exact
+        // and the aggregate would be a second query for the same figures.
+        // Measured on ai-01 (25/12): the aggregate costs what the legacy count
+        // costs (a second query on every tick), and `LIMIT 50` changes the
+        // page plan when the mailbox is quiet — a full page is the case where
+        // the aggregate brings something.
         let priorityCounts: { unread: number; urgent: number; high: number } | null = null;
-        try {
-          priorityCounts = await this.messageManager.getUnreadPriorityCounts(
-            this.config.machineId,
-            getLocalWorkspaceId()
-          );
-        } catch (error) {
-          console.error('⚠️ [ToolUsageInterceptor] Unread priority count failed:', error);
+        if (messages.length >= BACKGROUND_UNREAD_PAGE_SIZE) {
+          try {
+            priorityCounts = await this.messageManager.getUnreadPriorityCounts(
+              this.config.machineId,
+              getLocalWorkspaceId()
+            );
+          } catch (error) {
+            console.error('⚠️ [ToolUsageInterceptor] Unread priority count failed:', error);
+          }
         }
 
         // Only notify about messages we haven't already notified about
@@ -432,8 +440,8 @@ export class ToolUsageInterceptor {
    *
    * #5431 volet 2 (a) — `counts` carries the exact unread/URGENT/HIGH
    * numbers from the aggregate row; without it the page's own numbers are
-   * used (a degraded tick), which are exact only while the backlog fits the
-   * page.
+   * used — exact while the page is not full (it then holds every unread
+   * message), a LOWER bound when the aggregate failed on a full page.
    * @private
    */
   private updatePendingFooter(

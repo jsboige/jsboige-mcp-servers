@@ -11,6 +11,11 @@
  * URGENT/HIGH breakdown, and the page shrinks to the 50 newest unread (the
  * base of the id-diff — which ids the tick has not announced yet).
  *
+ * The aggregate is asked for ONLY when the page comes back FULL: a page that
+ * is not full holds every unread message, so its own numbers are already the
+ * truth (measured on ai-01, 25/12: the aggregate costs what the legacy count
+ * cost — a second query on every tick).
+ *
  * The acceptance the issue states:
  *  - the footer string is IDENTICAL to the current one when ≤ 1,000 are
  *    unread — the counts and the page agree there;
@@ -173,11 +178,65 @@ describe('#5431 volet 2 (a) — the background tick', () => {
     withoutCounts.dispose();
   });
 
-  test('a count failure costs the tick its counts, never its footer', async () => {
+  test('the aggregate is NOT called when the page is not full', async () => {
+    // A page that is not full holds EVERY unread message: its own numbers are
+    // the truth, and the aggregate would be a second query for the same
+    // figures (measured on ai-01, 25/12 — the aggregate costs what the legacy
+    // count cost). The tick must not pay it.
+    const getUnreadPriorityCounts = vi.fn().mockResolvedValue({ unread: 3, urgent: 1, high: 1 });
     const interceptor = new ToolUsageInterceptor(
       new NotificationService(),
       {
-        readInbox: vi.fn().mockResolvedValue([makeItem('m1', 'URGENT')]),
+        readInbox: vi.fn().mockResolvedValue([
+          makeItem('m1', 'URGENT'),
+          makeItem('m2', 'MEDIUM'),
+          makeItem('m3', 'HIGH'),
+        ]),
+        getUnreadPriorityCounts,
+        isInboxCachePartial: vi.fn(() => false),
+      } as any,
+      new Map(),
+      makeConfig()
+    );
+
+    await runTick(interceptor);
+    const footer = await footerOf(interceptor);
+
+    expect(getUnreadPriorityCounts).not.toHaveBeenCalled();
+    expect(footer).toContain('3 message(s) non lu(s) en inbox (1 URGENT)');
+    interceptor.dispose();
+  });
+
+  test('the aggregate IS called when the page comes back full', async () => {
+    const getUnreadPriorityCounts = vi.fn().mockResolvedValue({ unread: 1200, urgent: 3, high: 2 });
+    const interceptor = new ToolUsageInterceptor(
+      new NotificationService(),
+      {
+        readInbox: vi.fn().mockResolvedValue(pageOfFifty()),
+        getUnreadPriorityCounts,
+        isInboxCachePartial: vi.fn(() => false),
+      } as any,
+      new Map(),
+      makeConfig()
+    );
+
+    await runTick(interceptor);
+    const footer = await footerOf(interceptor);
+
+    expect(getUnreadPriorityCounts).toHaveBeenCalledTimes(1);
+    expect(getUnreadPriorityCounts).toHaveBeenCalledWith('test-machine', 'test-workspace');
+    expect(footer).toContain('(3 URGENT)');
+    expect(footer).toContain('5+ message(s) non lu(s) en inbox');
+    interceptor.dispose();
+  });
+
+  test('a count failure costs the tick its counts, never its footer', async () => {
+    // A FULL page: that is the only case where the aggregate is asked for —
+    // so this is where a failure can happen.
+    const interceptor = new ToolUsageInterceptor(
+      new NotificationService(),
+      {
+        readInbox: vi.fn().mockResolvedValue(pageOfFifty()),
         getUnreadPriorityCounts: vi.fn().mockRejectedValue(new Error('PG down')),
         isInboxCachePartial: vi.fn(() => false),
       } as any,
@@ -189,7 +248,8 @@ describe('#5431 volet 2 (a) — the background tick', () => {
     const footer = await footerOf(interceptor);
 
     expect(footer).toContain('[NOTIF]');
-    expect(footer).toContain('1 message(s) non lu(s)');
+    // The fallback is the page's own numbers: 50 rows, one of them URGENT.
+    expect(footer).toContain('5+ message(s) non lu(s)');
     expect(footer).toContain('(1 URGENT)');
     interceptor.dispose();
   });
