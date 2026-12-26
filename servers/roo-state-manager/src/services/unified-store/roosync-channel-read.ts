@@ -137,7 +137,7 @@ export function mapRowToMessage(row: RooSyncMessageRow): Message {
 
 /** Condensed list-item view of a row (parity with the GDrive cache build). */
 export function mapRowToListItem(row: RooSyncMessageRow): MessageListItem {
-  return {
+  const item: MessageListItem = {
     id: row.id,
     from: row.from_workspace ? `${row.from_machine}:${row.from_workspace}` : row.from_machine,
     to: row.to_workspace ? `${row.to_machine}:${row.to_workspace}` : row.to_machine,
@@ -147,6 +147,12 @@ export function mapRowToListItem(row: RooSyncMessageRow): MessageListItem {
     status: row.status,
     preview: row.body.substring(0, 100) + (row.body.length > 100 ? '...' : ''),
   };
+  // #5819 : mêmes marques que la projection GDrive (`toInboxListItem`) — le
+  // list item PG porte `auto_destruct` (dans `options`) et `destroyed_at`.
+  const autoDestruct = row.options?.auto_destruct;
+  if (autoDestruct !== undefined) item.auto_destruct = autoDestruct;
+  if (row.destroyed_at) item.destroyed_at = row.destroyed_at;
+  return item;
 }
 
 /**

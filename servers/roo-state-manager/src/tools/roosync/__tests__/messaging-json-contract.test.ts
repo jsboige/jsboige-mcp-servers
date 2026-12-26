@@ -193,8 +193,10 @@ let savedEnv: Record<string, string | undefined> = {};
 
 /**
  * Trois messages, trois priorités, deux états, deux expéditeurs. L'un est marqué
- * `auto_destruct` (booléen, la forme stockée) : la liste ne porte pas cette clé
- * aujourd'hui (`toInboxListItem`), le golden la fige donc à `null` sur les trois.
+ * `auto_destruct` (booléen, la forme stockée) : depuis #5819 la ligne de liste
+ * le porte (`toInboxListItem`), le golden le fige donc à `boolean` sur le semé
+ * marqué et à `null` sur les deux autres. Aucun n'est détruit : `destroyed_at`
+ * reste `null` partout.
  */
 const SEED = [
   { id: 'msg-20261225T100000-contract-a', from: 'sender-alpha', priority: 'HIGH', status: 'unread' },
