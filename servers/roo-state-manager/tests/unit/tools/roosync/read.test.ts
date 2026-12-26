@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { roosyncRead } from '../../../../src/tools/roosync/read.js';
+import { roosyncRead, DEFAULT_INBOX_READ_ROWS } from '../../../../src/tools/roosync/read.js';
 
 const {
     mockGetMessageManager,
@@ -169,8 +169,9 @@ describe('roosync_read', () => {
             mockGetFilteredCount.mockResolvedValue({ total: 2, unread: 2, read: 0 });
             mockReadInbox.mockResolvedValue([]);
             await roosyncRead({ mode: 'inbox', status: 'unread' });
+            // #5342: with no explicit limit/pagination the window is bounded to DEFAULT_INBOX_READ_ROWS
             expect(mockReadInbox).toHaveBeenCalledWith(
-                'myia-po-2025', 'unread', undefined, 'roo-extensions', undefined, undefined, undefined
+                'myia-po-2025', 'unread', DEFAULT_INBOX_READ_ROWS, 'roo-extensions', undefined, undefined, undefined
             );
         });
 
@@ -199,7 +200,7 @@ describe('roosync_read', () => {
             mockReadInbox.mockResolvedValue([]);
             await roosyncRead({ mode: 'inbox', to_machine: 'myia-ai-01' });
             expect(mockReadInbox).toHaveBeenCalledWith(
-                'myia-ai-01', expect.any(String), undefined, 'roo-extensions', undefined, undefined, undefined
+                'myia-ai-01', expect.any(String), DEFAULT_INBOX_READ_ROWS, 'roo-extensions', undefined, undefined, undefined
             );
         });
 
@@ -208,7 +209,7 @@ describe('roosync_read', () => {
             mockReadInbox.mockResolvedValue([]);
             await roosyncRead({ mode: 'inbox', workspace: 'other-workspace' });
             expect(mockReadInbox).toHaveBeenCalledWith(
-                'myia-po-2025', expect.any(String), undefined, 'other-workspace', undefined, undefined, undefined
+                'myia-po-2025', expect.any(String), DEFAULT_INBOX_READ_ROWS, 'other-workspace', undefined, undefined, undefined
             );
         });
 
@@ -244,7 +245,7 @@ describe('roosync_read', () => {
 
             await roosyncRead({ mode: 'inbox', deep: true });
             expect(mockReadInbox).toHaveBeenCalledWith(
-                'myia-po-2025', 'all', undefined, 'roo-extensions', undefined, undefined, true
+                'myia-po-2025', 'all', DEFAULT_INBOX_READ_ROWS, 'roo-extensions', undefined, undefined, true
             );
             expect(mockGetFilteredCount).toHaveBeenCalledWith('myia-po-2025', 'all', 'roo-extensions', true);
         });
