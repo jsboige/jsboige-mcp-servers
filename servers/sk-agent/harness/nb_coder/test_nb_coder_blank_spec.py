@@ -205,10 +205,11 @@ def test_a_relative_import_is_local_not_a_third_party_root():
     assert bs.import_roots(notebook(code("from . import helpers\nfrom ..pkg import thing"))) == []
 
 
-def test_an_unanalysable_cell_is_a_named_refusal_not_a_silence():
+def test_an_unanalysable_cell_whose_import_was_read_is_not_refused():
+    # the cell is no module (`def f(:` is broken), but the tokenizer read `import scipy`: none of
+    # its imports stayed unread, the root is handed back. The refusal goes to an unread import
     nb = notebook(code("import numpy"), code("import scipy\ndef f(:\n    pass"))
-    with pytest.raises(bs.SpecError, match="cellule 1 non analysable"):
-        bs.import_roots(nb)
+    assert bs.import_roots(nb) == ["numpy", "scipy"]
 
 
 # ---- review of 26/12: a cell is a fragment as often as it is a module ----
@@ -231,6 +232,51 @@ def test_a_fragment_cell_that_declares_no_import_stays_silent():
 def test_an_unanalysable_cell_without_an_import_does_not_block_the_spec():
     nb = notebook(code("import numpy"), code("def f(:\n    pass"))
     assert bs.import_roots(nb) == ["numpy"]
+
+
+# ---- review of 26/12, third round: an import that stayed unread is refused, never dropped ----
+
+def test_an_import_statement_that_ast_refuses_makes_the_cell_unreadable():
+    # the tokenizer isolates `import os; import numpy +` and `ast` refuses it: « no import » for
+    # that cell would drop two roots to the BCL without a word
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable — imports illisibles"):
+        bs.import_roots(notebook(code("  x=1\nimport os; import numpy +")))
+
+
+def test_the_refusal_is_decided_on_the_keyword_wherever_it_opens_a_statement():
+    # `if True: import numpy; f(` declares an import; no line of the cell starts with the keyword
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable — imports illisibles"):
+        bs.import_roots(notebook(code("if True: import numpy; f(")))
+
+
+def test_a_cell_holding_an_unreadable_import_never_reaches_the_body_without_a_library_line():
+    nb = notebook(code("if True: import numpy; f("))
+    spec = {k: v for k, v in SPEC.items() if k != "libraries"}
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.render_body(spec, measure(nb=nb), ctx())
+
+
+def test_an_import_in_the_text_the_tokenizer_stopped_before_is_refused():
+    # the unindent of `except` is inconsistent: the tokenizer stops there and never sees line 4
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.import_roots(notebook(code("try:\n    x = 1\n except ImportError:\n    import numpy")))
+
+
+def test_a_keyword_that_opens_no_statement_is_not_an_import():
+    # `raise … from None` and `yield from` stand where no import can: neither is read, neither refuses
+    assert bs.import_roots(notebook(code('except ValueError:\n    raise ImportError("x") from None'))) == []
+    assert bs.import_roots(notebook(code("def g(:\n    yield from xs"))) == []
+
+
+def test_a_keyword_in_a_comment_or_an_unterminated_string_is_prose():
+    assert bs.import_roots(notebook(code("# import numpy\nx = ("))) == []
+    assert bs.import_roots(notebook(code('"""Intro\nfrom the paper of Shannon'))) == []
+    assert bs.import_roots(notebook(code('s = "import numpy'))) == []
+
+
+def test_an_import_after_an_unterminated_string_on_the_next_line_is_refused():
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.import_roots(notebook(code('s = "abc\nimport numpy')))
 
 
 # ---- the four measured detections ---------------------------------------------------------------

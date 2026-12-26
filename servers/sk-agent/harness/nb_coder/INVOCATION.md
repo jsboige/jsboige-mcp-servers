@@ -547,6 +547,17 @@ n'est pas un carnet JSON UTF-8 ; cible déjà sur le ref ; en mode C#, jumeau Ru
 Rust, jumeau C# **absent** (prérequis du portage Rust, levable par `allow_no_csharp` avec le motif
 dans les notes). Un `--out` qui contient le fichier de specs lui-même est refusé (sortie 1).
 
+**Lecture des imports (CoursIA #34786, revues des 25 et 26/12).** Les racines tierces d'une source
+sont lues par `ast`, cellule par cellule : chaque instruction `import`/`from` est lue, y compris
+`import os, numpy` (tous les modules d'une ligne), un import dans un bloc, une importation relative
+(`level > 0` = locale). Une cellule qui n'est pas un module — un fragment, une cellule magique, un
+corps illisible — est lue instruction par instruction par le tokeniseur ; le refus « cellule N non
+analysable — imports illisibles » est nommé dès qu'un import n'a pas pu être lu, et « aucune racine »
+n'est jamais écrit à la place. Le mot-clé décide partout où il ouvre une instruction
+(`if True: import numpy; f(`), pas seulement en début de ligne. **Limites de la lecture statique** :
+`importlib.import_module('x')`, `__import__('x')` et un import écrit sur une ligne de magic IPython
+(`%time import numpy`) ne sont pas vus ; une cellule illisible est à analyser à la main.
+
 **Mode C# — la bibliothèque SOTA d'abord (CoursIA #34786, paroles du mainteneur 25/12).** Une entrée
 C# standard porte `libraries` : une ligne par paquet `{"roots": [...], "package", "version",
 "license", "verdict", "precedent"}` (version épinglée obligatoire, `precedent` facultatif), dérivée de

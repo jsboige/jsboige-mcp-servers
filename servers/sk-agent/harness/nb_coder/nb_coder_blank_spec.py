@@ -91,9 +91,15 @@ OPEN_EXO = re.compile(
 # An IPython magic (`%matplotlib inline`, `%%time`) or a shell escape (`!pip install x`) is not
 # Python: it is removed before the cell is parsed (CoursIA #34786 review, 25/12).
 MAGIC_LINE = re.compile(r"^[ \t]*[%!]")
-# A line that declares an import. A cell that cannot be parsed but holds no such line cannot hide
-# a third-party root: the refusal is named only where an import could have been read.
-IMPORT_LINE = re.compile(r"(?m)^[ \t]*(?:from|import)[ \t]+[\w\.]+")
+# A whole line of comment. In the part of a cell the tokenizer did not reach, it is the only text a
+# word match can tell from code.
+COMMENT_LINE = re.compile(r"(?m)^[ \t]*#.*")
+# The import keyword, as a word: it decides a refusal on text the tokenizer did not read.
+IMPORT_WORD = re.compile(r"\b(?:from|import)\b")
+# The opening of a string, prefix included: where an unterminated string starts.
+OPEN_STRING = re.compile(r"(?s)^[ \t\r\n]*[rRbBuUfF]{0,2}(?:\"\"\"|'''|\"|')")
+# What stands between two statements in the eyes of the tokenizer.
+_BETWEEN_STATEMENTS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT})
 
 # A literal seed handed to a generator. Keyword forms included (`default_rng(seed=42)`).
 SEED = re.compile(
@@ -260,28 +266,68 @@ def _roots_of(tree: ast.AST) -> set[str]:
     return roots
 
 
-def _imports_from_tokens(src: str) -> set[str] | None:
-    """The roots a cell imports, read statement by statement; `None` when the cell cannot be read.
+def _opens_statement(prev: tokenize.TokenInfo | None) -> bool:
+    """Whether an import keyword follows the end of a statement, i.e. opens one itself.
+
+    Elsewhere the keyword is not a declaration: `yield from xs`, `raise E from None`, `x.import`.
+    """
+    if prev is None or prev.type in _BETWEEN_STATEMENTS:
+        return True
+    return prev.type == tokenize.OP and prev.string in (";", ":")
+
+
+def _offset(src: str, pos: tuple[int, int]) -> int:
+    """The offset of a (row, column) position of the tokenizer, counted from 1 and from 0."""
+    row, column = pos
+    return sum(len(line) + 1 for line in src.split("\n")[: row - 1]) + column
+
+
+def _tokens_until_error(src: str) -> tuple[list[tokenize.TokenInfo], int, str]:
+    """The tokens of a cell up to its end or the first tokenizing error, where that reading
+    stopped, and the message of that error ("" when the cell was read to its end).
+
+    The tokens met before an error are sound: a string or a comment closed before it is already
+    told apart from code, which a word match on the raw text cannot do. The offset is the end of
+    the last token met (-1 when there is none): what follows it was not read.
+    """
+    toks: list[tokenize.TokenInfo] = []
+    failure = ""
+    gen = tokenize.generate_tokens(io.StringIO(src).readline)
+    while True:
+        try:
+            tok = next(gen)
+        except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+            failure = str(exc)
+            break
+        toks.append(tok)
+        if tok.type == tokenize.ENDMARKER:
+            break
+    if not toks:
+        return [], -1, failure
+    return toks, _offset(src, toks[-1].end), failure
+
+
+def _fragment_imports(src: str) -> tuple[set[str], str]:
+    """What a cell that no form reads as a module imports, and why an import of it stayed unread.
 
     A cell is a fragment as often as it is a module: it may open with the body of a block the
-    reader cannot see, which `ast.parse` refuses as a module (review of 26/12). The tokenizer
-    has no such rule — it reads the logical lines and hands each of them to `ast`, which alone
-    decides whether a line is an import or prose.
+    reader cannot see, which `ast.parse` refuses as a module (review of 26/12). The tokenizer has
+    no such rule: it yields the logical lines, and each one that opens with `import` or `from` is
+    handed to `ast`, which alone reads the statement.
+
+    The second value is empty when every import of the cell was read. A cell whose import stayed
+    unread is handed back with the reason, never as « no import »: an import statement that `ast`
+    refuses makes the whole cell unreadable, and so does the keyword in the text the tokenizer did
+    not reach (review of 26/12, third round).
     """
-    try:
-        toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
-    except (tokenize.TokenError, IndentationError, SyntaxError):
-        return None
+    toks, read_up_to, failure = _tokens_until_error(src)
     roots: set[str] = set()
     i, n = 0, len(toks)
     while i < n:
         tok = toks[i]
-        if tok.type != tokenize.NAME or tok.string not in ("import", "from"):
+        if tok.type != tokenize.NAME or tok.string not in ("import", "from") \
+                or not _opens_statement(toks[i - 1] if i else None):
             i += 1
-            continue
-        prev = toks[i - 1] if i else None
-        if prev is not None and prev.type == tokenize.OP and prev.string == ".":
-            i += 1  # `x.import`: an attribute, not a statement
             continue
         parts: list[str] = []
         j = i
@@ -292,12 +338,21 @@ def _imports_from_tokens(src: str) -> set[str] | None:
             j += 1
         try:
             tree = ast.parse(" ".join(parts))
-        except SyntaxError:
-            i = j + 1
-            continue
+        except SyntaxError as exc:
+            return roots, f"instruction d'import illisible : {exc.__class__.__name__}: {exc.msg}"
         roots |= _roots_of(tree)
         i = j + 1
-    return roots
+    # What the tokenizer stopped before was not read at all: the keyword is looked for there,
+    # comment lines aside. A string it stopped in is prose, and so is what the string swallows --
+    # to the end of the cell for a triple-quoted one that never closes, its own line otherwise.
+    rest = src[read_up_to:] if 0 <= read_up_to < len(src) else ""
+    if rest and OPEN_STRING.match(rest) and any(
+            words in failure for words in ("multi-line string", "unterminated string literal",
+                                           "unterminated f-string literal")):
+        rest = "" if "multi-line string" in failure else rest.partition("\n")[2]
+    if rest and IMPORT_WORD.search(COMMENT_LINE.sub("", rest)):
+        return roots, "mot-clé d'import dans un texte que le tokeniseur n'a pas pu lire"
+    return roots, ""
 
 
 def _parse_candidates(src: str) -> list[str]:
@@ -318,10 +373,12 @@ def _parse_candidates(src: str) -> list[str]:
 
 
 def _cell_imports(src: str) -> tuple[list[str], str | None]:
-    """The modules a cell imports, read by `ast`; the error message when the cell is not analysable.
+    """The modules a cell imports, read by `ast`; why one of them stayed unread, else `None`.
 
     The magics are removed only when the raw source does not parse: a line of a docstring that
-    begins with `!` is prose, not a shell escape.
+    begins with `!` is prose, not a shell escape. A cell no form reads as a module is read
+    statement by statement, and its error is set only when that reading leaves an import behind:
+    a cell that holds none, or whose imports were all read, cannot hide a root.
     """
     err = ""
     for text in _parse_candidates(src):
@@ -332,10 +389,10 @@ def _cell_imports(src: str) -> tuple[list[str], str | None]:
                 err = f"{exc.__class__.__name__}: {exc.msg} (ligne {exc.lineno})"
             continue
         return sorted(_roots_of(tree)), None
-    roots = _imports_from_tokens(src)
-    if roots is not None:
+    roots, unreadable = _fragment_imports(src)
+    if not unreadable:
         return sorted(roots), None
-    return [], err
+    return [], f"{err} ; {unreadable}" if err else unreadable
 
 
 def import_roots(nb: dict) -> list[str]:
@@ -345,23 +402,23 @@ def import_roots(nb: dict) -> list[str]:
     an import: `import os, numpy` gave `os` alone, `import numpy as np, pandas as pd` gave `numpy`
     alone, an import nested in a block gave nothing, and `from the paper of Shannon` gave `of` and
     `the`. `ast` reads the statement: every module of a multiple import, an import inside a block,
-    and prose that is prose. A cell that stays unparsable is a named refusal — the spec may not
-    claim that a source has no third-party root because one cell could not be read. The refusal is
-    named only where the cell declares an import: a cell that holds none cannot hide a root.
+    and prose that is prose.
 
     A cell is read as a fragment too: a cell that opens with an indented block is valid in a
-    notebook but is not a module, and `ast` refuses it as one (review of 26/12). It is then read
-    under a dummy block, and the imports are the same statements.
+    notebook but is not a module, and `ast` refuses it as one (review of 26/12). The tokenizer
+    then reads it statement by statement, under a dummy block as a last resort.
+
+    An import that stayed unread is a named refusal — the spec may not claim that a source has no
+    third-party root because one cell could not be read. The keyword decides wherever it opens a
+    statement, not only at the start of a line: `if True: import numpy; f(` declares one. A cell
+    that holds no import cannot hide a root.
     """
     roots: set[str] = set()
     for i, c in code_cells(nb):
-        src = cell_source(c)
-        names, err = _cell_imports(src)
+        names, err = _cell_imports(cell_source(c))
         if err:
-            if IMPORT_LINE.search(src):
-                raise SpecError(f"cellule {i} non analysable — imports illisibles : {err} ; "
-                                "corriger la source ou l'analyser à la main (refus nommé, pas de silence)")
-            continue
+            raise SpecError(f"cellule {i} non analysable — imports illisibles : {err} ; "
+                            "corriger la source ou l'analyser à la main (refus nommé, pas de silence)")
         roots.update(names)
     return sorted(roots)
 
