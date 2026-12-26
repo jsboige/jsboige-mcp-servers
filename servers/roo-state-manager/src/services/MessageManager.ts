@@ -326,6 +326,15 @@ export interface MessageListItem {
   
   /** Aperçu des premiers caractères du corps */
   preview: string;
+
+  /**
+   * Message armé pour l'autodestruction (#5819). Absent quand le message ne
+   * porte pas l'option — la liste de `read.ts` le rend alors `null`.
+   */
+  auto_destruct?: boolean;
+
+  /** Horodatage ISO-8601 de destruction (#5819). Absent tant que le message vit. */
+  destroyed_at?: string;
 }
 
 /**
@@ -336,7 +345,7 @@ export interface MessageListItem {
  * would depend on which path happened to fill the cache.
  */
 function toInboxListItem(message: Message): MessageListItem {
-  return {
+  const item: MessageListItem = {
     id: message.id,
     from: message.from,
     to: message.to,
@@ -346,6 +355,11 @@ function toInboxListItem(message: Message): MessageListItem {
     status: message.status,
     preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
   };
+  // #5819 : les deux marques d'autodestruction voyagent avec la ligne de liste
+  // (avant ce correctif, `read.ts` les lisait sur une ligne qui ne les portait pas).
+  if (message.auto_destruct !== undefined) item.auto_destruct = message.auto_destruct;
+  if (message.destroyed_at !== undefined) item.destroyed_at = message.destroyed_at;
+  return item;
 }
 
 /**
@@ -881,16 +895,8 @@ export class MessageManager {
   private addToCache(message: Message): void {
     this.inboxFullCache.set(message.id, message);
     if (this.inboxCache) {
-      const listItem: MessageListItem = {
-        id: message.id,
-        from: message.from,
-        to: message.to,
-        subject: message.subject,
-        priority: message.priority,
-        timestamp: message.timestamp,
-        status: message.status,
-        preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
-      };
+      // Même projection que le rebuild complet (toInboxListItem, #5819).
+      const listItem: MessageListItem = toInboxListItem(message);
       // Insert in sorted position (most recent first)
       const insertIdx = this.inboxCache.findIndex(
         item => new Date(message.timestamp).getTime() >= new Date(item.timestamp).getTime()
@@ -913,16 +919,9 @@ export class MessageManager {
     if (this.inboxCache) {
       const idx = this.inboxCache.findIndex(item => item.id === messageId);
       if (idx !== -1) {
-        this.inboxCache[idx] = {
-          id: message.id,
-          from: message.from,
-          to: message.to,
-          subject: message.subject,
-          priority: message.priority,
-          timestamp: message.timestamp,
-          status: message.status,
-          preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
-        };
+        // Même projection que le rebuild complet : destroyMessage (#5819) doit
+        // faire apparaître `destroyed_at` dans la liste servie depuis le cache.
+        this.inboxCache[idx] = toInboxListItem(message);
       }
     }
   }

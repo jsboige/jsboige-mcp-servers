@@ -200,6 +200,23 @@ describe('row → Message mapping (full-fidelity round-trip)', () => {
     expect(item.preview.length).toBe(103); // 100 + '...'
     expect(item.preview.endsWith('...')).toBe(true);
   });
+
+  test('list item carries the auto-destruct marks like the GDrive projection (#5819)', () => {
+    // Un message simple ne porte aucune des deux clés (la liste les rend `null`).
+    const plain = mapRowToListItem(sampleRow());
+    expect(plain.auto_destruct).toBeUndefined();
+    expect(plain.destroyed_at).toBeUndefined();
+
+    // Armé : l'option vit dans `options`, la ligne de liste la remonte.
+    const armed = mapRowToListItem(sampleRow({ options: { auto_destruct: true } }));
+    expect(armed.auto_destruct).toBe(true);
+    expect(armed.destroyed_at).toBeUndefined();
+
+    // Détruit : la colonne de l'update-path remonte sur la ligne de liste.
+    const destroyed = mapRowToListItem(sampleRow({ destroyed_at: '2026-08-18T11:00:00.000Z' }));
+    expect(destroyed.destroyed_at).toBe('2026-08-18T11:00:00.000Z');
+    expect(destroyed.auto_destruct).toBeUndefined();
+  });
 });
 
 // ─── Env gate ───────────────────────────────────────────────────────
