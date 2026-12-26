@@ -2710,11 +2710,15 @@ describe('helper functions (indirect via handler)', () => {
 					workspace: 'd:	est',
 				}, makeCache(), mockEnsureCache, defaultFallback);
 
-				const parsed2 = JSON.parse(getTextContent(result2));
+				// #5823: the short-circuit leads with the readable banner, so the payload
+				// is located as a JSON block, not assumed to be content[0].
+				expect(getTextContent(result2)).toMatch(/SEMANTIC DEGRADED/);
+				const parsed2 = getJsonPayload(result2);
 				expect(parsed2.fallback_used).toBe(true);
 				expect(parsed2.fallback_reason).toBe('embedding_circuit_breaker_active');
 				expect(parsed2.original_search_mode).toBe('semantic');
 				expect(parsed2.actual_search_mode).toBe('text');
+				expect(parsed2.semantic_degraded).toBe(true);
 			});
 
 			test('timeout error sets fallback_reason to embedding_timeout', async () => {
@@ -2785,6 +2789,142 @@ describe('helper functions (indirect via handler)', () => {
 				expect(parsed.original_search_mode).toBe('semantic');
 				expect(parsed.actual_search_mode).toBe('semantic');
 				expect(parsed).not.toHaveProperty('fallback_reason');
+			});
+		});
+
+		// ============================================================
+		// #5823: a semantic search that degrades to text says so FIRST.
+		// Measured on 4 calls (roo-extensions#5564): `fallback_used: true`
+		// buried in a JSON block whose results were [] — the caller read
+		// "0 results" as an answer. The Qdrant breaker short-circuit led
+		// with its banner (#4880); the embedding one returned the bare
+		// payload, and the roosync_search dispatcher passes a non-error
+		// result through untouched.
+		// ============================================================
+
+		describe('#5823: the embedding-breaker short-circuit leads with the readable banner', () => {
+			const unavailable = () => Object.assign(new Error('Service Unavailable'), {
+				response: { status: 503, statusText: 'Service Unavailable', data: {} }
+			});
+			const emptyTextPage = {
+				success: true, results: [] as unknown[], searchType: 'text', totalFound: 0,
+				metadata: { tasks_examined: 1200, content_searched_tasks: 0 }
+			};
+
+			/** Arms the embedding breaker through three 503s (exhausts withRetry). */
+			const armEmbeddingBreaker = async () => {
+				_resetEmbeddingCircuitBreaker();
+				mockOpenAIClient.embeddings.create.mockRejectedValueOnce(unavailable());
+				mockOpenAIClient.embeddings.create.mockRejectedValueOnce(unavailable());
+				mockOpenAIClient.embeddings.create.mockRejectedValueOnce(unavailable());
+				await searchTasksByContentTool.handler(
+					{ search_query: 'arm the embedding breaker' },
+					makeCache(), mockEnsureCache, defaultFallback
+				);
+				mockOpenAIClient.embeddings.create.mockClear();
+			};
+
+			beforeEach(() => {
+				vi.useRealTimers();
+				// The classifier may probe the backend on some shapes: keep hermetic.
+				vi.stubGlobal('fetch', vi.fn(async () => ({
+					ok: true, status: 200, json: async () => ({ result: { collections: [{ name: 'c' }] } })
+				})));
+			});
+
+			afterEach(() => {
+				vi.unstubAllGlobals();
+			});
+
+			test('unit: banner first, then a payload that says degraded — never a bare 0-result text page', async () => {
+				await armEmbeddingBreaker();
+				const emptyFallback = vi.fn(async () => ({
+					content: [{ type: 'text', text: JSON.stringify(emptyTextPage) }]
+				}));
+
+				const result = await searchTasksByContentTool.handler(
+					{ search_query: 'inbox cache empty degraded pg failure silent messages' },
+					makeCache(), mockEnsureCache, emptyFallback
+				);
+
+				// The search was NOT attempted: no embedding call on the short-circuit.
+				expect(mockOpenAIClient.embeddings.create).not.toHaveBeenCalled();
+				expect(result.isError).toBeFalsy();
+
+				const first = getTextContent(result);
+				expect(first).toMatch(/⚠️ SEMANTIC DEGRADED/);
+				expect(first).toMatch(/embedding backend/);
+				expect(first).toMatch(/NOT attempted/);
+				expect(first).toMatch(/\d+s remaining/);
+				// 0 results from text mode is not absence — said in the banner, not inferred.
+				expect(first).toMatch(/NOT evidence of absence/);
+				expect(first).not.toMatch(/qdrant/i);
+
+				const payload = getJsonPayload(result);
+				expect(payload.results).toEqual([]);
+				expect(payload.totalFound).toBe(0);
+				expect(payload.fallback_used).toBe(true);
+				expect(payload.fallback_reason).toBe('embedding_circuit_breaker_active');
+				expect(payload.semantic_degraded).toBe(true);
+				expect(payload.circuit_open).toBe(true);
+				expect(payload.circuit_component).toBe('embedding');
+				expect(typeof payload.circuit_remaining_ms).toBe('number');
+				expect(payload.circuit_remaining_ms).toBeGreaterThan(0);
+			});
+
+			test('end to end: roosync_search(action:"semantic") is never a silent text fallback', async () => {
+				const { handleRooSyncSearch } = await import('../roosync-search.tool.js');
+				mockFallbackHandler.mockResolvedValue({
+					content: [{ type: 'text', text: JSON.stringify(emptyTextPage) }]
+				});
+
+				// First agent-facing call: the backend fails after retry — the
+				// dispatcher's own fallback (banner + payload) and the breaker arms.
+				mockOpenAIClient.embeddings.create.mockRejectedValueOnce(unavailable());
+				mockOpenAIClient.embeddings.create.mockRejectedValueOnce(unavailable());
+				mockOpenAIClient.embeddings.create.mockRejectedValueOnce(unavailable());
+				const failing = await handleRooSyncSearch(
+					{ action: 'semantic', search_query: 'arm the breaker', workspace: '*' },
+					makeCache(), mockEnsureCache, mockFallbackHandler, async () => ({ content: [] })
+				);
+				expect(getTextContent(failing)).toMatch(/SEMANTIC DEGRADED/);
+				mockOpenAIClient.embeddings.create.mockClear();
+
+				// Second call, the shape of the 4 MISS of roo-extensions#5564: a
+				// semantic-style query, narrow filters, and a text cache that holds
+				// no message content. Before the fix this returned ONE block — the
+				// bare `{ results: [], fallback_used: true }` JSON.
+				const result = await handleRooSyncSearch(
+					{
+						action: 'semantic',
+						search_query: 'inbox cache empty degraded pg failure silent messages',
+						workspace: '*',
+						source: 'claude-code',
+						chunk_type: 'message_exchange',
+						role: 'assistant',
+						start_date: '2026-11-24',
+						exclude_tool_results: true,
+						max_results: 8
+					},
+					makeCache(), mockEnsureCache, mockFallbackHandler, async () => ({ content: [] })
+				);
+
+				expect(mockOpenAIClient.embeddings.create).not.toHaveBeenCalled();
+				expect(result.isError).toBeFalsy();
+				const first = getTextContent(result);
+				expect(first).toMatch(/⚠️ SEMANTIC DEGRADED/);
+				expect(first).toMatch(/embedding backend/);
+				expect(first).toMatch(/NOT attempted/);
+				expect(first).toMatch(/NOT evidence of absence/);
+
+				const payload = getJsonPayload(result);
+				expect(payload.results).toEqual([]);
+				expect(payload.searchType).toBe('text');
+				expect(payload.fallback_used).toBe(true);
+				expect(payload.fallback_reason).toBe('embedding_circuit_breaker_active');
+				expect(payload.semantic_degraded).toBe(true);
+				expect(payload.original_search_mode).toBe('semantic');
+				expect(payload.actual_search_mode).toBe('text');
 			});
 		});
 

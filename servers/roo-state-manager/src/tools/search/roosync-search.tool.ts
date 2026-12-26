@@ -15,7 +15,7 @@ import type { StoredConversation } from '../../services/unified-store/types.js';
 import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
 
 // Import des handlers existants
-import { searchTasksByContentTool, SearchTasksByContentArgs, extractSemanticErrorMode, INFRASTRUCTURE_ERROR_MODES } from './search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, extractSemanticErrorMode, INFRASTRUCTURE_ERROR_MODES, TEXT_FALLBACK_NOT_ABSENCE } from './search-semantic.tool.js';
 import { handleSearchTasksSemanticFallback, SearchFallbackArgs } from './search-fallback.tool.js';
 import { failureComponent } from './search-error-classifier.js';
 
@@ -87,7 +87,7 @@ export const roosyncSearchTool: Tool = {
             action: {
                 type: 'string',
                 enum: ['semantic', 'text', 'diagnose'],
-                description: 'Action: semantic (Qdrant vector search over message content), text (cache search: titles and first instructions; message content only for tasks loaded in full, so 0 results is not absence), diagnose (index health)'
+                description: 'Action: semantic (Qdrant vector search over message content; when the embedding or vector backend is down the call degrades to text and the response LEADS with a "⚠️ SEMANTIC DEGRADED" banner, payload fallback_used: true), text (cache search: titles and first instructions; message content only for tasks loaded in full, so 0 results is not absence), diagnose (index health)'
             },
             search_query: {
                 type: 'string',
@@ -350,10 +350,12 @@ async function dispatchRooSyncSearch(
             // failed — Qdrant is not the embeddings lane, and the banner must not send
             // the operator there. Same distinction `diagnose` draws through
             // `qdrant_connection` / `openai_connection`.
+            // #5823: the banner also says that an empty or off-topic text page is not
+            // absence — the text fallback matches titles and first instructions only.
             const isInfrastructureMode = semanticErrorMode !== null
                 && INFRASTRUCTURE_ERROR_MODES.has(semanticErrorMode);
             const failedComponent = failureComponent(semanticErrorMode);
-            const degradedWarning = isInfrastructureMode
+            const degradedWarning = (isInfrastructureMode
                 // #4880: a SLOW Qdrant is not an unreachable one — the banner said
                 // "unreachable" while diagnose measured qdrant_connection: success
                 // and /healthz answered in 20 ms (ai-01 23/11).
@@ -376,7 +378,8 @@ async function dispatchRooSyncSearch(
                       'Run roosync_search(action: "diagnose") to inspect the backend state.')
                 : `⚠️ SEMANTIC DEGRADED — semantic search failed with an UNCLASSIFIED error (${semanticErrorMode ?? 'unknown mode'}): ` +
                   'results are TEXT search only and the failure is NOT attributable to a backend outage. ' +
-                  'Run roosync_search(action: "diagnose") and report the mode.';
+                  'Run roosync_search(action: "diagnose") and report the mode.')
+                + TEXT_FALLBACK_NOT_ABSENCE;
 
             // Enrich the structured block wherever a fallback warning placed it.
             const content = [...(textResult.content ?? [])];

@@ -12,18 +12,24 @@ const { mockSemanticHandler, mockFallbackHandler } = vi.hoisted(() => ({
 }));
 
 // Mock semantic search tool
-vi.mock('../search-semantic.tool.js', () => ({
-  searchTasksByContentTool: {
-    handler: mockSemanticHandler
-  },
-  // Needed by the degraded-fallback branch (#249): the handler classifies the
-  // semantic failure. Stubbed as an unattributable mode — the tests here assert
-  // what reaches the fallback, not how the mode is derived.
-  extractSemanticErrorMode: () => 'unknown',
-  INFRASTRUCTURE_ERROR_MODES: new Set<string>(['embedding_api_error', 'qdrant_unreachable']),
-  // Re-export the type stub
-  SearchTasksByContentArgs: {}
-}));
+// #5823: the dispatcher imports the banner's closing note from the real module;
+// the real exports are spread so a hand-copied stub cannot diverge from it.
+vi.mock('../search-semantic.tool.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../search-semantic.tool.js')>();
+  return {
+    ...actual,
+    searchTasksByContentTool: {
+      handler: mockSemanticHandler
+    },
+    // Needed by the degraded-fallback branch (#249): the handler classifies the
+    // semantic failure. Stubbed as an unattributable mode — the tests here assert
+    // what reaches the fallback, not how the mode is derived.
+    extractSemanticErrorMode: () => 'unknown',
+    INFRASTRUCTURE_ERROR_MODES: new Set<string>(['embedding_api_error', 'qdrant_unreachable']),
+    // Re-export the type stub
+    SearchTasksByContentArgs: {}
+  };
+});
 
 // Mock fallback search
 vi.mock('../search-fallback.tool.js', () => ({
