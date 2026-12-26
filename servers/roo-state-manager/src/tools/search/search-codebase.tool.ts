@@ -47,8 +47,10 @@ import {
 	CONTENT_MATCH_MIN_OVERLAP,
 	CONTENT_MATCH_MAX_CANDIDATES,
 	type VariantCandidate,
+	type VariantSelection,
 	type WsWriterSignal,
 } from '../../services/code-index/collection-naming.js';
+import { listGitAncestors, type GitAncestor } from '../../services/code-index/git-ancestry.js';
 
 export {
 	getWorkspaceCollectionName,
@@ -233,8 +235,24 @@ export interface ContentMatchDetails {
 	cached?: boolean;
 }
 
-/** Per-workspace cache of a SUCCESSFUL content-match resolution. */
-const contentMatchCache = new Map<string, { name: string; details: ContentMatchDetails; expiresAt: number }>();
+/**
+ * #5825: a resolution that came from a GIT ANCESTOR of the requested root (its
+ * main worktree, or the superproject listing it) — what the cached entry restores.
+ */
+export interface AncestorResolution {
+	/** The checkout whose collection serves the request. */
+	root: string;
+	relation: GitAncestor['relation'];
+	/** The requested root's location inside `root`, forward slashes — '' for a worktree of the root itself. */
+	pathPrefix: string;
+	/** The chain from the requested root down to `root`, nearest first. */
+	via: string[];
+	/** How the ancestor's OWN collection resolved: its hash ladder, or its content-match. */
+	servedBy: 'hash' | 'content-match';
+}
+
+/** Per-workspace cache of a SUCCESSFUL resolution: the root's own content-match, or a git ancestor's collection. */
+const contentMatchCache = new Map<string, { name: string; details?: ContentMatchDetails; ancestor?: AncestorResolution; expiresAt: number }>();
 /**
  * Upper bound on the cache size. The workspace fleet is small, but the key comes
  * from the CALLER — an unbounded map keyed by a caller-supplied path must not
@@ -249,7 +267,7 @@ export function _resetContentMatchCacheForTests(): void {
 }
 
 /** Reads a live cache entry (null = miss, expired entries are dropped). */
-function readContentMatchCache(key: string): { name: string; details: ContentMatchDetails } | null {
+function readContentMatchCache(key: string): { name: string; details?: ContentMatchDetails; ancestor?: AncestorResolution } | null {
 	const ttlMs = resolveContentMatchCacheTtlMs(process.env.CONTENT_MATCH_RESOLUTION_CACHE_TTL_MS);
 	if (ttlMs <= 0) return null; // kill-switch
 	const entry = contentMatchCache.get(key);
@@ -258,14 +276,14 @@ function readContentMatchCache(key: string): { name: string; details: ContentMat
 		contentMatchCache.delete(key);
 		return null;
 	}
-	return { name: entry.name, details: entry.details };
+	return { name: entry.name, details: entry.details, ancestor: entry.ancestor };
 }
 
 /** Stores a successful resolution. Misses and errors never reach this. */
-function writeContentMatchCache(key: string, name: string, details: ContentMatchDetails): void {
+function writeContentMatchCache(key: string, name: string, details?: ContentMatchDetails, ancestor?: AncestorResolution): void {
 	const ttlMs = resolveContentMatchCacheTtlMs(process.env.CONTENT_MATCH_RESOLUTION_CACHE_TTL_MS);
 	if (ttlMs <= 0) return; // kill-switch
-	contentMatchCache.set(key, { name, details: { ...details }, expiresAt: Date.now() + ttlMs });
+	contentMatchCache.set(key, { name, details: details ? { ...details } : undefined, ancestor, expiresAt: Date.now() + ttlMs });
 	if (contentMatchCache.size <= CONTENT_MATCH_CACHE_MAX_ENTRIES) return;
 	// Over the cap: the expired entries first, then the oldest (the Map preserves
 	// insertion order). The cache is an optimisation — dropping an entry only
@@ -807,7 +825,10 @@ async function tryTextFallback(
 	query: string,
 	limit: number,
 	directoryPrefix: string | undefined,
-	workspace: string
+	workspace: string,
+	// #5825: set when the collection is a git ancestor's — its paths are relative
+	// to the ancestor, so the subtree filter and the reported paths are adjusted.
+	ancestor: { servedPrefixSegments: string[]; redirect?: Record<string, unknown> } = { servedPrefixSegments: [] }
 ): Promise<CallToolResult | null> {
 	try {
 		const queryTokens = query
@@ -831,7 +852,8 @@ async function tryTextFallback(
 
 		// #5493: NO `pathSegments` must here — ws-* points carry none (see
 		// directoryPrefixSegments). The prefix is post-filtered on filePath below.
-		const prefixSegments = directoryPrefix ? directoryPrefixSegments(directoryPrefix) : [];
+		const callerPrefixSegments = directoryPrefix ? directoryPrefixSegments(directoryPrefix) : [];
+		const prefixSegments = [...ancestor.servedPrefixSegments, ...callerPrefixSegments];
 
 		// Over-fetch so token-matching has headroom
 		const overFetch = Math.min(limit * 4, 200);
@@ -871,7 +893,7 @@ async function tryTextFallback(
 		const top = scored.slice(0, limit);
 
 		const results = top.map(({ point, score, matchedTokens }) => ({
-			file_path: point.payload?.filePath,
+			file_path: stripLeadingPathSegments(String(point.payload?.filePath || ''), ancestor.servedPrefixSegments.length),
 			score,
 			relevance: 'text-match',
 			matched_tokens: matchedTokens,
@@ -890,6 +912,9 @@ async function tryTextFallback(
 					query,
 					workspace,
 					collection: collectionName,
+					// #5825: the collection served is an ancestor's — said here under the SAME
+					// two fields as the semantic path, so one reader serves both answers.
+					...(ancestor.redirect ? { collection_resolved_by: 'git-ancestor', workspace_redirect: ancestor.redirect } : {}),
 					fallback_used: true,
 					fallback_reason: 'embedding_unreachable',
 					original_search_mode: 'semantic',
@@ -982,6 +1007,41 @@ export function filePathMatchesDirectoryPrefix(filePath: string, prefixSegments:
 		if (parts[i].toLowerCase() !== prefixSegments[i].toLowerCase()) return false;
 	}
 	return true;
+}
+
+/**
+ * #5825: removes the first `count` path segments, keeping the rest VERBATIM (the
+ * separators the corpus stored). A collection indexed at an ancestor checkout
+ * stores paths relative to THAT root; the reader makes them relative to the
+ * requested root by dropping the ancestor's own path prefix.
+ */
+export function stripLeadingPathSegments(filePath: string, count: number): string {
+	if (count <= 0) return filePath;
+	let rest = filePath.replace(/^\.\//, '');
+	for (let i = 0; i < count; i++) {
+		const segment = /^[^\\/]+[\\/]/.exec(rest);
+		if (!segment) return '';
+		rest = rest.slice(segment[0].length);
+	}
+	return rest;
+}
+
+/**
+ * #5825: the response block that says WHICH checkout's collection served the
+ * request, through which git relationship, and that its paths were made
+ * relative to the requested one.
+ */
+export function buildWorkspaceRedirect(requested: string, collection: string, ancestor: AncestorResolution): Record<string, unknown> {
+	return {
+		requested_workspace: requested,
+		served_workspace: ancestor.root,
+		relation: ancestor.relation,
+		via: ancestor.via,
+		served_by: ancestor.servedBy,
+		collection,
+		path_prefix: ancestor.pathPrefix,
+		note: `No ws-* collection is keyed on the requested workspace. It is a git ${ancestor.relation} of the served workspace, whose collection was served${ancestor.pathPrefix ? ` restricted to "${ancestor.pathPrefix}/"` : ''}; results' file_path are relative to the REQUESTED workspace. The corpus is the one indexed at the served workspace — files that exist only in this checkout's branch are not in it.`,
+	};
 }
 
 /**
@@ -1704,6 +1764,7 @@ export function expandHitBlock(
 export type CodebaseSearchPhaseName =
 	| 'workspace_resolution'
 	| 'collection_resolution'
+	| 'git_ancestry'
 	| 'content_match_fallback'
 	| 'embedding'
 	| 'text_fallback'
@@ -1740,7 +1801,7 @@ export function codebaseSearchDeadlineMs(): number {
 export function buildDeadlineResponse(phase: CodebaseSearchPhaseName, deadlineMs: number): CallToolResult {
 	const mode = phase === 'embedding'
 		? 'embedding_timeout'
-		: phase === 'workspace_resolution' || phase === 'post_processing'
+		: phase === 'workspace_resolution' || phase === 'post_processing' || phase === 'git_ancestry'
 			? 'unknown'
 			: 'qdrant_backend_slow';
 	const hint = mode === 'qdrant_backend_slow'
@@ -1761,6 +1822,95 @@ export function buildDeadlineResponse(phase: CodebaseSearchPhaseName, deadlineMs
 			}, null, 2)
 		}]
 	};
+}
+
+/** One root's hash ladder: every spelling probed at once, then the reader's selection among the ones that exist. */
+interface HashLadder {
+	variants: string[];
+	existing: VariantCandidate[];
+	unreachable: string[];
+	liveness: Map<string, { ratio: number; checked: number } | null> | null;
+	writers: Map<string, WsWriterSignal | null | undefined> | null;
+	selection: VariantSelection | null;
+}
+
+/**
+ * The reader's hash ladder for ONE root — the requested workspace, or (#5825)
+ * one of its git ancestors. Extracted from handleCodebaseSearchUnbounded so both
+ * are probed by the same code, and with no variant found plus a network failure
+ * the failure propagates (the outer catch classifies it qdrant_unreachable, never
+ * collection_not_found — #2636).
+ */
+async function probeHashLadder(qdrant: any, root: string): Promise<HashLadder> {
+	// #4352: every spelling of the same folder can own its own collection (one per
+	// seat that indexed it under that spelling), so stopping at the first variant
+	// that exists let the spelling of the argument pick the corpus: D:/Dev/… landed
+	// on a frozen 328k-point copy instead of the live 486k-point one. Probe all
+	// variants at once and serve the largest; a tie keeps the earlier spelling.
+	// #2609 q3 (2026-10-31): "largest" is only a proxy for "live" — it inverts when a
+	// stale spelling kept accumulating junk (see selectVariantCollection). Liveness
+	// now decides among the variants that exist; points rank the rest.
+	const variants = getWorkspaceCollectionVariants(root);
+	const probes = await Promise.allSettled(variants.map(async variant => {
+		const collectionInfo = await withTransportRetry<any>(() => qdrant.getCollection(variant));
+		if (collectionInfo.status === undefined) return null;
+		return { name: variant, points: ((collectionInfo as any)?.points_count ?? null) as number | null };
+	}));
+	const existing = probes.flatMap(p => (p.status === 'fulfilled' && p.value ? [p.value] : []));
+	// #2636: a 404 means "this variant doesn't exist"; a network/TLS error means the
+	// backend did not answer. With no variant found, propagate it so the outer catch
+	// classifies it as qdrant_unreachable (not collection_not_found); with one found,
+	// serve it and name the variants that could not be probed.
+	const unreachable = variants.filter((_, i) => {
+		const p = probes[i];
+		return p.status === 'rejected' && isNetworkErrorLike(p.reason);
+	});
+	if (existing.length === 0 && unreachable.length > 0) {
+		throw (probes.find(p => p.status === 'rejected' && isNetworkErrorLike(p.reason)) as PromiseRejectedResult).reason;
+	}
+	// #2609 q3: probe liveness of EVERY existing variant so the liveness preference
+	// (selectVariantCollection) can override #4352's points ranking. Each probe is
+	// one payload-only 200-point scroll, all in parallel under the same timeout, and
+	// only when ≥2 variants exist — the common single-collection case pays nothing.
+	// Probing a subset chosen by points was reviewed out (ms#1599, blocking hold 1):
+	// with ≥3 variants the top-2 by points are exactly the two the pathology inflates,
+	// so the live canonical is never measured while the response claims
+	// basis:'liveness'. There are only a handful of spellings — probe them all.
+	let liveness: HashLadder['liveness'] = null;
+	if (isContentMatchLivenessEnabled() && existing.length >= 2) {
+		const bounded = (p: Promise<{ dirs: Set<string>; paths: string[] } | null>) => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeout = new Promise<null>(r => {
+				timer = setTimeout(() => r(null), VARIANT_LIVENESS_PROBE_TIMEOUT_MS);
+			});
+			// clearTimeout on BOTH exits: the losing setTimeout of a Promise.race
+			// otherwise stays pending for the full bound on every search (review ms#1599).
+			return Promise.race([p, timeout])
+				.then(
+					v => { clearTimeout(timer); return v; },
+					() => { clearTimeout(timer); return null; });
+		};
+		const sigs = await Promise.all(existing.map(v => bounded(getCollectionSignature(qdrant, v.name))));
+		liveness = new Map();
+		existing.forEach((v, i) => {
+			const sig = sigs[i];
+			liveness!.set(v.name, sig ? estimateCollectionLiveness(sig.paths, root) : null);
+		});
+	}
+	// #4863: the writer signal is the freshness discriminator — a variant
+	// claimed by an RSM ws-writer sentinel is the corpus a refresh loop
+	// serves; a variant whose sentinel reads EMPTY is a frozen legacy
+	// corpus. Probed fail-open; the served collection's signal becomes
+	// the response's freshness field. selectVariantCollection stays pure:
+	// same call the probe module makes, one rule in one place.
+	let writers: HashLadder['writers'] = null;
+	if (isWriterSignalEnabled() && existing.length > 0) {
+		writers = new Map();
+		await Promise.all(existing.map(async v => {
+			writers!.set(v.name, await probeWsWriterSentinel(qdrant, v.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS }));
+		}));
+	}
+	return { variants, existing, unreachable, liveness, writers, selection: selectVariantCollection(existing, liveness, writers) };
 }
 
 /**
@@ -1835,11 +1985,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 	// (capped at MAX_LIMIT) is enough cross-file headroom; the HNSW cost (hnsw_ef) is unchanged.
 	const fetchLimit = Math.min(effectiveLimit * 3, MAX_LIMIT);
 	// #5493: directory_prefix is a post-filter on filePath (ws-* points have no
-	// pathSegments), so the Qdrant candidate pool is over-sampled when it is set.
+	// pathSegments), so the Qdrant candidate pool is over-sampled when it is set —
+	// queryLimit is computed once the main corpus's own restriction is known (#5825:
+	// an ancestor's collection is restricted to the requested root's subtree first).
 	const prefixSegments = directory_prefix ? directoryPrefixSegments(directory_prefix) : [];
-	const queryLimit = prefixSegments.length > 0
-		? Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP)
-		: fetchLimit;
 
 	// #4880: the cache entry THIS call served its resolution from (null when the
 	// resolution was fresh). If the collection turns out to be gone (404), the entry
@@ -1851,14 +2000,19 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		phase.current = 'collection_resolution';
 		// 1. Calculer les variantes possibles du nom de collection
 		const primaryCollectionName = getWorkspaceCollectionName(workspace);
-		const collectionVariants = getWorkspaceCollectionVariants(workspace);
 
 		// 2. Trouver la collection existante (essayer toutes les variantes)
 		const qdrant = getQdrantClient();
 		let collectionName = '';
-		// Tracks how the collection was resolved — 'hash' (normal) or 'content-match' (L1 fallback).
-		let collectionResolvedBy: 'hash' | 'content-match' = 'hash';
+		// Tracks how the collection was resolved — 'hash' (normal), 'content-match' (L1
+		// fallback), or 'git-ancestor' (#5825: the main worktree of this worktree, or
+		// the superproject of this submodule, owns the collection).
+		let collectionResolvedBy: 'hash' | 'content-match' | 'git-ancestor' = 'hash';
 		let contentMatchDetails: ContentMatchDetails | undefined;
+		// #5825: the git ancestor whose collection serves this request — set when the
+		// requested root's own ladder AND cache both miss and an ancestor resolves.
+		let ancestorResolution: AncestorResolution | undefined;
+		let gitAncestors: GitAncestor[] = [];
 		// points_count of the hash-matched collection (if any). Used to detect the
 		// "collection exists but is empty" blind-spot: the hash resolves to a real
 		// collection that was never populated (e.g. the indexer hashed a different path
@@ -1867,74 +2021,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// populated collection; web1/po-2026 get 0 from an empty one matched by hash.)
 		let hashMatchedPointsCount: number | null = null;
 
-		// #4352: every spelling of the same folder can own its own collection (one per
-		// seat that indexed it under that spelling), so stopping at the first variant
-		// that exists let the spelling of the argument pick the corpus: D:/Dev/… landed
-		// on a frozen 328k-point copy instead of the live 486k-point one. Probe all
-		// variants at once and serve the largest; a tie keeps the earlier spelling.
-		// #2609 q3 (2026-10-31): "largest" is only a proxy for "live" — it inverts when a
-		// stale spelling kept accumulating junk (see selectVariantCollection). Liveness
-		// now decides among the variants that exist; points rank the rest.
-		const variantProbes = await Promise.allSettled(collectionVariants.map(async variant => {
-			const collectionInfo = await withTransportRetry(() => qdrant.getCollection(variant));
-			if (collectionInfo.status === undefined) return null;
-			return { name: variant, points: ((collectionInfo as any)?.points_count ?? null) as number | null };
-		}));
-		const existingVariants = variantProbes.flatMap(p => (p.status === 'fulfilled' && p.value ? [p.value] : []));
-		// #2636: a 404 means "this variant doesn't exist"; a network/TLS error means the
-		// backend did not answer. With no variant found, propagate it so the outer catch
-		// classifies it as qdrant_unreachable (not collection_not_found); with one found,
-		// serve it and name the variants that could not be probed.
-		const unreachableVariants = collectionVariants.filter((_, i) => {
-			const p = variantProbes[i];
-			return p.status === 'rejected' && isNetworkErrorLike(p.reason);
-		});
-		if (existingVariants.length === 0 && unreachableVariants.length > 0) {
-			throw (variantProbes.find(p => p.status === 'rejected' && isNetworkErrorLike(p.reason)) as PromiseRejectedResult).reason;
-		}
-		// #2609 q3: probe liveness of EVERY existing variant so the liveness preference
-		// (selectVariantCollection) can override #4352's points ranking. Each probe is
-		// one payload-only 200-point scroll, all in parallel under the same timeout, and
-		// only when ≥2 variants exist — the common single-collection case pays nothing.
-		// Probing a subset chosen by points was reviewed out (ms#1599, blocking hold 1):
-		// with ≥3 variants the top-2 by points are exactly the two the pathology inflates,
-		// so the live canonical is never measured while the response claims
-		// basis:'liveness'. There are only a handful of spellings — probe them all.
-		let variantLiveness: Map<string, { ratio: number; checked: number } | null> | null = null;
-		if (isContentMatchLivenessEnabled() && existingVariants.length >= 2) {
-			const bounded = (p: Promise<{ dirs: Set<string>; paths: string[] } | null>) => {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const timeout = new Promise<null>(r => {
-					timer = setTimeout(() => r(null), VARIANT_LIVENESS_PROBE_TIMEOUT_MS);
-				});
-				// clearTimeout on BOTH exits: the losing setTimeout of a Promise.race
-				// otherwise stays pending for the full bound on every search (review ms#1599).
-				return Promise.race([p, timeout])
-					.then(
-						v => { clearTimeout(timer); return v; },
-						() => { clearTimeout(timer); return null; });
-			};
-			const sigs = await Promise.all(existingVariants.map(v => bounded(getCollectionSignature(qdrant, v.name))));
-			variantLiveness = new Map();
-			existingVariants.forEach((v, i) => {
-				const sig = sigs[i];
-				variantLiveness!.set(v.name, sig ? estimateCollectionLiveness(sig.paths, workspace) : null);
-			});
-		}
-		// #4863: the writer signal is the freshness discriminator — a variant
-		// claimed by an RSM ws-writer sentinel is the corpus a refresh loop
-		// serves; a variant whose sentinel reads EMPTY is a frozen legacy
-		// corpus. Probed fail-open; the served collection's signal becomes
-		// the response's freshness field. selectVariantCollection stays pure:
-		// same call the probe module makes, one rule in one place.
-		let writerSignals: Map<string, WsWriterSignal | null | undefined> | null = null;
-		if (isWriterSignalEnabled() && existingVariants.length > 0) {
-			writerSignals = new Map();
-			await Promise.all(existingVariants.map(async v => {
-				writerSignals!.set(v.name, await probeWsWriterSentinel(qdrant, v.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS }));
-			}));
-		}
-		const variantSelection = selectVariantCollection(existingVariants, variantLiveness, writerSignals);
+		// The requested root's ladder (probeHashLadder: #4352 / #2609 q3 / #4863).
+		const requestedLadder = await probeHashLadder(qdrant, workspace);
+		const collectionVariants = requestedLadder.variants;
+		// The ladder the RESPONSE describes: the requested root's, or the ancestor's
+		// that ended up serving (#5825).
+		let existingVariants = requestedLadder.existing;
+		let unreachableVariants = requestedLadder.unreachable;
+		let variantLiveness = requestedLadder.liveness;
+		let writerSignals = requestedLadder.writers;
+		let variantSelection = requestedLadder.selection;
 		if (variantSelection) {
 			collectionName = variantSelection.candidate.name;
 			hashMatchedPointsCount = variantSelection.candidate.points;
@@ -1972,7 +2068,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			const cachedResolution = readContentMatchCache(contentMatchKey);
 			if (cachedResolution) {
 				collectionName = cachedResolution.name;
-				collectionResolvedBy = 'content-match';
+				collectionResolvedBy = cachedResolution.ancestor ? 'git-ancestor' : 'content-match';
+				// #5825: a remembered ancestor resolution — the redirect is restored with the name.
+				ancestorResolution = cachedResolution.ancestor;
 				// #4880 + #4863: the RESOLUTION is cached, the FRESHNESS verdict is
 				// not. The ws-writer sentinel says WHO refreshes the corpus — a
 				// remembered verdict would report a stale freshness for the whole
@@ -1980,10 +2078,52 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// One bounded retrieve re-reads it; the sweep is what we skip.
 				const cachedWriter = isWriterSignalEnabled()
 					? await probeWsWriterSentinel(qdrant, cachedResolution.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS })
-					: cachedResolution.details.writer;
-				contentMatchDetails = { ...cachedResolution.details, writer: cachedWriter, cached: true };
+					: cachedResolution.details?.writer;
+				if (cachedResolution.details) contentMatchDetails = { ...cachedResolution.details, writer: cachedWriter, cached: true };
+				if (cachedResolution.ancestor) {
+					// The ancestor's ladder is not re-run either: its one served variant
+					// carries the re-read sentinel to the response's freshness field.
+					writerSignals = new Map([[collectionName, cachedWriter]]);
+					existingVariants = [{ name: collectionName, points: null }];
+				}
 				// Remembered so a 404 on the cached collection drops the entry.
 				contentMatchCacheEntry = { key: contentMatchKey, name: cachedResolution.name };
+			}
+		}
+		// #5825: a git FACT before any heuristic. A linked worktree has the main
+		// worktree of the same repository; a submodule has the superproject that
+		// lists it — whose ws-writer population already carries its files. Their
+		// ladders are precise and cheap (a few git forks, one getCollection per
+		// spelling), so they run before the requested root's content-match sweep,
+		// nearest ancestor first. Measured on the #5564 corpus: 5 of 66 searches
+		// answered collection_not_found for a worktree of mcps/internal and for
+		// mcps/internal itself while the main clone held every target.
+		if (!collectionName) {
+			phase.current = 'git_ancestry';
+			gitAncestors = await listGitAncestors(workspace, { deadlineAt: phase.deadlineAt });
+			for (const ancestor of gitAncestors) {
+				const ladder = await probeHashLadder(qdrant, ancestor.root);
+				const served = ladder.selection?.candidate;
+				// An EMPTY ladder hit is no more a corpus than for the requested root: the
+				// ancestor's content-match below may still find the populated twin.
+				if (!served || served.points === 0) continue;
+				collectionName = served.name;
+				collectionResolvedBy = 'git-ancestor';
+				ancestorResolution = {
+					root: ancestor.root,
+					relation: ancestor.relation,
+					pathPrefix: ancestor.pathPrefix,
+					via: ancestor.via,
+					servedBy: 'hash',
+				};
+				// The response describes the collection it serves: the ancestor's ladder stands in.
+				existingVariants = ladder.existing;
+				unreachableVariants = ladder.unreachable;
+				variantLiveness = ladder.liveness;
+				writerSignals = ladder.writers;
+				variantSelection = ladder.selection;
+				writeContentMatchCache(contentMatchKey, collectionName, undefined, ancestorResolution);
+				break;
 			}
 		}
 		if (!collectionName) {
@@ -2010,14 +2150,44 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// cold is SKIPPED, and the count says so (a miss caused by cold
 			// candidates must never read like "no collection matches").
 			const contentMatchStats = { unprobed_candidates: 0 };
-			const contentMatch = workspaceSignature
+			let contentMatch = workspaceSignature
 				? await findCollectionByContent(qdrant, candidates, workspaceSignature, workspace, contentMatchStats)
 				: null;
+			// #5825: the requested root's sweep missed — the SAME candidates are swept
+			// against each git ancestor's own top-level dirs, nearest first, stopping at
+			// the first strict match (a worktree of a submodule reaches its main
+			// worktree first, then the superproject whose population carries it).
+			let contentMatchAncestor: GitAncestor | undefined;
+			if (!contentMatch && gitAncestors.length > 0) {
+				phase.current = 'git_ancestry';
+				for (const ancestor of gitAncestors) {
+					const signature = getWorkspaceRootSignature(ancestor.root);
+					const match = signature
+						? await findCollectionByContent(qdrant, candidates, signature, ancestor.root, contentMatchStats)
+						: null;
+					if (match) {
+						contentMatch = match;
+						contentMatchAncestor = ancestor;
+						break;
+					}
+				}
+			}
 
 			if (contentMatch) {
 				// Strict content-match found — serve results from this collection.
 				collectionName = contentMatch.name;
-				collectionResolvedBy = 'content-match';
+				if (contentMatchAncestor) {
+					collectionResolvedBy = 'git-ancestor';
+					ancestorResolution = {
+						root: contentMatchAncestor.root,
+						relation: contentMatchAncestor.relation,
+						pathPrefix: contentMatchAncestor.pathPrefix,
+						via: contentMatchAncestor.via,
+						servedBy: 'content-match',
+					};
+				} else {
+					collectionResolvedBy = 'content-match';
+				}
 				// #2554/#2766: report BOTH metrics so observability shows how the match was
 				// made — Jaccard alone would hide that an inflated workspace matched via overlap.
 				// #2609 follow-up (ai-01, 2026-09-30): also NAME the criterion that accepted.
@@ -2055,7 +2225,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// live collection may be the skipped one, and caching would pin a
 				// stale twin for the whole TTL. The next search re-sweeps instead.
 				if ((contentMatch.unprobed_candidates ?? 0) === 0) {
-					writeContentMatchCache(contentMatchKey, contentMatch.name, contentMatchDetails);
+					writeContentMatchCache(contentMatchKey, contentMatch.name, contentMatchDetails, ancestorResolution);
 				}
 			} else {
 				// No strict content-match → honest diagnostic. Enrich with the collection
@@ -2100,14 +2270,23 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					}
 				}
 
+				// #5825: name the git relationship instead of leaving a worktree or a
+				// submodule of an indexed repository read as "introuvable" — and say
+				// what was tried on each ancestor (its ladder, then its content-match).
+				const gitAncestryNote = gitAncestors.length > 0
+					? ` This checkout is a git ${gitAncestors[gitAncestors.length - 1].via.join(', itself a ')}; the ws-* collections of these ancestor checkout(s) were tried the same way (hash ladders, then content-match against their own top-level dirs) and none matched either (git_ancestors_tried).`
+					: '';
+
 				return {
 					isError: false,
 					content: [{
 						type: 'text',
 						text: JSON.stringify({
 							status: 'collection_not_found',
-							message: `No Qdrant collection matching workspace "${workspace}" (primary hash: ${primaryCollectionName}). ${collectionVariants.length} hash variants tried + content-based fallback over ${scannedCandidates} of ${candidates.length} ws-* collections, no strict match. Acceptance is: ≥1 shared discriminant dir AND (Jaccard ≥ ${CONTENT_MATCH_MIN_JACCARD} OR (overlap ≥ ${CONTENT_MATCH_MIN_OVERLAP} AND ≥2 shared discriminant dirs)).`,
-							hint: 'The workspace hash differs from what the indexer used AND no collection\'s indexed top-level dirs match yours strictly. Inspect the collection signatures below to identify yours, then re-index the workspace from Roo Code / Zoo Code on this machine, or report the path-format mismatch.',
+							message: `No Qdrant collection matching workspace "${workspace}" (primary hash: ${primaryCollectionName}). ${collectionVariants.length} hash variants tried + content-based fallback over ${scannedCandidates} of ${candidates.length} ws-* collections, no strict match. Acceptance is: ≥1 shared discriminant dir AND (Jaccard ≥ ${CONTENT_MATCH_MIN_JACCARD} OR (overlap ≥ ${CONTENT_MATCH_MIN_OVERLAP} AND ≥2 shared discriminant dirs)).${gitAncestryNote}`,
+							hint: gitAncestors.length > 0
+								? 'This checkout has no collection of its own and none of its git ancestors resolves one either. Index the ancestor checkout at the path listed in git_ancestors_tried (a search on that path then resolves by hash), or give this checkout its own collection: roosync_indexing(action:"index_code_ws", workspace:"<this path>", hash_path_prefix:"<absolute path as indexed>", bootstrap:true) — a dry run by default, read its report, then dry_run:false.'
+								: 'The workspace hash differs from what the indexer used AND no collection\'s indexed top-level dirs match yours strictly. Inspect the collection signatures below to identify yours, then re-index the workspace from Roo Code / Zoo Code on this machine, or report the path-format mismatch.',
 							tried_variants: collectionVariants,
 							primary_hash: primaryCollectionName,
 							hash_matched_empty: hashMatchedEmpty,
@@ -2125,6 +2304,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 							// miss, not a proof that no collection matches — without it the
 							// two read identically.
 							content_match_unprobed_candidates: contentMatchStats.unprobed_candidates,
+							// #5825: the git ancestors of this checkout (nearest first) — all tried.
+							git_ancestors_tried: gitAncestors.map(a => ({
+								root: a.root,
+								relation: a.relation,
+								path_prefix: a.pathPrefix,
+								via: a.via,
+							})),
 							collection_signatures: signatureSamples,
 							existing_collections: collectionDiagnostics,
 							fallback_list_tried: true,
@@ -2139,6 +2325,18 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			}
 		}
 
+		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. The main
+		// corpus is restricted to the requested root's subtree (servedPrefixSegments),
+		// on top of any caller prefix; both over-sample the Qdrant candidate pool.
+		const servedPrefixSegments = ancestorResolution ? directoryPrefixSegments(ancestorResolution.pathPrefix) : [];
+		const mainPrefixSegments = [...servedPrefixSegments, ...prefixSegments];
+		const queryLimit = mainPrefixSegments.length > 0
+			? Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP)
+			: fetchLimit;
+		// The checkout whose files the served collection indexes: the requested root,
+		// or (#5825) its ancestor — coverage and the re-index remedy name THAT path.
+		const servedRoot = ancestorResolution?.root ?? workspace;
+
 		// #2609 V2(c)(b): partial-collection detection at resolution time. A
 		// hash-matched but PARTIAL collection (V2(b): 883/5013, src/tools/roosync
 		// absent) is served as-is — the L1 fallback only fires on miss/empty. This
@@ -2146,9 +2344,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// instead of reading silence as coverage. Fail-open: no `coverage` block
 		// when the ratio is undecidable (scroll error, workspace not on disk).
 		// #4352: started here, read after the search (startCollectionCoverage).
-		const coverageCount = startCollectionCoverage(qdrant, collectionName, workspace);
+		const coverageCount = startCollectionCoverage(qdrant, collectionName, servedRoot);
 		// #4352 (a3): resolve the supplement collection now — the `git config` fork and
-		// the 5-minute cache lookup overlap the embedding call below.
+		// the 5-minute cache lookup overlap the embedding call below. Keyed on the
+		// REQUESTED root: a worktree shares its repository's remote, a submodule has
+		// its own — either way the supplement's paths are relative to the requested root.
 		const supplementProbe = startSupplementProbe(workspace);
 
 		// 3. Générer l'embedding de la requête (uses dedicated codebase embedding client)
@@ -2199,7 +2399,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// then attempt text fallback so the agent gets SOMETHING instead of a dead error.
 			recordCodebaseEmbeddingFailure(errorMsg);
 			phase.current = 'text_fallback';
-			const fallbackResult = await tryTextFallback(qdrant, collectionName, query, effectiveLimit, directory_prefix, workspace);
+			const fallbackResult = await tryTextFallback(qdrant, collectionName, query, effectiveLimit, directory_prefix, workspace, {
+				servedPrefixSegments,
+				redirect: ancestorResolution ? buildWorkspaceRedirect(workspace, collectionName, ancestorResolution) : undefined,
+			});
 			if (fallbackResult) {
 				return fallbackResult;
 			}
@@ -2295,13 +2498,26 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// workspace root, unmounted drive) and avoid silently returning 0 results.
 		const rawHits: any[] = (searchResults.points || [])
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk);
+		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. Keep
+		// the requested root's subtree only, and make its paths relative to the
+		// requested root, so every stage below (dead-path filter, block expansion,
+		// results) reads the checkout the caller named.
+		let ancestorOutsideFiltered = 0;
+		const mainHits: any[] = servedPrefixSegments.length === 0 ? rawHits : rawHits.flatMap((p: any) => {
+			const filePath = String(p.payload.filePath);
+			if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) {
+				ancestorOutsideFiltered++;
+				return [];
+			}
+			return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+		});
 		// #4352 (a3): supplement hits join the SAME pool — identical dead-path filter,
 		// identical maluses, identical per-file cap and dedup below. `__supplement`
 		// only labels the hit in the response; it never buys it rank.
 		const supplementPoints: any[] = (supplement.points || [])
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
 			.map((p: any) => ({ ...p, __supplement: true }));
-		const candidateHits: any[] = [...rawHits, ...supplementPoints];
+		const candidateHits: any[] = [...mainHits, ...supplementPoints];
 		// #5493: directory_prefix is enforced HERE, on the normalized filePath of
 		// every candidate (main + supplement) — never as a pathSegments ANN filter,
 		// since ws-* points carry no pathSegments. Counts feed
@@ -2694,7 +2910,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const writerAgeHours = writerAgeMs !== null ? Math.floor(writerAgeMs / 3_600_000) : null;
 		const writerAgeStale = writerAgeMs !== null && writerAgeMs > WRITER_AGE_WARN_HOURS * 3_600_000;
 		const writerAgeWarning = servedWriter && writerAgeStale
-			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(workspace)}`
+			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(servedRoot)}`
 			: undefined;
 
 		// 7. Construire la réponse
@@ -2706,10 +2922,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			query: query,
 			workspace: workspace,
 			workspace_source: workspaceSource,
+			// #5825: the collection served belongs to a git ANCESTOR of the requested
+			// checkout (its main worktree, or its superproject) — said here, with the
+			// restriction applied and the path convention of the results.
+			...(ancestorResolution ? { workspace_redirect: buildWorkspaceRedirect(workspace, collectionName, ancestorResolution) } : {}),
 			collection: collectionName,
 			// #2609/#2554 L1: how the collection was resolved. 'content-match' means the
 			// hash missed and we identified the right ws-* collection by its indexed
 			// top-level dirs vs the workspace's actual directory structure.
+			// 'git-ancestor' (#5825): a worktree's main worktree or a submodule's
+			// superproject owns the collection — see workspace_redirect.
 			collection_resolved_by: collectionResolvedBy,
 			// #4863: who refreshes the served corpus — read from its own ws-writer
 			// sentinel, never inferred from this seat's path spelling. The whole
@@ -2727,7 +2949,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				},
 			} : {}),
 			...(servedWriter === null ? {
-				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine: ${writerRemedy(workspace)}`,
+				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine: ${writerRemedy(servedRoot)}`,
 			} : writerAgeWarning ? {
 				// #5655: a claimed corpus can still be stale — the warning names the writer
 				// and the age of its last pass, and the call that refreshes it.
@@ -2829,6 +3051,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				} : {}),
 			} : {}),
 			// #2609/#2554: dead-path filtering observability
+			// #5825: candidates the ancestor's collection returned from OUTSIDE the
+			// requested checkout's subtree — set aside before ranking, independently
+			// of the caller's prefix (which directory_prefix_filter reports).
+			...(ancestorOutsideFiltered > 0 ? { ancestor_outside_filtered: ancestorOutsideFiltered } : {}),
 			...(deadPathsFiltered > 0 ? { dead_paths_filtered: deadPathsFiltered } : {}),
 			// tests-rank-reranking: test-file re-ranking observability — how many returned hits had the
 			// ×0.95 malus applied (tests ranked above source by raw cosine; see block above).
