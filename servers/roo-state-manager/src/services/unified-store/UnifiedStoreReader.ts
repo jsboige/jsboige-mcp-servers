@@ -27,6 +27,7 @@ import type {
   UnifiedStoreSearchHit,
   ConversationRow,
   MessageRow,
+  Harness,
   RooSyncAttachmentMetadataRow,
   RooSyncMessageRow,
   RooSyncDashboardRow,
@@ -142,6 +143,14 @@ export interface ConversationListFilters {
    * what `endDate: "2026-05-31"` means.
    */
   endDate?: Date;
+  /**
+   * Harness allow-list on the `harness` column (roo-extensions#5830). Absent or
+   * empty → every row, whatever its harness. Rides the WHERE before the LIMIT
+   * for the same reason as the dates: the tier reads at most `limit` rows, so a
+   * filter applied afterwards can return nothing while the store holds matching
+   * rows. A row whose harness is NULL or unknown is visible only unfiltered.
+   */
+  harness?: Harness[];
 }
 
 /**

@@ -1333,6 +1333,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // window.
     const startDate = filters?.startDate ?? null;
     const endDate = filters?.endDate ?? null;
+    // roo-extensions#5830 — the harness allow-list rides the WHERE for the same
+    // reason as the window: the list tool's `source` argument was never handed
+    // to this tier, so a `source: 'roo'` list rendered Claude rows on a PG seat.
+    // node-pg serializes a JS array as a PG array literal; null (absent or
+    // empty) means "no harness filter", so unknown-harness rows stay visible.
+    const harness = filters?.harness?.length ? filters.harness : null;
 
     const result = await this.pool.query(
       `WITH c AS (
@@ -1340,6 +1346,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
          WHERE ($1::text IS NULL OR LOWER(machine_id) = LOWER($1))
            AND ($3::timestamptz IS NULL OR COALESCE(last_ts, first_ts, ingested_at) >= $3::timestamptz)
            AND ($4::timestamptz IS NULL OR COALESCE(last_ts, first_ts, ingested_at) <= $4::timestamptz)
+           AND ($5::text[] IS NULL OR harness = ANY($5::text[]))
          ORDER BY last_ts DESC NULLS LAST
          LIMIT $2
        )
@@ -1353,7 +1360,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
          ORDER BY messages.seq ASC
          LIMIT 1
        ) m ON TRUE`,
-      [machineId, limit, startDate, endDate],
+      [machineId, limit, startDate, endDate, harness],
     );
 
     return result.rows.map(row => ({
