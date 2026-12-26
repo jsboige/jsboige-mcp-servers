@@ -41,6 +41,7 @@ import {
 	getWorkspaceCollectionName,
 	getWorkspaceCollectionVariants,
 	handleCodebaseSearch,
+	resetCodebaseEmbeddingBreaker,
 	_resetContentMatchCacheForTests,
 } from '../search-codebase.tool.js';
 
@@ -242,5 +243,32 @@ describe('#5825 — codebase_search through a git ancestor', () => {
 		expect(parsed.workspace_redirect).toBeUndefined();
 		expect(parsed.results[0].file_path).toBe('src/x.ts');
 		expect(getWorkspaceCollectionName(REQUESTED)).toMatch(/^ws-[a-f0-9]{16}$/);
+	});
+
+	test('8. the text fallback states the redirect under the same two fields as the semantic path', async () => {
+		mockListGitAncestors.mockResolvedValue([ancestorChain[1]]);
+		onlyAncestorHasCollections(SUPER);
+		mockEmbeddingCreate.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:1'));
+		mockQdrant.scroll.mockImplementation(async (_name: string, opts: any) => {
+			if (opts?.filter?.must?.some((c: any) => c.has_id)) return { points: [] };
+			return {
+				points: [
+					{ id: 1, payload: { filePath: 'mcps/internal/src/needle.ts', codeChunk: 'export const needle = 1', startLine: 1, endLine: 1 } },
+					{ id: 2, payload: { filePath: 'docs/needle.md', codeChunk: 'a needle elsewhere', startLine: 1, endLine: 1 } },
+				],
+			};
+		});
+		try {
+			const parsed = JSON.parse((await handleCodebaseSearch({ query: 'needle', workspace: REQUESTED })).content[0].text);
+			expect(parsed.fallback_used).toBe(true);
+			expect(parsed.collection_resolved_by).toBe('git-ancestor');
+			expect(parsed.workspace_redirect.served_workspace).toBe(SUPER);
+			expect(parsed.workspace_redirect.path_prefix).toBe('mcps/internal');
+			// the redirect is one block, never spread at the root of the answer
+			expect(parsed.served_workspace).toBeUndefined();
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual(['src/needle.ts']);
+		} finally {
+			resetCodebaseEmbeddingBreaker();
+		}
 	});
 });

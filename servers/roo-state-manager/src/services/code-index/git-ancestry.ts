@@ -24,6 +24,7 @@
  * which a subdirectory request could not rewrite honestly.
  */
 import { execFile } from 'child_process';
+import { realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'path';
 
 export type GitAncestorRelation = 'worktree' | 'submodule';
@@ -98,6 +99,19 @@ function pathKey(path: string): string {
 }
 
 /**
+ * The key of a path as the FILESYSTEM spells it: git echoes the long name of a
+ * directory a caller may hold under an 8.3 or a linked spelling (a CI temp
+ * directory, a symlinked /tmp). A path that cannot be resolved keeps its own key.
+ */
+function canonicalKey(path: string): string {
+	try {
+		return pathKey(realpathSync.native(path));
+	} catch {
+		return pathKey(path);
+	}
+}
+
+/**
  * The ancestry's time budget: `left()` is what remains before the caller's
  * deadline (undefined = unbounded). A hung git fork is cut at the smaller of its
  * own bound and the remaining budget, and the walk stops when nothing remains.
@@ -153,6 +167,15 @@ async function computeGitAncestors(workspaceRoot: string, budget: AncestryBudget
 	let current = normalizeGitRoot(workspaceRoot);
 	seen.add(pathKey(current));
 	let pathPrefix = '';
+
+	// Only a checkout ROOT has ancestors. From a subdirectory git still answers for
+	// the checkout above it: `<linked worktree>/docs` resolved to the main worktree
+	// with an EMPTY prefix, so the whole repository was served under paths said to
+	// be relative to `docs` (measured on the review of this change). A path git does
+	// not name as a top level — a subdirectory, or a spelling git does not echo
+	// (junction, substituted drive) — keeps the reader's honest diagnostic.
+	const topLevel = await git(current, ['rev-parse', '--show-toplevel'], budget.left());
+	if (topLevel === null || !topLevel.trim() || canonicalKey(topLevel.trim()) !== canonicalKey(current)) return ancestors;
 
 	for (let hop = 0; hop < MAX_HOPS; hop++) {
 		const left = budget.left();

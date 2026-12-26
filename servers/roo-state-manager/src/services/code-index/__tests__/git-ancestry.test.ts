@@ -113,6 +113,14 @@ describe('#5825 — listGitAncestors', () => {
 		}
 	});
 
+	test('6. a subdirectory is not a checkout root: no ancestor, whatever checkout sits above it', async () => {
+		// git answers from a subdirectory for the checkout above it: `<worktree>/docs`
+		// used to resolve to the main worktree with an EMPTY prefix.
+		await expect(listGitAncestors(join(tmp, 'wt-super', 'docs'))).resolves.toEqual([]);
+		await expect(listGitAncestors(join(sub, 'src'))).resolves.toEqual([]);
+		await expect(listGitAncestors(join(superRepo, 'docs'))).resolves.toEqual([]);
+	});
+
 	test('the result is a copy: a caller cannot mutate the cached ancestry', async () => {
 		const first = await listGitAncestors(sub);
 		first[0].pathPrefix = 'tampered';

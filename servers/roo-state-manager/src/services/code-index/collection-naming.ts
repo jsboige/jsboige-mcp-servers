@@ -1010,6 +1010,11 @@ export async function probeWorkspaceCollections(
 			for (const ancestor of ancestors) {
 				const sub = await probeWorkspaceCollections(client, ancestor.root, { mode: 'ladder' });
 				if (sub.resolved_by !== 'hash' || !sub.resolved) continue;
+				// An EMPTY ladder hit is no corpus — the reader skips it too, and the
+				// content-match below may still find the populated twin. Without this the
+				// probe named a collection the reader does not serve, and the writer
+				// refused a path on the word of an empty ancestor.
+				if (sub.existing.find(v => v.name === sub.resolved)?.points_count === 0) continue;
 				resolved = sub.resolved;
 				resolvedBy = 'git-ancestor';
 				resolvedVectors = sub.resolved_vectors;

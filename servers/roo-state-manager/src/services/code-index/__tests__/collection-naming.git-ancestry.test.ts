@@ -112,6 +112,31 @@ describe('#5825 — probeWorkspaceCollections through a git ancestor', () => {
 		expect(probe.git_ancestry?.match?.path_prefix).toBe('mcps/internal');
 	});
 
+	it('skips an EMPTY ancestor ladder hit, like the reader (no git-ancestor on the word of an empty collection)', async () => {
+		const requested = makeRoot(['src']);
+		const ancestor = makeRoot(['mcps', 'docs']);
+		const ancestorVariant = getWorkspaceCollectionVariants(ancestor)[0];
+		mockListGitAncestors.mockResolvedValue([
+			{ root: ancestor, relation: 'submodule', pathPrefix: 'mcps/internal', via: [`submodule of ${ancestor}`] },
+		]);
+		const client = {
+			getCollection: vi.fn((name: string) => {
+				if (name === ancestorVariant) {
+					return { points_count: 0, config: { params: { vectors: { size: 2560, distance: 'Cosine' } } } };
+				}
+				absent(name);
+			}),
+			getCollections: vi.fn(() => ({ collections: [{ name: ancestorVariant }] })),
+			scroll: vi.fn(() => ({ points: [] })),
+		};
+
+		const probe = await probeWorkspaceCollections(client as any, requested);
+		expect(probe.resolved_by).toBe('none');
+		expect(probe.resolved).toBeNull();
+		expect(probe.git_ancestry?.ancestors).toHaveLength(1);
+		expect(probe.git_ancestry?.match).toBeNull();
+	});
+
 	it('without any ancestor the probe is unchanged (git_ancestry: null)', async () => {
 		const requested = makeRoot(['src']);
 		const client = { getCollection: vi.fn((name: string) => absent(name)) };

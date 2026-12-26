@@ -912,8 +912,9 @@ async function tryTextFallback(
 					query,
 					workspace,
 					collection: collectionName,
-					// #5825: the collection served is an ancestor's — said here as in the semantic path.
-					...(ancestor.redirect ?? {}),
+					// #5825: the collection served is an ancestor's — said here under the SAME
+					// two fields as the semantic path, so one reader serves both answers.
+					...(ancestor.redirect ? { collection_resolved_by: 'git-ancestor', workspace_redirect: ancestor.redirect } : {}),
 					fallback_used: true,
 					fallback_reason: 'embedding_unreachable',
 					original_search_mode: 'semantic',
