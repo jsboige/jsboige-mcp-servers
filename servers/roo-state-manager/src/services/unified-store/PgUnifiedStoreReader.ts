@@ -33,6 +33,7 @@ import type {
   HarmonizationConfirmationRow,
 } from './types.js';
 import type {
+  DashboardMachineLastSeenRow,
   IUnifiedStoreReader,
   MailboxQueryTiming,
   UnifiedStoreReaderConfig,
@@ -549,8 +550,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    */
   async countRooSyncMailbox(
     machineId: string,
-    workspaceId?: string
-  ): Promise<{ total: number; unread: number; read: number }> {
+    workspaceId?: string,
+    opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number; urgent?: number; high?: number }> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
     const pool = this.pool;
@@ -580,6 +582,51 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // predicate are documented there.
     const effectiveUnread = mailboxEffectiveUnreadSql();
     const recipientVisible = mailboxRecipientVisibleSql();
+
+    // #5431 volet 2 (a) — the UNREAD-scoped URGENT/HIGH breakdown, in ONE
+    // aggregate row. The notification footer needs those two numbers every
+    // minute; it used to read 1,000 rows per tick to count them, and above
+    // 1,000 unread the counts it derived were a LOWER bound, not the truth.
+    //
+    // The verdict is written ONCE, in a MATERIALIZED CTE. A CTE referenced
+    // once is merged into the parent query by default (PostgreSQL >= 12), and
+    // a merged expression is evaluated once per reference — five here.
+    // MATERIALIZED forces the separate calculation: one evaluation of the
+    // verdict per candidate row. (Documented behaviour, not a measurement:
+    // read the plan with EXPLAIN on a seat that carries the traffic.)
+    //
+    // The candidate clause, the recipient predicate and the verdict are the
+    // SAME text as the legacy count below — the numbers must agree with the
+    // list the same reader gets, or the footer contradicts the inbox.
+    if (opts?.withPriority) {
+      const priorityResult = await this.timedMailboxQuery(
+        pool,
+        `WITH mailbox AS MATERIALIZED (
+           SELECT priority, (${effectiveUnread}) AS unread
+           FROM roosync_messages
+           WHERE status <> 'archived'
+             AND destroyed_at IS NULL
+             AND to_machine = ANY($1::text[])
+             AND ${recipientVisible}
+         )
+         SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE unread)::int AS unread,
+                COUNT(*) FILTER (WHERE NOT unread)::int AS read,
+                COUNT(*) FILTER (WHERE unread AND priority = 'URGENT')::int AS urgent,
+                COUNT(*) FILTER (WHERE unread AND priority = 'HIGH')::int AS high
+         FROM mailbox`,
+        params,
+      );
+
+      const priorityRow = priorityResult.rows[0] ?? { total: 0, unread: 0, read: 0, urgent: 0, high: 0 };
+      return {
+        total: Number(priorityRow.total) || 0,
+        unread: Number(priorityRow.unread) || 0,
+        read: Number(priorityRow.read) || 0,
+        urgent: Number(priorityRow.urgent) || 0,
+        high: Number(priorityRow.high) || 0,
+      };
+    }
 
     const result = await this.timedMailboxQuery(
       pool,
@@ -980,6 +1027,29 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   }
 
   /**
+   * #2431 (jsboige-mcp-servers) — the latest dashboard append of every author
+   * machine, in ONE aggregate over the whole journal (every key, archived rows
+   * included: the journal is the permanent record). No per-dashboard read, no
+   * body column — `author_machine` and `created_at` only. The key is returned
+   * RAW; the caller applies the shared normalization
+   * (`normalizeDashboardMachineId`), the same rule the mirror parser uses.
+   */
+  async getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const result = await this.pool.query(
+      `SELECT author_machine, MAX(created_at) AS last_seen
+       FROM roosync_dashboard_messages
+       GROUP BY author_machine`,
+    );
+    return result.rows.map((row: Record<string, unknown>) => ({
+      author_machine: String(row.author_machine),
+      last_seen: toIsoString(row.last_seen) ?? String(row.last_seen),
+    }));
+  }
+
+  /**
    * #5382 — are both census indexes of migration 014 VALID on this store?
    *
    * Asked on the pool, once per reader: a positive answer stands for the life
@@ -1287,6 +1357,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // window.
     const startDate = filters?.startDate ?? null;
     const endDate = filters?.endDate ?? null;
+    // roo-extensions#5830 — the harness allow-list rides the WHERE for the same
+    // reason as the window: the list tool's `source` argument was never handed
+    // to this tier, so a `source: 'roo'` list rendered Claude rows on a PG seat.
+    // node-pg serializes a JS array as a PG array literal; null (absent or
+    // empty) means "no harness filter", so unknown-harness rows stay visible.
+    const harness = filters?.harness?.length ? filters.harness : null;
 
     const result = await this.pool.query(
       `WITH c AS (
@@ -1294,6 +1370,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
          WHERE ($1::text IS NULL OR LOWER(machine_id) = LOWER($1))
            AND ($3::timestamptz IS NULL OR COALESCE(last_ts, first_ts, ingested_at) >= $3::timestamptz)
            AND ($4::timestamptz IS NULL OR COALESCE(last_ts, first_ts, ingested_at) <= $4::timestamptz)
+           AND ($5::text[] IS NULL OR harness = ANY($5::text[]))
          ORDER BY last_ts DESC NULLS LAST
          LIMIT $2
        )
@@ -1307,7 +1384,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
          ORDER BY messages.seq ASC
          LIMIT 1
        ) m ON TRUE`,
-      [machineId, limit, startDate, endDate],
+      [machineId, limit, startDate, endDate, harness],
     );
 
     return result.rows.map(row => ({

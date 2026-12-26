@@ -362,7 +362,7 @@ def validate_draft(entry):
             elif isinstance(item, list):
                 pending.extend((v, item_key) for v in item)
     check_strings(entry, 'entry')
-    allowed = {'file', 'title', 'grain', 'parent', 'source', 'target', 'objet', 'lang', 'notes', 'readme', 'deps_clause', 'force_solved', 'force_exo', 'force_pre', 'date'}
+    allowed = {'file', 'title', 'grain', 'parent', 'source', 'target', 'objet', 'lang', 'notes', 'readme', 'deps_clause', 'force_solved', 'force_exo', 'force_pre', 'date', 'libraries', 'local_roots', 'from_scratch'}
     unknown = sorted(set(entry) - allowed)
     if unknown:
         raise bs.SpecError(f'unknown key {unknown[0]}')
@@ -393,6 +393,16 @@ def validate_draft(entry):
         raise bs.SpecError(f'lang must be csharp, got {shown} -- Rust is outside this grain (ms#1927)')
     if not isinstance(entry.get('notes', []), list):
         raise bs.SpecError('notes must be a list')
+    # CoursIA #34786: the qualified NuGet lines of a C# entry (`libraries`, `local_roots`, `from_scratch`).
+    # The shape of each line is checked by nb_coder_blank_spec.validate_libraries when the body is rendered.
+    if 'from_scratch' in entry and type(entry['from_scratch']) is not bool:
+        raise bs.SpecError('from_scratch must be a boolean')
+    if 'local_roots' in entry and (not isinstance(entry['local_roots'], list) or
+                                   any(not isinstance(x, str) for x in entry['local_roots'])):
+        raise bs.SpecError('local_roots must be a list of strings')
+    if 'libraries' in entry and (not isinstance(entry['libraries'], list) or
+                                 any(not isinstance(x, dict) for x in entry['libraries'])):
+        raise bs.SpecError('libraries must be a list of objects')
     for key in ('force_solved', 'force_exo', 'force_pre'):
         if key in entry and (not isinstance(entry[key], list) or any(type(x) is not int for x in entry[key])):
             raise bs.SpecError(f'{key} must be a list of integers')

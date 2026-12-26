@@ -17,7 +17,9 @@ import pytest
 import nb_coder_spec as spec
 
 ENTRY = {'title': 'Énergie — tâche', 'grain': 'g', 'parent': '1', 'source': 's/a-Python.ipynb',
-         'target': 's/a-CSharp.ipynb', 'objet': 'Porter.', 'notes': [{'clause': 'no_twin'}]}
+         'target': 's/a-CSharp.ipynb', 'objet': 'Porter.', 'notes': [{'clause': 'no_twin'}],
+         # CoursIA #34786: the fixture's `import z` / `import a` are declared helpers, not dependencies to qualify.
+         'local_roots': ['a', 'z']}
 NB = {'metadata': {'kernelspec': {'language': 'python'}}, 'cells': [{'cell_type': 'markdown', 'source': 'text'},
                 {'cell_type': 'code', 'source': '  Énergie — tâche  \n'},
                 {'cell_type': 'raw', 'source': 'text'},

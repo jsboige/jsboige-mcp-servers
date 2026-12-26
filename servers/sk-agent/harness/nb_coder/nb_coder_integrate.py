@@ -65,6 +65,7 @@ import argparse
 import csv
 import datetime as _dt
 import difflib
+import hashlib
 import importlib.util
 import io
 import json
@@ -3432,6 +3433,28 @@ def _declared_expected_line(py: str, rs: str, ref: str, dec: str,
     return None
 
 
+def _declared_gap_forms(row: dict) -> tuple[str, str] | None:
+    """The two forms a `declared_gap` row names, or None when its `Tolerance` and `Compare a`
+    columns do not hold exactly two distinct backticked literals."""
+    lits = _BACKTICKED_RE.findall(
+        " ".join((row.get("compare") or "", row.get("tolerance") or "")))
+    return (lits[0], lits[1]) if len(lits) == 2 and lits[0] != lits[1] else None
+
+
+def _unreadable_gap_reason(cell: int, rows: list[dict], spec_ref: str | None) -> str | None:
+    """The finding of a cell carrying a `declared_gap` row without its two forms, else None."""
+    quoted = " ; ".join(
+        "« " + " ".join(str(r.get("tolerance") or r.get("compare") or "").split())[:160] + " »"
+        for r in rows
+        if _spec_one_row_kind(r) == "declared_gap" and _declared_gap_forms(r) is None)
+    if not quoted:
+        return None
+    where = f"{spec_ref}, " if spec_ref else ""
+    return (f"ligne de tolérance illisible ({where}Tolerances, cellule {cell}) : {quoted} -- "
+            "un écart déclaré nomme ses deux formes, chacune entre backticks ; aucune mesure "
+            "écrite pour cette cellule : corriger la ligne dans la spec, pas la sortie du port")
+
+
 def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
         list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
     """`écart déclaré` -- a NAMED difference (« `/` au lieu de `\\`, une seule
@@ -3441,11 +3464,10 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     keeps the row from holding, its reason also QUOTES the line that row would
     accept (`_declared_expected_line`): a message improvement only -- the row
     refuses and accepts exactly the same texts as before."""
-    blob = " ".join((row.get("compare") or "", row.get("tolerance") or ""))
-    lits = _BACKTICKED_RE.findall(blob)
-    if len(lits) != 2 or lits[0] == lits[1]:
+    forms = _declared_gap_forms(row)
+    if forms is None:
         return [], [], "la ligne doit nommer les deux formes, chacune entre backticks"
-    a, b = lits
+    a, b = forms
     if a in py and b not in py:
         ref, dec = a, b
     elif b in py and a not in py:
@@ -3462,6 +3484,7 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
                        f" (ligne {n} du jumeau Python, seul l'écart déclaré remplacé)")
         return [], [], reason
     lines = sum(1 for line in py.split("\n") if ref in line)
+    blob = " ".join((row.get("compare") or "", row.get("tolerance") or ""))
     m = _SPEC_DECLARED_LINES_RE.search(_flat(blob))
     if m:
         want = 1 if m.group(1) is None else int(m.group(1))
@@ -4208,6 +4231,8 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     other way round: the cell STAYS measured, under one pattern per piece that
     masks the value the row names and compares everything else
     (`_masked_segment`); the replaced measure is named in `spec_masked`.
+    A `declared_gap` row that does not name its two forms gives its cell no
+    measure at all, and a finding that names the row (ms#2304).
 
     Leading environment-banner lines of a cell (a version announcement, at most
     ENV_BANNER_MAX_LINES) are dropped from both sides before any of this and
@@ -4243,11 +4268,26 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                                   "python_chars": len(py_full), "rust_chars": len(rs_whole)}
         divergences.append(divergence)
 
+    def unreadable_gap(i: int) -> bool:
+        """A cell about to be measured under a `declared_gap` row that cannot be read gets
+        NO measure and one finding (ms#2304). The measure would pin whatever the port
+        printed: on CoursIA#33163 c13 the copied failure passed and the spec's success
+        branch was rejected. Called only where a measure would be written: a cell with
+        nothing to measure pins nothing, and stays as it was (CoursIA#33899 c3 and
+        #33924 c2 carry such a row over a version banner)."""
+        reason = _unreadable_gap_reason(i, all_rows.get(i, []), spec_ref)
+        if reason:
+            skipped.append(f"c{i}_text: {reason}")
+            emit({"id": f"c{i}_text", "cell": i, "text": reason})
+        return bool(reason)
+
     for i in sorted(py_out):
         if not py_out[i].strip():
             continue
         if i in rich:
             text = _figure_text(i, streams.get(i) or "", py_out[i], rs_out.get(i) or "", cs_out)
+            if text["measures"] and unreadable_gap(i):
+                continue
             measures.extend(text["measures"])
             skipped.append(f"c{i}: {text['note']}")
             if text["missing"] and spec_row_kind(tolerances.get(i)) == "strict" \
@@ -4291,9 +4331,11 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 continue
             skipped.append(_leading_banner_note(i, py_banners, rs_banners))
             lead = LEAD_BANNER_SKIP
+        segs = _segments(py_txt, lead)
+        if segs and unreadable_gap(i):
+            continue
         row = tolerances.get(i)
         kind = spec_row_kind(row)
-        segs = _segments(py_txt, lead)
         decl_rows = [r for r in all_rows.get(i, [])
                      if _spec_one_row_kind(r) in _DECLARED_SIDE_KINDS]
         decl_broken: list[str] = []
@@ -4578,7 +4620,21 @@ def build_conformance_entry(worktree: Path, nb_rel: str, source_rel: str,
             "csharp": cs_rel if core["has_csharp"] else None,
             "divergences": core["divergences"], "skipped": core["skipped"],
             "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"],
-            "shift": core["shift"]}
+            "shift": core["shift"],
+            "spec_hash": None if spec_body is None else _spec_fingerprint(spec_body)}
+
+
+SPEC_RECORD_RE = re.compile(
+    r"^# Empreinte des lignes de tolérance lues à la génération : ([0-9a-f]{16})$", re.M)
+
+
+def _spec_fingerprint(spec_body: str) -> str:
+    """Of the `## Tolerances` rows, the only part of the spec an entry is generated from: a
+    lot body edited elsewhere (a progress list, a comment appended) leaves it unchanged.
+    An entry records it in a header comment, so that a revision can tell that the rows were
+    edited since (ms#2304)."""
+    rows = json.dumps(parse_spec_tolerance_rows(spec_body), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(rows.encode("utf-8")).hexdigest()[:16]
 
 
 def _yq(s) -> str:
@@ -4605,6 +4661,9 @@ def render_conformance_yaml(built: dict) -> str:
         "# d'une PR suit les révisions du carnet).",
     ]
     names = {"python": "Python", "rust": "Rust", "csharp": "C#"}
+    if built.get("spec_hash"):
+        head += ["#", "# Empreinte des lignes de tolérance lues à la génération : "
+                      f"{built['spec_hash']}"]
     for side, n in (built.get("shift") or {}).items():
         head += ["#", f"# Le carnet {names[side]} s'ouvre sur {n} cellule(s) `raw` de vignette : son `cell:`",
                  f"# est l'index brut, soit le numéro de cellule plus {n}. Les identifiants, les",
@@ -4693,13 +4752,21 @@ def plan_conformance(worktree: Path, nb_rel: str, source_rel: str,
     review had asked to remove (22/12, CoursIA#33630 cell 2, #33651 cell 1) or the entry
     went on without the measures of the new outputs (#33648).
     `spec_body`/`spec_ref` thread the lot spec's `## Tolerances` contract into
-    the generated entry (see `build_conformance_entry`)."""
+    the generated entry (see `build_conformance_entry`). An entry that is kept
+    while those rows changed since it was generated is flagged `stale_vs_spec`
+    (ms#2304); an entry that records no fingerprint cannot be judged."""
     if not is_rust_port(nb_rel):
         return {"todo": False, "why": "not a Rust port"}
     worktree = Path(worktree)
     rel = conformance_file(nb_rel)
     present = (worktree / rel).is_file()
     if present and not _entry_is_the_harness_s(worktree, rel.as_posix()):
+        record = SPEC_RECORD_RE.search(
+            (worktree / rel).read_text(encoding="utf-8", errors="replace"))
+        if record and spec_body is not None and record[1] != _spec_fingerprint(spec_body):
+            return {"todo": False, "file": rel.as_posix(), "stale_vs_spec": True,
+                    "why": "registry entry stale vs spec (lignes de tolérance modifiées "
+                           "depuis la génération de l'entrée, que l'outil ne réécrit pas)"}
         return {"todo": False, "file": rel.as_posix(), "why": "entry already present"}
     if not (worktree / RUST_CONFORMANCE_DIR).is_dir():
         return {"todo": False, "why": f"no {RUST_CONFORMANCE_DIR.as_posix()} in the repo"}

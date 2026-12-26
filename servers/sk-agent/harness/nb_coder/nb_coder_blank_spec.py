@@ -22,8 +22,8 @@ the blob it cites, never asserted from memory:
 - figures: the EXECUTED code cells that display an `image/*` output, and the unexecuted ones whose
   code calls `plt.` / `sns.` / `.plot(` (SVG expected), or the measured statement that the source
   draws none;
-- the libraries with no BCL / std equivalent (scipy entropy, mpmath, networkx, torch, ...):
-  « réimplémentation fidèle, jamais une substitution »;
+- the libraries with no std equivalent, Rust mode and C# `from_scratch` accrétions only (scipy entropy,
+  mpmath, networkx, torch, ...): « réimplémentation fidèle, jamais une substitution »;
 - the twins of the same language already in the folder (`ls-tree`), or « premier de sa série ».
 
 Refusals, measured (the entry is not written, the others still are, exit 2):
@@ -53,14 +53,30 @@ The specs file is a JSON list of entries, or {"defaults": {...}, "specs": [...]}
   deps_clause     replaces the default dependency bullet
   force_solved / force_exo / force_pre   lists of code-cell indexes overriding the archetype
   allow_no_csharp (Rust mode only)
+  libraries       C# only: qualified NuGet lines {"roots": [...], "package", "version", "license", "verdict",
+                  "precedent"} read from docs/reference/dotnet-ecosystem-map.md (CoursIA #34786)
+  local_roots     import roots that are repository helpers, never third-party dependencies
+  from_scratch    C# only: true -- an accrétion « from scratch » grain (BCL only, no NuGet line)
+
+C# mode uses the ecosystem SOTA library first (CoursIA #34786, maintainer words 25/12: « BCL seulement
+c'est pour les gestes "from scratch", idéalement en accrétion. Les jumeaux doivent utiliser les libs
+SOTA »). A C# entry is REFUSED (« à qualifier d'abord ») when it declares no `libraries` line, or when a
+third-party import root of the source (stdlib and `local_roots` excluded) has no qualified line: a
+dependency is never silently dropped to the BCL. The BCL-only wording is written for `from_scratch`
+entries only. Rust mode is unchanged (`std seulement`).
 """
 from __future__ import annotations
 
 import argparse
+import ast
+import io
 import json
 import re
 import subprocess
 import sys
+import textwrap
+import tokenize
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -73,7 +89,23 @@ EXO = re.compile(r"(?i)exercice|\bexo\b|todo\s+etudiant|completer")
 OPEN_EXO = re.compile(
     r"(?i)todo|[aà] compl[eé]ter|completer|compl[eé]tez|[aà] faire\b|votre code|your code|NotImplemented"
     r"|(?m:^\s*pass\s*(?:#.*)?$)|(?m:^\s*\.\.\.\s*$)|(?m:=\s*None\s*(?:#.*)?$)|(?m:return None)")
-IMPORT_ROOT = re.compile(r"(?m)^\s*(?:from|import)\s+([\w\.]+)")
+# An IPython magic (`%matplotlib inline`, `%%time`) or a shell escape (`!pip install x`) is not
+# Python: it is removed before the cell is parsed (CoursIA #34786 review, 25/12).
+MAGIC_LINE = re.compile(r"^[ \t]*[%!]")
+# A whole line of comment. In the part of a cell the tokenizer did not reach, it is the only text a
+# word match can tell from code.
+COMMENT_LINE = re.compile(r"(?m)^[ \t]*#.*")
+# The import keyword, as a word: it decides a refusal on text the tokenizer did not read.
+IMPORT_WORD = re.compile(r"\b(?:from|import)\b")
+# The opening of a string, prefix included: where an unterminated string starts.
+OPEN_STRING = re.compile(r"(?s)^[ \t\r\n]*[rRbBuUfF]{0,2}(?:\"\"\"|'''|\"|')")
+# A string opening inside a token: Python 3.11 does not stop on an unterminated string, it gives
+# the quote as an ERRORTOKEN (the whole string when a backslash continues it).
+STRING_START = re.compile(r"^[rRbBuUfF]{0,2}[\"']")
+# What stands between two statements in the eyes of the tokenizer.
+_BETWEEN_STATEMENTS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT})
+# Python 3.12 and later tell an operator from a character Python does not know; 3.11 does not.
+_EXACT_TYPE = sys.version_info >= (3, 12)
 
 # A literal seed handed to a generator. Keyword forms included (`default_rng(seed=42)`).
 SEED = re.compile(
@@ -87,8 +119,9 @@ DRAW = re.compile(
     r"multinomial|dirichlet|standard_normal|triangular)\b|\bdefault_rng\(|\bRandomState\(")
 FIGURE_CODE = re.compile(r"\bplt\.|\.plot\(|\bsns\.")
 
-# Libraries the BCL (C#) / std (Rust) does not carry. Each match is cited with its cells; the
-# twin re-implements what the source computes, it never swaps in another method.
+# Libraries the std (Rust) does not carry, and the BCL for a C# `from_scratch` accrétion ONLY. Each
+# match is cited with its cells; the twin re-implements what the source computes, it never swaps in
+# another method. A standard C# twin never gets this bullet: its libraries are the `libraries` lines.
 NO_EQUIVALENT: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\b(?:stats\.entropy|entropy\s*\(|rel_entr|kl_div)"), "scipy `entropy` / `rel_entr`"),
     (re.compile(r"\bscipy\.optimize\b|\bfrom\s+scipy\s+import\s+optimize\b|\bminimize\(|\blinprog\("),
@@ -102,6 +135,13 @@ NO_EQUIVALENT: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bsympy\b"), "sympy"),
     (re.compile(r"\bpandas\b"), "pandas"),
 ]
+
+# Import roots the Python standard library carries: never a dependency to qualify.
+STDLIB_ROOTS = frozenset(getattr(sys, "stdlib_module_names", ())) | {"__future__"}
+# The five fields of a qualified NuGet line (CoursIA #34786): package, pinned version, licence, verdict,
+# precedent. `precedent` is the one optional field (default « aucun »).
+LIBRARY_KEYS = ("package", "version", "license", "verdict")
+VERSION_PIN = re.compile(r"^\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
 @dataclass(frozen=True)
@@ -125,7 +165,7 @@ LANGS = {
         key="csharp", label="C#", suffix="-CSharp.ipynb", kernel="`.net-csharp`",
         equivalent="Équivalent .NET attendu",
         preamble="imports et définitions équivalents en tête du jumeau",
-        deps_default="BCL seulement ; aucun NuGet, réseau, Lean, solveur ni accès au compendium privé.",
+        deps_default="BCL seule ; aucun NuGet, réseau, Lean, solveur ni accès au compendium privé (accrétion from scratch).",
         link="Lien entrant `[Version C#]` ajouté au Python ; destinations C# réelles ; {readme} ; `_quarto.yml` inchangé.",
         pairs=("Paire `semantic` / `SOTA-OK` enregistrée dans `twin_pairs.d/` avec première attestation réelle ; "
                "hashes régénérées après normalisation/pre-commit et vérifiées contre les blobs Git committés."),
@@ -209,8 +249,252 @@ def render_row(row: dict) -> str:
     return f"| {row['index']} | {span} | {row['archetype']} | {row['equivalent']} |"
 
 
+def _strip_magics(src: str) -> str:
+    """Replace every IPython magic / shell-escape line by a `pass` at the same indentation."""
+    out = []
+    for line in src.splitlines():
+        if MAGIC_LINE.match(line):
+            out.append(line[: len(line) - len(line.lstrip())] + "pass")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _roots_of(tree: ast.AST) -> set[str]:
+    """The third-party roots of the import statements of a parsed tree."""
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            # `level > 0` is a relative import: a local module, never a third-party root.
+            roots.add(node.module)
+    return roots
+
+
+def _opens_statement(prev: tokenize.TokenInfo | None) -> bool:
+    """Whether an import keyword follows the end of a statement, i.e. opens one itself.
+
+    Elsewhere the keyword is not a declaration: `yield from xs`, `raise E from None`, `x.import`.
+    """
+    if prev is None or prev.type in _BETWEEN_STATEMENTS:
+        return True
+    return prev.type == tokenize.OP and prev.string in (";", ":")
+
+
+def _offset(src: str, pos: tuple[int, int]) -> int:
+    """The offset of a (row, column) position of the tokenizer, counted from 1 and from 0."""
+    row, column = pos
+    return sum(len(line) + 1 for line in src.split("\n")[: row - 1]) + column
+
+
+def _is_unknown_char(tok: tokenize.TokenInfo) -> bool:
+    """Whether the token is a character Python does not know (`$`, `?`, a backtick).
+
+    Python 3.11 gives it as an ERRORTOKEN; 3.12 and later give it as an operator without an exact
+    type. Such a character means the text around it is not Python: an import keyword that follows
+    it may open a statement, so it cannot be read as prose.
+    """
+    if tok.type == tokenize.ERRORTOKEN:
+        return True
+    return bool(_EXACT_TYPE and tok.type == tokenize.OP and tok.exact_type == tokenize.OP)
+
+
+def _line_start(toks: list[tokenize.TokenInfo], i: int) -> int:
+    """The index of the first token of the logical line that holds the token at `i`."""
+    j = i
+    while j > 0 and toks[j - 1].type not in _BETWEEN_STATEMENTS:
+        j -= 1
+    return j
+
+
+def _tokens_until_error(src: str) -> tuple[list[tokenize.TokenInfo], int, str]:
+    """The tokens of a cell up to its end or the first tokenizing error, where the unread text
+    starts, and the message of that error ("" when the cell was read to its end).
+
+    The tokens met before an error are sound: a string or a comment closed before it is already
+    told apart from code, which a word match on the raw text cannot do. The offset is where the
+    reading stopped: the end of the last token met, or the start of the token that could not be
+    read (the start of the cell when no token was met).
+
+    Python 3.11 does not stop on an unterminated string: the quote comes as an ERRORTOKEN and
+    what follows is read as code, as if the string were closed. The reading stops there too, so
+    that a cell is read the same way on every version (review of 26/12, third round: the same
+    cell, the same answer, on the 3.11 of the CI and on the 3.14 of the seat).
+    """
+    toks: list[tokenize.TokenInfo] = []
+    failure = ""
+    unread = -1
+    gen = tokenize.generate_tokens(io.StringIO(src).readline)
+    while True:
+        try:
+            tok = next(gen)
+        except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+            failure = str(exc)
+            unread = _offset(src, toks[-1].end) if toks else 0
+            break
+        if tok.type == tokenize.ENDMARKER:
+            break
+        if tok.type == tokenize.ERRORTOKEN and STRING_START.match(tok.string.strip()):
+            failure = "unterminated string literal"
+            unread = _offset(src, tok.start)
+            break
+        toks.append(tok)
+    if unread < 0:
+        unread = len(src)
+    return toks, unread, failure
+
+
+def _unread_text(src: str, unread: int) -> str:
+    """The text the tokenizer did not read, with the string it stopped in taken out.
+
+    A string that was not closed swallows what it swallows: the rest of the cell for a triple-quoted
+    one that never closes, its own line otherwise. The closing of a triple-quoted one is looked for
+    in the text itself, so the reading does not depend on the message of the tokenizer, which
+    differs from one version to the next.
+    """
+    rest = src[unread:] if 0 <= unread < len(src) else ""
+    match = OPEN_STRING.match(rest)
+    if not match:
+        return rest
+    head = match.group(0)
+    quote = head[-3:] if head.endswith(('"""', "'''")) else head[-1]
+    if len(quote) != 3:
+        return rest.partition("\n")[2]
+    end = rest.find(quote, len(head))
+    return "" if end < 0 else rest[end + 3:]
+
+
+def _parse(text: str) -> ast.AST:
+    """`ast.parse` on a cell, without the warning of an invalid escape sequence.
+
+    Python 3.12 and later warn on `"\\l"` where 3.11 said nothing (a DeprecationWarning then),
+    and a warnings filter set to error turns that warning into the `SyntaxError` the callers
+    refuse on: the same cell would then read one way on 3.11 and another on 3.12, or under
+    `-W error`. What Python executes is a backslash and a letter: the reader reads that, and
+    says nothing about it.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", (SyntaxWarning, DeprecationWarning))
+        return ast.parse(text)
+
+
+def _fragment_imports(src: str) -> tuple[set[str], str]:
+    """What a cell that no form reads as a module imports, and why an import of it stayed unread.
+
+    A cell is a fragment as often as it is a module: it may open with the body of a block the
+    reader cannot see, which `ast.parse` refuses as a module (review of 26/12). The tokenizer has
+    no such rule: it yields the logical lines, and each one that opens with `import` or `from` is
+    handed to `ast`, which alone reads the statement.
+
+    The second value is empty when every import of the cell was read. A cell whose import stayed
+    unread is handed back with the reason, never as « no import »: an import statement that `ast`
+    refuses makes the whole cell unreadable, and so does the keyword in the text the tokenizer did
+    not reach (review of 26/12, third round).
+    """
+    toks, unread, _failure = _tokens_until_error(src)
+    roots: set[str] = set()
+    i, n = 0, len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok.type != tokenize.NAME or tok.string not in ("import", "from"):
+            i += 1
+            continue
+        if not _opens_statement(toks[i - 1] if i else None):
+            # The keyword opens no statement: `yield from xs`, `raise E from None`, `x.import`.
+            # Unless the line holds a character Python does not know, in which case the text
+            # around it is not Python at all and the keyword may open a statement after all.
+            if any(_is_unknown_char(t) for t in toks[_line_start(toks, i):i]):
+                return roots, "le mot-clé d'import suit un caractère que Python ne reconnaît pas"
+            i += 1
+            continue
+        parts: list[str] = []
+        j = i
+        while j < n and toks[j].type not in (tokenize.NEWLINE, tokenize.ENDMARKER):
+            if toks[j].type not in (tokenize.INDENT, tokenize.DEDENT, tokenize.NL,
+                                    tokenize.COMMENT):
+                parts.append(toks[j].string)
+            j += 1
+        try:
+            tree = _parse(" ".join(parts))
+        except SyntaxError as exc:
+            return roots, f"instruction d'import illisible : {exc.__class__.__name__}: {exc.msg}"
+        roots |= _roots_of(tree)
+        i = j + 1
+    # What the tokenizer stopped before was not read at all: the keyword is looked for there,
+    # comment lines aside. What a string it stopped in swallows is prose.
+    rest = _unread_text(src, unread)
+    if rest and IMPORT_WORD.search(COMMENT_LINE.sub("", rest)):
+        return roots, "mot-clé d'import dans un texte que le tokeniseur n'a pas pu lire"
+    return roots, ""
+
+
+def _parse_candidates(src: str) -> list[str]:
+    """The ways a cell can be read as a module, in the order they are tried."""
+    stripped = _strip_magics(src)
+    bases = [src] if src == stripped else [src, stripped]
+    candidates: list[str] = []
+    for text in bases:
+        for form in (
+            text,
+            "if True:\n" + textwrap.indent(text, "    "),
+            "def _nb_fragment():\n" + textwrap.indent(text, "    "),
+            "async def _nb_fragment():\n" + textwrap.indent(text, "    "),
+        ):
+            if form not in candidates:
+                candidates.append(form)
+    return candidates
+
+
+def _cell_imports(src: str) -> tuple[list[str], str | None]:
+    """The modules a cell imports, read by `ast`; why one of them stayed unread, else `None`.
+
+    The magics are removed only when the raw source does not parse: a line of a docstring that
+    begins with `!` is prose, not a shell escape. A cell no form reads as a module is read
+    statement by statement, and its error is set only when that reading leaves an import behind:
+    a cell that holds none, or whose imports were all read, cannot hide a root.
+    """
+    err = ""
+    for text in _parse_candidates(src):
+        try:
+            tree = _parse(text)
+        except SyntaxError as exc:
+            if not err:
+                err = f"{exc.__class__.__name__}: {exc.msg} (ligne {exc.lineno})"
+            continue
+        return sorted(_roots_of(tree)), None
+    roots, unreadable = _fragment_imports(src)
+    if not unreadable:
+        return sorted(roots), None
+    return [], f"{err} ; {unreadable}" if err else unreadable
+
+
 def import_roots(nb: dict) -> list[str]:
-    return sorted({m for _, c in code_cells(nb) for m in IMPORT_ROOT.findall(cell_source(c))})
+    """The modules the source imports, read by `ast` (CoursIA #34786, review of 25/12).
+
+    A pattern on the line start read one module per `import` line and mistook a docstring line for
+    an import: `import os, numpy` gave `os` alone, `import numpy as np, pandas as pd` gave `numpy`
+    alone, an import nested in a block gave nothing, and `from the paper of Shannon` gave `of` and
+    `the`. `ast` reads the statement: every module of a multiple import, an import inside a block,
+    and prose that is prose.
+
+    A cell is read as a fragment too: a cell that opens with an indented block is valid in a
+    notebook but is not a module, and `ast` refuses it as one (review of 26/12). The tokenizer
+    then reads it statement by statement, under a dummy block as a last resort.
+
+    An import that stayed unread is a named refusal — the spec may not claim that a source has no
+    third-party root because one cell could not be read. The keyword decides wherever it opens a
+    statement, not only at the start of a line: `if True: import numpy; f(` declares one. A cell
+    that holds no import cannot hide a root.
+    """
+    roots: set[str] = set()
+    for i, c in code_cells(nb):
+        names, err = _cell_imports(cell_source(c))
+        if err:
+            raise SpecError(f"cellule {i} non analysable — imports illisibles : {err} ; "
+                            "corriger la source ou l'analyser à la main (refus nommé, pas de silence)")
+        roots.update(names)
+    return sorted(roots)
 
 
 def detect_alea(nb: dict) -> dict:
@@ -311,6 +595,118 @@ def no_equivalent_bullet(found: list[tuple[str, list[int]]], lang: Lang) -> str 
     return (f"Sans équivalent {lang.gap} (mesuré) : {libs}. Le jumeau en fait une réimplémentation fidèle de ce "
             "que la source calcule, jamais une substitution par une autre méthode ; la formule réimplémentée "
             "est écrite dans le carnet.")
+
+
+def _root(name: str) -> str:
+    return name.split(".")[0]
+
+
+def third_party_roots(nb: dict, local_roots=()) -> list[str]:
+    """Top-level import roots of the source that are neither stdlib nor a declared local helper."""
+    local = {_root(r) for r in local_roots}
+    return sorted({_root(r) for r in import_roots(nb)} - STDLIB_ROOTS - local)
+
+
+def validate_libraries(libs, file: str) -> list[dict]:
+    """Shape of the `libraries` lines: package, pinned version, licence, verdict, roots; precedent optional."""
+    if not isinstance(libs, list) or not libs:
+        raise SpecError(f"{file}: « Bibliothèques NuGet » requires a non-empty list of qualified lines")
+    for i, lib in enumerate(libs):
+        if not isinstance(lib, dict):
+            raise SpecError(f"{file}: libraries[{i}] is an object, got {type(lib).__name__}")
+        missing = [k for k in LIBRARY_KEYS
+                   if not isinstance(lib.get(k), str) or not lib[k].strip()]
+        if missing:
+            raise SpecError(f"{file}: libraries[{i}] missing {', '.join(missing)} "
+                            "(package, version, license, verdict)")
+        if not VERSION_PIN.match(lib["version"].strip()):
+            raise SpecError(f"{file}: libraries[{i}] version must be pinned (e.g. 0.24.0), got {lib['version']!r}")
+        roots = lib.get("roots")
+        if not isinstance(roots, list) or not roots or any(not isinstance(r, str) or not r.strip() for r in roots):
+            raise SpecError(f"{file}: libraries[{i}] roots is a non-empty list of import roots, got {roots!r:.60}")
+        if "precedent" in lib and not isinstance(lib["precedent"], str):
+            raise SpecError(f"{file}: libraries[{i}] precedent is a string, got {type(lib['precedent']).__name__}")
+    return libs
+
+
+def covered_roots(libs: list[dict]) -> set[str]:
+    return {_root(r) for lib in libs for r in lib["roots"]}
+
+
+def csharp_library_lines(spec: dict, nb: dict) -> tuple[list[dict], list[str]]:
+    """A standard C# entry's qualified NuGet lines, or the refusal « à qualifier d'abord ».
+
+    CoursIA #34786: the SOTA library first, the BCL only for a `from_scratch` accrétion. A third-party
+    dependency the entry does not qualify blocks the spec; it never falls back to the BCL. A source with
+    no third-party root needs no line: there is nothing to qualify.
+    """
+    file = spec["file"]
+    local = spec.get("local_roots", [])
+    if not isinstance(local, list) or any(not isinstance(r, str) or not r.strip() for r in local):
+        raise SpecError(f"{file}: local_roots is a list of import roots, got {local!r:.60}")
+    try:
+        third_party = third_party_roots(nb, local)
+    except SpecError as exc:
+        raise SpecError(f"{file}: {exc}") from exc
+    libs = spec.get("libraries")
+    if not third_party and libs is None:
+        return [], []
+    if libs is None:
+        raise SpecError(
+            f"{file}: à qualifier d'abord — racines tierces sans ligne « Bibliothèques NuGet » : "
+            f"{', '.join(third_party)} ; la BCL seule n'est plus le défaut (carte "
+            "docs/reference/dotnet-ecosystem-map.md, CoursIA #34786) — ou déclarer from_scratch: true pour une "
+            "accrétion from scratch")
+    validate_libraries(libs, file)
+    missing = [r for r in third_party if r not in covered_roots(libs)]
+    if missing:
+        raise SpecError(
+            f"{file}: à qualifier d'abord — racines tierces sans ligne qualifiée : {', '.join(missing)} "
+            "(ligne de la carte docs/reference/dotnet-ecosystem-map.md, ou local_roots si c'est un helper du dépôt)")
+    return libs, third_party
+
+
+def libraries_section(libs: list[dict], third_party: list[str]) -> str:
+    """The « Bibliothèques NuGet » section: one row per qualified line, derived from the ecosystem map."""
+    rows = [f"| `{'`, `'.join(lib['roots'])}` | {lib['package']} | {lib['version']} | {lib['license']} | "
+            f"{lib['verdict']} | {lib.get('precedent') or 'aucun'} |" for lib in libs]
+    pins = " ; ".join(f"`#r \"nuget: {lib['package']}, {lib['version']}\"`" for lib in libs)
+    roots = ", ".join(f"`{r}`" for r in third_party) or "aucune"
+    return (
+        "## Bibliothèques NuGet\n\n"
+        f"Racines tierces mesurées dans la source : {roots}. Chaque ligne vient de la carte "
+        "[dotnet-ecosystem-map.md](dotnet-ecosystem-map.md) (CoursIA #34786) : paquet, version épinglée, licence, "
+        "verdict, précédent. Une dépendance sans ligne qualifiée bloque la spec (« à qualifier d'abord ») ; elle "
+        "ne retombe pas sur la BCL.\n\n"
+        "| Racine source | Paquet NuGet | Version épinglée | Licence | Verdict | Précédent |\n"
+        "|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n\n"
+        f"Lignes `#r` de tête, une seule fois chacune avant le premier usage : {pins}. Aucune autre "
+        "bibliothèque : ni réseau, ni Lean, ni solveur ni accès au compendium privé."
+    )
+
+
+def no_dependency_section() -> str:
+    """A standard C# twin whose source carries no third-party root: no NuGet line is needed."""
+    return (
+        "## Bibliothèques NuGet\n\n"
+        "Racines tierces mesurées dans la source : aucune (stdlib et helpers du dépôt seulement) — aucune ligne "
+        "NuGet, ni réseau, ni Lean, ni solveur ni accès au compendium privé."
+    )
+
+
+def amorce_section(libs: list[dict], bcl_only: bool = False) -> str:
+    """The specifier's amorce: written and run once under `.net-csharp` before the page goes to the coder."""
+    pins = (" ; ".join(f"`#r \"nuget: {lib['package']}, {lib['version']}\"`" for lib in libs)
+            if libs else ("sans objet — BCL seule" if bcl_only else "sans objet — aucune dépendance tierce"))
+    return (
+        "## Amorce du spécifieur\n\n"
+        "Écrite et exécutée une fois sous `.net-csharp` par le spécifieur, **avant** que la page parte au codeur ; "
+        "une page sans amorce exécutée ne part pas au codeur (spec de portage, ligne 6 bis).\n\n"
+        f"- `#r` de tête, épinglés : {pins}\n"
+        "- Types centraux : <2 ou 3 déclarations (class, record, struct, alias de type) avec leur signature>\n"
+        "- Premier appel : <la ou les lignes qui ouvrent l'usage du paquet> — sortie observée : <sortie>\n"
+        "- Documentation d'API : <pages learn.microsoft.com ou du dépôt amont utiles au codeur>"
+    )
 
 
 def siblings_bullet(sibs: list[str], lang: Lang, folder: str) -> str:
@@ -504,7 +900,14 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
         notes = [render_note(n, ctx) for n in spec.get("notes", [])]
     except SpecError as exc:
         raise SpecError(f"{spec['file']}: {exc}") from exc
-    gap = no_equivalent_bullet(detect_no_equivalent(nb), lang)
+    from_scratch = bool(spec.get("from_scratch"))
+    libs: list[dict] = []
+    third_party: list[str] = []
+    if lang.key == "csharp" and not from_scratch:
+        libs, third_party = csharp_library_lines(spec, nb)
+    # CoursIA #34786: the « Sans équivalent BCL » bullet is for a C# `from_scratch` accrétion only, and
+    # for Rust (std) as before. A standard C# twin states its libraries in the « Bibliothèques NuGet » section.
+    gap = no_equivalent_bullet(detect_no_equivalent(nb), lang) if (lang.key == "rust" or from_scratch) else None
     measured = [alea_bullet(detect_alea(nb), lang), figure_bullet(detect_figures(nb), lang)]
     measured += [gap] if gap else []
     measured.append(siblings_bullet(siblings(m.folder_names, spec["target"], lang), lang, folder))
@@ -513,6 +916,9 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
                         "seulement (le travail d'adaptation du premier portage), sans en copier les sorties.")
     ncode = len(rows)
     readme = spec.get("readme", "ligne du README de série mise à jour")
+    # CoursIA #34786: `BCL seule` is written for a C# `from_scratch` accrétion only; a standard C#
+    # twin's dependencies are the « Bibliothèques NuGet » section; Rust keeps `std seulement`.
+    deps_bullet = spec.get("deps_clause") or (lang.deps_default if (lang.key == "rust" or from_scratch) else None)
     bullets = [
         _rust_acceptance() if lang.key == "rust" else _port_acceptance(),
         *measured,
@@ -523,7 +929,7 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
         "`// TODO etudiant`, sans solution et sans indice AJOUTÉ : les consignes et les indices écrits dans la "
         "source sont conservés.",
         *notes,
-        spec.get("deps_clause") or lang.deps_default,
+        *([deps_bullet] if deps_bullet else []),
         lang.link.format(readme=readme),
         lang.pairs,
         lang.run,
@@ -531,6 +937,14 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     ]
     deps = ", ".join(import_roots(nb)) or "aucun import"
     table = "\n".join(render_row(r) for r in rows)
+    extra = ""
+    if lang.key == "csharp":
+        if libs:
+            extra = "\n\n" + libraries_section(libs, third_party) + "\n\n" + amorce_section(libs)
+        elif from_scratch:
+            extra = "\n\n" + amorce_section([], bcl_only=True)
+        else:
+            extra = "\n\n" + no_dependency_section() + "\n\n" + amorce_section([])
     return (f"{spec['title']}\nGrain: {spec['grain']}\n\nParent : #{spec['parent']}\n\n## Objet\n\n"
             f"{spec.get('objet', '')}\n\n"
             f"- Source Python : `{spec['source']}` ({len(nb.get('cells', []))} cellules, {ncode} code)\n"
@@ -538,7 +952,7 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
             f"- Noyau canonique : {lang.kernel} ; toutes cellules code exécutées.\n\n"
             "## Cellules à porter\n\n"
             f"| Index source | Première ligne (verbatim) | Archétype | {lang.equivalent} |\n|---|---|---|---|\n"
-            f"{table}\n\n## Acceptation\n\n" + "\n".join(f"- {b}" for b in bullets) +
+            f"{table}{extra}\n\n## Acceptation\n\n" + "\n".join(f"- {b}" for b in bullets) +
             f"\n\nDépendances mesurées : {deps}\n\n---\n"
             f"*Depot depuis la spec a blanc (mandat user 20/11) : inventaire de cellules extrait VERBATIM du carnet "
             f"source `{m.sha[:12]}` (arbre `{ctx.ref}` = `{ctx.ref_sha}`) ; ce depot n'affirme aucune valeur "

@@ -213,7 +213,7 @@ Paths are relative to `servers/roo-state-manager/`.
   with its age first. #5057: a plain `read` of `global` (`section:"all"`) serves an index
   of all blocks (lane, question count, age, size — a question line opens with a bold
   `**Q-…**` id) plus the caller's own block (behind a shared server, pass `machineId` and
-  `workspace`). Blocks are capped (4 KB each, 64 KB for the pinned table by default —
+  `workspace`). Blocks are capped (4 KB each, 128 KB for the pinned table by default —
   `ROOSYNC_PINNED_BLOCK_MAX_BYTES`, `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose
   block already exceeds the block cap may
   rewrite it up to its current size; refusals name the numbers.
@@ -673,6 +673,19 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
+- How `workspace` becomes a collection, in this order: its own path-hash ladder (every
+  spelling), then the ladders of its GIT ANCESTORS (#5825 — the main worktree of a linked
+  worktree, the superproject of a submodule, nearest first), then its own content-match,
+  then the ancestors' content-match. A worktree or a submodule of an indexed repository
+  is therefore served from the ancestor's collection, restricted to the requested
+  checkout's subtree: `collection_resolved_by: "git-ancestor"` plus a `workspace_redirect`
+  block naming the served checkout, the git relationship and the path prefix. Results'
+  `file_path` stay relative to the REQUESTED `workspace` (the prefix is stripped), and the
+  corpus is the ancestor's — files that exist only in this checkout's branch are not in it.
+  A plain subdirectory of a repository is not an ancestor: pass the repository root.
+- `collection_not_found` lists `git_ancestors_tried` when the checkout has ancestors that
+  resolved nothing either; the hint then names the two repairs (index the ancestor at its
+  path, or give this checkout its own collection with `index_code_ws` + `bootstrap:true`).
 
 ---
 

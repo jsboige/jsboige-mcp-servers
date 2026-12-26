@@ -1,5 +1,6 @@
 """Offline post-delivery revision admission and delivery tests."""
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -189,6 +190,31 @@ def test_the_revision_section_names_a_count_and_zero_based_indices(monkeypatch, 
                    for a in cmd if a.startswith("body="))
     assert "1 cellule(s)" in comment
     assert "indices (base 0) 1 (code)" in comment
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_a_revision_says_the_kept_conformance_entry_is_stale(monkeypatch, tmp_path, stale):
+    """ms#2304: a kept entry writes nothing, so `with_fresh_conformance` leaves the body as it
+    is; only the revision section can say that the spec moved past the entry."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    trace = Path(args.revise_from)
+    data = json.loads(trace.read_text(encoding="utf-8"))
+    data["create_mode"]["source"] = "Series/New-08-Python.ipynb"
+    trace.write_text(json.dumps(data), encoding="utf-8")
+    entry = "scripts/notebook_tools/rust_conformance.d/new-08.yaml"
+    why = "registry entry stale vs spec (spec modifiée)" if stale else "entry already present"
+    conf = {"todo": False, "file": entry, "why": why, **({"stale_vs_spec": True} if stale else {})}
+    nbci = SimpleNamespace(
+        warm_worktree=lambda path: {},
+        integrate=lambda *a, **kw: {"touched": [], "nav": {}, "readme": {}, "conformance": conf},
+        register_pair=lambda *a, **kw: {"registered": False},
+        find_twin_pair=lambda *a: None, replay_guards=lambda *a: [], red_guards=lambda g: [])
+    monkeypatch.setattr(D, "_load_integrate_module", lambda: nbci)
+    monkeypatch.setattr(D, "delivery_source_drift", lambda *a: ({"drift": "none"}, "base"))
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    line = f"- Entrée de conformité Rust `{entry}` : {why}."
+    assert (line in calls["patched_body"]) is stale
 
 
 # ------------------------------------------------ 20/12, grain #32884 (CoursIA PR #32892)

@@ -45,6 +45,7 @@ import {
   planChannelInboxPage,
   readChannelMailboxFromPg,
   countChannelInboxFromPg,
+  countChannelUnreadPrioritiesFromPg,
   getChannelMessageFromPg,
   lookupChannelMessageInPg,
   readWholeChannelFromPg,
@@ -326,6 +327,15 @@ export interface MessageListItem {
   
   /** Aperçu des premiers caractères du corps */
   preview: string;
+
+  /**
+   * Message armé pour l'autodestruction (#5819). Absent quand le message ne
+   * porte pas l'option — la liste de `read.ts` le rend alors `null`.
+   */
+  auto_destruct?: boolean;
+
+  /** Horodatage ISO-8601 de destruction (#5819). Absent tant que le message vit. */
+  destroyed_at?: string;
 }
 
 /**
@@ -336,7 +346,7 @@ export interface MessageListItem {
  * would depend on which path happened to fill the cache.
  */
 function toInboxListItem(message: Message): MessageListItem {
-  return {
+  const item: MessageListItem = {
     id: message.id,
     from: message.from,
     to: message.to,
@@ -346,6 +356,11 @@ function toInboxListItem(message: Message): MessageListItem {
     status: message.status,
     preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
   };
+  // #5819 : les deux marques d'autodestruction voyagent avec la ligne de liste
+  // (avant ce correctif, `read.ts` les lisait sur une ligne qui ne les portait pas).
+  if (message.auto_destruct !== undefined) item.auto_destruct = message.auto_destruct;
+  if (message.destroyed_at !== undefined) item.destroyed_at = message.destroyed_at;
+  return item;
 }
 
 /**
@@ -881,16 +896,8 @@ export class MessageManager {
   private addToCache(message: Message): void {
     this.inboxFullCache.set(message.id, message);
     if (this.inboxCache) {
-      const listItem: MessageListItem = {
-        id: message.id,
-        from: message.from,
-        to: message.to,
-        subject: message.subject,
-        priority: message.priority,
-        timestamp: message.timestamp,
-        status: message.status,
-        preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
-      };
+      // Même projection que le rebuild complet (toInboxListItem, #5819).
+      const listItem: MessageListItem = toInboxListItem(message);
       // Insert in sorted position (most recent first)
       const insertIdx = this.inboxCache.findIndex(
         item => new Date(message.timestamp).getTime() >= new Date(item.timestamp).getTime()
@@ -913,16 +920,9 @@ export class MessageManager {
     if (this.inboxCache) {
       const idx = this.inboxCache.findIndex(item => item.id === messageId);
       if (idx !== -1) {
-        this.inboxCache[idx] = {
-          id: message.id,
-          from: message.from,
-          to: message.to,
-          subject: message.subject,
-          priority: message.priority,
-          timestamp: message.timestamp,
-          status: message.status,
-          preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
-        };
+        // Même projection que le rebuild complet : destroyMessage (#5819) doit
+        // faire apparaître `destroyed_at` dans la liste servie depuis le cache.
+        this.inboxCache[idx] = toInboxListItem(message);
       }
     }
   }
@@ -2069,6 +2069,95 @@ export class MessageManager {
     }
 
     return { total, unread, read };
+  }
+
+  /**
+   * #5431 volet 2 (a) — the UNREAD priority breakdown of the local mailbox.
+   *
+   * The background tick asks for it every minute: the notification footer
+   * needs the unread count and the URGENT/HIGH counts. It used to read 1,000
+   * unread rows per tick to derive them — a cost proportional to the backlog,
+   * and above 1,000 unread a LOWER bound rather than the truth. One aggregate
+   * row answers all three, next to the 50-row page the tick reads for the
+   * notification diff.
+   *
+   * @returns `{ unread, urgent, high }`, or null when neither PG nor the cache
+   *   can answer — the caller then falls back to the page's own numbers.
+   * @throws `SharedStoreInaccessibleError` on a PG-primary host whose in-memory
+   *   inbox cache is not warm and whose PG cannot answer (#4131 B16: failing
+   *   closed, no GDrive fan-out). The caller catches it and keeps the page's
+   *   own numbers.
+   */
+  async getUnreadPriorityCounts(
+    machineId: string,
+    workspaceId?: string,
+    deep?: boolean
+  ): Promise<{ unread: number; urgent: number; high: number } | null> {
+    const pgReader = getChannelPgReader();
+    if (pgReader) {
+      if (isChannelPgPrimary() && channelPgBreakerOpen()) {
+        if (this.routeChannelPgUnavailable('inbox priority count', 'breaker-open') === 'cache-stale') {
+          return this.countUnreadPrioritiesInCache(this.inboxCache!, this.inboxFullCache, machineId, workspaceId);
+        }
+      } else {
+        const startedAt = Date.now();
+        const pgCounts = await countChannelUnreadPrioritiesFromPg(pgReader, machineId, workspaceId);
+        if (pgCounts !== null) {
+          noteChannelPgReadSuccess();
+          // The line the 24 h reading of the background tick counts (#5431
+          // closure): one per tick, with its duration — the page read logs
+          // its own.
+          logger.info(
+            `[channel-pg] unread priority counts served from PG in ${Date.now() - startedAt}ms ` +
+            `(${pgCounts.unread} unread, ${pgCounts.urgent} URGENT, ${pgCounts.high} HIGH)`
+          );
+          return pgCounts;
+        }
+        noteChannelPgReadFailure();
+        if (this.routeChannelPgUnavailable('inbox priority count', 'pg-failed') === 'cache-stale') {
+          return this.countUnreadPrioritiesInCache(this.inboxCache!, this.inboxFullCache, machineId, workspaceId);
+        }
+        logger.warn('[channel-pg] PG mailbox priority count failed — falling back to GDrive');
+      }
+    }
+
+    const { items, full } = await this.ensureInboxCache({ deep });
+    return this.countUnreadPrioritiesInCache(items, full, machineId, workspaceId);
+  }
+
+  /**
+   * The UNREAD priority breakdown from a cache snapshot (#5431 volet 2 (a)).
+   *
+   * Same snapshot, same recipient and status rules as `countInboxCacheFor`:
+   * a partial cache yields a partial count, and the footer says so (the
+   * "tranche récente du cache" scope note).
+   */
+  private countUnreadPrioritiesInCache(
+    items: MessageListItem[],
+    full: Map<string, Message>,
+    machineId: string,
+    workspaceId: string | undefined
+  ): { unread: number; urgent: number; high: number } {
+    let unread = 0;
+    let urgent = 0;
+    let high = 0;
+
+    for (const item of items) {
+      const fullMsg = full.get(item.id);
+      if (!fullMsg) continue;
+      if (!matchesRecipient(fullMsg.to, machineId, workspaceId)) continue;
+
+      const perReader = perReaderStatus(fullMsg, machineId, workspaceId);
+      const isUnreadForMachine =
+        perReader !== null ? perReader === 'unread' : fullMsg.status === 'unread';
+      if (!isUnreadForMachine) continue;
+
+      unread++;
+      if (fullMsg.priority === 'URGENT') urgent++;
+      else if (fullMsg.priority === 'HIGH') high++;
+    }
+
+    return { unread, urgent, high };
   }
 
   /**

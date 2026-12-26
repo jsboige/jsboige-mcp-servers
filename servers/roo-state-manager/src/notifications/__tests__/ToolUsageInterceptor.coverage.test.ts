@@ -58,13 +58,19 @@ function makeConfig(overrides: Partial<InterceptorConfig> = {}): InterceptorConf
 }
 
 function makeMockMessageManager(
-  unreadItems: Array<{ id: string }> = [],
+  unreadItems: Array<{ id: string; priority?: string }> = [],
   messageMap: Record<string, any> = {}
 ) {
   return {
     readInbox: vi.fn().mockResolvedValue(unreadItems),
     getMessage: vi.fn((id: string) => Promise.resolve(messageMap[id] ?? null)),
     isInboxCachePartial: vi.fn().mockReturnValue(false),
+    // #5431 volet 2 (a) — counts derived from the same items (page and counts agree).
+    getUnreadPriorityCounts: vi.fn(async () => ({
+      unread: unreadItems.length,
+      urgent: unreadItems.filter((m) => m.priority === 'URGENT').length,
+      high: unreadItems.filter((m) => m.priority === 'HIGH').length,
+    })),
   };
 }
 

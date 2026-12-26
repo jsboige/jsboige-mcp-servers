@@ -257,6 +257,27 @@ function unresolvedProbe(workspaceRoot: string, sibling: string): WorkspaceColle
 		hash_resolution: { collection: sibling, basis: 'points' },
 		content_match: { candidates_total: 1, candidates_scanned: 1, match: null },
 		resolved: null, resolved_by: 'none', resolved_vectors: null, resolved_payload_fields: null,
+		git_ancestry: null,
+		writes: 'none',
+	};
+}
+
+/**
+ * #5825 — the probe of a path that owns no collection but reaches one through a
+ * git ancestor (its main worktree, its superproject): another checkout's corpus,
+ * whose paths are relative to THAT root.
+ */
+function ancestorOnlyProbe(workspaceRoot: string, ancestorRoot: string): WorkspaceCollectionProbe {
+	const ancestor = { root: ancestorRoot, relation: 'submodule' as const, path_prefix: 'mcps/internal', via: [`submodule of ${ancestorRoot}`] };
+	return {
+		workspace: workspaceRoot,
+		primary: getWorkspaceCollectionName(workspaceRoot),
+		variants: [], existing: [],
+		hash_resolution: { collection: null, basis: 'points' },
+		content_match: null,
+		resolved: 'ws-ancestor', resolved_by: 'git-ancestor',
+		resolved_vectors: { size: 4, distance: 'Cosine' }, resolved_payload_fields: null,
+		git_ancestry: { ancestors: [ancestor], match: { ...ancestor, resolved: 'ws-ancestor', resolved_by: 'hash' } },
 		writes: 'none',
 	};
 }
@@ -426,6 +447,28 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 		await expect(runWsIndexWriter(deps)).rejects.toThrow(/NEVER bootstraps/);
 		expect(fake.createCalls).toHaveLength(0);
 		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
+	test('#5825 — refuses a collection reached only through a git ancestor: another checkout\'s corpus is never this path\'s write target', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant();
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, probeCollections: async () => ancestorOnlyProbe(ws.root, 'X:/super') });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter(deps)).rejects.toThrow(/never a write target for this path/);
+		expect(fake.createCalls).toHaveLength(0);
+		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
+	test('#5825 — with bootstrap, a git-ancestor-only probe creates THIS path\'s own collection, never writes into the ancestor\'s', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const primary = getWorkspaceCollectionName(ws.root);
+		const fake = new FakeWsQdrant();
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true, probeCollections: async () => ancestorOnlyProbe(ws.root, 'X:/super') });
+		delete (deps as any).collection;
+		const report = await runWsIndexWriter({ ...deps, dryRun: false });
+		expect(report.collection).toBe(primary);
+		expect(fake.createCalls).toEqual([{ collection: primary, body: { vectors: { size: 4, distance: 'Cosine' } } }]);
+		expect(fake.upsertCalls.every(c => c.collection === primary)).toBe(true);
 	});
 
 	test('BOOTSTRAP dry run plans the primary collection but writes nothing (#5197)', async () => {

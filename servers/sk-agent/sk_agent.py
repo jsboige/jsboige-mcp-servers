@@ -5244,12 +5244,19 @@ async def trio_submit(
     max_chars: int,
     corpus: str = "",
     call_timeout_s: float = 600,
+    panel_max_tokens: int | None = None,
 ) -> str:
-    """Start a background trio using configured agent IDs and explicit synthesis bounds."""
+    """Start a background trio using configured agent IDs and explicit synthesis bounds.
+
+    panel_max_tokens caps the output of each writer and critique call; unset,
+    each agent runs under its own cap (a reasoning model can spend it all
+    before writing an answer).
+    """
     try:
         config = TrioConfig.from_agents(
             writers, synthesizer, max_tokens=max_tokens, max_chars=max_chars,
             corpus=corpus, call_timeout_s=call_timeout_s,
+            panel_max_tokens=panel_max_tokens,
         )
         # The same bound reaches the agent call, not only the trio's own wait.
         adapter_options = {}

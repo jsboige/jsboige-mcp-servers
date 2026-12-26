@@ -1264,6 +1264,121 @@ describe('list-conversations', () => {
   });
 
   // ============================================================
+  // roo-extensions#5830 — the PG tier honours `source`.
+  //
+  // The bug (measured on two PG seats, 26/12): `list` with `source: 'roo'`
+  // rendered Claude conversations. The PG tier received the machine and the
+  // window, never the source, and its rows were concatenated as they were —
+  // so a caller asking for Roo got the mixed population, silently.
+  //
+  // The mock below behaves like the SQL WHERE on the `harness` column: it
+  // returns only the rows whose harness is in the allow-list it is handed.
+  // Before the fix the tool handed no allow-list down, so the Claude row came
+  // through a `source: 'roo'` list — the assertion below goes red.
+  // ============================================================
+  describe('handler - PG tier honours `source` (roo-extensions#5830)', () => {
+    const pgRow = (taskId: string, harness: 'roo' | 'zoo' | 'claude') => ({
+      taskId,
+      harness,
+      metadata: {
+        lastActivity: '2026-12-26T10:00:00.000Z',
+        createdAt: '2026-12-26T09:00:00.000Z',
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        machineId: 'myia-web1',
+        dataSource: 'unified-store-pg',
+        source: harness === 'claude' ? 'claude-code' : harness === 'zoo' ? 'zoo-code' : 'roo',
+      },
+      sequence: [],
+    });
+
+    const store = [pgRow('roo-task', 'roo'), pgRow('zoo-task', 'zoo'), pgRow('claude-task', 'claude')];
+
+    beforeEach(() => {
+      mockGetConversationListPgReader.mockReturnValue({ isNull: () => false } as any);
+      mockLoadPgConversationTier.mockReset();
+      // The SQL's behaviour: `harness = ANY($5::text[])` — no allow-list means
+      // every row, an allow-list means the rows it names.
+      mockLoadPgConversationTier.mockImplementation(async (filters: { harness?: string[] } = {}) => {
+        const allowed = filters.harness?.length ? new Set(filters.harness) : null;
+        const skeletons = allowed ? store.filter(row => allowed.has(row.harness)) : [...store];
+        return {
+          status: 'ready',
+          rows_read: skeletons.length,
+          truncated: false,
+          skeletons,
+          epoch1970_filtered: 0,
+        };
+      });
+    });
+
+    afterEach(() => {
+      mockGetConversationListPgReader.mockReturnValue(null);
+      mockLoadPgConversationTier.mockReset();
+      mockLoadPgConversationTier.mockResolvedValue({
+        status: 'ready', rows_read: 0, truncated: false, skeletons: [], epoch1970_filtered: 0,
+      });
+    });
+
+    it('source: roo renders the Roo and Zoo rows, and NO claude row', async () => {
+      const result = await listConversationsTool.handler({ source: 'roo' }, new Map());
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+
+      const sources = conversations.map((c: any) => c.source);
+      expect(sources).toContain('roo');
+      expect(sources).toContain('zoo');
+      expect(sources).not.toContain('claude');
+    });
+
+    it('source: claude renders the claude rows, and NO roo/zoo row', async () => {
+      const result = await listConversationsTool.handler({ source: 'claude' }, new Map());
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+
+      const sources = conversations.map((c: any) => c.source);
+      expect(sources).toContain('claude');
+      expect(sources).not.toContain('roo');
+      expect(sources).not.toContain('zoo');
+    });
+
+    it('the allow-list is handed to the PG tier: roo → roo+zoo, claude → claude', async () => {
+      await listConversationsTool.handler({ source: 'roo' }, new Map());
+      expect(mockLoadPgConversationTier).toHaveBeenCalledWith(
+        expect.objectContaining({ harness: ['roo', 'zoo'] }),
+        expect.anything(),
+      );
+
+      mockLoadPgConversationTier.mockClear();
+      await listConversationsTool.handler({ source: 'claude' }, new Map());
+      expect(mockLoadPgConversationTier).toHaveBeenCalledWith(
+        expect.objectContaining({ harness: ['claude'] }),
+        expect.anything(),
+      );
+    });
+
+    it('source: all asks for everything — NO allow-list rides the query', async () => {
+      await listConversationsTool.handler({ source: 'all' }, new Map());
+      const [filters] = mockLoadPgConversationTier.mock.calls[0] as [{ harness?: string[] }];
+      expect(filters).not.toHaveProperty('harness');
+
+      const result = await listConversationsTool.handler({ source: 'all' }, new Map());
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+      expect(conversations.map((c: any) => c.source).sort()).toEqual(['claude', 'roo', 'zoo']);
+    });
+
+    it('the default source (no argument) is roo — the allow-list is roo+zoo', async () => {
+      await listConversationsTool.handler({}, new Map());
+      expect(mockLoadPgConversationTier).toHaveBeenCalledWith(
+        expect.objectContaining({ harness: ['roo', 'zoo'] }),
+        expect.anything(),
+      );
+    });
+  });
+
+  // ============================================================
   // #3174 — sizeWarning names both bounds (usability, successor of #3171)
   // The warning is the only guidance a caller gets BEFORE paying for a view call.
   // It was recommending max_output_length alone; messageStart/messageEnd is the bound

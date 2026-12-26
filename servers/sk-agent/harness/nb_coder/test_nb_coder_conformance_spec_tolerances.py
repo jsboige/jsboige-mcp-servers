@@ -1760,3 +1760,73 @@ def test_the_expected_line_reaches_the_reviser_through_the_gate_uncut(tmp_path):
     assert json.loads(block) == [{"cell": 1, "severity": "major", "detail": detail}]
     assert "TRONQUÉ" not in block and "ligne attendue côté Rust" in block
     assert nbcd.cited_cells(findings) == [1]
+
+
+# ------------------------------------------------- an unreadable row (ms#2304)
+
+# CoursIA#33156 cell 13, shape for shape: the gap is told in prose, there are not two
+# backticked forms to substitute one for the other.
+_ROW_PROSE_GAP = ("| 1 | la résolution | écart déclaré : la sortie committée est un échec "
+                  "d'environnement, le port imprime la branche de succès | sortie Python |\n")
+_FAILURE = "Erreur lors de la resolution\n"
+_UNREADABLE = "ligne de tolérance illisible (#33156, Tolerances, cellule 1) : « "
+
+
+@pytest.mark.parametrize("port", [_FAILURE, "Solution trouvée : 4 actions\n"])
+def test_an_unreadable_declared_gap_row_is_a_finding_never_a_measure(tmp_path, port):
+    """The port copied the committed failure: the strict measure accepted the copy and would
+    have rejected the success the spec asks for. Copied or not, the cell gets no measure and
+    the finding names the row."""
+    wt = _repo(tmp_path, [_md(), _code([_stream(_FAILURE)]), _code([_stream("fin\n")])],
+               [_md(), _code([_stream(port)]), _code([_stream("fin\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(_ROW_PROSE_GAP),
+                                     spec_ref="#33156")
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c2_text"]
+    assert [(d["id"], d["cell"]) for d in b["divergences"]] == [("c1_text", 1)]
+    text = b["divergences"][0]["text"]
+    assert text.startswith(_UNREADABLE) and "le port imprime la branche de succès" in text
+    assert f"#   - c1_text: {text}" in nbci.render_conformance_yaml(b)
+
+
+def test_an_unreadable_row_writes_no_measure_of_the_text_beside_a_figure(tmp_path):
+    figure = {"output_type": "display_data", "metadata": {},
+              "data": {"text/plain": "<Figure size 640x480 with 1 Axes>", "image/png": "iVBOR"}}
+    cell = _code([_stream("plan trouvé en 4 actions\n"), figure])
+    wt = _repo(tmp_path, [_md(), cell],
+               [_md(), _code([_stream("plan trouvé en 4 actions\n")])])
+    assert [m["id"] for m in nbci.build_conformance_entry(wt, RS, PY)["entry"]["measures"]] \
+        == ["c1_fig1"]
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(_ROW_PROSE_GAP),
+                                     spec_ref="#33156")
+    assert b["entry"]["measures"] == []
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"]
+    assert b["divergences"][0]["text"].startswith(_UNREADABLE)
+
+
+@pytest.mark.parametrize("output,said", [
+    # CoursIA#33899 c3: four literals, over a version banner no measure ever pinned
+    ("python      3.13.16\nnumpy       2.5.3\nmatplotlib  3.11.2\n",
+     ["c1: bannière d'environnement (versions) côté Python, non mesurée"]),
+    ("Temps : 12.5 ms\n", []),          # a duration line only: an anchor, no segment
+])
+def test_an_unreadable_row_over_a_cell_with_nothing_to_measure_says_nothing(
+        tmp_path, output, said):
+    row = ("| 1 | les trois lignes de versions | écart déclaré : `python 3.13.16`, "
+           "`numpy 2.5.2`, `matplotlib 3.10.3` côté Python, `Rust, bibliothèque standard "
+           "seule` côté Rust | sorties Python |\n")
+    wt = _repo(tmp_path, [_md(), _code([_stream(output)])],
+               [_md(), _code([_stream("Rust, bibliothèque standard seule\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(row), spec_ref="#33899")
+    assert b["divergences"] == [] and b["entry"]["measures"] == []
+    assert b["skipped"] == said
+
+
+def test_the_gate_surfaces_an_unreadable_row_on_equal_outputs(tmp_path):
+    nbcd = _driver()
+    src = _nb(tmp_path / "twin.ipynb", [_md(), _code([_stream(_FAILURE)])])
+    built = _nb(tmp_path / "built.ipynb", [_md(), _code([_stream(_FAILURE)])], "rust")
+    assert nbcd.rust_conformance_gate(src, built)["ok"] is True
+    gate = nbcd.rust_conformance_gate(src, built, spec_body=_spec(_ROW_PROSE_GAP),
+                                      spec_ref="#33156")
+    assert gate["ok"] is False and gate["detail"]["cells"] == [1]
+    assert _UNREADABLE in gate["detail"]["findings"][0]["text"]

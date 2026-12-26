@@ -1900,9 +1900,13 @@ export async function handleRooSyncIndexing(
                             resolved_vectors: probe.resolved_vectors,
                             hash_resolution: probe.hash_resolution,
                             content_match: probe.content_match,
+                            // #5825: the git ancestors tried, and the one whose collection served.
+                            git_ancestry: probe.git_ancestry,
                             collection_variants: probe.variants,
                             supplement_collection: supplementCollection,
-                            next: '#4736 P2/P3 — the writer targets `resolved` and mirrors `resolved_vectors` exactly; with no resolution, explicit index_code_ws bootstrap:true creates only `primary_hash` (#5197).',
+                            next: probe.resolved_by === 'git-ancestor'
+                                ? `resolved is reached only through a git ancestor (${probe.git_ancestry?.match?.root}) — what codebase_search serves for this path, but NEVER a write target for it: index_code_ws with bootstrap:true creates this path's own collection (primary_hash), and the reader then serves it by hash.`
+                                : '#4736 P2/P3 — the writer targets `resolved` and mirrors `resolved_vectors` exactly; with no resolution, explicit index_code_ws bootstrap:true creates only `primary_hash` (#5197).',
                         }, null, 2)
                     }]
                 };

@@ -56,7 +56,7 @@ function makeConfig(overrides: Partial<InterceptorConfig> = {}): InterceptorConf
 }
 
 function makeMockMessageManager(
-  unreadItems: Array<{ id: string }> = [],
+  unreadItems: Array<{ id: string; priority?: string }> = [],
   messageMap: Record<string, any> = {},
   inboxCachePartial = false
 ) {
@@ -64,6 +64,14 @@ function makeMockMessageManager(
     readInbox: vi.fn().mockResolvedValue(unreadItems),
     getMessage: vi.fn((id: string) => Promise.resolve(messageMap[id] ?? null)),
     isInboxCachePartial: vi.fn(() => inboxCachePartial),
+    // #5431 volet 2 (a) — the exact counts, as the aggregate would answer
+    // them. Derived from the same items here: the page and the counts agree,
+    // which is the case the pre-existing footer tests describe.
+    getUnreadPriorityCounts: vi.fn(async () => ({
+      unread: unreadItems.length,
+      urgent: unreadItems.filter((m) => m.priority === 'URGENT').length,
+      high: unreadItems.filter((m) => m.priority === 'HIGH').length,
+    })),
   };
 }
 

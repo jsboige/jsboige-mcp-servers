@@ -810,6 +810,108 @@ def test_a_resume_starts_its_branch_from_origin_main_even_without_drift(tmp_path
     assert parent == main and _head(r) != prev
 
 
+def _tip(r: Path, ref: str) -> str:
+    return subprocess.run(["git", "-C", str(r), "rev-parse", ref], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace",
+                          check=True).stdout.strip()
+
+
+def _resume_over_a_hand_made_commit(tmp_path, mo):
+    """A grain branch holding the previous attempt's commit and, on top, one an operator
+    made by hand (a reseal attestation), with a resume of that grain ready to run."""
+    _hered(mo, tmp_path)
+    nbcd = _driver()
+    r, base, main = _ported_repo(tmp_path, None)          # the twin did not move
+    name = nbcd.default_pr_branch(7, PORT)
+    _sh("git", "checkout", "-q", "-b", name, cwd=r)
+    _commit(r, "leftover.txt", {"x": 1}, "previous attempt")
+    op = _commit(r, "scripts/notebook_tools/twin_pairs.d/x.yaml", {"seal": 1}, "reseal by hand")
+    out = tmp_path / "out"
+    out.mkdir()
+    built = _port_file(out, BASE)
+    args, rec = _resumed(out, r, base, None, "pr-integration-red:check-nav-chain")
+    bodies = _stub_delivery(mo, nbcd)
+
+    def deliver():
+        nbcd.stage5_pr(args, rec, r, built, {"issue": 7}, None)
+
+    return nbcd, r, main, name, op, rec, bodies, deliver
+
+
+@pytest.mark.parametrize("already_kept", [False, True])
+def test_a_resume_keeps_the_commits_its_branch_reset_would_drop(tmp_path, capsys, already_kept):
+    """ms#2213: `checkout -B` dropped a hand-made reseal attestation without a word. It is
+    now kept on `<branch>-preserved-<head>` and named in the trace, and the resume still
+    delivers. `already_kept`: a resume that stopped after writing that ref tries again."""
+    mo = pytest.MonkeyPatch()
+    try:
+        nbcd, r, main, name, op, rec, _, deliver = _resume_over_a_hand_made_commit(tmp_path, mo)
+        kept_name = f"{name}-preserved-{op[:10]}"
+        if already_kept:
+            _sh("git", "branch", kept_name, op, cwd=r)
+        deliver()
+    finally:
+        mo.undo()
+
+    assert rec["verdict"] == "pr-created", rec.get("pr")
+    kept = rec["pr"]["preserved"]
+    assert kept["ok"] is True and kept["kept"] == kept_name
+    assert [c.split(" ", 1)[1] for c in kept["commits"]] == ["t: reseal by hand",
+                                                             "t: previous attempt"]
+    assert _tip(r, kept_name) == op
+    assert _tip(r, f"{name}^") == main                    # re-cut on origin/main, as before
+    assert f"kept on {kept_name}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failing, reason", [("for-each-ref", "branch unreadable"),
+                                             ("log", "log unreadable"),
+                                             ("name-taken", "not written")])
+def test_a_resume_does_not_reset_a_branch_whose_commits_it_cannot_keep(tmp_path, failing,
+                                                                       reason):
+    """ms#2213: git cannot read the branch or its commits, or the preservation name holds
+    another commit (never moved): refused, nothing reset, nothing pushed."""
+    mo = pytest.MonkeyPatch()
+    try:
+        nbcd, r, main, name, op, rec, bodies, deliver = _resume_over_a_hand_made_commit(
+            tmp_path, mo)
+        kept_name = f"{name}-preserved-{op[:10]}"
+        if failing == "name-taken":
+            _sh("git", "branch", kept_name, main, cwd=r)
+        real_git = nbcd._git
+
+        def fake_git(wt, *a, **k):
+            if a[0] == failing and any(name in x or op in x for x in a):
+                return 128, "fatal: unreadable"
+            return real_git(wt, *a, **k)
+
+        mo.setattr(nbcd, "_git", fake_git)
+        deliver()
+    finally:
+        mo.undo()
+
+    assert rec["verdict"] == "pr-branch-failed", rec.get("pr")
+    assert rec["pr"]["preserved"]["ok"] is False
+    assert reason in rec["pr"]["preserved"]["reason"]
+    assert _tip(r, name) == op
+    assert _origin_head(r, f"refs/heads/{name}") == "" and not bodies
+    if failing == "name-taken":
+        assert _tip(r, kept_name) == main
+
+
+def test_no_ref_is_written_when_the_reset_drops_nothing(tmp_path):
+    nbcd = _driver()
+    r = _repo(tmp_path)
+    _commit(r, SRC, BASE, "base")
+    name = "nbcoder/auto-7"
+    assert nbcd.keep_reset_dropped(r, name) is None       # no such branch
+    _sh("git", "branch", name, cwd=r)
+    assert nbcd.keep_reset_dropped(r, name) is None       # HEAD already holds it
+    refs = subprocess.run(["git", "-C", str(r), "for-each-ref", "--format=%(refname)",
+                           "refs/heads/nbcoder"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", check=True).stdout.split()
+    assert refs == [f"refs/heads/{name}"]
+
+
 def test_a_failed_rebase_refuses_before_any_branch(tmp_path):
     """An integration replayed on a stale base is not pushed on a guess: the refusal is
     named in the `pr-` family, so the approved build stays resumable."""

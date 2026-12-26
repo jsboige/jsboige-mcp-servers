@@ -762,20 +762,23 @@ def test_ask_engine_options_give_way_to_the_caller():
     assert "--key-container" not in options and "--base-url" in options
 
 
-@pytest.mark.parametrize(("temperature", "free", "load", "reason"), [
-    (60, 12.0, 30.0, ""),
-    (80, 12.0, 30.0, "card at 80 C"),
-    (60, 3.9, 30.0, "free RAM 3.9 GiB"),
-    (60, 12.0, 81.0, "processors at 81 %"),
-    (None, 3.9, 30.0, "free RAM 3.9 GiB"),  # no card to read: the memory still counts
-    (None, None, 95.0, "processors at 95 %"),
-    (None, None, None, ""),
+@pytest.mark.parametrize(("temperature", "free", "commit", "load", "reason"), [
+    (60, 12.0, 30.0, 30.0, ""),
+    (80, 12.0, 30.0, 30.0, "card at 80 C"),
+    (60, 3.9, 30.0, 30.0, "free RAM 3.9 GiB"),
+    (60, 8.5, 11.9, 30.0, "free commit 11.9 GiB"),  # memory looks free, the commit charge does not
+    (60, 12.0, 30.0, 81.0, "processors at 81 %"),
+    (None, 3.9, 30.0, 30.0, "free RAM 3.9 GiB"),  # no card to read: the memory still counts
+    (None, None, 6.0, 30.0, "free commit 6.0 GiB"),
+    (None, None, None, 95.0, "processors at 95 %"),
+    (None, None, None, None, ""),
 ])
-def test_the_conveyor_gives_way_to_the_host(monkeypatch, temperature, free, load, reason):
+def test_the_conveyor_gives_way_to_the_host(monkeypatch, temperature, free, commit, load, reason):
     monkeypatch.setattr(driver, "card_temperature", lambda: temperature)
     monkeypatch.setattr(driver, "free_memory", lambda: free)
+    monkeypatch.setattr(driver, "free_commit", lambda: commit)
     monkeypatch.setattr(driver, "processor_load", lambda: load)
-    args = argparse.Namespace(guard=True, max_temp=80, min_free_gb=4.0, max_load=80)
+    args = argparse.Namespace(guard=True, max_temp=80, min_free_gb=4.0, min_free_commit_gb=12.0, max_load=80)
     assert driver.host_ready(args) == (not reason, reason)
     args.guard = False
     assert driver.host_ready(args) == (True, "")
@@ -783,6 +786,8 @@ def test_the_conveyor_gives_way_to_the_host(monkeypatch, temperature, free, load
 
 def test_the_host_can_be_read_here():
     assert driver.free_memory() > 0
+    commit = driver.free_commit()
+    assert commit > 0 if sys.platform == "win32" else commit is None
     idle, total = driver.processor_ticks()
     assert 0 < idle < total
     load = driver.processor_load(0.2)

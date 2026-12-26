@@ -200,6 +200,36 @@ export interface DashboardFrontmatter {
 
 // === Dashboard Args Schema (unified for all actions) ===
 
+// #5757 — an integer given as a string is read as that integer.
+//
+// The MCP schema published for this tool advertises `messageEnd`, `maxChars` and
+// `intercomLimit` as integers. A client that serialised one of them as a string
+// ("17") was refused with `invalid_type`, and three refusals in a row cost that
+// caller its MCP session (its circuit breaker counts a refused argument as a
+// failure).
+//
+// The read happens in the Zod schema, which stays the single source of truth for
+// the runtime validation AND the published JSON Schema (#1470): the schema
+// published still says `integer`, so a client keeps sending numbers and the
+// server tolerates the string form. `z.coerce.number()` was rejected for this:
+// it also reads "1e3", "" or "0x11" as numbers.
+//
+// Only a string that IS an integer literal is read as one ("17", "+7"). Anything
+// else ("abc", "3.5", "1e3", "", " 17 ") reaches the base schema unchanged and
+// is refused with the current message, carrying its path. The range and
+// integer checks of the base schema still speak: `messageEnd: "0"` is read as
+// 0 and then refused by its `minimum`.
+const INTEGER_LITERAL_RE = /^[+-]?\d+$/;
+
+/** A number schema that also reads an integer given as a string (#5757). */
+function integerLiteral<T extends z.ZodNumber>(base: T) {
+  return z.preprocess(
+    (value: unknown) =>
+      typeof value === 'string' && INTEGER_LITERAL_RE.test(value) ? Number(value) : value,
+    base,
+  );
+}
+
 export const DashboardArgsSchema = z.object({
   action: z.enum(['read', 'write', 'append', 'list', 'delete', 'merge', 'read_archive', 'read_overview', 'refresh', 'update', 'scrub', 'census', 'user_questions'])
     .describe("Action to perform."),
@@ -216,15 +246,15 @@ export const DashboardArgsSchema = z.object({
   // Pour read/update — section semantics depend on action
   section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
     .describe('Read: status, intercom, all, pinned; update: status, pinned; default status.'),
-  intercomLimit: z.number().optional()
+  intercomLimit: integerLiteral(z.number()).optional()
     .describe('Max messages to return (default: all)'),
   // #5342 — a read is bounded in characters, and pages back from messageEnd.
-  maxChars: z.number().int().nonnegative().optional()
+  maxChars: integerLiteral(z.number().int().nonnegative()).optional()
     .describe('read: intercom budget in characters (markdown default 8000, json none); 0 = no limit'),
   // #5727 — .min(1), not .positive(): with target openApi3 zod-to-json-schema emits the
   // draft-04 boolean `exclusiveMinimum: true`, which the Anthropic API rejects (the whole
   // tool is then dropped from the session). .min(1) emits a numeric `minimum: 1`.
-  messageEnd: z.number().int().min(1).optional()
+  messageEnd: integerLiteral(z.number().int().min(1)).optional()
     .describe('read: position (1 = oldest) of the newest message to serve; pages back'),
   mentionsOnly: z.boolean().optional()
     .describe('(read) Only messages mentioning local machine/agent'),
