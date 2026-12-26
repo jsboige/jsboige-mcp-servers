@@ -645,8 +645,13 @@ class RooStateManagerServer {
             if (process.env.WS_INDEX_REFRESH_ENABLED !== 'true') {
                 return; // default off — not a warning, the loop is opt-in per seat
             }
-            const { parseWsRefreshTargets, buildWsRefreshLoopConfig } =
-                await import('./services/code-index/ws-refresh-targets.js');
+            const {
+                parseWsRefreshTargets,
+                buildWsRefreshLoopConfig,
+                parseSupplementRefreshMode,
+                supplementRefreshStatePathFor,
+                decideSupplementRefresh,
+            } = await import('./services/code-index/ws-refresh-targets.js');
             const { targets, error: configError } = parseWsRefreshTargets(process.env);
             if (configError) {
                 logger.warn(`⚠️ [WsRefresh] WS_INDEX_REFRESH_ENABLED=true mais ${configError} — boucle non démarrée`);
@@ -687,11 +692,12 @@ class RooStateManagerServer {
                 );
                 return;
             }
+            const qdrant = getQdrantClient() as any;
             const config = buildWsRefreshLoopConfig(targets, {
                 pollSeconds,
                 writerIdentity: (workspaceRoot) => resolveWsWriterIdentity(workspaceRoot, stateMachineId),
                 runWriter: ({ workspaceRoot, hashPathPrefix, writer }) => runWsIndexWriter({
-                    client: getQdrantClient() as any,
+                    client: qdrant,
                     workspaceRoot,
                     writer,
                     hashPathPrefix,
@@ -703,10 +709,87 @@ class RooStateManagerServer {
                 signal: createWsRefreshDashboardSignal,
                 log: (message) => logger.info(message),
             });
+            // #5821 — the `sup-` collection (Zoo blind spots) had no refresh path at
+            // all: one manual run, then a frozen snapshot. Armed by its own env
+            // (default off, like the loop): WS_INDEX_REFRESH_SUPPLEMENT=own|takeover.
+            const supplementMode = parseSupplementRefreshMode(process.env);
+            if (supplementMode !== 'off') {
+                const [
+                    { runSupplementIndex, readWriterRecord, supplementCollectionName, pickLargestCollection },
+                    { readOriginUrl },
+                    { getWorkspaceCollectionVariants },
+                ] = await Promise.all([
+                    import('./services/code-index/supplement-index.js'),
+                    import('./services/code-index/git-visible.js'),
+                    import('./services/code-index/collection-naming.js'),
+                ]);
+                for (const target of targets) {
+                    const writer = resolveWsWriterIdentity(target.workspaceRoot, stateMachineId);
+                    const remote = await readOriginUrl(target.workspaceRoot);
+                    const collection = supplementCollectionName(remote);
+                    if (!collection) {
+                        logger.warn(
+                            `⚠️ [WsRefresh] supplément de ${target.workspaceRoot} non rafraîchi: ` +
+                            `pas de remote git exploitable (${JSON.stringify(remote)})`
+                        );
+                        continue;
+                    }
+                    const record = await readWriterRecord(qdrant, collection);
+                    const decision = decideSupplementRefresh({
+                        mode: supplementMode,
+                        seatWriter: writer,
+                        sentinelWriter: record?.writer ?? null,
+                    });
+                    if (!decision.arm) {
+                        logger.warn(`⚠️ [SupRefresh] ${target.workspaceRoot} (${collection}) non rafraîchi: ${decision.reason}`);
+                        continue;
+                    }
+                    config.moreWorkspaces = [
+                        ...(config.moreWorkspaces ?? []),
+                        {
+                            workspaceRoot: target.workspaceRoot,
+                            writer,
+                            // Unused by a supplement check — the `sup-` key is the remote.
+                            hashPathPrefix: '',
+                            pollSeconds,
+                            kind: 'supplement' as const,
+                            statePath: supplementRefreshStatePathFor(target.workspaceRoot, targets.length),
+                            runWriter: async () => {
+                                const templateCollection = await pickLargestCollection(
+                                    qdrant,
+                                    getWorkspaceCollectionVariants(target.workspaceRoot)
+                                );
+                                return runSupplementIndex({
+                                    client: qdrant,
+                                    workspaceRoot: target.workspaceRoot,
+                                    writer,
+                                    dryRun: false,
+                                    takeover: decision.takeover,
+                                    templateCollection,
+                                    embeddingModelId: getCodebaseEmbeddingModel(),
+                                    embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
+                                    embed: embedCodebaseTexts,
+                                });
+                            },
+                            signal: createWsRefreshDashboardSignal(writer, 'supplement'),
+                            log: (message: string) =>
+                                logger.info(
+                                    targets.length > 1 && !message.endsWith(`[${target.workspaceRoot}]`)
+                                        ? `${message} [${target.workspaceRoot}]`
+                                        : message
+                                ),
+                        },
+                    ];
+                    logger.info(
+                        `🧩 [SupRefresh] supplément ${collection} de ${target.workspaceRoot} armé ` +
+                        `(mode ${supplementMode}${decision.takeover ? ', takeover' : ''}, writer ${writer})`
+                    );
+                }
+            }
             startWsRefreshLoopWithRetry(config);
             const checks = [config, ...(config.moreWorkspaces ?? [])];
             logger.info(
-                `🔄 [WsRefresh] boucle armée sur ${checks.map((c) => `${c.workspaceRoot} (writer ${c.writer})`).join(', ')} ` +
+                `🔄 [WsRefresh] boucle armée sur ${checks.map((c) => `${c.workspaceRoot} (${c.kind ?? 'ws'}, writer ${c.writer})`).join(', ')} ` +
                 `(poll ${pollSeconds}s)`
             );
         } catch (error) {
