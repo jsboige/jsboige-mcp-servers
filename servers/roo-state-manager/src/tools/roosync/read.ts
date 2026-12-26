@@ -144,7 +144,9 @@ export interface InboxReadTruncation {
   budget_chars: number | null;
   /** Unread rows of the selection that this call did not show. */
   unread_not_shown: number;
-  /** Same call with this `page` / `per_page` serves the next slice; null = nothing left after this call. */
+  /** Same call with this `page` / `per_page` serves the next slice; null = nothing left after this call.
+   *  `page: 1` = the window came back empty over a non-empty selection (the selection shrank under
+   *  the pointer): start of the selection, same window size. */
   resume: { page: number; per_page: number } | null;
 }
 
@@ -188,8 +190,13 @@ function inboxRowCost(msg: MessageListItem, format: 'json' | 'markdown'): number
   return format === 'json' ? JSON.stringify(inboxJsonItem(msg)).length : inboxMarkdownRow(msg).length;
 }
 
-/** #5342 — notice of a cut read: what was served, what is missing, the next call. */
-function buildInboxTruncationNotice(t: InboxReadTruncation): string {
+/**
+ * #5342 — notice of a cut read: what was served, what is missing, the next call.
+ * `unreadSelection`: the selection is `status:"unread"`, which shrinks every
+ * time a row is marked read — the pointer computed on one call then skips rows
+ * (or aims past the end), so the notice says to start over instead.
+ */
+function buildInboxTruncationNotice(t: InboxReadTruncation, unreadSelection = false): string {
   let notice = `> **${t.served_rows} message(s) servi(s) sur ${t.rows_in_selection}** (${t.served_chars} caractères`;
   if (t.budget_chars !== null) notice += `, plafond ${t.budget_chars}`;
   notice += `). ${t.unread_not_shown} non-lu(s) non montré(s).\n`;
@@ -197,6 +204,9 @@ function buildInboxTruncationNotice(t: InboxReadTruncation): string {
     notice += `> Suite : même appel avec \`page:${t.resume.page}, per_page:${t.resume.per_page}\``;
     if (t.budget_chars !== null) notice += ' (ou `maxChars:0` pour lever le plafond)';
     notice += '.\n';
+  }
+  if (unreadSelection) {
+    notice += `> Avec \`status:"unread"\`, marquer des messages lus décale la liste : dans ce cas, refaire le même appel au lieu de suivre le pointeur.\n`;
   }
   return notice;
 }
@@ -422,7 +432,27 @@ Votre inbox est vide pour le moment.
   const served = messages.slice(0, servedCount);
   const servedChars = rowCosts.slice(0, servedCount).reduce((a, b) => a + b, 0);
   let truncation: InboxReadTruncation | undefined;
-  if (messages.length > 0 && servedCount < rowsInSelection) {
+  if (messages.length === 0) {
+    // #5342 — an empty window over a NON-empty selection is a cut read, never
+    // "nothing left for me". How it is reached: `status:"unread"`, a first
+    // slice served, then marked read, then the resume pointer followed — the
+    // selection shrank under the pointer (60 unread, 40 served and marked:
+    // `page:2, per_page:40` now aims past the 20 left, which start at row 1).
+    // Say what remains and point back at page 1. A page past the end of a
+    // stable selection gets the same block: just as true (those rows are in
+    // the selection and were not served here), and the two cannot be told
+    // apart from inside one call. An EMPTY selection leaves nothing out.
+    if (rowsInSelection > 0) {
+      truncation = {
+        served_rows: 0,
+        rows_in_selection: rowsInSelection,
+        served_chars: 0,
+        budget_chars: budget > 0 ? budget : null,
+        unread_not_shown: unreadInSelection,
+        resume: { page: 1, per_page: windowSize }
+      };
+    }
+  } else if (servedCount < rowsInSelection) {
     const nextOffset = windowStart + servedCount;
     const servedUnread = served.filter(m => m.status === 'unread').length;
     truncation = {
@@ -483,7 +513,7 @@ Votre inbox est vide pour le moment.
   }
   // #5342 — a cut read says what it left out BEFORE the rows it served.
   if (truncation) {
-    result += buildInboxTruncationNotice(truncation);
+    result += buildInboxTruncationNotice(truncation, status === 'unread');
   }
   result += '\n';
 
@@ -493,6 +523,9 @@ Votre inbox est vide pour le moment.
     // false negative measured 2026-09-06 (0/0 served next to 421 unreads).
     if (partialView && counts.total === 0) {
       result += `_Zéro dans la tranche récente pour le filtre "${status}" — le pool complet n'a pas été scanné : \`deep: true\` pour mesurer réellement._\n`;
+    } else if (truncation) {
+      // #5342: the selection is NOT empty — the notice above says what remains.
+      result += `_Cette page est vide, mais ${truncation.rows_in_selection} message(s) restent dans la sélection._\n`;
     } else {
       result += `_Aucun message pour le filtre "${status}" sur cette page._\n`;
     }

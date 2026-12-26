@@ -20,7 +20,11 @@
  *    lecture simple, avec le pointeur ; `limit` / `per_page` explicites sont
  *    honorés ;
  *  - le sujet n'est PAS plafonné en JSON (le markdown garde ses 120) ;
- *  - suivre le pointeur jusqu'au bout rend chaque rangée exactement une fois.
+ *  - suivre le pointeur jusqu'au bout rend chaque rangée exactement une fois ;
+ *  - une fenêtre VIDE sur une sélection non vide est une lecture coupée, pas une
+ *    boîte vide (revue ms#2473) : `status:"unread"`, une tranche servie puis
+ *    marquée lue, le pointeur suivi — le bloc dit ce qui reste et ramène à la
+ *    page 1 ; la notice prévient que marquer lu décale la sélection `unread`.
  *
  * Magasin réel sur disque (tmpdir), semé fichier par fichier dans
  * `messages/inbox/` ; seules les coutures processus sont doublées (identité,
@@ -115,8 +119,10 @@ function pad2(n: number): string {
  * Sème `count` messages dans `messages/inbox/` : un toutes les secondes à
  * partir de 10:00:00Z, sujets d'environ 90 caractères, un message sur quatre
  * déjà lu (les autres non lus) — des non-lus non montrés, il y en a.
+ * `allUnread` : aucun déjà lu (le scénario « non-lus marqués lus » a besoin
+ * d'une sélection `unread` qui couvre tout le pool).
  */
-async function seedPool(count: number): Promise<void> {
+async function seedPool(count: number, opts: { allUnread?: boolean } = {}): Promise<void> {
   const dir = path.join(holder.storePath!, 'messages', 'inbox');
   await mkdir(dir, { recursive: true });
   for (let i = 0; i < count; i++) {
@@ -133,7 +139,7 @@ async function seedPool(count: number): Promise<void> {
       body: 'Un corps de message assez long pour que la projection de liste garde cent caracteres de preview et pas un de plus que cela.',
       priority: 'MEDIUM',
       timestamp: seedTimestamp(id),
-      status: (i + 1) % 4 === 0 ? 'read' : 'unread',
+      status: opts.allUnread ? 'unread' : ((i + 1) % 4 === 0 ? 'read' : 'unread'),
     };
     await writeFile(path.join(dir, `${id}.json`), JSON.stringify(message, null, 2), 'utf8');
   }
@@ -144,6 +150,11 @@ type Row = { id: string; subject: string; status: string };
 /** La sélection entière, dans l'ordre servi (oracle : le gestionnaire lui-même). */
 async function oracle(machine = MACHINE): Promise<Row[]> {
   return await holder.manager.readInbox(machine, 'all', undefined, WORKSPACE, undefined, undefined, true);
+}
+
+/** Ce que le filtre `status:"unread"` couvre, dans l'ordre servi (oracle). */
+async function unreadOracle(): Promise<Row[]> {
+  return await holder.manager.readInbox(MACHINE, 'unread', undefined, WORKSPACE, undefined, undefined, true);
 }
 
 /** Ligne de tableau markdown → identifiant. */
@@ -428,5 +439,114 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     const row = markdownRows(md)[0];
     expect(row).toContain(`${subject.slice(0, 120)}...`);
     expect(row).not.toContain(subject.slice(0, 121));
+  });
+
+  // ─── Revue ms#2473 : la sélection `unread` se décale quand on marque lu ───
+
+  /** La phrase de la notice (markdown) sur les sélections `unread` coupées. */
+  const SHIFT_SENTENCE = 'Avec `status:"unread"`, marquer des messages lus décale la liste : dans ce cas, refaire le même appel au lieu de suivre le pointeur.';
+
+  /** Le geste de la lane : la tranche servie est marquée lue par son propre lecteur. */
+  async function markRead(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      expect(await holder.manager.markAsRead(id, `${MACHINE}:${WORKSPACE}`), `mark_read ${id}`).toBe(true);
+    }
+  }
+
+  it('status:"unread" : une fenêtre vide sur une sélection non vide dit ce qui reste (non-lus marqués lus entre deux tranches)', async () => {
+    // 60 non-lus, une première tranche de 40 servie puis marquée lue : il en
+    // reste 20, et le pointeur `page:2, per_page:40` vise maintenant au-delà.
+    await seedPool(60, { allUnread: true });
+
+    const first = await inboxMarkdown({ status: 'unread', maxChars: 0, page: 1, per_page: 40 });
+    const servedIds = markdownIds(first);
+    expect(servedIds).toHaveLength(40);
+    expect(markdownResume(first)).toEqual({ page: 2, per_page: 40 });
+    // Dès la première tranche : la sélection « unread » se décale.
+    expect(first).toContain(SHIFT_SENTENCE);
+
+    await markRead(servedIds);
+    const left = (await unreadOracle()).map((m) => m.id);
+    expect(left).toHaveLength(20);
+
+    // Le pointeur suivi : la réponse dit qu'il en reste, jamais « plus rien pour moi ».
+    const empty = await inboxMarkdown({ status: 'unread', maxChars: 0, page: 2, per_page: 40 });
+    expect(markdownIds(empty)).toEqual([]);
+    expect(empty).not.toContain('Aucun message pour le filtre');
+    expect(empty).toContain('Cette page est vide, mais 20 message(s) restent dans la sélection.');
+    expect(markdownNotice(empty)).toEqual({ served: 0, rows: 20, chars: 0, budget: null, unreadNotShown: 20 });
+    expect(markdownResume(empty)).toEqual({ page: 1, per_page: 40 });
+    expect(empty).toContain(SHIFT_SENTENCE);
+
+    // La reprise rend le reste, entier et sans doublon.
+    const rest = await inboxMarkdown({ status: 'unread', maxChars: 0, page: 1, per_page: 40 });
+    expect(markdownIds(rest)).toEqual(left);
+  });
+
+  it('json : une fenêtre vide sur une sélection non vide porte le bloc truncation (0 servi, non-lus non montrés, reprise page 1), avant messages', async () => {
+    await seedPool(60, { allUnread: true });
+
+    // Sans maxChars : JSON n'a pas de budget par défaut — la page de 40 est entière.
+    const first = await inboxJson({ status: 'unread', page: 1, per_page: 40 });
+    expect(first.messages).toHaveLength(40);
+    expect(first.truncation.resume).toEqual({ page: 2, per_page: 40 });
+
+    await markRead(first.messages.map((m: any) => m.id));
+    const left = (await unreadOracle()).map((m) => m.id);
+    expect(left).toHaveLength(20);
+
+    const empty = await inboxJson({ status: 'unread', page: 2, per_page: 40 });
+    expect(empty.messages).toEqual([]);
+    expect(empty.unread).toBe(20); // les comptes décrivent la sélection actuelle
+    expect(empty.truncation).toEqual({
+      served_rows: 0,
+      rows_in_selection: 20,
+      served_chars: 0,
+      budget_chars: null,
+      unread_not_shown: 20,
+      resume: { page: 1, per_page: 40 },
+    });
+    const keys = Object.keys(empty);
+    expect(keys.indexOf('truncation')).toBeLessThan(keys.indexOf('messages'));
+
+    // La reprise rend le reste, entier et sans doublon.
+    const rest = await inboxJson({ status: 'unread', page: 1, per_page: 40 });
+    expect(rest.messages.map((m: any) => m.id)).toEqual(left);
+  });
+
+  it('une page au-delà d\'une sélection stable dit aussi ce qui reste ; une sélection vide, non', async () => {
+    // Même réponse que le cas précédent, à raison : ces 20 rangées sont dans la
+    // sélection et cet appel ne les a pas servies — un seul appel ne peut pas
+    // distinguer « la sélection a rétréci sous le pointeur » d'une page hors
+    // sélection, et les deux doivent se lire « il en reste », jamais « plus rien ».
+    await seedPool(20, { allUnread: true });
+    const md = await inboxMarkdown({ status: 'unread', page: 2, per_page: 40 });
+    expect(markdownIds(md)).toEqual([]);
+    expect(markdownNotice(md)).toEqual({ served: 0, rows: 20, chars: 0, budget: DEFAULT_READ_INBOX_CHARS, unreadNotShown: 20 });
+    expect(markdownResume(md)).toEqual({ page: 1, per_page: 40 });
+    expect(md).not.toContain('Aucun message pour le filtre');
+    const j = await inboxJson({ status: 'unread', page: 2, per_page: 40 });
+    expect(j.truncation).toMatchObject({ served_rows: 0, rows_in_selection: 20, unread_not_shown: 20, resume: { page: 1, per_page: 40 } });
+
+    // Sélection VIDE (aucun non-lu parmi 20 messages lus) : rien n'est laissé de côté.
+    await markRead((await unreadOracle()).map((m) => m.id));
+    const emptySelection = await inboxMarkdown({ status: 'unread', page: 1, per_page: 40 });
+    expect(emptySelection).not.toContain('message(s) servi(s) sur');
+    expect(emptySelection).toContain('Aucun message pour le filtre "unread" sur cette page.');
+    expect(await inboxJson({ status: 'unread', page: 1, per_page: 40 })).not.toHaveProperty('truncation');
+  });
+
+  it('la mention « marquer lu décale la liste » ne figure que sur une sélection unread coupée', async () => {
+    await seedPool(POOL);
+
+    // Sélection « all » coupée par le budget : la notice, sans la mention.
+    const all = await inboxMarkdown({ deep: true });
+    expect(markdownNotice(all).served).toBeLessThan(POOL);
+    expect(all).not.toContain('décale la liste');
+
+    // Sélection « unread » coupée par `limit` : la mention est là.
+    const unread = await inboxMarkdown({ deep: true, status: 'unread', limit: 5 });
+    expect(markdownIds(unread)).toHaveLength(5);
+    expect(unread).toContain(SHIFT_SENTENCE);
   });
 });

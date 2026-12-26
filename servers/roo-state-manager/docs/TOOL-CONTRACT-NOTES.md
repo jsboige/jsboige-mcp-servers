@@ -391,7 +391,12 @@ Paths are relative to `servers/roo-state-manager/`.
   row or the JSON. A cut read carries a `truncation` block before `messages` (JSON) or a
   notice before the table (markdown): rows served, rows in the selection, how many unread
   rows are not shown, and the exact `page` / `per_page` call that returns the next slice
-  (`resume`). Without `page` / `per_page` / `limit` the read serves 100 rows.
+  (`resume`). Without `page` / `per_page` / `limit` the read serves 100 rows. With
+  `status:"unread"`, marking messages read shrinks the selection and shifts the list: a
+  `resume` pointer followed after that skips rows or lands on an empty page — in that case
+  make the same call again instead of following it. An empty page over a non-empty
+  selection is itself a cut read and carries the block (`served_rows: 0`, the unread rows
+  not shown, `resume` back to `page: 1`); it never reads as an empty inbox.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
