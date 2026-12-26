@@ -6,7 +6,9 @@
  * is this contract: a wrong "present" would tell a future lever it worked, a
  * wrong "absent" would hide that it did. The live bench cannot exercise the
  * "present" branch today (the 2026-06-16 query does not return the answer
- * line), so it is pinned here.
+ * line), so it is pinned here. So is the re-read of ABSENT as UNMEASURED
+ * (ai-01, review of ms#2465): a wrong "unmeasured" hides a lever that did
+ * not work the same way.
  *
  * Measured facts the fixtures encode (ai-01, 2026-12-25/26, `search-semantic.tool.ts`):
  * the answer line is 3279 (`joinFromQdrant(qdrantHits, pgFilters)`); the
@@ -21,6 +23,9 @@ import {
 	describeAnswerLineInResponse,
 	parseLineRange,
 	rankAnswerLineInPage,
+	reReadAbsentAnswer,
+	unindexedAnswerReason,
+	type AnswerLineReading,
 	type RankedPoint,
 } from '../../eval-harness/recorded-answer-measure.js';
 
@@ -132,6 +137,60 @@ describe('describeAnswerLineInResponse', () => {
 			.toBe('unmeasured');
 		expect(describeAnswerLineInResponse(null, ANSWER_FILE, ANSWER_LINE).state).toBe('unmeasured');
 		expect(describeAnswerLineInResponse('not json', ANSWER_FILE, ANSWER_LINE).state).toBe('unmeasured');
+	});
+});
+
+describe('reReadAbsentAnswer', () => {
+	const noHit: AnswerLineReading = { state: 'absent', rank: null, line: 'answer line ABSENT from the 15 results; no hit of the answer file' };
+	const withHit: AnswerLineReading = { state: 'absent', rank: null, line: 'answer line ABSENT from the 6 results; best hit of the answer file: rank 6, score 0.7625, block 2677-2677' };
+
+	it('re-reads ABSENT as UNMEASURED when the index holds nothing that could return the line', () => {
+		// ai-01, review of ms#2465: a target outside the indexed corpus is not a
+		// ranking fact — "absent" would read as a lever that did not work.
+		for (const absent of [noHit, withHit]) {
+			const reading = reReadAbsentAnswer(absent, false);
+
+			expect(reading.state).toBe('unmeasured');
+			expect(reading.rank).toBeNull();
+			expect(reading.line).toBe('unmeasured: the index holds nothing that could return the answer line — the target is outside the indexed corpus (see raw)');
+		}
+	});
+
+	it('keeps ABSENT when the index holds the line: the page cut it (a ranking fact, today\'s reading)', () => {
+		expect(reReadAbsentAnswer(withHit, true)).toBe(withHit);
+	});
+
+	it('keeps ABSENT when the per-file query gave no reading — unknown is not outside', () => {
+		expect(reReadAbsentAnswer(noHit, null)).toBe(noHit);
+	});
+
+	it('never re-reads PRESENT: the response is the reading', () => {
+		const present: AnswerLineReading = { state: 'present', rank: 8, line: 'answer line in the response at rank 8 of 15: score 0.7497' };
+
+		expect(reReadAbsentAnswer(present, false)).toBe(present);
+	});
+});
+
+describe('unindexedAnswerReason', () => {
+	it('says the collection holds no chunk of the answer file (empty page)', () => {
+		expect(unindexedAnswerReason([], ANSWER_FILE, ANSWER_LINE)).toBe('no chunk of the answer file');
+	});
+
+	it('says no chunk covers the line (chunks of the file, but the index stops before the answer)', () => {
+		const page: RankedPoint[] = [
+			{ score: 0.7625, payload: { filePath: ANSWER_PATH, startLine: 2677, endLine: 2677 } },
+			{ score: 0.70, payload: { filePath: ANSWER_PATH, startLine: 2670, endLine: 2674 } },
+		];
+
+		expect(unindexedAnswerReason(page, ANSWER_FILE, ANSWER_LINE)).toBe('no chunk of the answer file covers the line');
+	});
+
+	it('says nothing when a chunk covers the line, backslash spelling included', () => {
+		const page: RankedPoint[] = [
+			{ score: 0.70, payload: { filePath: 'servers\\x\\search-semantic.tool.ts', startLine: 3270, endLine: 3290 } },
+		];
+
+		expect(unindexedAnswerReason(page, ANSWER_FILE, ANSWER_LINE)).toBeNull();
 	});
 });
 
