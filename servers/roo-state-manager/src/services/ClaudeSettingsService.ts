@@ -327,6 +327,30 @@ function authorityStart(value: string): number {
 }
 
 /**
+ * Candidats d'URL d'une chaîne quelconque (#2464). Le motif de #5751 / ms#2455
+ * (`(?:[a-z][a-z0-9+.-]*:\/\/|\/\/)[^\s"'`<>]+`) refaisait, à chaque position
+ * d'une longue suite de lettres ou de caractères de schéma non suivie de
+ * `://`, le balayage gourmand du schéma : coût quadratique, mesuré ici à
+ * 116 ms pour 10 000 lettres et 1 774 ms pour 40 000 — un BASE_URL ou un jeton
+ * de 40 000 caractères bloque le collecteur.
+ *
+ * Le verrou de départ `(?<![a-z0-9+.-])` supprime ces reprises : une position
+ * précédée d'un caractère de schéma ne peut pas ouvrir un candidat, puisque le
+ * candidat a commencé à la PREMIÈRE lettre de la suite. Le groupe `lead`
+ * (`[0-9+.-]*`) rend au texte les caractères de schéma qui précèdent cette
+ * première lettre : le candidat reste celui du motif d'origine, à l'indice et
+ * au texte près (témoin : une sonde différentielle sur 26 formes fixes et
+ * 300 000 chaînes à graine, 0 candidat différent ; 40 000 lettres : 0,4 ms).
+ * Un simple verrou en tête de l'alternative entière N'EST PAS neutre :
+ * `x//user:pw@host/db` n'a alors plus de candidat (le mot de passe sort en
+ * clair) ; posé devant la seule alternative de schéma, le candidat glisse
+ * sur `//u:p@h` (`5https://u:p@h`), qui prend le repli textuel au lieu du
+ * chemin analysé.
+ */
+export const URL_CANDIDATE_RE =
+  /(?<![a-z0-9+.-])([0-9+.-]*)([a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+)|\/\/[^\s"'`<>]+/gi;
+
+/**
  * Masque les credentials des URLs EMBARQUÉES dans une chaîne quelconque
  * (review ms#1706) — indépendant du chemin : la branche `BASE_URL` de
  * `redactValue` ne couvre que les chemins finissant par BASE_URL, donc un
@@ -358,26 +382,34 @@ function authorityStart(value: string): number {
 export function redactUrlCredentials(value: string): string {
   // La seconde alternative prend l'URL RELATIVE AU SCHÈME (`//user:pw@host`) :
   // elle porte le même userinfo, et limitée au schéma elle sortait en clair.
-  return value.replace(/(?:[a-z][a-z0-9+.-]*:\/\/|\/\/)[^\s"'`<>]+/gi, (candidate) => {
-    let url: URL;
-    try {
-      url = new URL(candidate);
-    } catch {
-      // Non parsable en URL complète (port invalide, ponctuation collée, URL
-      // relative au schéma…) : repli textuel sur le SEUL userinfo, mesuré par
-      // la même frontière que le chemin parsé. L'ancien repli coupait au
-      // PREMIER « @ » et publiait le reste du mot de passe (#5751).
-      const span = userinfoSpan(candidate);
-      if (!span) return candidate;
-      const userinfo = candidate.slice(span.start, span.end);
-      // Relative au schème et sans mot de passe (`//user@host`) : la forme est
-      // celle d'une mention ou d'une référence, pas d'un credential — lue telle
-      // quelle. Avec un mot de passe, elle est digérée comme les autres.
-      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate) && !userinfo.includes(':')) return candidate;
-      return candidate.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfo)}>` + candidate.slice(span.end);
-    }
-    return redactUrlCore(candidate, url);
-  });
+  // Dans le motif (cf. URL_CANDIDATE_RE), ses groupes sont ABSENTS : le
+  // candidat est alors le texte entier ; sinon c'est le groupe 2, et le groupe
+  // 1 (`lead`) est rendu tel quel.
+  return value.replace(URL_CANDIDATE_RE, (match: string, lead?: string, candidate?: string) =>
+    candidate === undefined ? redactUrlCandidate(match) : (lead ?? '') + redactUrlCandidate(candidate),
+  );
+}
+
+/** Rédaction d'UN candidat d'URL (chemin parsé ou repli textuel). */
+function redactUrlCandidate(candidate: string): string {
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    // Non parsable en URL complète (port invalide, ponctuation collée, URL
+    // relative au schéma…) : repli textuel sur le SEUL userinfo, mesuré par
+    // la même frontière que le chemin parsé. L'ancien repli coupait au
+    // PREMIER « @ » et publiait le reste du mot de passe (#5751).
+    const span = userinfoSpan(candidate);
+    if (!span) return candidate;
+    const userinfo = candidate.slice(span.start, span.end);
+    // Relative au schème et sans mot de passe (`//user@host`) : la forme est
+    // celle d'une mention ou d'une référence, pas d'un credential — lue telle
+    // quelle. Avec un mot de passe, elle est digérée comme les autres.
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate) && !userinfo.includes(':')) return candidate;
+    return candidate.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfo)}>` + candidate.slice(span.end);
+  }
+  return redactUrlCore(candidate, url);
 }
 
 /**
