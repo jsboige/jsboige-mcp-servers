@@ -33,6 +33,7 @@ import type {
   HarmonizationConfirmationRow,
 } from './types.js';
 import type {
+  DashboardMachineLastSeenRow,
   IUnifiedStoreReader,
   MailboxQueryTiming,
   UnifiedStoreReaderConfig,
@@ -976,6 +977,29 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       content: String(row.content ?? ''),
       tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
       created_at: toIsoString(row.created_at) ?? String(row.created_at),
+    }));
+  }
+
+  /**
+   * #2431 (jsboige-mcp-servers) — the latest dashboard append of every author
+   * machine, in ONE aggregate over the whole journal (every key, archived rows
+   * included: the journal is the permanent record). No per-dashboard read, no
+   * body column — `author_machine` and `created_at` only. The key is returned
+   * RAW; the caller applies the shared normalization
+   * (`normalizeDashboardMachineId`), the same rule the mirror parser uses.
+   */
+  async getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const result = await this.pool.query(
+      `SELECT author_machine, MAX(created_at) AS last_seen
+       FROM roosync_dashboard_messages
+       GROUP BY author_machine`,
+    );
+    return result.rows.map((row: Record<string, unknown>) => ({
+      author_machine: String(row.author_machine),
+      last_seen: toIsoString(row.last_seen) ?? String(row.last_seen),
     }));
   }
 

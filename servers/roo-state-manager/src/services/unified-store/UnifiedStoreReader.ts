@@ -178,6 +178,19 @@ export interface MailboxQueryTiming {
   failed: boolean;
 }
 
+/**
+ * #2431 (jsboige-mcp-servers) — one machine's latest dashboard append, as the
+ * PG journal holds it: the raw `author_machine` column and the newest
+ * `created_at` of its rows (archived rows included — the journal is the
+ * permanent record). The caller normalizes the machine key
+ * (`normalizeDashboardMachineId`).
+ */
+export interface DashboardMachineLastSeenRow {
+  author_machine: string;
+  /** Newest `created_at` of the machine's journal rows, ISO 8601. */
+  last_seen: string;
+}
+
 export interface IUnifiedStoreReader {
   init(): Promise<void>;
   close(): Promise<void>;
@@ -393,6 +406,17 @@ export interface IUnifiedStoreReader {
    */
   getRooSyncPinnedHeads(key: string): Promise<RooSyncPinnedHeadRow[]>;
 
+  /**
+   * #2431 (jsboige-mcp-servers) — the latest dashboard append per author
+   * machine across the WHOLE journal (every dashboard key, archived rows
+   * included): one aggregate query, never a per-dashboard read. A seat whose
+   * GDrive mirror is disabled (kill-switch ROOSYNC_DASHBOARD_MIRROR_REPAIR=0,
+   * roo-extensions#4596) posts to PG only — the mirror classified it UNKNOWN
+   * while it was alive. An unreachable store THROWS (the caller reads that as
+   * "PG unreachable" and falls back to the mirror, naming the source).
+   */
+  getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]>;
+
   // ─── RooSync attachment reads (#3151 §7.5.2) ─────────────────────
 
   /**
@@ -487,6 +511,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getRooSyncDashboardTagCensusRows(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<DashboardTagCensusRow[]> { return []; }
   async getRooSyncDashboardEntryRead(_key: string, _entryId: string): Promise<DashboardEntryRead> { return { found: false }; }
   async getRooSyncPinnedHeads(_key: string): Promise<RooSyncPinnedHeadRow[]> { return []; }
+  async getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
   async scanRooSyncAttachments(_messageId?: string): Promise<RooSyncAttachmentMetadataRow[]> { return []; }

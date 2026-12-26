@@ -43,6 +43,7 @@ import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
+import { normalizeDashboardMachineId } from '../../utils/dashboard-activity.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import {
   isDashboardPgPrimaryEnabled,
@@ -1069,6 +1070,73 @@ export async function listRooSyncDashboardKeysFromPg(): Promise<string[] | null>
       error: String(error),
     });
     return null;
+  }
+}
+
+/**
+ * #2431 — dedicated budget for the machine-presence aggregate. Presence is
+ * read on every `get-status` / `inventory type="status"` / `type="machines"`
+ * call, so the bound is tighter than the key list's (8 s). Past it the caller
+ * reads the mirror, and the answer names the mirror as its source — the main
+ * reader pool's own 15 s connect and statement timeouts would otherwise hold
+ * every status call of an unreachable seat.
+ */
+const MACHINE_PRESENCE_TIMEOUT_MS = 5000;
+
+/**
+ * #2431 (jsboige-mcp-servers) — the latest dashboard append per machine,
+ * read from the PG journal in ONE aggregate query (no per-dashboard read).
+ *
+ * Dashboards are canonical in PG (#4131); a seat whose GDrive mirror is
+ * disabled (ROOSYNC_DASHBOARD_MIRROR_REPAIR=0, roo-extensions#4596) appends
+ * to PG only, so a presence derived from the observer's mirror classified it
+ * UNKNOWN while it was alive and posting. Decision of 25/12 (issue comment
+ * 8064488211): presence is read from PG, the mirror becomes the fallback.
+ *
+ * Gated like the dashboard reads (`getDashboardPgReader`): the read gate is
+ * the under-show protection — a store that was never backfilled must not
+ * present "no row" as a machine's truth.
+ *
+ * @returns Map keyed by the NORMALIZED bare machine id (lowercase, `myia-`
+ *   only — `normalizeDashboardMachineId`, the mirror parser's own rule, so
+ *   both surfaces speak the same keys) → newest journal `created_at` (ISO).
+ *   `null` = no PG story on this seat (gate off, no URL, PG unreachable or
+ *   slower than MACHINE_PRESENCE_TIMEOUT_MS) — the caller reads the mirror as
+ *   before, and names the source. Never throws.
+ */
+export async function readDashboardMachineLastSeenFromPg(): Promise<Map<string, string> | null> {
+  const reader = getDashboardPgReader();
+  if (!reader) return null;
+  const startedAt = Date.now();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // A dedicated instrument family: the #4304 dashboard PG/file ratio counts
+  // `[dashboard-pg] … served from PG` lines, and presence is not a dashboard read.
+  try {
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve(null); }, MACHINE_PRESENCE_TIMEOUT_MS);
+    });
+    const rows = await Promise.race([reader.getRooSyncDashboardMachineLastSeen(), timeout]);
+    if (timedOut || rows === null) {
+      logger.warn(`[presence-pg] aggregate timed out after ${MACHINE_PRESENCE_TIMEOUT_MS}ms — caller falls back to the GDrive mirror`);
+      return null;
+    }
+    const activity = new Map<string, string>();
+    for (const row of rows) {
+      const machineId = normalizeDashboardMachineId(row.author_machine);
+      if (!machineId) continue;
+      const existing = activity.get(machineId);
+      if (!existing || row.last_seen > existing) activity.set(machineId, row.last_seen);
+    }
+    logger.info(`[presence-pg] machine presence served from PG in ${Date.now() - startedAt}ms (${rows.length} author rows, ${activity.size} machines)`);
+    return activity;
+  } catch (error) {
+    logger.warn('[presence-pg] aggregate failed — caller falls back to the GDrive mirror', {
+      error: String(error),
+    });
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
