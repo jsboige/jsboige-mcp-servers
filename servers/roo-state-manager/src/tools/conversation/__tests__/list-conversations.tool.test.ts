@@ -140,8 +140,11 @@ vi.mock('../../../services/unified-store/conversation-list-store.js', () => ({
 import * as fs from 'fs/promises';
 const mockedFs = vi.mocked(fs);
 
+import path from 'path';
+
 // Import du module après les mocks
 import { listConversationsTool } from '../list-conversations.tool.js';
+import { ClaudeStorageDetector } from '../../../utils/claude-storage-detector.js';
 
 describe('list-conversations', () => {
   const mockConversationCache = new Map();
@@ -1681,6 +1684,131 @@ describe('list-conversations', () => {
             totalSize: expect.any(Number)
           }
         });
+      }
+    });
+  });
+
+  // ============================================================
+  // roo-extensions#5830 — the `includeRoo` block served the WHOLE shared cache.
+  //
+  // Second leak of `source: 'roo'` (after ms#2463 fixed the PG tier): the local
+  // cache also holds Claude sessions — background services load them, view/tree
+  // write them back — and `list` with `source: 'roo'` (the default) rendered
+  // them. Measured on ai-01, 26/12: 20/20 rows `source: "claude"` on pages 1 and 8.
+  //
+  // The fix applies the archives' own predicate (the `claude-` prefix) to the
+  // cache block, and stops `source: 'all'` from appending a scanned Claude
+  // session the cache already holds.
+  // ============================================================
+  describe('handler - local cache honours `source` (roo-extensions#5830)', () => {
+    const CLAUDE_ID = 'claude-proj5830--sessabc';
+    const ROO_ID = '20261226-100000-roo-task';
+
+    const cacheEntry = (taskId: string, over: Record<string, unknown> = {}) => ({
+      taskId,
+      metadata: {
+        lastActivity: '2026-12-26T10:00:00.000Z',
+        createdAt: '2026-12-26T09:00:00.000Z',
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        workspace: '/dev/roo-extensions',
+        ...over,
+      },
+    });
+
+    // The shared cache as a real seat holds it: one Claude session (loaded by
+    // background services, metadata.source = 'claude-code') next to one Roo task.
+    const sharedCache = () => new Map<string, any>([
+      [CLAUDE_ID, cacheEntry(CLAUDE_ID, { title: 'cached claude title', source: 'claude-code', dataSource: 'claude' })],
+      [ROO_ID, cacheEntry(ROO_ID, { title: 'roo task title', source: 'roo' })],
+    ]);
+
+    afterEach(() => {
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      mockedFs.readdir.mockReset();
+    });
+
+    it('source: roo (the default) renders the Roo entry only — no claude-* cache entry', async () => {
+      const result = await listConversationsTool.handler({ source: 'roo' }, sharedCache());
+      const _response = JSON.parse(result.content[0].text as string);
+      const taskIds = (_response.conversations ?? _response).map((c: any) => c.taskId);
+
+      expect(taskIds).toContain(ROO_ID);
+      expect(taskIds).not.toContain(CLAUDE_ID);
+      expect(_response.pagination.total_count).toBe(1);
+    });
+
+    it('source: condensation reads the same block: the _cond-* summary is served, the claude-* entry is not', async () => {
+      // Checked for the #5830 review: `condensation` reads the same includeRoo
+      // block, but its own filter (only `_cond-*` rows survive) already kept a
+      // Claude session out — this test pins that no regression reopens it.
+      const cache = sharedCache();
+      const COND_ID = '_cond-workspace-roo-extensions-2026-12-26T10-00-00';
+      cache.set(COND_ID, cacheEntry(COND_ID, { title: 'condensation summary' }));
+
+      const result = await listConversationsTool.handler({ source: 'condensation' }, cache);
+      const _response = JSON.parse(result.content[0].text as string);
+      const taskIds = (_response.conversations ?? _response).map((c: any) => c.taskId);
+
+      expect(taskIds).toEqual([COND_ID]);
+    });
+
+    it('source: all lists a session the cache holds and the Claude scan also finds exactly once', async () => {
+      const actualFs = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      const tmpDir = await actualFs.mkdtemp(path.join(actualOs.tmpdir(), 'rsm-5830-'));
+      try {
+        // One Claude session on disk: scanClaudeSessions builds the SAME taskId
+        // the cache holds (`claude-<projectName>--<uuid>`).
+        const jsonlPath = path.join(tmpDir, 'sessabc.jsonl');
+        await actualFs.writeFile(
+          jsonlPath,
+          JSON.stringify({
+            type: 'user',
+            cwd: '/dev/roo-extensions',
+            message: { role: 'user', content: 'scan first message' },
+          }) + '\n',
+          'utf8'
+        );
+        // The scan derives the skeleton's lastActivity from the file mtime: make
+        // it OLDER than the cache entry's lastActivity so the duplicate sorts
+        // AFTER the cache copy. Before the fix the skeletonMap kept the last of
+        // the two, so the scan copy overwrote the cache copy — the assertion on
+        // firstUserMessage below went red.
+        await actualFs.utimes(
+          jsonlPath,
+          new Date('2026-12-26T09:00:00.000Z'),
+          new Date('2026-12-26T09:30:00.000Z')
+        );
+        vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([
+          { projectPath: tmpDir, projectName: 'proj5830' } as any,
+        ]);
+        // Harmless when the tool reads the real fs (the file is really there);
+        // needed when its fs is the mocked module.
+        mockedFs.readdir.mockResolvedValue(['sessabc.jsonl'] as any);
+
+        // Earlier tests in this file already called the Claude scan (empty seat)
+        // and primed its 5-minute result cache; move the clock past the TTL so
+        // THIS call really scans the temp session.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date(Date.now() + 10 * 60_000));
+        let result: Awaited<ReturnType<typeof listConversationsTool.handler>>;
+        try {
+          result = await listConversationsTool.handler({ source: 'all' }, sharedCache());
+        } finally {
+          vi.useRealTimers();
+        }
+        const _response = JSON.parse(result.content[0].text as string);
+        const rows = (_response.conversations ?? _response).filter((c: any) => c.taskId === CLAUDE_ID);
+
+        expect(rows).toHaveLength(1); // not listed twice
+        expect(_response.pagination.total_count).toBe(2);
+        // The cache copy is the one kept (a local skeleton already loaded wins),
+        // not the scan's duplicate.
+        expect(rows[0].firstUserMessage).toBe('cached claude title');
+      } finally {
+        await actualFs.rm(tmpDir, { recursive: true, force: true });
       }
     });
   });
