@@ -275,8 +275,23 @@ def test_a_keyword_in_a_comment_or_an_unterminated_string_is_prose():
 
 
 def test_an_import_after_an_unterminated_string_on_the_next_line_is_refused():
+    # Python 3.11 does not stop on an unterminated string: the quote comes as an ERRORTOKEN and
+    # what follows is read as code. The reading stops there too, so that the answer of a cell does
+    # not depend on the version of the interpreter (the CI runs 3.11, the seat 3.14).
     with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
         bs.import_roots(notebook(code('s = "abc\nimport numpy')))
+
+
+def test_an_import_after_a_character_python_does_not_know_is_refused():
+    # `x = a $ import numpy`: the `$` is not Python, so the keyword may open a statement after it;
+    # reading it as prose would drop the root without a word
+    with pytest.raises(bs.SpecError, match="cellule 0 non analysable"):
+        bs.import_roots(notebook(code("x = a $ import numpy")))
+
+
+def test_a_character_python_does_not_know_on_another_line_does_not_stop_the_reading():
+    # the reading stops where the text leaves Python; a later line is read as usual
+    assert bs.import_roots(notebook(code("x = a $ b\nimport numpy"))) == ["numpy"]
 
 
 # ---- the four measured detections ---------------------------------------------------------------

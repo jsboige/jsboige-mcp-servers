@@ -554,7 +554,12 @@ sont lues par `ast`, cellule par cellule : chaque instruction `import`/`from` es
 corps illisible — est lue instruction par instruction par le tokeniseur ; le refus « cellule N non
 analysable — imports illisibles » est nommé dès qu'un import n'a pas pu être lu, et « aucune racine »
 n'est jamais écrit à la place. Le mot-clé décide partout où il ouvre une instruction
-(`if True: import numpy; f(`), pas seulement en début de ligne. **Limites de la lecture statique** :
+(`if True: import numpy; f(`), pas seulement en début de ligne. La lecture s'arrête là où le texte
+cesse d'être du Python : une chaîne jamais fermée — Python 3.11 ne s'y arrête pas (la quote y vient
+comme un `ERRORTOKEN` et la suite est lue comme du code) ; la lecture s'y arrête quand même, pour
+que la réponse d'une cellule ne dépende pas de la version de l'interpréteur —, ou un caractère que
+Python ne connaît pas (`$`, `?`) : un mot-clé d'import qui suit un caractère inconnu est refusé,
+jamais compté comme de la prose. **Limites de la lecture statique** :
 `importlib.import_module('x')`, `__import__('x')` et un import écrit sur une ligne de magic IPython
 (`%time import numpy`) ne sont pas vus ; une cellule illisible est à analyser à la main.
 

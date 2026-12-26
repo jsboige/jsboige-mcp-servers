@@ -98,8 +98,13 @@ COMMENT_LINE = re.compile(r"(?m)^[ \t]*#.*")
 IMPORT_WORD = re.compile(r"\b(?:from|import)\b")
 # The opening of a string, prefix included: where an unterminated string starts.
 OPEN_STRING = re.compile(r"(?s)^[ \t\r\n]*[rRbBuUfF]{0,2}(?:\"\"\"|'''|\"|')")
+# A string opening inside a token: Python 3.11 does not stop on an unterminated string, it gives
+# the quote as an ERRORTOKEN (the whole string when a backslash continues it).
+STRING_START = re.compile(r"^[rRbBuUfF]{0,2}[\"']")
 # What stands between two statements in the eyes of the tokenizer.
 _BETWEEN_STATEMENTS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT})
+# Python 3.12 and later tell an operator from a character Python does not know; 3.11 does not.
+_EXACT_TYPE = sys.version_info >= (3, 12)
 
 # A literal seed handed to a generator. Keyword forms included (`default_rng(seed=42)`).
 SEED = re.compile(
@@ -282,29 +287,81 @@ def _offset(src: str, pos: tuple[int, int]) -> int:
     return sum(len(line) + 1 for line in src.split("\n")[: row - 1]) + column
 
 
+def _is_unknown_char(tok: tokenize.TokenInfo) -> bool:
+    """Whether the token is a character Python does not know (`$`, `?`, a backtick).
+
+    Python 3.11 gives it as an ERRORTOKEN; 3.12 and later give it as an operator without an exact
+    type. Such a character means the text around it is not Python: an import keyword that follows
+    it may open a statement, so it cannot be read as prose.
+    """
+    if tok.type == tokenize.ERRORTOKEN:
+        return True
+    return bool(_EXACT_TYPE and tok.type == tokenize.OP and tok.exact_type == tokenize.OP)
+
+
+def _line_start(toks: list[tokenize.TokenInfo], i: int) -> int:
+    """The index of the first token of the logical line that holds the token at `i`."""
+    j = i
+    while j > 0 and toks[j - 1].type not in _BETWEEN_STATEMENTS:
+        j -= 1
+    return j
+
+
 def _tokens_until_error(src: str) -> tuple[list[tokenize.TokenInfo], int, str]:
-    """The tokens of a cell up to its end or the first tokenizing error, where that reading
-    stopped, and the message of that error ("" when the cell was read to its end).
+    """The tokens of a cell up to its end or the first tokenizing error, where the unread text
+    starts, and the message of that error ("" when the cell was read to its end).
 
     The tokens met before an error are sound: a string or a comment closed before it is already
-    told apart from code, which a word match on the raw text cannot do. The offset is the end of
-    the last token met (-1 when there is none): what follows it was not read.
+    told apart from code, which a word match on the raw text cannot do. The offset is where the
+    reading stopped: the end of the last token met, or the start of the token that could not be
+    read (the start of the cell when no token was met).
+
+    Python 3.11 does not stop on an unterminated string: the quote comes as an ERRORTOKEN and
+    what follows is read as code, as if the string were closed. The reading stops there too, so
+    that a cell is read the same way on every version (review of 26/12, third round: the same
+    cell, the same answer, on the 3.11 of the CI and on the 3.14 of the seat).
     """
     toks: list[tokenize.TokenInfo] = []
     failure = ""
+    unread = -1
     gen = tokenize.generate_tokens(io.StringIO(src).readline)
     while True:
         try:
             tok = next(gen)
         except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
             failure = str(exc)
+            unread = _offset(src, toks[-1].end) if toks else 0
             break
-        toks.append(tok)
         if tok.type == tokenize.ENDMARKER:
             break
-    if not toks:
-        return [], -1, failure
-    return toks, _offset(src, toks[-1].end), failure
+        if tok.type == tokenize.ERRORTOKEN and STRING_START.match(tok.string.strip()):
+            failure = "unterminated string literal"
+            unread = _offset(src, tok.start)
+            break
+        toks.append(tok)
+    if unread < 0:
+        unread = len(src)
+    return toks, unread, failure
+
+
+def _unread_text(src: str, unread: int) -> str:
+    """The text the tokenizer did not read, with the string it stopped in taken out.
+
+    A string that was not closed swallows what it swallows: the rest of the cell for a triple-quoted
+    one that never closes, its own line otherwise. The closing of a triple-quoted one is looked for
+    in the text itself, so the reading does not depend on the message of the tokenizer, which
+    differs from one version to the next.
+    """
+    rest = src[unread:] if 0 <= unread < len(src) else ""
+    match = OPEN_STRING.match(rest)
+    if not match:
+        return rest
+    head = match.group(0)
+    quote = head[-3:] if head.endswith(('"""', "'''")) else head[-1]
+    if len(quote) != 3:
+        return rest.partition("\n")[2]
+    end = rest.find(quote, len(head))
+    return "" if end < 0 else rest[end + 3:]
 
 
 def _fragment_imports(src: str) -> tuple[set[str], str]:
@@ -320,13 +377,20 @@ def _fragment_imports(src: str) -> tuple[set[str], str]:
     refuses makes the whole cell unreadable, and so does the keyword in the text the tokenizer did
     not reach (review of 26/12, third round).
     """
-    toks, read_up_to, failure = _tokens_until_error(src)
+    toks, unread, _failure = _tokens_until_error(src)
     roots: set[str] = set()
     i, n = 0, len(toks)
     while i < n:
         tok = toks[i]
-        if tok.type != tokenize.NAME or tok.string not in ("import", "from") \
-                or not _opens_statement(toks[i - 1] if i else None):
+        if tok.type != tokenize.NAME or tok.string not in ("import", "from"):
+            i += 1
+            continue
+        if not _opens_statement(toks[i - 1] if i else None):
+            # The keyword opens no statement: `yield from xs`, `raise E from None`, `x.import`.
+            # Unless the line holds a character Python does not know, in which case the text
+            # around it is not Python at all and the keyword may open a statement after all.
+            if any(_is_unknown_char(t) for t in toks[_line_start(toks, i):i]):
+                return roots, "le mot-clé d'import suit un caractère que Python ne reconnaît pas"
             i += 1
             continue
         parts: list[str] = []
@@ -343,13 +407,8 @@ def _fragment_imports(src: str) -> tuple[set[str], str]:
         roots |= _roots_of(tree)
         i = j + 1
     # What the tokenizer stopped before was not read at all: the keyword is looked for there,
-    # comment lines aside. A string it stopped in is prose, and so is what the string swallows --
-    # to the end of the cell for a triple-quoted one that never closes, its own line otherwise.
-    rest = src[read_up_to:] if 0 <= read_up_to < len(src) else ""
-    if rest and OPEN_STRING.match(rest) and any(
-            words in failure for words in ("multi-line string", "unterminated string literal",
-                                           "unterminated f-string literal")):
-        rest = "" if "multi-line string" in failure else rest.partition("\n")[2]
+    # comment lines aside. What a string it stopped in swallows is prose.
+    rest = _unread_text(src, unread)
     if rest and IMPORT_WORD.search(COMMENT_LINE.sub("", rest)):
         return roots, "mot-clé d'import dans un texte que le tokeniseur n'a pas pu lire"
     return roots, ""
