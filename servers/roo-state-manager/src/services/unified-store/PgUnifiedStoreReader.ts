@@ -549,8 +549,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    */
   async countRooSyncMailbox(
     machineId: string,
-    workspaceId?: string
-  ): Promise<{ total: number; unread: number; read: number }> {
+    workspaceId?: string,
+    opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number; urgent?: number; high?: number }> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
     const pool = this.pool;
@@ -580,6 +581,51 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // predicate are documented there.
     const effectiveUnread = mailboxEffectiveUnreadSql();
     const recipientVisible = mailboxRecipientVisibleSql();
+
+    // #5431 volet 2 (a) — the UNREAD-scoped URGENT/HIGH breakdown, in ONE
+    // aggregate row. The notification footer needs those two numbers every
+    // minute; it used to read 1,000 rows per tick to count them, and above
+    // 1,000 unread the counts it derived were a LOWER bound, not the truth.
+    //
+    // The verdict is written ONCE, in a MATERIALIZED CTE. A CTE referenced
+    // once is merged into the parent query by default (PostgreSQL >= 12), and
+    // a merged expression is evaluated once per reference — five here.
+    // MATERIALIZED forces the separate calculation: one evaluation of the
+    // verdict per candidate row. (Documented behaviour, not a measurement:
+    // read the plan with EXPLAIN on a seat that carries the traffic.)
+    //
+    // The candidate clause, the recipient predicate and the verdict are the
+    // SAME text as the legacy count below — the numbers must agree with the
+    // list the same reader gets, or the footer contradicts the inbox.
+    if (opts?.withPriority) {
+      const priorityResult = await this.timedMailboxQuery(
+        pool,
+        `WITH mailbox AS MATERIALIZED (
+           SELECT priority, (${effectiveUnread}) AS unread
+           FROM roosync_messages
+           WHERE status <> 'archived'
+             AND destroyed_at IS NULL
+             AND to_machine = ANY($1::text[])
+             AND ${recipientVisible}
+         )
+         SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE unread)::int AS unread,
+                COUNT(*) FILTER (WHERE NOT unread)::int AS read,
+                COUNT(*) FILTER (WHERE unread AND priority = 'URGENT')::int AS urgent,
+                COUNT(*) FILTER (WHERE unread AND priority = 'HIGH')::int AS high
+         FROM mailbox`,
+        params,
+      );
+
+      const priorityRow = priorityResult.rows[0] ?? { total: 0, unread: 0, read: 0, urgent: 0, high: 0 };
+      return {
+        total: Number(priorityRow.total) || 0,
+        unread: Number(priorityRow.unread) || 0,
+        read: Number(priorityRow.read) || 0,
+        urgent: Number(priorityRow.urgent) || 0,
+        high: Number(priorityRow.high) || 0,
+      };
+    }
 
     const result = await this.timedMailboxQuery(
       pool,

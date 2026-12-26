@@ -517,6 +517,77 @@ export async function countChannelInboxFromPg(
 }
 
 /**
+ * #5431 volet 2 (a) — the UNREAD priority breakdown of the mailbox, in ONE
+ * aggregate row.
+ *
+ * The notification footer needs three numbers every minute: how many messages
+ * are unread, how many of those are URGENT, how many are HIGH. Reading a page
+ * of 1,000 unread rows to count them made the tick's cost proportional to the
+ * backlog, and above 1,000 unread the counts were a LOWER bound rather than
+ * the truth. The aggregate answers all three from the same candidate clause
+ * and the same verdict as the count above, so the footer and the list agree.
+ *
+ * @returns `{ unread, urgent, high }`, or null when PG is unavailable (the
+ *   caller falls back to the cache, then to the page's own numbers).
+ */
+export async function countChannelUnreadPrioritiesFromPg(
+  reader: IUnifiedStoreReader,
+  machineId: string,
+  workspaceId?: string
+): Promise<{ unread: number; urgent: number; high: number } | null> {
+  try {
+    // Same eligibility rule as countChannelInboxFromPg: a BARE machine id for
+    // the aggregate, the raw id for the row comparison — a count must agree
+    // with the list the same reader gets.
+    const parsedMachineId = parseMachineWorkspace(machineId).machineId;
+    const aggregateEligible = canonicalMachineId(machineId) === parsedMachineId
+      && parsedMachineId !== 'all' && parsedMachineId !== 'All';
+    if (typeof reader.countRooSyncMailbox === 'function' && aggregateEligible) {
+      const counts = await withColdPoolResume(
+        () => reader.countRooSyncMailbox(parsedMachineId, workspaceId, { withPriority: true }),
+        'channel:count'
+      );
+      // A double that predates the breakdown (the method is on the interface,
+      // but several doubles are cast, not typed) answers the legacy shape:
+      // an undefined priority count means "unknown", never "zero" — the
+      // row-counting path below says it instead.
+      if (counts && counts.urgent !== undefined && counts.high !== undefined) {
+        return { unread: counts.unread, urgent: counts.urgent, high: counts.high };
+      }
+    }
+
+    const rows = await withColdPoolResume(
+      () => reader.getRooSyncMailbox(parsedMachineId, { bodyChars: 0 }),
+      'channel:count'
+    );
+    let unread = 0;
+    let urgent = 0;
+    let high = 0;
+
+    for (const row of rows) {
+      const to = row.to_workspace ? `${row.to_machine}:${row.to_workspace}` : row.to_machine;
+      if (!matchesRecipient(to, machineId, workspaceId)) continue;
+
+      // Same verdict source as the count above (perReaderStatus): a row is
+      // unread for THIS reader or it is not counted at all.
+      const effectiveStatus =
+        perReaderStatus(mapRowToMessage(row), machineId, workspaceId) ?? row.status;
+      if (effectiveStatus !== 'unread') continue;
+
+      unread++;
+      if (row.priority === 'URGENT') urgent++;
+      else if (row.priority === 'HIGH') high++;
+    }
+
+    return { unread, urgent, high };
+  } catch (error) {
+    reportChannelPgReadError(reader, error);
+    logger.warn('[channel-pg] mailbox priority count failed — caller should fall back to GDrive', { error: String(error) });
+    return null;
+  }
+}
+
+/**
  * Rows for the pre-listing maintenance sweeps (#4301): auto-archive, expired
  * auto-destruct cleanup, expiry reminders.
  *
