@@ -238,10 +238,14 @@ function redactUrlCore(value: string, parsed: URL): string {
     // userinfo garde la discrimination : deux credentials différents => deux
     // marqueurs différents, sans jamais exposer le raw.
     const span = userinfoSpan(out);
-    const userinfoSecret = span ? out.slice(span.start, span.end) : `${parsed.username}:${parsed.password}`;
-    if (span) {
-      out = out.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfoSecret)}>` + out.slice(span.end);
-    }
+    // Garde (review ms#2455) : un userinfo que l'analyseur lit mais que la
+    // rédaction n'a pas su SITUER dans la chaîne d'origine ne sort jamais tel
+    // quel — la valeur entière part en digest, comme une URL non parsable.
+    // Si elle laissait `out` inchangé, un réglage saisi avec une forme que
+    // `new URL` tolère et `authorityStart` pas publiait son mot de passe.
+    if (!span) return maskSecretValue(value);
+    const userinfoSecret = out.slice(span.start, span.end);
+    out = out.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfoSecret)}>` + out.slice(span.end);
   }
   // Une valeur vide n'est pas un secret : c'est aussi ce qui reste d'un paramètre
   // déjà masqué (la candidate s'arrête au `<` du marqueur). La digérer posait un
@@ -277,7 +281,12 @@ function redactUrlCore(value: string, parsed: URL): string {
  * '@' : un '@' cru dans un mot de passe ne le coupe pas (#5751). Tolérance
  * propre à la rédaction : un « :// » dans l'autorité ne la clôt pas — un mot
  * de passe peut le contenir, et le réviseur doit masquer plus large que
- * l'analyseur ne lit.
+ * l'analyseur ne lit. Limite, dite : ce saut lit PLUS LARGE que l'analyseur
+ * quand l'autorité est déjà close — dans `http://u:p@host://x@y/z` (port vide,
+ * « @ » dans le premier segment du chemin) l'analyseur lit l'autorité
+ * `u:p@host:` et le chemin `//x@y/z`, la rédaction masque `u:p@host://x`
+ * (`http://<…>@y/z`) : sur-masquage du côté sûr, l'hôte part dans le marqueur
+ * et l'empreinte n'est plus celle du seul userinfo.
  */
 function userinfoSpan(value: string): { start: number; end: number } | null {
   const start = authorityStart(value);
@@ -305,10 +314,14 @@ function userinfoSpan(value: string): { start: number; end: number } | null {
  * Début de l'AUTORITÉ d'une URL : après le `scheme://` ANCRÉ EN TÊTE (schéma
  * RFC 3986), ou après le `//` d'une URL relative au schéma. `-1` si la chaîne
  * n'ouvre aucune autorité. L'ancrage compte : `indexOf('://')` trouvait le
- * « :// » d'un mot de passe avant celui du schéma.
+ * « :// » d'un mot de passe avant celui du schéma. En tête, les caractères
+ * ≤ U+0020 (contrôles C0 et espace) sont sautés, parce que `new URL` les
+ * retire avant d'analyser : ancré AVANT eux, le schéma n'était pas trouvé sur
+ * ` https://user:pw@host`, et le userinfo sortait en clair (review ms#2455).
+ * Le décompte les inclut : l'offset rendu est celui de la chaîne d'origine.
  */
 function authorityStart(value: string): number {
-  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(value);
+  const scheme = /^[\u0000-\u0020]*[a-z][a-z0-9+.-]*:\/\//i.exec(value);
   if (scheme) return scheme[0].length;
   return value.startsWith('//') ? 2 : -1;
 }
@@ -333,6 +346,14 @@ function authorityStart(value: string): number {
  * schéma (`user:`) et un chemin opaque — pas d'autorité, pas d'userinfo — et
  * la forme est celle d'un spec de version (`npm:pkg@1.2.3`) : la digérer
  * détruirait la lisibilité du paquet publié.
+ *
+ * HORS PÉRIMÈTRE, dit aussi : dans le REPLI TEXTUEL, un espace, un guillemet
+ * ou un `<` CRU dans le mot de passe coupe la candidate — le mot de passe
+ * reste alors en clair, comme sur `main`. Sur le chemin PARSÉ, ces formes
+ * ne sortent pas non plus : un `/`, `?` ou `#` dans le mot de passe fait
+ * échouer `new URL` (port invalide) et la valeur ENTIÈRE part en digest ; un
+ * espace ou un guillemet, eux, sont percent-encodés par l'analyseur et la
+ * rédaction les masque avec le reste de l'userinfo.
  */
 export function redactUrlCredentials(value: string): string {
   // La seconde alternative prend l'URL RELATIVE AU SCHÈME (`//user:pw@host`) :
