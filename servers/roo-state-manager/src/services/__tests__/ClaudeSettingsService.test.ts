@@ -20,6 +20,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   redactUrlCredentials,
+  URL_CANDIDATE_RE,
   readClaudeSettingsFile,
   projectSettings,
   projectSettingsSafe,
@@ -1449,6 +1450,119 @@ describe('redactValue — a BASE_URL whose userinfo the redaction must read (rev
       expect(out, raw).not.toContain('pw-clear');
       expect(out, raw).not.toContain('bob');
       expect(out, raw).toMatch(/^<set:len=\d+:sha256=[0-9a-f]{8}>$/);
+    }
+  });
+});
+
+// Synthetic credentials only (issue #2464). The candidate pattern was
+// quadratic: on a long run of scheme characters that no `://` closes, the
+// greedy scheme scan restarted at every position. Measured on the pattern of
+// #5751: 116 ms for 10 000 letters, 1 774 ms for 40 000. The linear pattern
+// must cost linear time AND return the candidates of the former one.
+describe('redactUrlCredentials — a linear candidate scan, the same candidates (#2464)', () => {
+  it.each([
+    ['https://bob:pw-clear@host/v1', 'https://<credentials:sha256=aafaf128e1cd6a56>@host/v1'],
+    ['5https://bob:pw-clear@host/v1', '5https://<credentials:sha256=aafaf128e1cd6a56>@host/v1'],
+    ['-https://bob:pw-clear@host/v1', '-https://<credentials:sha256=aafaf128e1cd6a56>@host/v1'],
+    ['.https://bob:pw-clear@host/v1', '.https://<credentials:sha256=aafaf128e1cd6a56>@host/v1'],
+    ['+https://bob:pw-clear@host/v1', '+https://<credentials:sha256=aafaf128e1cd6a56>@host/v1'],
+    ['v2.https://bob:pw-clear@host/v1', 'v2.https://<credentials:sha256=aafaf128e1cd6a56>@host/v1'],
+    ['x//user:pw-clear@host/db', 'x//<credentials:sha256=86266927b9d8960a>@host/db'],
+    ['//user:pw-clear@host/db', '//<credentials:sha256=86266927b9d8960a>@host/db'],
+    ['a//user:pw-clear@host/db', 'a//<credentials:sha256=86266927b9d8960a>@host/db'],
+    ['1//user:pw-clear@host/db', '1//<credentials:sha256=86266927b9d8960a>@host/db'],
+    [
+      'see https://bob:pw-clear@host/v1 and 3ftp://u:p-clear@h/x',
+      'see https://<credentials:sha256=aafaf128e1cd6a56>@host/v1 and 3ftp://<credentials:sha256=6396e3a107ca448f>@h/x',
+    ],
+  ])('returns what the pattern of #5751 returned on %j', (value, expected) => {
+    // Read on the build of the head of ms#2455, BEFORE #2464: the characters
+    // that precede the scheme stay, the candidate and the redaction are the same.
+    expect(redactUrlCredentials(value)).toBe(expected);
+  });
+
+  it('keeps redacting right after a scheme character (a plain lookbehind is not a drop-in)', () => {
+    // Start lock in front of the WHOLE alternation (the one-line fix that was
+    // suggested): `x//user:pw@host/db` has no candidate any more — the password
+    // is published in clear. A lock in front of the scheme alternative alone
+    // changes 399 of 20 000 seeded strings: `5https://u:p@host` yields the
+    // candidate `//u:p@host` (textual fallback instead of the parsed path);
+    // the seeded differential below catches that variant.
+    for (const value of ['x//user:pw-clear@host/db', 'a//user:pw-clear@host/db', '1//user:pw-clear@host/db']) {
+      expect(redactUrlCredentials(value), value).not.toContain('pw-clear');
+    }
+    for (const value of ['5https://bob:pw-clear@host/v1', '-https://bob:pw-clear@host/v1', 'v2.https://bob:pw-clear@host/v1']) {
+      expect(redactUrlCredentials(value), value).not.toContain('pw-clear');
+      expect(redactUrlCredentials(value), value).not.toContain('bob');
+    }
+  });
+
+  // The pattern of #5751 (before #2464), kept here as the witness: both
+  // patterns must yield the same candidates at the same index. The callback
+  // reads the candidate text only, so same candidates means same redaction.
+  const FORMER_CANDIDATE_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|\/\/)[^\s"'`<>]+/gi;
+  // The "obvious" fix — the same pattern behind a start lock: NOT equivalent.
+  const ONE_LINE_LOOKBEHIND_RE = /(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*:\/\/|\/\/)[^\s"'`<>]+/gi;
+
+  function candidates(value: string, re: RegExp, dropTheLead = false): string[] {
+    const out: string[] = [];
+    for (const m of value.matchAll(re)) {
+      // Scheme alternative (group 2): the candidate starts AFTER the lead (group 1).
+      if (dropTheLead && m[2] !== undefined) out.push(`${(m.index ?? 0) + m[1].length}:${m[2]}`);
+      else out.push(`${m.index}:${m[0]}`);
+    }
+    return out;
+  }
+
+  // Deterministic PRNG (mulberry32): the corpus is the same on every run.
+  function mulberry32(seed: number): () => number {
+    let a = seed;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const TOKENS = [
+    ...'abcABZ01+-./:@<>"\' `_~=%', '://', '//', '://u:p@h', 'ab', '12', '.-', '+1', 'a.', 'A-', '',
+  ];
+
+  function sample(rnd: () => number): string {
+    const len = 1 + Math.floor(rnd() * 26);
+    let value = '';
+    for (let i = 0; i < len; i++) value += TOKENS[Math.floor(rnd() * TOKENS.length)];
+    return value;
+  }
+
+  it('yields the candidates of the former pattern on a seeded corpus (a plain lookbehind does not)', () => {
+    const differing: string[] = [];
+    const plainLockDiffers: string[] = [];
+    for (let seed = 1; seed <= 50000; seed++) {
+      const value = sample(mulberry32(seed));
+      const former = candidates(value, FORMER_CANDIDATE_RE);
+      if (candidates(value, URL_CANDIDATE_RE, true).join('|') !== former.join('|')) differing.push(value);
+      if (candidates(value, ONE_LINE_LOOKBEHIND_RE).join('|') !== former.join('|')) plainLockDiffers.push(value);
+    }
+    expect(differing.slice(0, 5)).toEqual([]);
+    // The corpus can tell a non-neutral pattern apart: the witness is not blind.
+    expect(plainLockDiffers.length).toBeGreaterThan(0);
+  });
+
+  it('scans a long run of scheme characters in linear time', () => {
+    // Former pattern, measured: 1 774 ms for 40 000 letters through the
+    // function; 178 s for 400 000 letters and 10.6 s for a run of 100 000
+    // closed by ":// " (pattern alone). The bound is generous on purpose:
+    // the linear scan reads a few milliseconds, a quadratic one cannot
+    // pass it.
+    const inputs = ['a'.repeat(400000), `${'a'.repeat(100000)}:// `, '.-+'.repeat(130000)];
+    for (const value of inputs) {
+      const started = performance.now();
+      const out = redactUrlCredentials(value);
+      const elapsed = performance.now() - started;
+      expect(out).toBe(value);
+      expect(elapsed, `${value.length} characters`).toBeLessThan(1000);
     }
   });
 });
