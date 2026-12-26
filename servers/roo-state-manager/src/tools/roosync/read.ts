@@ -158,8 +158,9 @@ function inboxJsonItem(msg: MessageListItem) {
     status: msg.status,
     timestamp: msg.timestamp,
     preview: msg.preview,
-    destroyed_at: (msg as any).destroyed_at || null,
-    auto_destruct: (msg as any).auto_destruct || null
+    // #5819 : les deux marques sont portées par MessageListItem.
+    destroyed_at: msg.destroyed_at || null,
+    auto_destruct: msg.auto_destruct || null
   };
 }
 
@@ -170,10 +171,10 @@ function inboxMarkdownRow(msg: MessageListItem): string {
   // while bounding a pathological one.
   const maxSubjectLength = 120;
   let shortSubject = msg.subject.length > maxSubjectLength ? msg.subject.substring(0, maxSubjectLength) + '...' : msg.subject;
-  // Auto-destruct indicator (#629)
-  if ((msg as any).destroyed_at) {
+  // Auto-destruct indicator (#629, porté par la ligne de liste depuis #5819)
+  if (msg.destroyed_at) {
     shortSubject = `💀 ${shortSubject}`;
-  } else if ((msg as any).auto_destruct) {
+  } else if (msg.auto_destruct) {
     shortSubject = `⏳ ${shortSubject}`;
   }
   return `| ${msg.id} | ${msg.from} | ${msg.to} | ${shortSubject} | ${getPriorityIcon(msg.priority)} ${msg.priority} | ${getStatusIcon(msg.status)} ${msg.status} | ${formatDate(msg.timestamp)} |\n`;

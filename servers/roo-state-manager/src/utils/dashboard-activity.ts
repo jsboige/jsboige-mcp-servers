@@ -11,6 +11,8 @@
  * Message format: ### [2026-05-03T20:08:15.436Z] myia-po-2024|roo-extensions
  *
  * @module utils/dashboard-activity
+ * @version 3.6.0 (#2431: normalizeDashboardMachineId exported — the PG presence
+ *               aggregate and the mirror parser classify under the same key)
  * @version 3.5.0 (#4344 residual: STALE classification by code — a concluded
  *               machine older than the STALE threshold pays ZERO archive
  *               reads on later calls (verdict cache, 24h re-verify), and a
@@ -148,6 +150,25 @@ export function clearMachineVerdictsForTests(): void {
 export const DEFAULT_ACTIVITY_THRESHOLD_MS = 8 * 60 * 60 * 1000;
 
 /**
+ * The machine key a dashboard author field denotes: the bare machine id,
+ * lowercased.
+ *
+ * #3695: old header format `machine:workspace|path` (pre-v3 authors, fossilized
+ * on dashboards like workspace-c--dev-CoursIA-2, 30/08) must not create phantom
+ * `machine:workspace` activity keys that the current format never updates.
+ *
+ * #2431 (jsboige-mcp-servers): shared by the mirror parser
+ * (extractMachineActivity) and the PG presence aggregate
+ * (readDashboardMachineLastSeenFromPg), so a machine is classified under the
+ * same key whichever surface answered. `null` when the field does not name a
+ * fleet machine (`myia-` only).
+ */
+export function normalizeDashboardMachineId(authorField: string): string | null {
+	const machineId = authorField.split('|')[0].split(':')[0].toLowerCase().trim();
+	return machineId.startsWith('myia-') ? machineId : null;
+}
+
+/**
  * Extract last-seen timestamp per machine from one or more dashboard contents.
  *
  * @param dashboardContent - A single dashboard string OR a list of dashboard strings
@@ -168,12 +189,8 @@ export function extractMachineActivity(dashboardContent: string | string[]): Map
 			const timestamp = match[1];
 			const authorField = match[2];
 
-			// #3695: old header format `machine:workspace|path` (pre-v3 authors,
-			// fossilized on dashboards like workspace-c--dev-CoursIA-2, 30/08)
-			// must not create phantom `machine:workspace` activity keys that the
-			// current format never updates — normalize to the bare machine id.
-			const machineId = authorField.split('|')[0].split(':')[0].toLowerCase().trim();
-			if (!machineId.startsWith('myia-')) continue;
+			const machineId = normalizeDashboardMachineId(authorField);
+			if (!machineId) continue;
 
 			const existing = activity.get(machineId);
 			if (!existing || timestamp > existing) {

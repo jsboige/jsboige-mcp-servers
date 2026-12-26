@@ -48,8 +48,25 @@ type InboxNotificationItem = Pick<MessageListItem, 'id' | 'from' | 'subject' | '
 const BACKGROUND_CHECK_INTERVAL_MS = 60_000;
 /** Initial delay before first background check (ms) */
 const BACKGROUND_CHECK_INITIAL_DELAY_MS = 5_000;
-/** Window asked by the tick: with a page, the reader applies the `unread` filter in SQL instead of transferring the whole mailbox. */
-export const BACKGROUND_UNREAD_PAGE_SIZE = 1_000;
+/**
+ * Window asked by the tick: with a page, the reader applies the `unread`
+ * filter in SQL instead of transferring the whole mailbox.
+ *
+ * #5431 volet 2 (a) — 50 rows, not 1,000. The page is only the base of the
+ * id-diff (which ids the tick has not announced yet). The numbers the footer
+ * displays come from ONE aggregate row (`getUnreadPriorityCounts`), asked for
+ * ONLY when the page comes back FULL: a page that is not full holds every
+ * unread message, so its own numbers are already the truth and the aggregate
+ * would be a second query for the same figures (measured on ai-01, 25/12).
+ * Reading 1,000 rows every minute was the cost the issue measured — 26 400
+ * background reads/day on ai-01 (17/12) — and above 1,000 unread the counts
+ * derived from that page were a lower bound, not the truth.
+ *
+ * Trade-off, as decided on the issue: if more than 50 messages arrive within
+ * one minute, the overflow gets no push notification from the tick — the page
+ * only ever holds the 50 newest — but it is still counted in the footer.
+ */
+export const BACKGROUND_UNREAD_PAGE_SIZE = 50;
 /** Max unread count displayed in footer before capping */
 const DEFAULT_MAX_COUNT = 5;
 
@@ -285,6 +302,26 @@ export class ToolUsageInterceptor {
           BACKGROUND_UNREAD_PAGE_SIZE
         );
 
+        // #5431 volet 2 (a) — the exact counts, from ONE aggregate row — but
+        // ONLY when the page above came back FULL. A page that is not full
+        // holds every unread message, so its own numbers are already exact
+        // and the aggregate would be a second query for the same figures.
+        // Measured on ai-01 (25/12): the aggregate costs what the legacy count
+        // costs (a second query on every tick), and `LIMIT 50` changes the
+        // page plan when the mailbox is quiet — a full page is the case where
+        // the aggregate brings something.
+        let priorityCounts: { unread: number; urgent: number; high: number } | null = null;
+        if (messages.length >= BACKGROUND_UNREAD_PAGE_SIZE) {
+          try {
+            priorityCounts = await this.messageManager.getUnreadPriorityCounts(
+              this.config.machineId,
+              getLocalWorkspaceId()
+            );
+          } catch (error) {
+            console.error('⚠️ [ToolUsageInterceptor] Unread priority count failed:', error);
+          }
+        }
+
         // Only notify about messages we haven't already notified about
         const newToNotify = messages.filter(m => !this.notifiedMessageIds.has(m.id));
 
@@ -297,7 +334,7 @@ export class ToolUsageInterceptor {
         }
 
         // Build footer for all unread messages (not just new ones) — #2192
-        this.updatePendingFooter(messages);
+        this.updatePendingFooter(messages, priorityCounts);
       }
 
       // #3226(a): global dashboard notification check — same tick, one extra
@@ -400,11 +437,20 @@ export class ToolUsageInterceptor {
   /**
    * Build the notification footer string from unread messages.
    * Called from background check — never on hot path.
+   *
+   * #5431 volet 2 (a) — `counts` carries the exact unread/URGENT/HIGH
+   * numbers from the aggregate row; without it the page's own numbers are
+   * used — exact while the page is not full (it then holds every unread
+   * message), a LOWER bound when the aggregate failed on a full page.
    * @private
    */
-  private updatePendingFooter(messages: InboxNotificationItem[]): void {
+  private updatePendingFooter(
+    messages: InboxNotificationItem[],
+    counts?: { unread: number; urgent: number; high: number } | null
+  ): void {
     const footerEnabled = process.env.NOTIFICATIONS_FOOTER_ENABLED !== 'false';
-    if (!footerEnabled || messages.length === 0) {
+    const unread = counts ? counts.unread : messages.length;
+    if (!footerEnabled || unread === 0) {
       this.pendingFooter = null;
       this.lastUnreadCount = 0;
       return;
@@ -417,11 +463,11 @@ export class ToolUsageInterceptor {
     const maxCount = Number.isFinite(parsedMaxCount) && parsedMaxCount > 0 ? parsedMaxCount : DEFAULT_MAX_COUNT;
     const workspace = getLocalWorkspaceId();
     const machineId = this.config.machineId;
-    const count = messages.length;
+    const count = unread;
     this.lastUnreadCount = count;
 
-    const urgentCount = messages.filter(m => m.priority === 'URGENT').length;
-    const highCount = messages.filter(m => m.priority === 'HIGH').length;
+    const urgentCount = counts ? counts.urgent : messages.filter(m => m.priority === 'URGENT').length;
+    const highCount = counts ? counts.high : messages.filter(m => m.priority === 'HIGH').length;
     const capped = count > maxCount;
     const displayCount = capped ? `${maxCount}+` : String(count);
 

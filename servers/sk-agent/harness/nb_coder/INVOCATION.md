@@ -543,8 +543,10 @@ qu'il en dit sur le blob qu'il cite :
 - les figures : une cellule **exécutée** se mesure à ses sorties (une sortie `image/*`) ; le motif
   `plt.` / `sns.` / `.plot(` ne décide que pour une cellule non exécutée (SVG attendu), sinon la
   phrase mesurée « la source ne trace aucune figure » ;
-- les bibliothèques sans équivalent BCL / std (scipy `entropy`/`rel_entr`, cvxpy, mpmath, networkx,
-  torch…) : « réimplémentation fidèle, jamais une substitution » ;
+- les bibliothèques sans équivalent std (scipy `entropy`/`rel_entr`, cvxpy, mpmath, networkx,
+  torch…) : « réimplémentation fidèle, jamais une substitution » — **mode Rust et mode C#
+  `from_scratch` seulement** (CoursIA #34786 : côté C#, une dépendance tierce se qualifie par une
+  ligne de la carte `docs/reference/dotnet-ecosystem-map.md` ; la BCL seule n'est plus le défaut) ;
 - la fratrie : jumeaux du même langage déjà dans le dossier (`ls-tree`), ou « premier de sa série ».
 
 Refus mesurés (entrée non écrite, les autres le sont, sortie 2) : entrée qui n'est pas un objet,
@@ -552,6 +554,35 @@ clé requise absente ou `lang` inconnu (vérifiés avant toute lecture de l'arbr
 n'est pas un carnet JSON UTF-8 ; cible déjà sur le ref ; en mode C#, jumeau Rust présent ; en mode
 Rust, jumeau C# **absent** (prérequis du portage Rust, levable par `allow_no_csharp` avec le motif
 dans les notes). Un `--out` qui contient le fichier de specs lui-même est refusé (sortie 1).
+
+**Lecture des imports (CoursIA #34786, revues des 25 et 26/12).** Les racines tierces d'une source
+sont lues par `ast`, cellule par cellule : chaque instruction `import`/`from` est lue, y compris
+`import os, numpy` (tous les modules d'une ligne), un import dans un bloc, une importation relative
+(`level > 0` = locale). Une cellule qui n'est pas un module — un fragment, une cellule magique, un
+corps illisible — est lue instruction par instruction par le tokeniseur ; le refus « cellule N non
+analysable — imports illisibles » est nommé dès qu'un import n'a pas pu être lu, et « aucune racine »
+n'est jamais écrit à la place. Le mot-clé décide partout où il ouvre une instruction
+(`if True: import numpy; f(`), pas seulement en début de ligne. La lecture s'arrête là où le texte
+cesse d'être du Python : une chaîne jamais fermée — Python 3.11 ne s'y arrête pas (la quote y vient
+comme un `ERRORTOKEN` et la suite est lue comme du code) ; la lecture s'y arrête quand même, pour
+que la réponse d'une cellule ne dépende pas de la version de l'interpréteur —, ou un caractère que
+Python ne connaît pas (`$`, `?`) : un mot-clé d'import qui suit un caractère inconnu est refusé,
+jamais compté comme de la prose. **Limites de la lecture statique** :
+`importlib.import_module('x')`, `__import__('x')` et un import écrit sur une ligne de magic IPython
+(`%time import numpy`) ne sont pas vus ; une cellule illisible est à analyser à la main.
+
+**Mode C# — la bibliothèque SOTA d'abord (CoursIA #34786, paroles du mainteneur 25/12).** Une entrée
+C# standard porte `libraries` : une ligne par paquet `{"roots": [...], "package", "version",
+"license", "verdict", "precedent"}` (version épinglée obligatoire, `precedent` facultatif), dérivée de
+la carte `docs/reference/dotnet-ecosystem-map.md`. Le corps porte alors la section « Bibliothèques
+NuGet » (racine source, paquet, version épinglée, licence, verdict, précédent) et la section « Amorce
+du spécifieur » (ligne 6 bis de la spec Rust : écrite et exécutée une fois sous `.net-csharp` par le
+spécifieur, **avant** que la page parte au codeur ; une page sans amorce exécutée ne part pas au
+codeur). Refus « à qualifier d'abord » (l'entrée seule, sortie 2) : racine tierce de la source
+(stdlib et `local_roots` exclus) sans ligne qualifiée, ligne incomplète, version non épinglée. Une
+source sans racine tierce n'a besoin d'aucune ligne (section « aucune »). `from_scratch: true` déclare
+une accrétion « from scratch » : la BCL seule s'écrit pour elle, les lignes `libraries` sont ignorées
+— c'est le seul cas où « BCL seule » s'écrit côté C#.
 
 ```bash
 python -X utf8 nb_coder_blank_spec.py --repo <checkout CoursIA> --specs specs.json --out <dossier>

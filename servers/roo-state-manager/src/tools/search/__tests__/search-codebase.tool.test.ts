@@ -3486,6 +3486,119 @@ describe('#3344 transport resilience + hash convergence', () => {
 	});
 
 	// ============================================================
+	// #5824 — directory_prefix on a bounded pool: enlarged retry, thin-match warning
+	// ============================================================
+	describe('handleCodebaseSearch - directory_prefix on a bounded pool (#5824)', () => {
+		beforeEach(() => {
+			process.env.EMBEDDING_API_KEY = 'test-key';
+			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 1000 });
+			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
+			resetCodebaseEmbeddingBreaker();
+			resetCodebaseEmbeddingClient();
+		});
+
+		afterEach(() => {
+			delete process.env.EMBEDDING_API_KEY;
+			resetCodebaseEmbeddingBreaker();
+		});
+
+		const wsPoint = (filePath: string, score = 0.8) => ({
+			score,
+			payload: { filePath, codeChunk: `chunk of ${filePath}`, startLine: 1, endLine: 2 }
+		});
+
+		test('a prefix that empties the first pool retries once over the over-fetch cap and returns the hits found there', async () => {
+			// limit 6 -> first pool queryLimit = min(max(18, 60), 500) = 60; the retry
+			// goes to PREFIX_OVERFETCH_CAP = 500.
+			mockQdrant.query
+				.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
+				.mockResolvedValueOnce({
+					points: [
+						wsPoint('src/a.ts', 0.9),
+						wsPoint('docs/harness/clean-cycle-exit.md', 0.82),
+						wsPoint('docs/harness/x.md', 0.81),
+					]
+				});
+
+			const result = await handleCodebaseSearch({ query: 'clean cycle exit postcondition', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results.map((r: any) => r.file_path).sort()).toEqual([
+				'docs/harness/clean-cycle-exit.md',
+				'docs/harness/x.md',
+			]);
+			expect(parsed.directory_prefix_filter).toMatchObject({
+				prefix: 'docs',
+				query_limit: 500,
+				retried_from_query_limit: 60,
+				candidates_matched: 2,
+				candidates_filtered_out: 1,
+			});
+			expect(mockQdrant.query).toHaveBeenCalledTimes(2);
+			expect(mockQdrant.query.mock.calls[1][1].limit).toBe(500);
+			expect(parsed.directory_prefix_warning).toBeUndefined();
+		});
+
+		test('a retry that finds nothing stays at 0 results, with the warning naming the retried pool', async () => {
+			mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts'), wsPoint('src/b.ts')] });
+			const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results_count).toBe(0);
+			expect(mockQdrant.query).toHaveBeenCalledTimes(2);
+			expect(parsed.directory_prefix_filter).toMatchObject({
+				query_limit: 500,
+				retried_from_query_limit: 60,
+				candidates_matched: 0,
+				candidates_filtered_out: 2,
+			});
+			expect(parsed.directory_prefix_warning).toMatch(/excluded all 2 candidate/);
+			expect(parsed.directory_prefix_warning).toMatch(/retried from 60/);
+		});
+
+		test('a prefix that keeps 1 candidate of 10 (10 %) with limit 10 warns instead of answering silently (p30 shape)', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [
+					wsPoint('mcps/internal/servers/jupyter-mcp-server/package.json', 0.55),
+					...Array.from({ length: 9 }, (_, i) => wsPoint(`src/file${i}.ts`, 0.9)),
+				]
+			});
+			// min_score 0.3 keeps the off-topic candidate: package.json takes the ×0.75
+			// data-file malus (0.55 -> 0.41), under the 0.5 default.
+			// The prefix directory itself does not exist on disk; the matched file stays
+			// reachable (existsSync is false on the bare prefix path only).
+			mockExistsSync.mockImplementation((p: any) => !String(p).endsWith('jupyter-mcp-server'));
+			const result = await handleCodebaseSearch({
+				query: 'papermill async job logs progress notebook execution timeout',
+				workspace: '/ws',
+				directory_prefix: 'mcps/internal/servers/jupyter-mcp-server',
+				limit: 10,
+				min_score: 0.3,
+			});
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results_count).toBe(1);
+			expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+			expect(parsed.directory_prefix_filter).toMatchObject({ candidates_matched: 1, candidates_filtered_out: 9 });
+			expect(parsed.directory_prefix_warning).toMatch(/kept only 1 of 10 candidate/);
+			expect(parsed.directory_prefix_warning).toMatch(/no directory 'mcps\/internal\/servers\/jupyter-mcp-server' exists under/);
+		});
+
+		test('a normal partial match (5 of 24, limit 8) carries no warning', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [
+					...Array.from({ length: 5 }, (_, i) => wsPoint(`scripts/git/f${i}.py`, 0.8)),
+					...Array.from({ length: 19 }, (_, i) => wsPoint(`src/f${i}.ts`, 0.8)),
+				]
+			});
+			const result = await handleCodebaseSearch({ query: 'scripts git', workspace: '/ws', directory_prefix: 'scripts/git', limit: 8 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.directory_prefix_filter).toMatchObject({ candidates_matched: 5, candidates_filtered_out: 19 });
+			expect(parsed.directory_prefix_warning).toBeUndefined();
+		});
+	});
+
+	// ============================================================
 	// #2609 V2(a) — query-time block expansion
 	// ============================================================
 	describe('block expansion (#2609 V2(a))', () => {

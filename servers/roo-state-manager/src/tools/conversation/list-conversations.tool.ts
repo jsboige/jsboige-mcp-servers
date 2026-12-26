@@ -3,7 +3,7 @@
  */
 
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import type { StoredConversation } from '../../services/unified-store/types.js';
+import type { Harness, StoredConversation } from '../../services/unified-store/types.js';
 import { SkeletonCacheService } from '../../services/skeleton-cache.service.js';
 import {
     getConversationListPgReader,
@@ -566,6 +566,17 @@ export const listConversationsTool = {
         const includeCondensation = source === 'condensation';
         const includeRoo = source === 'roo' || source === 'all' || includeCondensation;
         const includeClaude = source === 'claude' || source === 'all';
+        // roo-extensions#5830 — the PG tier honours `source` in ITS WHERE, so
+        // the allow-list must be handed down: the tier used to contribute every
+        // row it read, and a `source: 'roo'` list rendered Claude conversations
+        // on a PG seat (measured on two seats, 26/12). The mapping mirrors the
+        // local tiers: the Roo/Zoo task directories are the `source: 'roo'`
+        // population (the dual-write maps a zoo-code task to harness 'zoo'),
+        // Claude's own sessions to harness 'claude'. `source: 'all'` asks for
+        // everything, so no allow-list rides the query.
+        const pgHarnessAllowList: Harness[] | undefined = source === 'all'
+            ? undefined
+            : includeClaude ? ['claude'] : ['roo', 'zoo'];
 
         let allSkeletons: StoredConversation[] = [];
 
@@ -741,8 +752,10 @@ export const listConversationsTool = {
         //
         // ADDITIVE, like Tier 3: it contributes only taskIds no earlier tier
         // produced, and every filter below (workspace, dates, machineId,
-        // pendingSubtaskOnly, contentPattern) applies to its rows unchanged. With
-        // the gate off, `getConversationListPgReader()` returns null and this
+        // pendingSubtaskOnly, contentPattern) applies to its rows unchanged.
+        // `source` is the exception that rides the query itself (#5830): no
+        // filter below re-derives it, so it must be bound in the SQL WHERE.
+        // With the gate off, `getConversationListPgReader()` returns null and this
         // block is a single env-var read — the previous behavior, exactly.
         //
         // Why it exists (measured 2026-09-07, same question, machine po-2025):
@@ -786,6 +799,7 @@ export const listConversationsTool = {
                         : {}),
                     ...(pgStartDate ? { startDate: pgStartDate } : {}),
                     ...(pgEndDate ? { endDate: pgEndDate } : {}),
+                    ...(pgHarnessAllowList ? { harness: pgHarnessAllowList } : {}),
                 },
                 alreadyPresent,
             );

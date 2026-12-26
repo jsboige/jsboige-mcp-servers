@@ -1364,3 +1364,91 @@ describe('redactUrlCredentials — any scheme, and the userinfo ends at the LAST
     expect(redactUrlCredentials(url)).toBe(url);
   });
 });
+
+// Synthetic credentials only (rx#5751, residual): the textual fallback must
+// measure the userinfo with the same border as the parsed path.
+describe('redactUrlCredentials — the textual fallback and the authority border (rx#5751)', () => {
+  it('digests the WHOLE userinfo of a URL the parser rejects (invalid port, raw @ in the password)', () => {
+    // `new URL` rejects the port « abc »: the candidate takes the textual
+    // fallback, which used to cut at the FIRST @ and publish « ss-clear ».
+    const out = redactUrlCredentials('postgres://bob:p@ss-clear@host:abc/db');
+    expect(out).not.toMatch(/bob|ss-clear/);
+    expect(out).toMatch(/^postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host:abc\/db$/);
+    expect(redactUrlCredentials(out)).toBe(out);
+  });
+
+  it('gives the same userinfo the same marker on the parsed path and on the fallback', () => {
+    const marker = /<credentials:sha256=([0-9a-f]{16})>/;
+    const parsed = marker.exec(redactUrlCredentials('postgres://bob:p@ss-clear@host/db'));
+    const fallback = marker.exec(redactUrlCredentials('postgres://bob:p@ss-clear@host:abc/db'));
+    expect(parsed).not.toBeNull();
+    expect(fallback).not.toBeNull();
+    expect(fallback![1]).toBe(parsed![1]);
+  });
+
+  it('keeps two rejected URLs with different passwords distinguishable', () => {
+    const one = redactUrlCredentials('postgres://bob:one-clear@host:abc/db');
+    const two = redactUrlCredentials('postgres://bob:two-clear@host:abc/db');
+    expect(one).not.toBe(two);
+    expect(`${one}${two}`).not.toMatch(/one-clear|two-clear/);
+  });
+
+  it('digests a userinfo that itself contains "://" (the sequence does not close the authority)', () => {
+    const out = redactUrlCredentials('postgres://bob:pa://ss-clear@host/db');
+    expect(out).not.toMatch(/bob|ss-clear/);
+    expect(out).toMatch(/^postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host\/db$/);
+    expect(redactUrlCredentials(out)).toBe(out);
+  });
+
+  it('digests the userinfo of a scheme-relative URL that carries a password', () => {
+    const out = redactUrlCredentials('see //bob:pw-clear@host/db now');
+    expect(out).toMatch(/^see \/\/<credentials:sha256=[0-9a-f]{16}>@host\/db now$/);
+    expect(redactUrlCredentials(out)).toBe(out);
+  });
+
+  it('leaves a scheme-relative reference that carries no password alone', () => {
+    for (const s of ['//user@host', '//cdn.example.com/x.js', '///share', '//server/share']) {
+      expect(redactUrlCredentials(s), s).toBe(s);
+    }
+  });
+
+  it('leaves the scheme and the host readable through the fallback', () => {
+    const out = redactUrlCredentials('DATABASE_URL=postgres://bob:p@ss-clear@host:abc/db timeout=5');
+    expect(out).toMatch(/^DATABASE_URL=postgres:\/\/<credentials:sha256=[0-9a-f]{16}>@host:abc\/db timeout=5$/);
+  });
+});
+
+// Synthetic credentials only (review ms#2455): `new URL` removes the blanks in
+// front of a scheme before it parses — the redaction must follow it, or the
+// userinfo of a BASE_URL is published in clear.
+describe('redactValue — a BASE_URL whose userinfo the redaction must read (review ms#2455)', () => {
+  const PATH = 'env.ANTHROPIC_BASE_URL';
+
+  it.each([
+    ['no blank', 'https://bob:pw-clear@host/v1'],
+    ['a leading space', ' https://bob:pw-clear@host/v1'],
+    ['a leading tab', '\thttps://bob:pw-clear@host/v1'],
+    ['a leading newline', '\nhttps://bob:pw-clear@host/v1'],
+    ['a trailing space', 'https://bob:pw-clear@host/v1 '],
+  ])('masks the userinfo of a BASE_URL with %s', (_label, raw) => {
+    const out = String(redactValue(PATH, raw));
+    expect(out, raw).not.toContain('pw-clear');
+    expect(out, raw).not.toContain('bob');
+    expect(out, raw).toMatch(/<credentials:sha256=[0-9a-f]{16}>/);
+    // L'hôte et le chemin restent lisibles : la valeur n'est pas dégradée en digest.
+    expect(out, raw).toContain('@host/v1');
+  });
+
+  it('never publishes a userinfo it could not locate (the whole value goes to a digest)', () => {
+    // `new URL` lit l'userinfo d'une URL dont le schéma est écrit avec des
+    // antislashs ou coupé d'un retour à la ligne ; la réécriture ne sait pas
+    // situer cet userinfo dans la chaîne d'origine -> la valeur ENTIÈRE part
+    // en digest, comme une URL non parsable. Jamais le mot de passe en clair.
+    for (const raw of ['https:\\bob:pw-clear@host/v1', 'ht\ntps://bob:pw-clear@host/v1']) {
+      const out = String(redactValue(PATH, raw));
+      expect(out, raw).not.toContain('pw-clear');
+      expect(out, raw).not.toContain('bob');
+      expect(out, raw).toMatch(/^<set:len=\d+:sha256=[0-9a-f]{8}>$/);
+    }
+  });
+});

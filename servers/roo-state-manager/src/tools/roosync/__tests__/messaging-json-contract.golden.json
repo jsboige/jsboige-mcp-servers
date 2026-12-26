@@ -36,7 +36,7 @@
     "timestamp": "string",
     "preview": "string",
     "destroyed_at": "null",
-    "auto_destruct": "null"
+    "auto_destruct": "boolean"
    },
    {
     "id": "string",
@@ -107,7 +107,7 @@
     "timestamp": "string",
     "preview": "string",
     "destroyed_at": "null",
-    "auto_destruct": "null"
+    "auto_destruct": "boolean"
    }
   ]
  },
@@ -218,7 +218,7 @@
     "timestamp": "string",
     "preview": "string",
     "destroyed_at": "null",
-    "auto_destruct": "null"
+    "auto_destruct": "boolean"
    },
    {
     "id": "string",
