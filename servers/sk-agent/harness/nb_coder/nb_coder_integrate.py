@@ -1869,9 +1869,13 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
     navf = _nav_filter()
     notebook = notebook.replace("\\", "/")
     out: dict = {"ok": False, "matched": False}
-    _, lang = split_port_name(notebook)
-    if lang != "Rust":
-        return out | {"why": f"not a Rust port ({lang})"}
+    # v2 (26/12, lot 28 CoursIA#34946..34949): a C# port is admitted like a Rust
+    # port. Both make the Python twin drift by the same canonical nav insertion;
+    # the approved C# grain ended `twin-parity-changed` red on « not a Rust port (C#) »
+    # and the lane had to reseal by hand.
+    lang = twin_display_lang(notebook)
+    if lang not in ("Rust", "C#"):
+        return out | {"why": f"not a Rust or C# port ({lang})"}
     intent = _pair_intent_fields(worktree, pair_name) or {}
     py = intent.get("python", "").replace("\\", "/")
     if not py:
@@ -1929,7 +1933,7 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
     if rc != 0:
         return out | {"why": f"jumeau illisible à HEAD : {py}"}
     fres = navf.filter_nav_only_change(
-        base_text, head_text, twin_rel=py, target_name=Path(notebook).name)
+        base_text, head_text, twin_rel=py, target_name=Path(notebook).name, lang=lang)
     out["filter"] = fres
     if not fres.get("ok"):
         return out | {"why": fres.get("why") or "filtre : refus",
@@ -1969,15 +1973,16 @@ def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
     stays red with no attestation to commit.
 
     This path writes nothing itself. It admits the reseal ONLY when ALL hold
-    (`nav_filter_assess`): the port is a Rust port; the pair is registered
-    with a Python member; the parent commit's twin IS the pair's latest
-    attested twin (same git blob, or at least the same attested CONTENT after
-    a notebook-metadata-only change -- a stale attestation is refused); the
-    attested blob reads back with the attested CONTENT (an unreadable or
+    (`nav_filter_assess`): the port is a Rust or C# port (v2, 26/12); the pair
+    is registered with a Python member; the parent commit's twin IS the pair's
+    latest attested twin (same git blob, or at least the same attested CONTENT
+    after a notebook-metadata-only change -- a stale attestation is refused);
+    the attested blob reads back with the attested CONTENT (an unreadable or
     incoherent attestation is refused, #2265); the target exists at HEAD; and
     the ONLY difference base twin -> HEAD twin is
-    one of the two canonical generated shapes (extended nav bar / final
-    pointer), target = the Rust sister of this twin, no other cell, key,
+    one of the four canonical generated shapes (extended nav bar / final
+    pointer / nav table row / marker-free link), target = the Rust or C#
+    sister of this twin (the language of the port), no other cell, key,
     output, order or prose change
     (`nb_coder_nav_reseal_filter.filter_nav_only_change`). It then
     hands a narrow machine reason to the repo's own organ (`--update --reason
@@ -2025,8 +2030,8 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str,
     missing -- a forced duplicate attestation on an already-sealed pair would
     be exactly the false audit the registry's design gate forbids (#9399).
     When both refusals are the asymmetric drift of a canonical nav insertion
-    (Rust port), the bounded automatic filter ``nav_filter_reseal`` is tried
-    last -- never on anything else."""
+    (Rust or C# port), the bounded automatic filter ``nav_filter_reseal`` is
+    tried last -- never on anything else."""
     out = {"pair": pair_name, "forced": False}
 
     def _run(*extra: str) -> subprocess.CompletedProcess:

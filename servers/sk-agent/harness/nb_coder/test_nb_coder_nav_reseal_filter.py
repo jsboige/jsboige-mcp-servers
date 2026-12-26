@@ -247,6 +247,95 @@ def test_sister_names_and_label():
     assert not navf.is_rust_sister(TWIN, "../" + TARGET)
     assert navf.label_ok("jumeau Rust") and navf.label_ok("Rust") and navf.label_ok("Complexity-06 Rust")
     assert not navf.label_ok("jumeau C#") and not navf.label_ok("jumeau Rust](")
+    # v2 (26/12): the same names/labels exist for a C# port, and stay language-bound.
+    assert navf.is_lang_sister(TWIN, TARGET_CS, "C#")
+    assert navf.is_lang_sister("X/Foo.ipynb", "Foo-CSharp.ipynb", "C#")
+    assert not navf.is_lang_sister(TWIN, TARGET, "C#")
+    assert not navf.is_lang_sister(TWIN, TARGET_CS, "Rust")
+    assert not navf.is_lang_sister(TWIN, "../" + TARGET_CS, "C#")
+    assert navf.label_ok("jumeau C#", "C#") and navf.label_ok("C#", "C#") and navf.label_ok("Version C#", "C#")
+    assert not navf.label_ok("jumeau Rust", "C#") and not navf.label_ok("jumeau C#", "Rust")
+    assert not navf.label_ok("jumeau C#]", "C#")
+
+
+# ---------------------------------------------------------------- C# ports (v2, 26/12)
+# Measured on lot 28 (CoursIA#34946..34949): the approved C# grain ended red on
+# `twin-parity-changed` because `nav_filter_assess` answered « not a Rust port (C#) »,
+# and the lane resealed by hand. The four shapes are unchanged; the language follows
+# the port: sister suffix -CSharp.ipynb, label C#, relation « porté en C# ».
+
+TARGET_CS = "Metajeux-01-Open-Games-Lentilles-CSharp.ipynb"
+STEM_CS = "Metajeux-01-Open-Games-Lentilles-CSharp"
+POINTER_ITEM_CS = (f"- **Jumeau C#** → [{STEM_CS}]({TARGET_CS}) — le même carnet, "
+                   "porté en C#.\n")
+
+
+def _run_cs(base_nb, head_nb, target=TARGET_CS):
+    return navf.filter_nav_only_change(_text(base_nb), _text(head_nb),
+                                       twin_rel=TWIN, target_name=target, lang="C#")
+
+
+def test_csharp_extended_nav_bar_accepted():
+    r = _run_cs(_base(), _extend(1, label="jumeau C#", target=TARGET_CS))
+    assert r["ok"] and r["forms"] == ["extended-nav-bar"] and r["labels"] == ["jumeau C#"], r
+
+
+def test_csharp_final_pointer_list_item_accepted():
+    base = _nb([_md("Pour aller plus loin :\n- [Autre](Autre.ipynb)\n")])
+    head = copy.deepcopy(base)
+    head["cells"][0]["source"] = ("Pour aller plus loin :\n- [Autre](Autre.ipynb)\n"
+                                  + POINTER_ITEM_CS).splitlines(keepends=True)
+    r = _run_cs(base, head)
+    assert r["ok"] and r["forms"] == ["added-final-pointer"] and r["labels"] == ["jumeau C#"], r
+
+
+def test_csharp_label_alone_accepted():
+    """« **C#** → … »: the bare language label, read back without lowercasing C#."""
+    host = "- [Voisin](Voisin.ipynb) -- le palier précédent.\n"
+    lines = [host]
+    nbci._insert_list_item(lines, 0, "C#", STEM_CS, TARGET_CS, "C#")
+    assert lines[1].startswith("- **C#** → "), lines
+    base = _nb([_md("**Carnets voisins.**\n\n" + host)])
+    head = copy.deepcopy(base)
+    head["cells"][0]["source"] = ["**Carnets voisins.**\n", "\n", *lines]
+    r = _run_cs(base, head)
+    assert r["ok"] and r["forms"] == ["added-final-pointer"] and r["labels"] == ["C#"], r
+
+
+def test_csharp_refuses_rust_label_rust_target_and_rust_relation():
+    assert not _run_cs(_base(), _extend(1, label="jumeau Rust", target=TARGET_CS))["ok"]
+    assert not _run_cs(_base(), _extend(1, label="jumeau C#", target=TARGET))["ok"]
+    base = _nb([_md("Pour aller plus loin :\n- [Autre](Autre.ipynb)\n")])
+    head = copy.deepcopy(base)
+    bad = POINTER_ITEM_CS.replace("porté en C#", "porté en Rust")
+    head["cells"][0]["source"] = ("Pour aller plus loin :\n- [Autre](Autre.ipynb)\n"
+                                  + bad).splitlines(keepends=True)
+    assert not _run_cs(base, head)["ok"]
+
+
+def test_csharp_rust_language_still_refuses_the_csharp_target():
+    """A C# target is not the Rust sister: the v1 Rust language refuses it."""
+    r = _run(_base(), _extend(1, label="jumeau Rust", target=TARGET_CS), target=TARGET_CS)
+    assert not r["ok"], r
+
+
+def test_csharp_generator_round_trip(tmp_path):
+    """The generator's own output for a C# port passes the v2 filter (generator ⊆ filter)."""
+    twin = tmp_path / "Tweety-11-Causal-Python.ipynb"
+    twin.write_text(_text(_tweety_base()), encoding="utf-8")
+    base_text = twin.read_text(encoding="utf-8")
+    target_cs = "Tweety-11-Causal-CSharp.ipynb"
+    action = nbci.plan_nav_link(twin, target_cs)
+    assert action["todo"] and action["how"] == "added-nav-table-row", action
+    assert nbci.apply_nav_link(action)
+    head_text = twin.read_text(encoding="utf-8")
+    r = navf.filter_nav_only_change(base_text, head_text, twin_rel=TWEETY_TWIN,
+                                    target_name=target_cs, lang="C#")
+    assert r["ok"] and r["forms"] == ["added-nav-table-row"] and r["labels"] == ["twin C#"], r
+    # the same bytes under the Rust language are refused (not a Rust sister)
+    r_rust = navf.filter_nav_only_change(base_text, head_text, twin_rel=TWEETY_TWIN,
+                                         target_name=target_cs)
+    assert not r_rust["ok"], r_rust
 
 
 def test_content_sha_excludes_top_level_metadata():
@@ -606,7 +695,7 @@ def test_build_reason_is_explicit_automatic_provenance():
                                attested_git_sha="a" * 40,
                                attested_content_sha="b" * 64,
                                attested_file="scripts/notebook_tools/twin_pairs.d/x/0005.yaml")
-    assert reason.startswith("auto:nav_filter v1")
+    assert reason.startswith("auto:nav_filter v2")
     assert TARGET in reason and "aaaaaaaaaaaa" in reason and "bbbbbbbbbbbb" in reason
     assert "PAS une relecture humaine" in reason
     assert "manual" not in reason.lower()
@@ -693,13 +782,80 @@ def test_nav_filter_reseal_writes_measured_auto_attestation(tmp_path):
     res = nbci.nav_filter_reseal(wt, "Demo Pair", "MyIA.AI.Notebooks/GameTheory/Metajeux/" + TARGET,
                                  "myia-ai-01:vllm")
     assert res["ok"], res
-    assert res["reason"].startswith("auto:nav_filter v1")
+    assert res["reason"].startswith("auto:nav_filter v2")
     audit = res["audit_files"]
     assert audit, res
     written = (wt / audit[0]).read_text(encoding="utf-8")
     assert "audit_kind: measured" in written
-    assert "auto:nav_filter v1" in written
+    assert "auto:nav_filter v2" in written
     assert "manual" not in written
+
+
+def _repo_csharp(tmp_path, *, with_target=True):
+    """Tiny CoursIA-like repo for a C# port: commit 1 = attested base twin ;
+    commit 2 = the integration (twin bar extended with the C# sister link)."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    assert _git(wt, "init", "-q")[0] == 0
+    _git(wt, "config", "user.email", "t@t.invalid")
+    _git(wt, "config", "user.name", "t")
+    tool = wt / "scripts/notebook_tools/check_twin_parity.py"
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    tool.write_text(_FAKE_ORGAN, encoding="utf-8")
+    py = wt / TWIN
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text(_text(_base()), encoding="utf-8", newline="")
+    if with_target:
+        (py.parent / TARGET_CS).write_text(_text(_nb([_md("port C#\n")])),
+                                           encoding="utf-8", newline="")
+    d = wt / "scripts/notebook_tools/twin_pairs.d"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "demo-pair.yaml").write_text(
+        '- name: "Demo Pair"\n  family: GameTheory/Metajeux\n'
+        f'  python: {TWIN}\n'
+        f'  csharp: MyIA.AI.Notebooks/GameTheory/Metajeux/{TARGET_CS}\n', encoding="utf-8")
+    _, strict = _git(wt, "hash-object", str(py))
+    (d / "demo-pair").mkdir(exist_ok=True)
+    (d / "demo-pair" / "0001-2026-11-21-x.yaml").write_text(
+        "date: '2026-11-21'\nby: myia-po-2023:CoursIA-2\n"
+        f"python_sha: {strict}\ncontent_python_sha: {navf.content_sha(_text(_base()))}\n",
+        encoding="utf-8")
+    _git(wt, "add", "-A")
+    assert _git(wt, "commit", "-q", "-m", "base")[0] == 0
+    head_nb = _extend(1, label="jumeau C#", target=TARGET_CS)
+    py.write_text(_text(head_nb), encoding="utf-8", newline="")
+    _git(wt, "add", "-A")
+    assert _git(wt, "commit", "-q", "-m", "port")[0] == 0
+    return wt
+
+
+def test_nav_filter_reseal_csharp_writes_measured_auto_attestation(tmp_path):
+    """v2: a C# port is admitted like a Rust port, measured provenance and all."""
+    wt = _repo_csharp(tmp_path)
+    res = nbci.nav_filter_reseal(wt, "Demo Pair",
+                                 "MyIA.AI.Notebooks/GameTheory/Metajeux/" + TARGET_CS,
+                                 "myia-ai-01:vllm")
+    assert res["ok"], res
+    assert res["reason"].startswith("auto:nav_filter v2")
+    written = (wt / res["audit_files"][0]).read_text(encoding="utf-8")
+    assert "audit_kind: measured" in written and "auto:nav_filter v2" in written
+    assert "manual" not in written
+
+
+def test_nav_filter_reseal_csharp_refuses_missing_target(tmp_path):
+    wt = _repo_csharp(tmp_path, with_target=False)
+    res = nbci.nav_filter_reseal(wt, "Demo Pair",
+                                 "MyIA.AI.Notebooks/GameTheory/Metajeux/" + TARGET_CS,
+                                 "myia-ai-01:vllm")
+    assert not res["ok"] and not res.get("matched"), res
+
+
+def test_nav_filter_assess_refuses_a_python_notebook(tmp_path):
+    """No port suffix -> display language Python: neither Rust nor C#."""
+    wt = _repo(tmp_path)
+    res = nbci.nav_filter_assess(wt, "Demo Pair", TWIN)
+    assert not res["ok"] and not res.get("matched"), res
+    assert "not a Rust or C# port (Python)" in res["why"], res
 
 
 def test_nav_filter_reseal_refuses_stale_base(tmp_path):
@@ -863,7 +1019,7 @@ def test_build_reason_names_the_parent_blob_when_base_differs():
               attested_content_sha="b" * 64,
               attested_file="scripts/notebook_tools/twin_pairs.d/x/0001.yaml")
     reason = navf.build_reason(r, base_git_sha="c" * 40, **kw)
-    assert reason.startswith("auto:nav_filter v1")
+    assert reason.startswith("auto:nav_filter v2")
     assert "au jumeau du commit parent (blob cccccccccccc" in reason
     assert "blob attesté aaaaaaaaaaaa" in reason and "bbbbbbbbbbbb" in reason
     # what was MEASURED is the content, against the attested content_python_sha;
