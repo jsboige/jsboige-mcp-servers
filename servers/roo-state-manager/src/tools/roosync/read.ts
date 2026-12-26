@@ -148,6 +148,10 @@ export interface InboxReadTruncation {
    *  `page: 1` = the window came back empty over a non-empty selection (the selection shrank under
    *  the pointer): start of the selection, same window size. */
   resume: { page: number; per_page: number } | null;
+  /** false = the selection shrinks under the pointer (`status:"unread"`: a row marked read
+   *  leaves it), so `resume` may skip rows or land on an empty page: repeat the same call
+   *  instead. The markdown notice says the same in words. */
+  resume_stable: boolean;
 }
 
 /** #5342 — the JSON shape of one inbox row (keys and order frozen by the golden test). */
@@ -192,11 +196,12 @@ function inboxRowCost(msg: MessageListItem, format: 'json' | 'markdown'): number
 
 /**
  * #5342 — notice of a cut read: what was served, what is missing, the next call.
- * `unreadSelection`: the selection is `status:"unread"`, which shrinks every
- * time a row is marked read — the pointer computed on one call then skips rows
- * (or aims past the end), so the notice says to start over instead.
+ * `resume_stable: false` (the selection is `status:"unread"`, which shrinks every
+ * time a row is marked read): the pointer computed on one call then skips rows
+ * (or aims past the end), so the notice says to start over instead — the same
+ * fact the JSON block carries in that field.
  */
-function buildInboxTruncationNotice(t: InboxReadTruncation, unreadSelection = false): string {
+function buildInboxTruncationNotice(t: InboxReadTruncation): string {
   let notice = `> **${t.served_rows} message(s) servi(s) sur ${t.rows_in_selection}** (${t.served_chars} caractères`;
   if (t.budget_chars !== null) notice += `, plafond ${t.budget_chars}`;
   notice += `). ${t.unread_not_shown} non-lu(s) non montré(s).\n`;
@@ -205,7 +210,7 @@ function buildInboxTruncationNotice(t: InboxReadTruncation, unreadSelection = fa
     if (t.budget_chars !== null) notice += ' (ou `maxChars:0` pour lever le plafond)';
     notice += '.\n';
   }
-  if (unreadSelection) {
+  if (!t.resume_stable) {
     notice += `> Avec \`status:"unread"\`, marquer des messages lus décale la liste : dans ce cas, refaire le même appel au lieu de suivre le pointeur.\n`;
   }
   return notice;
@@ -449,7 +454,8 @@ Votre inbox est vide pour le moment.
         served_chars: 0,
         budget_chars: budget > 0 ? budget : null,
         unread_not_shown: unreadInSelection,
-        resume: { page: 1, per_page: windowSize }
+        resume: { page: 1, per_page: windowSize },
+        resume_stable: status !== 'unread'
       };
     }
   } else if (servedCount < rowsInSelection) {
@@ -466,7 +472,8 @@ Votre inbox est vide pour le moment.
       // call's own resume moves it again — each row served once, no gap.
       resume: nextOffset > 0 && nextOffset < rowsInSelection
         ? { page: 2, per_page: nextOffset }
-        : null
+        : null,
+      resume_stable: status !== 'unread'
     };
   }
 
@@ -509,11 +516,15 @@ Votre inbox est vide pour le moment.
   // Pagination info
   if (page !== undefined && perPage !== undefined) {
     const totalPages = Math.ceil(rowsInSelection / perPage);
-    result += `**Page :** ${page}/${totalPages} (${perPage}/page)\n`;
+    // #5342: a page past the end of the selection has no "n/total" to print — "2/1"
+    // right above "20 message(s) restent dans la sélection" contradicts it.
+    result += page > totalPages
+      ? `**Page :** ${page} — au-delà de la sélection (${totalPages} page(s), ${perPage}/page)\n`
+      : `**Page :** ${page}/${totalPages} (${perPage}/page)\n`;
   }
   // #5342 — a cut read says what it left out BEFORE the rows it served.
   if (truncation) {
-    result += buildInboxTruncationNotice(truncation, status === 'unread');
+    result += buildInboxTruncationNotice(truncation);
   }
   result += '\n';
 

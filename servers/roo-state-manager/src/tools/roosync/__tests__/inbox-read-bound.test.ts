@@ -464,6 +464,8 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     expect(markdownResume(first)).toEqual({ page: 2, per_page: 40 });
     // Dès la première tranche : la sélection « unread » se décale.
     expect(first).toContain(SHIFT_SENTENCE);
+    // L'en-tête de page, dans son cas ordinaire, ne change pas.
+    expect(first).toContain('**Page :** 1/2 (40/page)');
 
     await markRead(servedIds);
     const left = (await unreadOracle()).map((m) => m.id);
@@ -477,6 +479,10 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     expect(markdownNotice(empty)).toEqual({ served: 0, rows: 20, chars: 0, budget: null, unreadNotShown: 20 });
     expect(markdownResume(empty)).toEqual({ page: 1, per_page: 40 });
     expect(empty).toContain(SHIFT_SENTENCE);
+    // La page demandée est au-delà de la sélection : l'en-tête le dit, au lieu
+    // d'imprimer « 2/1 » au-dessus des 20 qui restent.
+    expect(empty).toContain('**Page :** 2 — au-delà de la sélection (1 page(s), 40/page)');
+    expect(empty).not.toContain('**Page :** 2/1');
 
     // La reprise rend le reste, entier et sans doublon.
     const rest = await inboxMarkdown({ status: 'unread', maxChars: 0, page: 1, per_page: 40 });
@@ -490,6 +496,8 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     const first = await inboxJson({ status: 'unread', page: 1, per_page: 40 });
     expect(first.messages).toHaveLength(40);
     expect(first.truncation.resume).toEqual({ page: 2, per_page: 40 });
+    // Le bloc JSON porte la mise en garde, pas seulement la notice markdown.
+    expect(first.truncation.resume_stable).toBe(false);
 
     await markRead(first.messages.map((m: any) => m.id));
     const left = (await unreadOracle()).map((m) => m.id);
@@ -505,6 +513,7 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
       budget_chars: null,
       unread_not_shown: 20,
       resume: { page: 1, per_page: 40 },
+      resume_stable: false,
     });
     const keys = Object.keys(empty);
     expect(keys.indexOf('truncation')).toBeLessThan(keys.indexOf('messages'));
@@ -526,7 +535,8 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     expect(markdownResume(md)).toEqual({ page: 1, per_page: 40 });
     expect(md).not.toContain('Aucun message pour le filtre');
     const j = await inboxJson({ status: 'unread', page: 2, per_page: 40 });
-    expect(j.truncation).toMatchObject({ served_rows: 0, rows_in_selection: 20, unread_not_shown: 20, resume: { page: 1, per_page: 40 } });
+    expect(j.truncation).toMatchObject({ served_rows: 0, rows_in_selection: 20, unread_not_shown: 20, resume: { page: 1, per_page: 40 }, resume_stable: false });
+    expect(md).toContain('**Page :** 2 — au-delà de la sélection (1 page(s), 40/page)');
 
     // Sélection VIDE (aucun non-lu parmi 20 messages lus) : rien n'est laissé de côté.
     await markRead((await unreadOracle()).map((m) => m.id));
@@ -548,5 +558,9 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     const unread = await inboxMarkdown({ deep: true, status: 'unread', limit: 5 });
     expect(markdownIds(unread)).toHaveLength(5);
     expect(unread).toContain(SHIFT_SENTENCE);
+
+    // Même règle pour le champ du bloc JSON, dans les deux sens.
+    expect((await inboxJson({ deep: true })).truncation.resume_stable).toBe(true);
+    expect((await inboxJson({ deep: true, status: 'unread', limit: 5 })).truncation.resume_stable).toBe(false);
   });
 });

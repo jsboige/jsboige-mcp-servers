@@ -65,7 +65,8 @@
    "served_chars": "number",
    "budget_chars": "null",
    "unread_not_shown": "number",
-   "resume": {"page":"number","per_page":"number"}
+   "resume": {"page":"number","per_page":"number"},
+   "resume_stable": "boolean"
   },
   "messages": [
    {
@@ -95,7 +96,8 @@
    "served_chars": "number",
    "budget_chars": "null",
    "unread_not_shown": "number",
-   "resume": {"page":"number","per_page":"number"}
+   "resume": {"page":"number","per_page":"number"},
+   "resume_stable": "boolean"
   },
   "messages": [
    {
