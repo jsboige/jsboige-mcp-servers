@@ -2851,7 +2851,6 @@ describe('#3205 write-side — append lock cross-process', () => {
 // prennent le verrou append (par clé) et RE- LISENT frais sous le verrou.
 describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sous verrou append', () => {
   let rlTmpDir: string;
-  const pendingTimers: NodeJS.Timeout[] = [];
   // Valeur posée par tests/setup-env.ts (isolation par worker #3782) — afterEach
   // y REVIENT au lieu de deleter.
   const setupLockDir = process.env.ROOSYNC_LOCK_DIR;
@@ -2883,7 +2882,6 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
   });
 
   afterEach(async () => {
-    for (const t of pendingTimers.splice(0)) clearTimeout(t);
     delete process.env.APPEND_LOCK_ACQUIRE_BUDGET_MS;
     delete process.env.ROOSYNC_SHARED_PATH;
     if (setupLockDir === undefined) delete process.env.ROOSYNC_LOCK_DIR;
@@ -3054,20 +3052,35 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     // Le verrou étranger est sur la CIBLE — le cross-post attend dessus
     // (le verrou source est déjà relâché : un seul verrou à la fois).
     const foreign = mkHolder('lock-holder');
-    await fsp.writeFile(lockPathFor('machine-other-machine'), JSON.stringify(foreign), 'utf8');
+    const lockPath = lockPathFor('machine-other-machine');
+    await fsp.writeFile(lockPath, JSON.stringify(foreign), 'utf8');
 
-    pendingTimers.push(setTimeout(() => { void injectMessageBlock('machine-other-machine', 'concurrent-t1', 'concurrent-machine', 'T1 append concurrent cible').catch(() => {}); }, 150));
-    pendingTimers.push(setTimeout(() => { void releaseAppendLock('machine-other-machine', foreign).catch(() => {}); }, 250));
-
-    const start = Date.now();
-    const result = await roosyncDashboard({
+    // #5828 : UNE chaîne (injecter, PUIS relâcher), pas deux minuteurs
+    // indépendants. L'écrivain concurrent est hors verrou et écrit en place
+    // (troncature puis écriture, non atomique) : son relâchement ne doit pas
+    // pouvoir le prendre de vitesse. Sous charge, l'écriture qui atterrit après
+    // le règlement du SUT fait lire à la lecture finale un fichier tronqué
+    // (« frontmatter manquant »), ou son snapshot pré-SUT qui écrase l'append.
+    vi.mocked(fsp.readFile).mockClear(); // les seeds ont lu ce verrou en le relâchant
+    let settled = false;
+    const pendingAppend = roosyncDashboard({
       action: 'append', type: 'global', content: 'Msg cross-posté race', messageId: 'xpost-race',
       crossPost: [{ type: 'machine', machineId: 'other-machine' }]
-    });
-    const waited = Date.now() - start;
+    }).finally(() => { settled = true; }); // un rejet aussi termine l'attente
+    void pendingAppend.catch(() => {}); // un rejet est lu par le await ci-dessous, jamais « unhandled »
+    try {
+      // Le SUT est bloqué sur le verrou cible (preuve : la branche « détenu »
+      // d'acquireAppendLock lit le fichier de verrou après son EEXIST).
+      expect(await waitForLockAttempt(lockPath, () => settled)).toBe(true);
+      expect(settled).toBe(false);
 
+      await injectMessageBlock('machine-other-machine', 'concurrent-t1', 'concurrent-machine', 'T1 append concurrent cible');
+    } finally {
+      await releaseAppendLock('machine-other-machine', foreign).catch(() => {});
+    }
+
+    const result = await pendingAppend;
     expect(result.success).toBe(true);
-    expect(waited).toBeGreaterThanOrEqual(200); // le cross-post a attendu le verrou cible
 
     const target = await roosyncDashboard({ action: 'read', type: 'machine', machineId: 'other-machine', section: 'intercom' });
     // Les DEUX : le message cross-posté…
