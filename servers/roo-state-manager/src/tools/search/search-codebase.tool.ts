@@ -90,6 +90,23 @@ function isFilePathReachable(filePath: string, workspaceRoot: string): boolean {
 	}
 }
 
+/**
+ * #5824: whether the directory a caller named in directory_prefix exists under
+ * the workspace root. A misspelled directory name otherwise reads as an empty
+ * or off-topic answer (measured 25/12 18:22Z: the wrong server directory kept
+ * one `package.json` and the call read as a success). null when the check
+ * itself fails — the response never asserts existence then.
+ */
+function isDirectoryPrefixOnDisk(prefixSegments: string[], workspaceRoot: string): boolean | null {
+	try {
+		const relative = prefixSegments.join('/');
+		const resolved = isAbsolute(relative) ? relative : join(workspaceRoot, relative);
+		return existsSync(resolved);
+	} catch {
+		return null;
+	}
+}
+
 // #4736 P1: getWorkspaceCollectionName / getWorkspaceCollectionVariants moved to
 // services/code-index/collection-naming.ts (the shared reader+writer contract) —
 // re-exported above. Everything between that banner and withTransportRetry moved
@@ -2532,6 +2549,79 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			});
 		}
 
+		// #5824: the prefix post-filter runs on a pool bounded by `queryLimit`
+		// (10 × limit, capped at PREFIX_OVERFETCH_CAP), so a prefix whose
+		// candidates sit below that bound reads as an empty corpus — measured 25/12
+		// 18:22Z: directory_prefix "docs", limit 6 -> queryLimit 60, 60/60
+		// candidates excluded, 0 result, status success. When the prefix emptied
+		// the pool, retry ONCE over the full over-fetch cap; nothing else changes
+		// path, so the retry runs on that case only.
+		let prefixRetry: { queryLimit: number; matched: number; filteredOut: number } | null = null;
+		if (prefixSegments.length > 0 && pooledHits.length === 0 && directoryPrefixFiltered > 0 && queryLimit < PREFIX_OVERFETCH_CAP) {
+			const retryLimit = PREFIX_OVERFETCH_CAP;
+			const retryResponse = await withTransportRetry(() => searchQdrant.query(collectionName, {
+				query: queryVector,
+				filter: filter,
+				score_threshold: effectiveMinScore,
+				limit: retryLimit,
+				params: {
+					hnsw_ef: 256,
+					exact: false
+				},
+				timeout: searchTimeoutSec,
+				with_payload: {
+					include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments']
+				}
+			}));
+			// Same two filters as the first pass, in the same order: payload shape,
+			// ancestor subtree (#5825), then the caller's prefix.
+			const retryMain: any[] = ((retryResponse.points || []) as any[])
+				.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
+				.flatMap((p: any) => {
+					if (servedPrefixSegments.length === 0) return [p];
+					const filePath = String(p.payload.filePath);
+					if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) return [];
+					return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+				});
+			let retryFiltered = 0;
+			const retryPooled = [...retryMain, ...supplementPoints].filter((p: any) => {
+				if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
+				retryFiltered++;
+				return false;
+			});
+			prefixRetry = { queryLimit: retryLimit, matched: retryPooled.length, filteredOut: retryFiltered };
+			pooledHits = retryPooled;
+			directoryPrefixFiltered = retryFiltered;
+		}
+
+		// #5493 / #5824: the directory_prefix block of the response, computed on the
+		// FINAL pool (after the retry when one ran). A thin match (≤ 10 % of the
+		// pool, fewer than the requested limit) warns too: measured 25/12 18:22Z, a
+		// wrong server directory kept 1 candidate of 100 (`package.json`, 0.55) and
+		// the call read as a success with no warning.
+		const directoryPrefixReport: Record<string, unknown> = {};
+		if (prefixSegments.length > 0) {
+			const poolLimit = prefixRetry ? prefixRetry.queryLimit : queryLimit;
+			const poolTotal = pooledHits.length + directoryPrefixFiltered;
+			const prefixDirExists = isDirectoryPrefixOnDisk(prefixSegments, workspace);
+			const thinMatch = pooledHits.length > 0 && pooledHits.length < effectiveLimit
+				&& pooledHits.length * 10 <= poolTotal;
+			directoryPrefixReport.directory_prefix_filter = {
+				prefix: directory_prefix,
+				segments: prefixSegments,
+				applied: 'filePath',
+				query_limit: poolLimit,
+				...(prefixRetry ? { retried_from_query_limit: queryLimit } : {}),
+				candidates_matched: pooledHits.length,
+				candidates_filtered_out: directoryPrefixFiltered,
+			};
+			if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
+			} else if (thinMatch) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' kept only ${pooledHits.length} of ${poolTotal} candidate(s) returned by Qdrant (${directoryPrefixFiltered} outside the prefix), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
+			}
+		}
+
 		const liveHits: any[] = [];
 		let deadPathsFiltered = 0;
 		for (const point of pooledHits) {
@@ -3033,23 +3123,12 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			results_count: results.length,
 			min_score_used: effectiveMinScore,
-			// #5493: what directory_prefix did — applied on filePath after retrieval
-			// (ws-* points carry no pathSegments), how many candidates it matched or
-			// eliminated, and an explicit warning when it eliminated EVERYTHING
-			// (an empty list must never be silent about a filter that emptied it).
-			...(prefixSegments.length > 0 ? {
-				directory_prefix_filter: {
-					prefix: directory_prefix,
-					segments: prefixSegments,
-					applied: 'filePath',
-					query_limit: queryLimit,
-					candidates_matched: pooledHits.length,
-					candidates_filtered_out: directoryPrefixFiltered,
-				},
-				...(directoryPrefixFiltered > 0 && pooledHits.length === 0 ? {
-					directory_prefix_warning: `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${queryLimit} candidate(s)). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`
-				} : {}),
-			} : {}),
+			// #5493 / #5824: what directory_prefix did — applied on filePath after
+			// retrieval (ws-* points carry no pathSegments), how many candidates it
+			// matched or eliminated, the pool the counts describe (after the #5824
+			// retry when one ran), and a warning when it emptied the pool or kept a
+			// thin share of it.
+			...(prefixSegments.length > 0 ? directoryPrefixReport : {}),
 			// #2609/#2554: dead-path filtering observability
 			// #5825: candidates the ancestor's collection returned from OUTSIDE the
 			// requested checkout's subtree — set aside before ranking, independently
