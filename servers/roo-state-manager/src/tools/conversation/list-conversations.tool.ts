@@ -612,8 +612,15 @@ export const listConversationsTool = {
                 evictGoneLocalTasksInBackground(conversationCache);
             }
 
+            // roo-extensions#5830 — the cache is SHARED: it holds Claude sessions
+            // too (background services load them, `view`/`tree` write them back).
+            // When the caller did not ask for Claude (`source: 'roo'` — the default
+            // — or `'condensation'`), drop those entries with the archives' own
+            // predicate; `source: 'all'` keeps them (`source: 'claude'` does not
+            // read this block at all: it scans Claude directly below).
             allSkeletons = Array.from(conversationCache.values()).filter(skeleton =>
-                skeleton.metadata
+                skeleton.metadata &&
+                (includeClaude || !isClaudeTaskId(skeleton.taskId))
             );
         }
 
@@ -630,7 +637,18 @@ export const listConversationsTool = {
                     setTimeout(() => reject(new Error('Claude session scan timeout (5s)')), 5000)
                 );
                 const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
-                allSkeletons = allSkeletons.concat(claudeSkeletons);
+                // roo-extensions#5830 — `source: 'all'` reads both the shared cache
+                // (which already holds the Claude skeletons background services
+                // loaded) and this scan, so the same session could enter twice.
+                // The cache copy wins (same rule as archives and the PG tier: a
+                // local skeleton already loaded is preferred) — append only the
+                // taskIds not seen yet.
+                const seenTaskIds = new Set(allSkeletons.map(s => s.taskId));
+                for (const skeleton of claudeSkeletons) {
+                    if (seenTaskIds.has(skeleton.taskId)) continue;
+                    seenTaskIds.add(skeleton.taskId);
+                    allSkeletons.push(skeleton);
+                }
             } catch (claudeError) {
                 console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
             }
@@ -714,8 +732,7 @@ export const listConversationsTool = {
                         // (same derivation as the row builder's summary.source):
                         // claude-* archives were served as noise on source=roo and
                         // vice-versa, breaking SDDD sweeps that ask for isolation.
-                        const isClaudeArchive = taskId.startsWith('claude-');
-                        if (isClaudeArchive ? !includeClaude : !includeRoo) {
+                        if (isClaudeTaskId(taskId) ? !includeClaude : !includeRoo) {
                             continue;
                         }
                         archiveSkeletons.push(skeleton);
@@ -1948,6 +1965,19 @@ async function extractClaudeJsonlMetadata(filePath: string, fileSize: number): P
     }
 
     return result;
+}
+
+/**
+ * roo-extensions#5830 — the ONE predicate that tells a Claude Code session from a
+ * Roo/Zoo task: the `claude-` prefix `scanClaudeSessions` builds (and that the
+ * archives tier already used, #1747). The shared local cache also holds Claude
+ * sessions (loaded by background services, written back by view/tree), so the
+ * `includeRoo` block must apply the same predicate instead of serving the whole
+ * cache: before, a `source: 'roo'` list rendered Claude sessions on a seat whose
+ * cache held them (2nd leak, after ms#2463 fixed the PG tier).
+ */
+function isClaudeTaskId(taskId: string): boolean {
+    return taskId.startsWith('claude-');
 }
 
 // --- Claude session scan cache ---
