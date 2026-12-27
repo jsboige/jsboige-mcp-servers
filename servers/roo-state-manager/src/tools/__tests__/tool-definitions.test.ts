@@ -1239,6 +1239,8 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(p.per_page?.description).toContain('default 10');
         expect(p.waitForArchives?.description).toContain('default false');
         expect(p.includeCss?.description).toContain('default false');
+        // #5844 — the default of `source` moved from roo to all: the wire says so.
+        expect(p.source?.description).toContain('Default: all');
     });
 
     it('roosync_messages parameter descriptions keep the inbox/bulk filters and the gateway identity env name', () => {

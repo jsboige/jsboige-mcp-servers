@@ -51,7 +51,16 @@ Paths are relative to `servers/roo-state-manager/`.
   - `list` lets a caller pick a session from its output alone — `ago`, `sizeHuman`,
     `workspaceShort`, `machineId`, pagination;
   - `summarize` reports exact numbers without render noise (no `<style>` block).
+- `source` (#5844): `list` defaults to `all` — Roo/Zoo tasks and Claude sessions
+  together. `source: "roo"` keeps the Roo/Zoo-only listing (#5830), `"claude"` the
+  Claude-only one. A `machineId` naming another seat skips the local Claude scan
+  (its rows are only ever stamped with this seat's hostname); the shared cache,
+  Tier 3 archives and the PG tier still serve that seat's rows.
+- `pg_tier.contributed` counts the rows the PG tier added BEFORE the filters run
+  (`rows_read` is what its query returned); a row counted there may be absent from
+  the response — `pg_tier` is a diagnostic of the tier, not a count of results.
 - `per_page` (#1245): integers 1-9 are floored to 10 at runtime; the schema accepts 1-100.
+  `per_page: 1` therefore returns 10 rows — the floor is the documented behaviour, not a clamp to hide.
 - `per_page`, `messageStart`, `messageEnd` (#4002): bounded — NaN, 0 or floats are
   rejected loudly at runtime, and NaN can no longer bypass the `start > end` guard.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them

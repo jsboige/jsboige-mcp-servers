@@ -560,7 +560,12 @@ export const listConversationsTool = {
     ): Promise<CallToolResult> => {
         // Profiling removed (#832) — was emitting ~1131 lines of timing noise during tests
 
-        const source = args.source || 'roo';
+        // roo-extensions#5844 — the default is `all`: a seat whose conversations
+        // are Claude sessions (nothing in the Roo/Zoo task dirs) rendered 0 rows
+        // for a `list` that named no source, and the caller had no way to know
+        // the default had excluded them (measured on ai-01 after ms#2463, 26/12).
+        // An explicit `source: 'roo'` keeps the #5830 meaning — Roo/Zoo only.
+        const source = args.source || 'all';
         // #5234 — the synthetic condensation summaries live in the Roo/Zoo task
         // directories: asking for them reads the same tiers as `source: 'roo'`.
         const includeCondensation = source === 'condensation';
@@ -614,8 +619,8 @@ export const listConversationsTool = {
 
             // roo-extensions#5830 — the cache is SHARED: it holds Claude sessions
             // too (background services load them, `view`/`tree` write them back).
-            // When the caller did not ask for Claude (`source: 'roo'` — the default
-            // — or `'condensation'`), drop those entries with the archives' own
+            // When the caller did not ask for Claude (explicit `source: 'roo'`,
+            // or `'condensation'`), drop those entries with the archives' own
             // predicate; `source: 'all'` keeps them (`source: 'claude'` does not
             // read this block at all: it scans Claude directly below).
             allSkeletons = Array.from(conversationCache.values()).filter(skeleton =>
@@ -629,28 +634,40 @@ export const listConversationsTool = {
 
         // Include Claude Code sessions
         if (includeClaude) {
-            // PERF: Timeout wrapper (5s) prevents Claude session scan from blocking list responses
-            // Claude sessions can be 2GB+ across 200+ JSONL files — scan must not block foreground tools
-            try {
-                const claudePromise = scanClaudeSessions(args.workspace, workspaceMatchStrategy);
-                const claudeTimeout = new Promise<StoredConversation[]>((_, reject) =>
-                    setTimeout(() => reject(new Error('Claude session scan timeout (5s)')), 5000)
-                );
-                const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
-                // roo-extensions#5830 — `source: 'all'` reads both the shared cache
-                // (which already holds the Claude skeletons background services
-                // loaded) and this scan, so the same session could enter twice.
-                // The cache copy wins (same rule as archives and the PG tier: a
-                // local skeleton already loaded is preferred) — append only the
-                // taskIds not seen yet.
-                const seenTaskIds = new Set(allSkeletons.map(s => s.taskId));
-                for (const skeleton of claudeSkeletons) {
-                    if (seenTaskIds.has(skeleton.taskId)) continue;
-                    seenTaskIds.add(skeleton.taskId);
-                    allSkeletons.push(skeleton);
+            // roo-extensions#5844 — the local scan only ever stamps its rows
+            // `machineId: os.hostname()` (see scanClaudeSessions below), and the
+            // machineId filter is an exact lowercase match: a request that names
+            // ANOTHER seat's machineId would throw every scanned row away. The
+            // scan still cost up to its 5 s timeout (measured on myia-web1: the
+            // `/reprise` recipe with `machineId: myia-ai-01` took 5.1 s and found
+            // nothing locally) — so skip it. The shared cache, Tier 3 archives
+            // and the PG tier still serve that other seat's rows.
+            const requestedMachine = args.machineId?.trim().toLowerCase();
+            const scansOtherSeat = !!requestedMachine && requestedMachine !== os.hostname().toLowerCase();
+            if (!scansOtherSeat) {
+                // PERF: Timeout wrapper (5s) prevents Claude session scan from blocking list responses
+                // Claude sessions can be 2GB+ across 200+ JSONL files — scan must not block foreground tools
+                try {
+                    const claudePromise = scanClaudeSessions(args.workspace, workspaceMatchStrategy);
+                    const claudeTimeout = new Promise<StoredConversation[]>((_, reject) =>
+                        setTimeout(() => reject(new Error('Claude session scan timeout (5s)')), 5000)
+                    );
+                    const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
+                    // roo-extensions#5830 — `source: 'all'` reads both the shared cache
+                    // (which already holds the Claude skeletons background services
+                    // loaded) and this scan, so the same session could enter twice.
+                    // The cache copy wins (same rule as archives and the PG tier: a
+                    // local skeleton already loaded is preferred) — append only the
+                    // taskIds not seen yet.
+                    const seenTaskIds = new Set(allSkeletons.map(s => s.taskId));
+                    for (const skeleton of claudeSkeletons) {
+                        if (seenTaskIds.has(skeleton.taskId)) continue;
+                        seenTaskIds.add(skeleton.taskId);
+                        allSkeletons.push(skeleton);
+                    }
+                } catch (claudeError) {
+                    console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
                 }
-            } catch (claudeError) {
-                console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
             }
         }
 
