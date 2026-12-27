@@ -30,12 +30,26 @@
  * (one observer per condition), and a stale value is served until the
  * refresh lands — bounded staleness, never a per-call query.
  *
+ * RETRY — a lookup that FAILED on a scope never proven complete is retried
+ * after a SHORT delay (default 15 s, `UNIFIED_STORE_BACKFILL_MARKER_RETRY_MS`),
+ * not after the full TTL (#5859). Measured on ai-01, 27/12: a host started at
+ * 10:04Z, before PostgreSQL answered (~10:08Z), stored `'absent'` with
+ * `checkedAt = now` — the same entry a served "no marker" produces — and served
+ * the old GDrive file copy until 10:12-10:13Z: one TTL later, to the second,
+ * while 15 hosts did so in silence. A SUCCESSFUL lookup that answers "no
+ * marker" keeps the full TTL: that answer is a fact, not a failure.
+ *
  * FAIL-SAFE — a scope never proven complete resolves every failure (PG
  * unreachable, table missing because migrations/012 was never applied,
  * marker absent) to `'absent'`, i.e. the GDrive path. A scope already proven
  * complete keeps `'complete'` when a refresh FAILS: an unreachable PG says
  * nothing about the data it holds. Only a successful lookup that no longer
  * finds the marker closes it (#4131 — see doRefresh).
+ *
+ * SILENCE — `formatBackfillFileCopyNotice` says it in one line to the tool
+ * answers (`roosync_dashboard read`, `roosync_messages inbox`) while the seat
+ * has a PG URL and the scope is unproven after a FAILURE (#5859): the reader
+ * no longer has to compare dates to discover it was served the file copy.
  *
  * SCOPE — the GDrive tree is SHARED (`.shared-state/messages`; `inbox/` has
  * no recipient index, which is why the historical sweep was fleet-wide), so
@@ -51,6 +65,7 @@
  */
 
 import { createLogger } from '@vibesync/core/utils/logger';
+import { hasPgUrl } from './pg-flags.js';
 
 const logger = createLogger('pg-backfill-marker');
 
@@ -86,6 +101,9 @@ export const HARMONIZATION_BACKFILL_META_KEY = 'harmonization_backfill_complete_
 /** Default TTL of the marker lookup, in ms. */
 const DEFAULT_TTL_MS = 300_000;
 
+/** Default retry delay after a FAILED lookup on a scope never proven, in ms. */
+const DEFAULT_FAILURE_RETRY_MS = 15_000;
+
 /** Default connect / statement timeout of the marker lookup, in ms. */
 export const BACKFILL_MARKER_LOOKUP_TIMEOUT_MS = 3_000;
 
@@ -101,12 +119,18 @@ const ALL_SCOPES: readonly BackfillScope[] = ['channel', 'dashboard', 'harmoniza
 interface CacheEntry {
   state: BackfillMarkerState;
   checkedAt: number;
+  /**
+   * true when the last lookup FAILED while this scope was still unproven —
+   * the state is `'absent'` (file copy), but the answer must be retried after
+   * the short delay and the tool answers must say so (#5859).
+   */
+  failed: boolean;
 }
 
 const cache: Record<BackfillScope, CacheEntry> = {
-  channel: { state: 'unknown', checkedAt: 0 },
-  dashboard: { state: 'unknown', checkedAt: 0 },
-  harmonization: { state: 'unknown', checkedAt: 0 },
+  channel: { state: 'unknown', checkedAt: 0, failed: false },
+  dashboard: { state: 'unknown', checkedAt: 0, failed: false },
+  harmonization: { state: 'unknown', checkedAt: 0, failed: false },
 };
 
 /** In-flight refresh — one observer per condition, never a stampede. */
@@ -119,6 +143,26 @@ let inFlightTimeoutMs = 0;
 export function backfillMarkerTtlMs(): number {
   const raw = Number(process.env.UNIFIED_STORE_BACKFILL_MARKER_TTL_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TTL_MS;
+}
+
+/** Retry delay after a FAILED lookup on an unproven scope, in ms (#5859). */
+export function backfillMarkerFailureRetryMs(): number {
+  const raw = Number(process.env.UNIFIED_STORE_BACKFILL_MARKER_RETRY_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_FAILURE_RETRY_MS;
+}
+
+/**
+ * Is this cache entry fresh? A served answer waits one TTL; a FAILED lookup on
+ * an unproven scope waits only the short retry delay (#5859). A scope already
+ * proven complete keeps the full TTL when a refresh fails (#4131).
+ */
+function entryFresh(entry: CacheEntry, now: number): boolean {
+  if (entry.state === 'unknown') return false;
+  const windowMs =
+    entry.failed && entry.state !== 'complete'
+      ? backfillMarkerFailureRetryMs()
+      : backfillMarkerTtlMs();
+  return now - entry.checkedAt <= windowMs;
 }
 
 /**
@@ -136,7 +180,7 @@ export function getBackfillMarkerState(scope: BackfillScope): BackfillMarkerStat
     void refreshBackfillMarkers();
     return 'unknown';
   }
-  if (Date.now() - entry.checkedAt > backfillMarkerTtlMs()) {
+  if (!entryFresh(entry, Date.now())) {
     void refreshBackfillMarkers();
   }
   return entry.state;
@@ -199,7 +243,12 @@ async function doRefresh(timeoutMs: number): Promise<void> {
     // process). An unproven scope keeps the fail-safe answer.
     // The warn above already says why: no "marker absent" line on this path.
     for (const scope of ALL_SCOPES) {
-      setState(scope, cache[scope].state === 'complete' ? 'complete' : 'absent', false);
+      const kept = cache[scope].state === 'complete' ? 'complete' : 'absent';
+      // #5859 — only an UNPROVEN scope carries the failure flag: the proven
+      // case keeps its state and its full TTL (#4131, untouched). The flag
+      // shortens the next lookup to the retry delay and makes the file-copy
+      // warning visible in the tool answers.
+      setState(scope, kept, false, kept !== 'complete');
     }
     return;
   }
@@ -245,9 +294,14 @@ async function readMetaValues(
   return values;
 }
 
-function setState(scope: BackfillScope, state: BackfillMarkerState, logAbsent = true): void {
+function setState(
+  scope: BackfillScope,
+  state: BackfillMarkerState,
+  logAbsent = true,
+  failed = false
+): void {
   const previous = cache[scope].state;
-  cache[scope] = { state, checkedAt: Date.now() };
+  cache[scope] = { state, checkedAt: Date.now(), failed };
   if (logAbsent && state === 'absent' && previous !== 'absent') {
     logger.info(
       `[backfill-marker] no '${META_KEYS[scope]}' marker in PG — the default PG read stays OFF ` +
@@ -276,14 +330,46 @@ export async function ensureBackfillMarkersFresh(
   options: { timeoutMs?: number } = {}
 ): Promise<void> {
   const now = Date.now();
-  const scopes: readonly BackfillScope[] = ALL_SCOPES;
-  const fresh = scopes.every(
-    (scope) =>
-      cache[scope].state !== 'unknown' &&
-      now - cache[scope].checkedAt <= backfillMarkerTtlMs()
-  );
+  const fresh = ALL_SCOPES.every((scope) => entryFresh(cache[scope], now));
   if (fresh) return;
   await refreshBackfillMarkers(false, options.timeoutMs ?? BACKFILL_MARKER_LOOKUP_TIMEOUT_MS);
+}
+
+/**
+ * True while a scope is still UNPROVEN after a FAILED lookup — as opposed to a
+ * lookup that answered "no marker" (#5859). The gates serve the file copy in
+ * that state; `formatBackfillFileCopyNotice` adds the seat's PG URL condition.
+ */
+export function isBackfillMarkerUnprovenAfterFailure(scope: BackfillScope): boolean {
+  const entry = cache[scope];
+  return entry.failed && entry.state !== 'complete';
+}
+
+/**
+ * One-line warning for an answer served from the file copy while PostgreSQL
+ * is configured but its marker is unproven after a failed lookup (#5859).
+ *
+ * null when the seat has no PG URL, the scope is proven complete, or the last
+ * lookup ANSWERED ("no marker" is an answer, not a failure) — so the line
+ * disappears as soon as PG serves.
+ *
+ * @param scope - which marker gates the surface served.
+ * @param newestItemAt - timestamp of the newest item served (ISO string or
+ *   Date); omitted or null when the answer served no item.
+ */
+export function formatBackfillFileCopyNotice(
+  scope: BackfillScope,
+  newestItemAt?: string | Date | null
+): string | null {
+  if (!hasPgUrl() || !isBackfillMarkerUnprovenAfterFailure(scope)) return null;
+  const retryS = Math.max(1, Math.round(backfillMarkerFailureRetryMs() / 1000));
+  const newest =
+    newestItemAt instanceof Date ? newestItemAt.toISOString() : newestItemAt ?? null;
+  let notice =
+    `⚠️ Copie fichier (GDrive) servie — la lecture PostgreSQL a échoué ` +
+    `(réessai automatique après ${retryS} s). Ces lectures ne viennent pas du magasin PG.`;
+  if (newest) notice += ` Élément le plus récent servi : ${newest}.`;
+  return notice;
 }
 
 /**
@@ -293,7 +379,7 @@ export async function ensureBackfillMarkersFresh(
  * @param state - the state to force.
  */
 export function setBackfillMarkerState(scope: BackfillScope, state: BackfillMarkerState): void {
-  cache[scope] = { state, checkedAt: Date.now() };
+  cache[scope] = { state, checkedAt: Date.now(), failed: false };
 }
 
 /**
@@ -304,8 +390,8 @@ export function setBackfillMarkerState(scope: BackfillScope, state: BackfillMark
  * proven on the old store survives a failed lookup on the new one.
  */
 export function resetBackfillMarkerCache(): void {
-  cache.channel = { state: 'unknown', checkedAt: 0 };
-  cache.dashboard = { state: 'unknown', checkedAt: 0 };
+  cache.channel = { state: 'unknown', checkedAt: 0, failed: false };
+  cache.dashboard = { state: 'unknown', checkedAt: 0, failed: false };
   inFlight = null;
   inFlightTimeoutMs = 0;
 }
