@@ -225,3 +225,43 @@ export async function listGitAncestors(workspaceRoot: string, options: { deadlin
 	}
 	return value.map(a => ({ ...a, via: [...a.via] }));
 }
+
+/**
+ * #5232 — the main clone a workstation path belongs to, for the dashboard
+ * author normalisation (decision ai-01 27/12, volet `lane-path-author`).
+ *
+ * Where `listGitAncestors` answers « which `ws-*` collection can serve this
+ * checkout », this answers « which workspace NAME does this path belong to »:
+ * the checkout holding `path` (its top level, reached from a subdirectory as
+ * well), then the same ancestry (#5825) — the topmost ancestor when there is
+ * one (a linked worktree, a submodule, a worktree of a submodule), otherwise
+ * the checkout itself as a main clone. `null` when `path` is not inside any
+ * repository (or git cannot say, or the budget is spent): the caller keeps the
+ * path as it is.
+ */
+export interface GitMainClone {
+	/** Absolute root of the main clone (or of the topmost superproject), forward slashes. */
+	root: string;
+	/** `worktree` / `submodule`: the checkout resolves to that ancestor; `main-clone`: the checkout is one. */
+	relation: GitAncestorRelation | 'main-clone';
+	/** The chain from the requested checkout down to `root` (empty for a main clone). */
+	via: string[];
+}
+
+export async function resolveMainCloneOf(path: string, options: { deadlineAt?: number } = {}): Promise<GitMainClone | null> {
+	const budget = budgetUntil(options.deadlineAt);
+	const topLevel = await git(normalizeGitRoot(path), ['rev-parse', '--show-toplevel'], budget.left());
+	const value = topLevel?.trim();
+	if (!value) return null;
+	const checkoutRoot = normalizeGitRoot(value);
+	const ancestors = await listGitAncestors(checkoutRoot, options);
+	const left = budget.left();
+	// A walk cut by the deadline is NOT an answer: a partial chain must not pass
+	// for a main clone (the caller keeps its path untouched).
+	if (left !== undefined && left <= 0) return null;
+	if (ancestors.length > 0) {
+		const top = ancestors[ancestors.length - 1];
+		return { root: top.root, relation: top.relation, via: [...top.via] };
+	}
+	return { root: checkoutRoot, relation: 'main-clone', via: [] };
+}
