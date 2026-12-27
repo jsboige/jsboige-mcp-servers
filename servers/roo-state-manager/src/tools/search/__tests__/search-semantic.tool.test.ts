@@ -2353,6 +2353,107 @@ describe('helper functions (indirect via handler)', () => {
 			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-prose']);
 			expect(parsed.current_machine.recall_budget.refill_windows).toBe(0);
 		});
+
+		// #5853: a call that spent refill window(s) says what it read and where the
+		// reading stopped — with or without a human passage on the page.
+		const TOOL_OUTPUT_OPENING = '[tool_result] Result: ' + JSON.stringify({ ok: true });
+		const toolOnly = (prefix: string) => Array.from({ length: 24 }, (_unused, i) => ({
+			score: 0.9 - i * 0.001,
+			payload: { task_id: `${prefix}-${i}`, chunk_type: 'message_exchange', role: 'user', content: TOOL_OUTPUT_OPENING, host_os: 'h1' },
+		}));
+		// `detail` differs from passage to passage: the exact dedup would fold two
+		// identical passages into one group.
+		const humanPassage = (taskId: string, score: number, detail = 'the recommendation stands, the notebooks go through the papermill fallback, and nothing else changes for this seat') => ({
+			score,
+			payload: {
+				task_id: taskId, chunk_type: 'message_exchange', role: 'user', source: 'claude-code', host_os: 'h1',
+				content: 'The arbitration is closed: ' + detail + '.',
+			},
+		});
+
+		test('#5853 — a page filled after a refill window says what was read, human passages on it or not', async () => {
+			mockQdrantClient.query
+				.mockResolvedValueOnce(toolOnly('tool-a'))
+				.mockResolvedValueOnce([
+					humanPassage('task-human-a', 0.5),
+					humanPassage('task-human-b', 0.49, 'the weekly review is kept, the daily one is dropped, and the two lanes keep their own cadence'),
+				])
+				.mockResolvedValue([]);
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitration', max_results: 2, exclude_tool_results: true },
+				makeCache(), mockEnsureCache, defaultFallback
+			);
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results.map((r: any) => r.taskId).sort()).toEqual(['task-human-a', 'task-human-b']);
+			// The page holds certified human passages, so the #5822 advisory stays quiet...
+			expect(parsed.results.every((r: any) => r.chunks[0].authorship_bin === 'human_passages')).toBe(true);
+			expect(parsed.current_machine.human_passage_advisory).toBeUndefined();
+			// ...but the reading is still told: both exclusion stages, where reading stopped.
+			const budget = parsed.current_machine.recall_budget;
+			expect(budget.refill_windows).toBe(1);
+			expect(budget.excluded_by_machine_output).toBe(24);
+			expect(budget.excluded_by_provenance).toBe(0);
+			expect(budget.first_unread_rank).toBe(26);
+			expect(budget.message).toBe('Reading: 26 candidate(s) in 2 window(s) (first window 24, then 1 refill window(s)); 24 dropped as tool output (24 by their opening, 0 as continuations of a split tool output); 2 of 2 group(s) filled. Reading stopped at rank 26: a passage ranked lower was never read.');
+		});
+
+		test('#5853 — three refill windows spent on a page that stays short: the answer says the budget was spent and where reading stopped', async () => {
+			mockQdrantClient.query
+				.mockResolvedValueOnce(toolOnly('tool-a'))
+				.mockResolvedValueOnce(toolOnly('tool-b'))
+				.mockResolvedValueOnce(toolOnly('tool-c'))
+				.mockResolvedValueOnce([humanPassage('task-human-a', 0.5)])
+				.mockResolvedValue([]);
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitration', max_results: 2, exclude_tool_results: true },
+				makeCache(), mockEnsureCache, defaultFallback
+			);
+			const parsed = JSON.parse(getTextContent(result));
+			expect(mockQdrantClient.query).toHaveBeenCalledTimes(4);
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-human-a']);
+			// One certified human passage on the page: no advisory, and the sentence is there anyway.
+			expect(parsed.current_machine.human_passage_advisory).toBeUndefined();
+			const budget = parsed.current_machine.recall_budget;
+			expect(budget.refill_windows).toBe(3);
+			expect(budget.candidates_fetched).toBe(73);
+			expect(budget.budget_filled).toBe(false);
+			expect(budget.first_unread_rank).toBe(73);
+			expect(budget.message).toBe('Reading budget spent: 73 candidate(s) in 4 window(s) (first window 24, then 3 refill window(s)); 72 dropped as tool output (72 by their opening, 0 as continuations of a split tool output); 1 of 2 group(s) filled. Reading stopped at rank 73: a passage ranked lower was never read.');
+		});
+
+		test('#5853 — a refill window that comes back empty is said too: no complement was added, reading stopped there', async () => {
+			mockQdrantClient.query
+				.mockResolvedValueOnce([...toolOnly('tool-a'), humanPassage('task-human-a', 0.5)])
+				.mockResolvedValueOnce([]);
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitration', max_results: 2, exclude_tool_results: true },
+				makeCache(), mockEnsureCache, defaultFallback
+			);
+			const parsed = JSON.parse(getTextContent(result));
+			expect(mockQdrantClient.query).toHaveBeenCalledTimes(2);
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-human-a']);
+			const budget = parsed.current_machine.recall_budget;
+			expect(budget.refill_windows).toBe(0);
+			expect(budget.budget_filled).toBe(false);
+			expect(budget.first_unread_rank).toBe(25);
+			// The engine asked for lower ranks and got none: it says that, and invents no unread passage.
+			expect(budget.message).toBe('Reading budget spent: 25 candidate(s) in the first window; 24 dropped as tool output (24 by their opening, 0 as continuations of a split tool output); 1 of 2 group(s) filled. Reading stopped at rank 25: the refill window came back empty.');
+		});
+
+		test('#5853 — no refill window spent: recall_budget carries no sentence and no rank', async () => {
+			mockQdrantClient.query.mockResolvedValue([toolOnly('tool-a')[0], humanPassage('task-human-a', 0.8)]);
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitration', max_results: 1, exclude_tool_results: true },
+				makeCache(), mockEnsureCache, defaultFallback
+			);
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-human-a']);
+			const budget = parsed.current_machine.recall_budget;
+			expect(budget.refill_windows).toBe(0);
+			expect(budget.excluded_by_machine_output).toBe(1);
+			expect(budget.message).toBeUndefined();
+			expect(budget.first_unread_rank).toBeUndefined();
+		});
 	});
 
 	// ============================================================

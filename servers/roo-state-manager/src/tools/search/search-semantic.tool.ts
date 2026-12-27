@@ -3126,6 +3126,10 @@ export const searchTasksByContentTool = {
             let rawPointsAll = rawPoints;
             let candidatesFetched = rawPoints.length;
             let refillWindows = 0;
+            const firstWindowCount = rawPoints.length;
+            // #5853: a refill window that came back empty left the reading short of the
+            // ranks it asked for (the offset outran hnsw_ef) — `recall_budget.message` says so.
+            let refillCameBackEmpty = false;
             for (let round = 0; round < ANN_REFILL_MAX_ROUNDS; round++) {
                 const surviving = await keepSurvivingCandidates(rawPointsAll);
                 const distinctTasks = new Set(surviving.map(p => String(p.payload?.task_id ?? 'unknown'))).size;
@@ -3173,7 +3177,7 @@ export const searchTasksByContentTool = {
                 const refillPoints = Array.isArray(refillRaw)
                     ? refillRaw
                     : (refillRaw as any).result || (refillRaw as any).points || [];
-                if (refillPoints.length === 0) break;
+                if (refillPoints.length === 0) { refillCameBackEmpty = true; break; }
                 refillWindows++;
                 candidatesFetched += refillPoints.length;
                 rawPointsAll = rawPointsAll.concat(refillPoints);
@@ -3721,6 +3725,33 @@ export const searchTasksByContentTool = {
                 }
             }
 
+            // #5853: a call that spent refill window(s) says what it read and where the
+            // reading stopped, with or without a human passage on the page (the #5822
+            // advisory above speaks only when the page holds none). Measured live 27/12
+            // on a `role: user` call: 1,800 candidates read, 1,734 of them tool output
+            // dropped on the way, 9 of 10 groups returned — and not one word about it.
+            // A page that holds fewer groups than asked for while lower ranks were never
+            // read is the case p34 of #5822: the answer must say the budget was spent.
+            // A filled page says where reading stopped too: the passage the caller looks
+            // for may sit below that rank.
+            const readingMessage = refillWindows === 0 && !refillCameBackEmpty ? null : (() => {
+                const excludedTotal = excludedByMachineOutput + excludedByProvenance;
+                const read = refillWindows > 0
+                    ? `${candidatesFetched} candidate(s) in ${refillWindows + 1} window(s) (first window ${firstWindowCount}, then ${refillWindows} refill window(s))`
+                    : `${candidatesFetched} candidate(s) in the first window`;
+                const dropped = excludedTotal > 0
+                    ? `; ${excludedTotal} dropped as tool output (${excludedByMachineOutput} by their opening, ${excludedByProvenance} as continuations of a split tool output)`
+                    : '';
+                const filled = `${groupedResults.length} of ${effectiveMaxResults} group(s) filled`;
+                // An empty refill window leaves nothing to say about lower ranks: the
+                // engine asked for them and got none.
+                const stopped = refillCameBackEmpty
+                    ? `the refill window came back empty.`
+                    : `a passage ranked lower was never read.`;
+                const lead = groupedResults.length >= effectiveMaxResults ? 'Reading:' : 'Reading budget spent:';
+                return `${lead} ${read}${dropped}; ${filled}. Reading stopped at rank ${effectiveOffset + candidatesFetched}: ${stopped}`;
+            })();
+
             // Build enriched report
             const searchReport = {
                 // #1496: Observability — semantic succeeded, no fallback
@@ -3883,6 +3914,11 @@ export const searchTasksByContentTool = {
                             excluded_by_provenance: excludedByProvenance,
                             refill_windows: refillWindows,
                             budget_filled: groupedResults.length >= effectiveMaxResults,
+                            // #5853: present once a refill window was spent or came back empty.
+                            ...(readingMessage ? {
+                                first_unread_rank: effectiveOffset + candidatesFetched,
+                                message: readingMessage,
+                            } : {}),
                         }
                     } : {}),
                     // #2609 V3 (rubric (c)): context-expansion observability. Emitted
