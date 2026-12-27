@@ -265,10 +265,16 @@ def svg_findings(svg, cell):
                 small = min((b[2]-b[0])*(b[3]-b[1]), (d[2]-d[0])*(d[3]-d[1]))
                 ratio = ox*oy/small if small else 0
                 out.append(_finding(cell, 'textes-superposes', f"les textes « {u['s'][:40]} » et « {t['s'][:40]} » se chevauchent ; espace-les", ratio >= .4))
-    # A curve whose vertical axis is named (rotated label) but that shows no number cannot be read.
-    # Tables with a rotated row title have no curve, and stay out of the rule.
-    if (any(not t['upright'] and not _TICK.fullmatch(t['s']) for t in texts)
-            and any(tag == 'polyline' and _open_curve(e.get('points', '')) for tag, e, _ in shapes)
+    # A figure whose vertical axis is named (rotated label) but that shows no number cannot be
+    # read: a curve, a scatter (20 circles or more) or a grid background (a path of runs).
+    # Tables with a rotated row title carry none of those and stay out of the rule. Measured
+    # 27/12 on 732 C# and 426 Rust notebooks: a curve fires on 6 C# and 4 Rust notebooks, and
+    # scatter and grid backgrounds add none of the corpus (the scatter of CoursIA#34984 did).
+    named = any(not t['upright'] and not _TICK.fullmatch(t['s']) for t in texts)
+    curve = any(tag == 'polyline' and _open_curve(e.get('points', '')) for tag, e, _ in shapes)
+    scatter = sum(1 for tag, e, m in shapes if tag == 'circle') >= 20
+    grid = any(tag == 'path' and _path_runs(e.get('d', ''))[0] >= RUN_PATH_MIN for tag, e, m in shapes)
+    if (named and (curve or scatter or grid)
             and sum(bool(_TICK.fullmatch(t['s'])) for t in texts) < 2):
         out.append(_finding(cell, 'axes-sans-graduations', "la figure nomme un axe vertical mais aucun axe n'est gradué ; ajoute des graduations chiffrées sur les deux axes"))
     # A panel frame is empty and stroked. White-filled stroked rects (legend boxes, table cells)

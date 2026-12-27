@@ -61,6 +61,21 @@ def test_a_named_vertical_axis_needs_ticks():
     assert not kinds('<rect x="60" y="40" width="60" height="50" fill="#eee"/>' + label)
 
 
+def test_a_scatter_or_a_grid_named_without_ticks_needs_graduations():
+    """27/12, CoursIA#34984: a scatter (20 circles or more) and a grid background (a path of
+    runs) are figures without a curve; they carry the rule too."""
+    label = '<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Gain</text>'
+    dots = lambda n: ''.join(f'<circle cx="{20 + i % 10 * 20}" cy="{40 + i // 10 * 12}" r="2"/>' for i in range(n))
+    ticks = lambda values: ''.join(f'<text x="{40 + 60 * i}" y="180">{v}</text>' for i, v in enumerate(values))
+    assert 'axes-sans-graduations' in kinds(dots(20) + label)
+    assert 'axes-sans-graduations' not in kinds(dots(20) + label + ticks(['0', '1']))
+    assert not kinds(dots(19) + label)                                          # below the floor
+    grid = '<path d="' + ''.join(f'M{x} 20H{x+10}V40H{x}Z' for x in range(10, 90, 10)) + '"/>'
+    assert 'axes-sans-graduations' in kinds(grid + label)
+    assert 'axes-sans-graduations' not in kinds(grid + label + ticks(['0', '1']))
+    assert not kinds(grid)                                                      # no named axis
+
+
 def test_missing_curves():
     frame = '<rect x="40" y="20" width="200" height="120" fill="none" stroke="black"/>'
     legend = '<line x1="50" y1="35" x2="70" y2="35" stroke="red"/><text x="75" y="39">A</text><line x1="50" y1="55" x2="70" y2="55" stroke="blue"/><text x="75" y="59">B</text>'
@@ -240,8 +255,9 @@ def test_run_gates_includes_new_checks(tmp_path, monkeypatch):
     assert not by_name['rust-lessons']['ok']
 
 
-def test_the_csharp_gate_charges_the_two_geometry_rules(tmp_path, monkeypatch):
-    """27/12, CoursIA#35034: `figure-geometry` (C#) reads the SVG the kernel wrote, and only its two rules."""
+def test_the_csharp_gate_charges_the_geometry_and_graduation_rules(tmp_path, monkeypatch):
+    """27/12, CoursIA#35034: `figure-geometry` (C#) reads the SVG the kernel wrote, and only its
+    rules: two geometry rules, and since CoursIA#34984 a named vertical axis without numbers."""
     pytest.importorskip('mcp')
     spec = importlib.util.spec_from_file_location('driver_figure_geometry_test', HERE / 'nb_coder_driver.py')
     driver = importlib.util.module_from_spec(spec); spec.loader.exec_module(driver)
@@ -265,6 +281,12 @@ def test_the_csharp_gate_charges_the_two_geometry_rules(tmp_path, monkeypatch):
     # a rule outside the C# pair is not charged (graduations-identiques, non-blocking on Rust)
     dup = ''.join(f'<text x="{x}" y="180" text-anchor="middle">{s}</text>' for x, s in [(40, '1'), (80, '1'), (120, '0'), (160, '-0')])
     assert gate_for(dup)['ok']
+    # a scatter with a named vertical axis and no number is charged on C# too (CoursIA#34984)
+    scatter = ''.join(f'<circle cx="{20 + i % 10 * 20}" cy="{40 + i // 10 * 12}" r="2"/>' for i in range(20))
+    label = '<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Gain</text>'
+    nov = gate_for(scatter + label)
+    assert not nov['ok'] and any(f['rule'] == 'axes-sans-graduations' for f in nov['detail']['findings'])
+    assert gate_for(scatter + label + '<text x="40" y="180">0</text><text x="100" y="180">1</text>')['ok']
     monkeypatch.setattr(driver, '_figures_module', lambda: 1 / 0)
     crash = gate_for(triangles)
     assert crash['ok'] and crash['detail']['measured'] is False and 'ZeroDivisionError' in crash['detail']['error']

@@ -9371,15 +9371,20 @@ def _figures_module():
 # 301 SVG outputs): a background closed on the diagonal in 1 notebook -- MLC-07's first merge,
 # none once corrected -- and a shape past the image in 10 (14 cells; 9 and 12 cells once MLC-07
 # is corrected) and in 2 Rust notebooks (2 cells).
+# `axes-sans-graduations` is charged on C# since 27/12 (the CoursIA coordinator's call on
+# #34983/#34984: a named vertical axis with no number is blocking; tick steps unlike the
+# source's are not). On the same corpus it reads on 6 C# notebooks (10 cells) with a curve,
+# and the scatter and grid backgrounds it now also reads add none of them.
 # The other rules of `nb_coder_figures` -- a text past the image or overlapping, read from an
 # ESTIMATED text width -- would read on 33 and 33 notebooks: not charged here.
-CSHARP_FIGURE_RULES = ("fond-peint-a-moitie", "forme-hors-cadre")
+CSHARP_FIGURE_RULES = ("fond-peint-a-moitie", "forme-hors-cadre", "axes-sans-graduations")
 
 
 def csharp_figure_gate(built_nb: Path) -> dict:
     """`figure-geometry` (C#): a grid background whose runs close on the diagonal (a triangle
-    each, half the panel painted), a shape past the image (the browser cuts it). Judged on
-    the file the kernel wrote, on the SVG it holds; a checker crash is explicitly unmeasured."""
+    each, half the panel painted), a shape past the image (the browser cuts it), a named
+    vertical axis with no numeric graduation. Judged on the file the kernel wrote, on the SVG
+    it holds; a checker crash is explicitly unmeasured."""
     try:
         mod = _figures_module()
         built = json.loads(built_nb.read_text(encoding="utf-8"))
@@ -12283,8 +12288,10 @@ _GATE_FIX_TEXT = {
                        "moitié du rectangle est peinte. Aucune forme ne dépasse l'image, le "
                        "navigateur la coupe : accorde la largeur des panneaux, leur pas et "
                        "celle de l'image (marge + n × largeur + (n − 1) × écart + marge = "
-                       "largeur de l'image). Les sorties ne se retouchent jamais à la main : "
-                       "une figure ne revient juste que par la ré-exécution",
+                       "largeur de l'image). Chaque axe porte ses graduations chiffrées : une "
+                       "figure dont l'axe vertical est nommé sans aucun nombre ne se lit pas "
+                       "(règle `axes-sans-graduations`). Les sorties ne se retouchent jamais à "
+                       "la main : une figure ne revient juste que par la ré-exécution",
     # 27/12, CoursIA lot 29 (#34984): 42 computed values printed at the decimal comma by a
     # port that pinned `CultureInfo.CurrentCulture` alone. The two ports of the lot that
     # pin `DefaultThreadCurrentCulture` print at the point.
