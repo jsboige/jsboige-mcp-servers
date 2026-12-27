@@ -44,7 +44,7 @@ import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isS
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
 import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
 import { knownFleetMachines } from '../../utils/fleet-machines.js';
-import { resolveMainCloneOf, type GitAncestorRelation } from '../../services/code-index/git-ancestry.js';
+import { resolveMainCloneOf, type GitAncestorRelation } from '../../utils/git-ancestry.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
 import { refreshChatKeyEnvIfChanged } from '../../services/chat-key-refresh.js';
