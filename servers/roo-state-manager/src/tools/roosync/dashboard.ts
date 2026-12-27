@@ -51,7 +51,8 @@ import { refreshChatKeyEnvIfChanged } from '../../services/chat-key-refresh.js';
 import {
   sendMentionNotificationsAsync,
   sendStructuredMentionNotificationsAsync,
-  resolveMentionTarget
+  resolveMentionTarget,
+  collectMentionSourceTags
 } from '../../utils/dashboard-helpers.js';
 import type OpenAI from 'openai';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
@@ -12839,13 +12840,22 @@ async function handleAppend(
     } // else (hash mismatch → condensation attempted)
   } // if (needsCondense)
 
+  // #5411 — the mention-notification priority derives from the source message
+  // tags: the structured array and the [TAG] markers opening the content.
+  const mentionSourceTags = collectMentionSourceTags(message.tags, args.content);
+
   // Fire-and-forget: Send mention notifications if mentions were detected
   if (mentions.length > 0) {
     sendMentionNotificationsAsync(
       message.id,
       mentions,
       key,
-      args.content
+      args.content,
+      {
+        sourceTags: mentionSourceTags,
+        authorMachineId: author.machineId,
+        authorWorkspaceId: author.workspace
+      }
     ).catch((err: Error) => {
       logger.debug('Mention notification failed (non-critical)', {
         error: String(err),
@@ -12889,7 +12899,8 @@ async function handleAppend(
         message.id,
         targets,
         key,
-        args.content
+        args.content,
+        { sourceTags: mentionSourceTags }
       ).catch((err: Error) => {
         logger.debug('Structured mention notification failed (non-critical)', {
           error: String(err),
