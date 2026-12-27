@@ -618,17 +618,34 @@ function stripLeadingIdeBlocks(head: string): string {
 }
 
 /**
- * #5822 (P2 of the ai-01 review): a slash command the USER typed with arguments
- * (`/reprise vérifie d'abord la PR 5831`) is delivered as
- * `<command-message>…</command-message>\n<command-name>/reprise</command-name>\n<command-args>…</command-args>`
- * — the `<command-args>` text is the user's own words. A bare command (no
- * `<command-args>`, or an empty one) stays a harness turn; a
- * `<local-command-stdout>` output block stays machine output whatever it echoes.
+ * #5822 (P2 of the ai-01 review): the words the USER typed after a slash
+ * command, or null. A command typed with arguments
+ * (`/reprise vérifie d'abord la PR 5831`) is delivered as an invocation
+ * record — `<command-message>…</command-message>`, `<command-name>…</command-name>`,
+ * `<command-args>…</command-args>` — and the `<command-args>` text is the
+ * user's own speech. Two limits keep #5367 whole:
+ *  - the message must be the RECORD (its tags and nothing else): a shape that
+ *    carries a command body after the tags is a command expansion, written by
+ *    the harness with the words substituted into it — it stays a harness turn;
+ *  - a bare command (no `<command-args>`, or an empty one) stays `local_command`.
+ * Measured on web1 (33 transcripts, 27/12): 273 invocation records, none
+ * carrying `<command-args>` — the typed form could not be observed there.
  */
+function typedCommandArgsOf(content: string): string | null {
+    let head = content.trimStart();
+    if (/^<ide_[a-z_]+(?:\s[^>]*)?>/.test(head)) head = stripLeadingIdeBlocks(head);
+    if (!head || !/^<command-(?:message|name)>/.test(head)) return null;
+    const args = /<command-args>([\s\S]*?)(?:<\/command-args>|$)/.exec(head);
+    const text = args?.[1].trim() ?? '';
+    if (!args || !text) return null;
+    const rest = (head.slice(0, args.index) + head.slice(args.index + args[0].length))
+        .replace(/<command-(?:message|name)>[\s\S]*?<\/command-(?:message|name)>/g, '').trim();
+    return rest ? null : text;
+}
+
+/** #5822 (P2 of the ai-01 review): whether the message is a slash command the user typed with arguments. */
 function hasTypedCommandArgs(content: string): boolean {
-    const args = /<command-args>([\s\S]*?)(?:<\/command-args>|$)/.exec(content);
-    if (!args || !args[1].trim()) return false;
-    return !content.includes('<local-command-stdout>');
+    return typedCommandArgsOf(content) !== null;
 }
 
 export function isHarnessTurnMalusEnabled(): boolean {
@@ -694,6 +711,11 @@ export function effectiveHarnessTurnKind(content: string): HarnessTurnKind | nul
  */
 export function effectiveHarnessTurnKindOf(carried: string | null | undefined, content: string): HarnessTurnKind | null {
     if (!isHarnessTurnMalusEnabled()) return null;
+    // #5822 (P2 of the ai-01 review): the invocation record of a command TYPED
+    // with arguments is stamped `command_expansion` at extraction like any
+    // invocation (#5367), but its `<command-args>` text is the user's own
+    // speech — the stamp says "a command was invoked", not "nothing was typed".
+    if (carried === 'command_expansion' && hasTypedCommandArgs(content)) return null;
     return (carried as HarnessTurnKind | null | undefined) ?? classifyHarnessTurn(content);
 }
 

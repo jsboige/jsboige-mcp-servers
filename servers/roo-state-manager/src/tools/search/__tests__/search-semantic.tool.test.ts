@@ -6100,6 +6100,10 @@ describe('#5822 review P1/P2: the IDE block alone is context, typed words after 
 	const BARE_COMMAND = '<command-message>executor</command-message>\n<command-name>/executor</command-name>';
 	const EMPTY_ARGS_COMMAND = '<command-message>executor</command-message>\n<command-name>/executor</command-name>\n<command-args>   </command-args>';
 	const STDOUT_WITH_ARGS = '<local-command-stdout>echo</local-command-stdout>\n<command-args>echo</command-args>';
+	// The older shape: the invocation tags and the command BODY in one message.
+	// The body is written by the harness, with the typed words substituted into
+	// it — #5367 keeps it a harness turn.
+	const TYPED_COMMAND_WITH_BODY = `${TYPED_COMMAND}\n\n# Reprise\nVérifie d'abord la PR indiquée, puis reprends le cycle là où il s'est arrêté.`;
 
 	const run = async (points: unknown[]) => {
 		mockQdrantClient.query.mockResolvedValue(points);
@@ -6166,6 +6170,45 @@ describe('#5822 review P1/P2: the IDE block alone is context, typed words after 
 		expect(classifyHumanPassageExclusion(EMPTY_ARGS_COMMAND)).toBe('local_command');
 		expect(classifyHarnessTurn(STDOUT_WITH_ARGS)).toBe('local_command');
 		expect(classifyHumanPassageExclusion(STDOUT_WITH_ARGS)).toBe('local_command');
+		// Limit: a shape that carries a command BODY after its tags stays a
+		// harness turn (#5367) — the typed words are not the whole message.
+		expect(classifyHarnessTurn(TYPED_COMMAND_WITH_BODY)).toBe('local_command');
+		expect(classifyHumanPassageExclusion(TYPED_COMMAND_WITH_BODY)).toBe('local_command');
+		expect(classifyAuthorshipBin('claude-code', 'user', TYPED_COMMAND_WITH_BODY)).toBeNull();
+		// The same reading behind an IDE block (the block is stripped first).
+		const ideThenTyped = `<ide_opened_file>a.md</ide_opened_file>\n${TYPED_COMMAND}`;
+		expect(classifyHarnessTurn(ideThenTyped)).toBeNull();
+		expect(classifyHumanPassageExclusion(ideThenTyped)).toBeNull();
+		expect(classifyAuthorshipBin('claude-code', 'user', ideThenTyped)).toBe('human_passages');
+	});
+
+	test('P2: a point stamped command_expansion at extraction reads human when it is a typed record — the body keeps its stamp', () => {
+		// The extractor stamps every invocation record `command_expansion`
+		// (#5367), with or without typed arguments.
+		expect(effectiveHarnessTurnKindOf('command_expansion', TYPED_COMMAND)).toBeNull();
+		expect(effectiveHarnessTurnKindOf('command_expansion', `<ide_opened_file>a.md</ide_opened_file>\n${TYPED_COMMAND}`)).toBeNull();
+		// A command body after the tags, a bare command, and any other kind: the
+		// carried kind is honoured as before.
+		expect(effectiveHarnessTurnKindOf('command_expansion', TYPED_COMMAND_WITH_BODY)).toBe('command_expansion');
+		expect(effectiveHarnessTurnKindOf('command_expansion', BARE_COMMAND)).toBe('command_expansion');
+		expect(effectiveHarnessTurnKindOf('meta_turn', TYPED_COMMAND)).toBe('meta_turn');
+	});
+
+	test('P2: through the handler, a stamped typed record keeps its bin and score; the body that follows pays the malus', async () => {
+		const parsed = await run([
+			{ score: 0.86, payload: { task_id: 'task-body', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: TYPED_COMMAND_WITH_BODY, harness_turn_kind: 'command_expansion', host_os: 'h1' } },
+			{ score: 0.82, payload: { task_id: 'task-record', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: TYPED_COMMAND, harness_turn_kind: 'command_expansion', host_os: 'h1' } },
+		]);
+		const byTask = new Map<string, any>(parsed.results.map((r: any) => [r.taskId, r.chunks[0]]));
+		expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-record', 'task-body']);
+		expect(byTask.get('task-record').score).toBeCloseTo(0.82, 8);
+		expect(byTask.get('task-record').authorship_bin).toBe('human_passages');
+		expect(byTask.get('task-record').harness_turn_kind).toBeUndefined();
+		expect(byTask.get('task-body').score).toBeCloseTo(0.86 * 0.85, 8);
+		expect(byTask.get('task-body').harness_turn_kind).toBe('command_expansion');
+		expect(byTask.get('task-body').authorship_bin ?? null).toBeNull();
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ command_expansion: 1 });
+		expect(parsed.current_machine.authorship_bins).toMatchObject({ human_passages: 1 });
 	});
 
 	test('P2: through the handler, a typed command keeps its bin and score; a bare command pays the malus', async () => {
