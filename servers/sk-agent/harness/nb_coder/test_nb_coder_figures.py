@@ -61,6 +61,21 @@ def test_a_named_vertical_axis_needs_ticks():
     assert not kinds('<rect x="60" y="40" width="60" height="50" fill="#eee"/>' + label)
 
 
+def test_a_scatter_or_a_grid_named_without_ticks_needs_graduations():
+    """27/12, CoursIA#34984: a scatter (20 circles or more) and a grid background (a path of
+    runs) are figures without a curve; they carry the rule too."""
+    label = '<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Gain</text>'
+    dots = lambda n: ''.join(f'<circle cx="{20 + i % 10 * 20}" cy="{40 + i // 10 * 12}" r="2"/>' for i in range(n))
+    ticks = lambda values: ''.join(f'<text x="{40 + 60 * i}" y="180">{v}</text>' for i, v in enumerate(values))
+    assert 'axes-sans-graduations' in kinds(dots(20) + label)
+    assert 'axes-sans-graduations' not in kinds(dots(20) + label + ticks(['0', '1']))
+    assert not kinds(dots(19) + label)                                          # below the floor
+    grid = '<path d="' + ''.join(f'M{x} 20H{x+10}V40H{x}Z' for x in range(10, 90, 10)) + '"/>'
+    assert 'axes-sans-graduations' in kinds(grid + label)
+    assert 'axes-sans-graduations' not in kinds(grid + label + ticks(['0', '1']))
+    assert not kinds(grid)                                                      # no named axis
+
+
 def test_missing_curves():
     frame = '<rect x="40" y="20" width="200" height="120" fill="none" stroke="black"/>'
     legend = '<line x1="50" y1="35" x2="70" y2="35" stroke="red"/><text x="75" y="39">A</text><line x1="50" y1="55" x2="70" y2="55" stroke="blue"/><text x="75" y="59">B</text>'
@@ -86,6 +101,52 @@ def test_heatmap_panels_that_share_a_palette_are_not_overlapping():
         panels += f'<text x="{left - 4}" y="50" font-size="8" text-anchor="end">0</text>'
     svg = f'<svg viewBox="0 0 450 150">{panels}</svg>'
     assert not [f for f in fig.svg_findings(svg, 0) if f['rule'] in ('panneaux-superposes', 'graduations-identiques')]
+
+
+def test_a_background_closed_on_its_diagonal_is_half_painted():
+    """27/12, CoursIA#35034 (MLC-07): each run of a merged background closed after one H and one V."""
+    runs = fig._path_runs
+    assert runs('M10 20H30V40Z') == (1, 1)
+    assert runs('M10 20h20v20z') == (1, 1)
+    assert runs('M10 20L30 40L10 40Z') == (1, 1)
+    assert runs('M10 20H30V40H10Z') == (1, 0)
+    assert runs('M10 20h20v20h-20z') == (1, 0)
+    assert runs('M10 20L30 20L30 40L10 40Z') == (1, 0)
+    assert runs('M10 20H30V40H10Z M40 20h20v20h-20z') == (2, 0)
+    assert runs('M10 20H10V40Z') == (0, 0)                      # flat: no area
+    assert runs('M10 20L30 40') == (0, 0)                       # open
+    assert runs('M10 20C20 30 30 40 40 50L10 50Z') == (0, 0)    # a curve: not read
+    triangles = ''.join(f'M{x} 20H{x+10}V40Z' for x in range(10, 90, 10))
+    rectangles = ''.join(f'M{x} 20H{x+10}V40H{x}Z' for x in range(10, 90, 10))
+    assert 'fond-peint-a-moitie' in kinds(f'<path d="{triangles}"/>')
+    assert 'fond-peint-a-moitie' not in kinds(f'<path d="{rectangles}"/>')
+    # seven runs stay below the floor; a minority of triangles among whole rectangles is not a background
+    assert 'fond-peint-a-moitie' not in kinds('<path d="' + ''.join(f'M{x} 20H{x+10}V40Z' for x in range(10, 80, 10)) + '"/>')
+    assert 'fond-peint-a-moitie' not in kinds(f'<path d="{rectangles}{"".join(f"M{x} 20H{x+10}V40Z" for x in range(10, 50, 10))}"/>')
+    # half of the runs closed on the diagonal is the floor: eight of each (16 runs) fires
+    assert 'fond-peint-a-moitie' in kinds(f'<path d="{rectangles}{triangles}"/>')
+
+
+def test_a_shape_past_the_image_is_cut():
+    """27/12, CoursIA#35034: three 470-wide panels at a 450 step in a 1 350 image, the third cut by 70."""
+    wide = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1350 470">' + ''.join(
+        f'<rect x="{50 + i * 450}" y="40" width="470" height="380" fill="none" stroke="black"/>' for i in range(3)) + '</svg>'
+    hits = [f for f in fig.svg_findings(wide, 10) if f['rule'] == 'forme-hors-cadre']
+    assert len(hits) == 1 and hits[0]['blocking'] and '1420' in hits[0]['text'] and '1350' in hits[0]['text']
+    fit = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1350 470">' + ''.join(
+        f'<rect x="{50 + i * 445}" y="40" width="390" height="380" fill="none" stroke="black"/>' for i in range(3)) + '</svg>'
+    assert 'forme-hors-cadre' not in [f['rule'] for f in fig.svg_findings(fit, 10)]
+    # two decimals and half a stroke are tolerated (FRAME_TOL_PX = 2.5)
+    assert 'forme-hors-cadre' not in kinds('<rect x="200" y="20" width="100" height="120" fill="none" stroke="black"/>')
+    assert 'forme-hors-cadre' not in kinds('<rect x="200" y="20" width="101.5" height="120" fill="none" stroke="black"/>')
+    assert 'forme-hors-cadre' in kinds('<rect x="200" y="20" width="102.6" height="120" fill="none" stroke="black"/>')
+    assert 'forme-hors-cadre' in kinds('<circle cx="298" cy="100" r="6"/>')        # 304: four pixels past
+    assert 'forme-hors-cadre' not in kinds('<circle cx="296" cy="100" r="6"/>')     # 302: within the tolerance
+    assert 'forme-hors-cadre' not in kinds('<circle cx="294" cy="100" r="6"/>')
+    assert 'forme-hors-cadre' in kinds('<path d="M10 20H310V60H10Z"/>')                # straight segments: read
+    assert 'forme-hors-cadre' not in kinds('<path d="M10 20C20 30 320 40 40 50"/>')     # a curve: not proof
+    assert 'forme-hors-cadre' not in kinds('<defs><rect x="200" y="20" width="170" height="120"/></defs>')
+    assert 'forme-hors-cadre' not in kinds('<rect x="200" y="20" width="170" height="120" clip-path="url(#c)"/>')
 
 
 def test_lessons():
@@ -192,3 +253,40 @@ def test_run_gates_includes_new_checks(tmp_path, monkeypatch):
     by_name = {g['gate']:g for g in gates}
     assert by_name['rust-figures']['ok']
     assert not by_name['rust-lessons']['ok']
+
+
+def test_the_csharp_gate_charges_the_geometry_and_graduation_rules(tmp_path, monkeypatch):
+    """27/12, CoursIA#35034: `figure-geometry` (C#) reads the SVG the kernel wrote, and only its
+    rules: two geometry rules, and since CoursIA#34984 a named vertical axis without numbers."""
+    pytest.importorskip('mcp')
+    spec = importlib.util.spec_from_file_location('driver_figure_geometry_test', HERE / 'nb_coder_driver.py')
+    driver = importlib.util.module_from_spec(spec); spec.loader.exec_module(driver)
+    monkeypatch.setattr(driver, 'rust_conformance_gate', lambda *args, **kwargs: None)
+    src = tmp_path / 'src.ipynb'; built = tmp_path / 'built.ipynb'
+    src.write_text(json.dumps({'cells': [], 'nbformat': 4, 'nbformat_minor': 5}), encoding='utf8')
+
+    def gate_for(body):
+        built.write_text(json.dumps({'cells': [{'cell_type': 'code', 'source': '', 'outputs': [
+            {'output_type': 'display_data', 'data': {'image/svg+xml': svg(body)}, 'metadata': {}}]}],
+            'nbformat': 4, 'nbformat_minor': 5}), encoding='utf8')
+        return {g['gate']: g for g in driver.run_gates(src, built, create_mode=True, rel='example-CSharp.ipynb')}['figure-geometry']
+
+    triangles = '<path d="' + ''.join(f'M{x} 20H{x+10}V40Z' for x in range(10, 90, 10)) + '"/>'
+    hit = gate_for(triangles)
+    assert not hit['ok'] and hit['detail']['measured'] and hit['detail']['cells'] == [0]
+    assert hit['detail']['findings'][0]['rule'] == 'fond-peint-a-moitie'
+    ok = gate_for('<path d="' + ''.join(f'M{x} 20H{x+10}V40H{x}Z' for x in range(10, 90, 10)) + '"/>')
+    assert ok['ok'] and ok['detail']['measured']
+    assert not gate_for('<rect x="280" y="20" width="40" height="120" fill="none" stroke="black"/>')['ok']
+    # a rule outside the C# pair is not charged (graduations-identiques, non-blocking on Rust)
+    dup = ''.join(f'<text x="{x}" y="180" text-anchor="middle">{s}</text>' for x, s in [(40, '1'), (80, '1'), (120, '0'), (160, '-0')])
+    assert gate_for(dup)['ok']
+    # a scatter with a named vertical axis and no number is charged on C# too (CoursIA#34984)
+    scatter = ''.join(f'<circle cx="{20 + i % 10 * 20}" cy="{40 + i // 10 * 12}" r="2"/>' for i in range(20))
+    label = '<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Gain</text>'
+    nov = gate_for(scatter + label)
+    assert not nov['ok'] and any(f['rule'] == 'axes-sans-graduations' for f in nov['detail']['findings'])
+    assert gate_for(scatter + label + '<text x="40" y="180">0</text><text x="100" y="180">1</text>')['ok']
+    monkeypatch.setattr(driver, '_figures_module', lambda: 1 / 0)
+    crash = gate_for(triangles)
+    assert crash['ok'] and crash['detail']['measured'] is False and 'ZeroDivisionError' in crash['detail']['error']
