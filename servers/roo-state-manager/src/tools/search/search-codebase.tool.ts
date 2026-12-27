@@ -2575,54 +2575,80 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// path, so the retry runs on that case only.
 		let prefixRetry: { queryLimit: number; matched: number; filteredOut: number } | null = null;
 		let prefixRetryFailure: { limit: number; mode: string } | null = null;
+		let prefixRetrySkipped: { limit: number; remaining_ms: number; own_delay_ms: number } | null = null;
 		if (prefixSegments.length > 0 && pooledHits.length === 0 && directoryPrefixFiltered > 0 && queryLimit < PREFIX_OVERFETCH_CAP) {
 			const retryLimit = PREFIX_OVERFETCH_CAP;
-			// The widened query is a best effort, not a second chance to fail: when it
-			// throws (a timeout over 500 candidates, a transport error), the answer
-			// stays the one the bounded first pool gave - 0 result and its warning -
-			// never the error of a retry the caller did not ask for.
-			try {
-				const retryResponse = await withTransportRetry(() => searchQdrant.query(collectionName, {
-					query: queryVector,
-					filter: filter,
-					score_threshold: effectiveMinScore,
-					limit: retryLimit,
-					params: {
-						hnsw_ef: 256,
-						exact: false
-					},
-					timeout: searchTimeoutSec,
-					with_payload: {
-						include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments']
-					}
-				}));
-				// Same two filters as the first pass, in the same order: payload shape,
-				// ancestor subtree (#5825), then the caller's prefix.
-				const retryMain: any[] = ((retryResponse.points || []) as any[])
-					.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
-					.flatMap((p: any) => {
-						if (servedPrefixSegments.length === 0) return [p];
-						const filePath = String(p.payload.filePath);
-						if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) return [];
-						return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+			// #5824 follow-up (ms#2477 review, P3-2): the widened query may take up to its
+			// own delay before the global deadline falls; started with less than that
+			// left, the deadline response would replace the first pool anyway - the
+			// answer the caller did not ask for. Not started, the first pool stays.
+			const retryOwnDelayMs = searchTimeoutSec * 1000;
+			const remainingMs = phase.deadlineAt !== undefined ? phase.deadlineAt - Date.now() : undefined;
+			if (remainingMs !== undefined && remainingMs < retryOwnDelayMs) {
+				prefixRetrySkipped = { limit: retryLimit, remaining_ms: remainingMs, own_delay_ms: retryOwnDelayMs };
+			} else {
+				// #5824 follow-up (ms#2477 review, P3-1): the widened query is a Qdrant
+				// query; a deadline that falls during it must name that phase.
+				phase.current = 'qdrant_query';
+				// The widened query is a best effort, not a second chance to fail: when it
+				// throws (a timeout over 500 candidates, a transport error), the answer
+				// stays the one the bounded first pool gave - 0 result and its warning -
+				// never the error of a retry the caller did not ask for.
+				try {
+					const retryResponse = await withTransportRetry(() => searchQdrant.query(collectionName, {
+						query: queryVector,
+						filter: filter,
+						score_threshold: effectiveMinScore,
+						limit: retryLimit,
+						params: {
+							hnsw_ef: 256,
+							exact: false
+						},
+						timeout: searchTimeoutSec,
+						with_payload: {
+							include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments']
+						}
+					}));
+					// Same two filters as the first pass, in the same order: payload shape,
+					// ancestor subtree (#5825), then the caller's prefix.
+					const retryMain: any[] = ((retryResponse.points || []) as any[])
+						.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
+						.flatMap((p: any) => {
+							if (servedPrefixSegments.length === 0) return [p];
+							const filePath = String(p.payload.filePath);
+							if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) return [];
+							return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+						});
+					let retryFiltered = 0;
+					const retryPooled = [...retryMain, ...supplementPoints].filter((p: any) => {
+						if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
+						retryFiltered++;
+						return false;
 					});
-				let retryFiltered = 0;
-				const retryPooled = [...retryMain, ...supplementPoints].filter((p: any) => {
-					if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
-					retryFiltered++;
-					return false;
-				});
-				prefixRetry = { queryLimit: retryLimit, matched: retryPooled.length, filteredOut: retryFiltered };
-				pooledHits = retryPooled;
-				directoryPrefixFiltered = retryFiltered;
-			} catch (retryErr) {
-				// Mode only, for the response: the caller learns that the retry failed
-				// and its class in one word; the first pool remains the answer.
-				const retryProbeBudgetMs = phase.deadlineAt !== undefined ? phase.deadlineAt - Date.now() : undefined;
-				prefixRetryFailure = {
-					limit: retryLimit,
-					mode: await classifySearchError(retryErr, 'codebase_search', retryProbeBudgetMs).then((c) => c.mode, () => 'unknown'),
-				};
+					prefixRetry = { queryLimit: retryLimit, matched: retryPooled.length, filteredOut: retryFiltered };
+					pooledHits = retryPooled;
+					directoryPrefixFiltered = retryFiltered;
+				} catch (retryErr) {
+					// Mode only, for the response: the caller learns that the retry failed
+					// and its class in one word; the first pool remains the answer.
+					// #5824 follow-up (ms#2477 review, P3-2): the failure probe (the
+					// classifier's /healthz, then its light POST) is capped at 2 s; left
+					// the whole remaining budget it could outlast the deadline, and the
+					// deadline response would replace the first pool.
+					const probeCapMs = 2000;
+					const retryProbeBudgetMs = Math.max(0, Math.min(
+						phase.deadlineAt !== undefined ? phase.deadlineAt - Date.now() : probeCapMs,
+						probeCapMs));
+					let probeTimer: ReturnType<typeof setTimeout> | undefined;
+					const retryMode = await Promise.race([
+						classifySearchError(retryErr, 'codebase_search', retryProbeBudgetMs).then((c) => c.mode, () => 'unknown'),
+						new Promise<string>((resolve) => { probeTimer = setTimeout(() => resolve('unknown'), retryProbeBudgetMs); }),
+					]);
+					clearTimeout(probeTimer);
+					prefixRetryFailure = { limit: retryLimit, mode: retryMode };
+				} finally {
+					phase.current = 'post_processing';
+				}
 			}
 		}
 
@@ -2645,11 +2671,12 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				query_limit: poolLimit,
 				...(prefixRetry ? { retried_from_query_limit: queryLimit } : {}),
 				...(prefixRetryFailure ? { retry_failed: prefixRetryFailure } : {}),
+				...(prefixRetrySkipped ? { retry_skipped: prefixRetrySkipped } : {}),
 				candidates_matched: pooledHits.length,
 				candidates_filtered_out: directoryPrefixFiltered,
 			};
 			if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
-				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}${prefixRetryFailure ? `; the widened retry over ${prefixRetryFailure.limit} candidate(s) failed (${prefixRetryFailure.mode}), result kept from the first pool` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}${prefixRetryFailure ? `; the widened retry over ${prefixRetryFailure.limit} candidate(s) failed (${prefixRetryFailure.mode}), result kept from the first pool` : ''}${prefixRetrySkipped ? `; the widened retry over ${prefixRetrySkipped.limit} candidate(s) was not started — ${prefixRetrySkipped.remaining_ms} ms left before the deadline, under its own ${prefixRetrySkipped.own_delay_ms} ms delay — result kept from the first pool` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
 			} else if (thinMatch) {
 				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' kept only ${pooledHits.length} of ${poolTotal} candidate(s) returned by Qdrant (${directoryPrefixFiltered} outside the prefix), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
 			}
