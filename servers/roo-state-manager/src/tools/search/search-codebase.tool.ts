@@ -435,8 +435,8 @@ async function countIndexedFiles(qdrant: any, collectionName: string): Promise<I
 		const points: number = info?.points_count ?? 0;
 		const index: any = info?.payload_schema?.filePath;
 		if (index?.data_type === 'keyword') {
-			// A complete collection still holds a few points without a filePath (sentinels,
-			// markers), absent from the keyword index: hence the 1 % tolerated here. Metadata
+			// A complete collection still holds a few points without a filePath (the writers'
+			// sentinels), absent from the keyword index: hence the 1 % tolerated here. Metadata
 			// points that DO carry one are excluded by the filter below (#5877).
 			if (index.points < points * 0.99) {
 				return { unmeasured: `the filePath index covers ${index.points} of ${points} points` };
