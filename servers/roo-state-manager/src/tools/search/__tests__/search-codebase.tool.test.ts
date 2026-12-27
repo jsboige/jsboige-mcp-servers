@@ -1962,6 +1962,60 @@ describe('search-codebase.tool', () => {
 					expect(second.coverage_unmeasured).toContain('Internal Server Error');
 					expect(mockQdrant.facet).toHaveBeenCalledTimes(1);
 				});
+
+				// #5877: the ws-writer keeps one `type: metadata` checkpoint per file
+				// (source rsm-ws-writer-cache) carrying the file's filePath with forward
+				// slashes where content points carry native separators. Counted, every
+				// file read twice: coverage ≈ 2 on five ai-01 workspaces (27/12), and a
+				// half-empty index passed for complete. The count must ignore them.
+				describe('the count ignores metadata points (#5877)', () => {
+					const contentPaths = Array.from({ length: 9 }, (_, i) => `src\\f${i}.ts`);
+					const checkpointPaths = contentPaths.map(p => p.replace(/\\/g, '/'));
+					const contentPoints = contentPaths.map(filePath => ({ payload: { filePath } }));
+					const checkpointPoints = checkpointPaths.map(filePath => ({
+						payload: { filePath, type: 'metadata', source: 'rsm-ws-writer-cache' }
+					}));
+					/** True when a request excludes `type: metadata` the way the count must. */
+					const excludesMetadata = (filter: any): boolean =>
+						!!filter?.must_not?.some((c: any) => c?.key === 'type' && c?.match?.value === 'metadata');
+
+					beforeEach(() => {
+						// 20 eligible files on disk, 9 indexed with content: 0.45, below 0.8.
+						mockReaddirSync.mockImplementation(() => Array.from({ length: 20 }, (_, i) => (
+							{ name: `f${i}.ts`, isDirectory: () => false, isFile: () => true })));
+					});
+
+					test('facet path: 9 content files each with their checkpoint read 9, not 18 → PARTIAL', async () => {
+						mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 18, payload_schema: filePathIndex(18) });
+						mockQdrant.facet.mockImplementation(((_c: string, opts: any) => ({
+							hits: (excludesMetadata(opts.filter) ? contentPaths : [...contentPaths, ...checkpointPaths])
+								.map(value => ({ value, count: 1 })),
+						})));
+
+						const parsed = await search('/ws/5877-facet');
+						expect(parsed.coverage).toMatchObject({ indexed_files: 9, eligible_files: 20, coverage_ratio: 0.45, below_threshold: true });
+						expect(parsed.coverage_warning).toContain('PARTIAL');
+						expect(excludesMetadata(mockQdrant.facet.mock.calls[0][1].filter)).toBe(true);
+					});
+
+					test('scroll path: the same collection without a filePath index reads 9 files, not 18 → PARTIAL', async () => {
+						mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 18, payload_schema: {} });
+						mockQdrant.scroll.mockImplementation((_c: string, opts: any) => {
+							if (!isCoverageScroll(opts)) return Promise.resolve({ points: [] });
+							const points = excludesMetadata(opts.filter)
+								? contentPoints
+								: [...contentPoints, ...checkpointPoints];
+							return Promise.resolve({ points });
+						});
+
+						const parsed = await search('/ws/5877-scroll');
+						expect(parsed.coverage_unmeasured).toBeUndefined();
+						expect(parsed.coverage).toMatchObject({ indexed_files: 9, eligible_files: 20, coverage_ratio: 0.45, below_threshold: true });
+						expect(parsed.coverage_warning).toContain('PARTIAL');
+						const coverageScroll = coverageScrolls()[0]?.[1];
+						expect(excludesMetadata(coverageScroll?.filter)).toBe(true);
+					});
+				});
 			});
 
 			test('served_build pins the running build dir on every success response (#2609 V2(c)(c))', async () => {

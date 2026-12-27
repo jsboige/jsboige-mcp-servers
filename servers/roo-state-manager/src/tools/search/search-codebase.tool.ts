@@ -375,6 +375,15 @@ const COVERAGE_FACET_LIMIT = 200_000;
  */
 const COVERAGE_SCROLL_LIMIT = 10_000;
 const COVERAGE_SCROLL_MAX_POINTS = 50_000;
+/**
+ * #5877: `type: metadata` points are not files. The ws-writer keeps one checkpoint per file
+ * (source rsm-ws-writer-cache) carrying the file's `filePath` with forward slashes where the
+ * content points carry native separators — counted, every file read twice (coverage ≈ 2 on
+ * ai-01, 27/12) and a half-empty index passed for complete.
+ */
+const COVERAGE_FILE_FILTER = {
+	must_not: [{ key: 'type', match: { value: 'metadata' } }],
+};
 /** Per-collection TTL, for a count that failed too: it is never re-paid per search. */
 const COVERAGE_CACHE_TTL_MS = parseInt(process.env.CODEBASE_COVERAGE_CACHE_TTL_MS || '900000', 10);
 /**
@@ -417,7 +426,8 @@ type IndexedFileCount = { files: number } | { unmeasured: string };
 
 /**
  * Distinct-file count of a collection (#5641). With a `keyword` index on `filePath` it is one
- * facet request: 25-176 ms on 61 k to 554 k points, ai-01 22/12.
+ * facet request: 25-176 ms on 61 k to 554 k points, ai-01 22/12. Both paths count content
+ * points only (`COVERAGE_FILE_FILTER`, #5877).
  */
 async function countIndexedFiles(qdrant: any, collectionName: string): Promise<IndexedFileCount> {
 	try {
@@ -425,11 +435,17 @@ async function countIndexedFiles(qdrant: any, collectionName: string): Promise<I
 		const points: number = info?.points_count ?? 0;
 		const index: any = info?.payload_schema?.filePath;
 		if (index?.data_type === 'keyword') {
-			// Metadata points carry no filePath: a couple of them are missing from a complete index.
+			// A complete collection still holds a few points without a filePath (sentinels,
+			// markers), absent from the keyword index: hence the 1 % tolerated here. Metadata
+			// points that DO carry one are excluded by the filter below (#5877).
 			if (index.points < points * 0.99) {
 				return { unmeasured: `the filePath index covers ${index.points} of ${points} points` };
 			}
-			const facet: any = await qdrant.facet(collectionName, { key: 'filePath', limit: COVERAGE_FACET_LIMIT });
+			const facet: any = await qdrant.facet(collectionName, {
+				key: 'filePath',
+				limit: COVERAGE_FACET_LIMIT,
+				filter: COVERAGE_FILE_FILTER,
+			});
 			return facet.hits.length < COVERAGE_FACET_LIMIT
 				? { files: facet.hits.length }
 				: { unmeasured: `more than ${COVERAGE_FACET_LIMIT} distinct files` };
@@ -443,6 +459,7 @@ async function countIndexedFiles(qdrant: any, collectionName: string): Promise<I
 			const result: any = await qdrant.scroll(collectionName, {
 				limit: COVERAGE_SCROLL_LIMIT,
 				...(offset !== undefined && offset !== null ? { offset } : {}),
+				filter: COVERAGE_FILE_FILTER,
 				with_payload: { include: ['filePath'] },
 				with_vector: false,
 			});
