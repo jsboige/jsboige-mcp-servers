@@ -16,17 +16,22 @@ vi.mock('@qdrant/js-client-rest', () => ({
 import { effectiveQdrantUrl } from '../qdrant-url.js';
 import { getQdrantClient, resetQdrantClient } from '../qdrant.js';
 
-const saved = { url: process.env.QDRANT_URL, sw: process.env.QDRANT_LOOPBACK_LITERAL, key: process.env.QDRANT_API_KEY };
+const saved = { url: process.env.QDRANT_URL, sw: process.env.QDRANT_LOOPBACK_LITERAL, key: process.env.QDRANT_API_KEY, tmo: process.env.QDRANT_TIMEOUT_MS };
 
 beforeEach(() => {
     delete process.env.QDRANT_LOOPBACK_LITERAL;
     process.env.QDRANT_API_KEY = 'test-key';
+    // #2485 — tests/setup-env.ts loads the seat's .env. A seat that pins QDRANT_TIMEOUT_MS
+    // (60 000 ms on po-2024) makes getQdrantClient({ timeoutMs: 60000 }) reuse the shared
+    // client instead of building an extended one, so the two-client assertion below read
+    // one. Cleared here like the neighbouring files; the last case pins the seat's shape.
+    delete process.env.QDRANT_TIMEOUT_MS;
     constructed.length = 0;
     resetQdrantClient();
 });
 
 afterEach(() => {
-    for (const [k, v] of [['QDRANT_URL', saved.url], ['QDRANT_LOOPBACK_LITERAL', saved.sw], ['QDRANT_API_KEY', saved.key]] as const) {
+    for (const [k, v] of [['QDRANT_URL', saved.url], ['QDRANT_LOOPBACK_LITERAL', saved.sw], ['QDRANT_API_KEY', saved.key], ['QDRANT_TIMEOUT_MS', saved.tmo]] as const) {
         if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
     resetQdrantClient();
@@ -80,6 +85,17 @@ describe('getQdrantClient dials the effective URL', () => {
         getQdrantClient({ timeoutMs: 60000 });
         expect(constructed).toHaveLength(2);
         expect(constructed.map(c => c.url)).toEqual(['http://127.0.0.1:6333', 'http://127.0.0.1:6333']);
+    });
+
+    test('a budget within QDRANT_TIMEOUT_MS reuses the shared client, as on a seat that pins it (#2485)', () => {
+        // po-2024's .env pins QDRANT_TIMEOUT_MS=60000: a caller asking for the same 60 000 ms
+        // gets the shared client (`wanted > baseTimeoutMs` is false), not an extended one.
+        process.env.QDRANT_TIMEOUT_MS = '60000';
+        process.env.QDRANT_URL = 'http://localhost:6333';
+        getQdrantClient();
+        getQdrantClient({ timeoutMs: 60000 });
+        expect(constructed).toHaveLength(1);
+        expect(constructed[0]).toMatchObject({ url: 'http://127.0.0.1:6333', timeout: 60000 });
     });
 
     test('a non-loopback QDRANT_URL is passed through untouched', () => {
