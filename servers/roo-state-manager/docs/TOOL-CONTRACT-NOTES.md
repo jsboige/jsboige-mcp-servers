@@ -305,6 +305,14 @@ Paths are relative to `servers/roo-state-manager/`.
   workspace when the list changes shape on a best-effort basis: a record that
   cannot be read or moved stays in its old file, and an open `[DEGRADED]` it
   holds must then be closed by hand.
+- Refresh loop, supplement (`WS_INDEX_REFRESH_SUPPLEMENT`, #5821): `off` (default) |
+  `own` (also `true`) | `takeover`. Armed, the same loop runs one more check per
+  workspace for the `sup-` collection (Zoo blind spots), each with its own state file
+  (`supplement-refresh-state*.json`), log label `[SupRefresh]` and escalation ids
+  `sup-refresh-degraded-…`/`sup-refresh-repaired-…`. `own` refreshes only a `sup-`
+  this seat already writes (or an absent one); a foreign sentinel is logged and left
+  alone — `takeover` is the named ownership decision that moves it. `ws_refresh_status`
+  reports `supplement_refresh: { mode, state }` (or `workspaces` with several).
 - `index_code_supplement` and `index_code_ws` have an INVERTED `dry_run`: omitting it
   means `dry_run=TRUE`; those actions write to Qdrant only when `dry_run` is explicitly
   false. The schema value stays `false` so the other actions keep their meaning

@@ -65,7 +65,6 @@ import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { isProcessAlive } from '../pid-liveness.js';
 import { withWsRefreshMutex } from './ws-refresh-mutex.js';
-import type { WsIndexWriterReport } from './ws-index-writer.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -161,9 +160,10 @@ export function wsRefreshBackoffSeconds(consecutiveFailures: number, pollSeconds
 export const WS_REFRESH_DEGRADED_AFTER_FAILURES = 12;
 
 /** Dashboard-messageId safe ([A-Za-z0-9._:-], ≤128 chars), unique per failure episode. */
-export function wsRefreshDegradedMessageId(writer: string, openedIso: string): string {
+export function wsRefreshDegradedMessageId(writer: string, openedIso: string, kind: RefreshCheckKind = 'ws'): string {
 	const slug = writer.toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(-64);
-	return `ws-refresh-degraded-${slug}-${openedIso.slice(0, 19).replace(/[-:]/g, '')}Z`;
+	const prefix = kind === 'supplement' ? 'sup-refresh-degraded' : 'ws-refresh-degraded';
+	return `${prefix}-${slug}-${openedIso.slice(0, 19).replace(/[-:]/g, '')}Z`;
 }
 
 // ── Host lease (review ms#1782, blocker B2) ──────────────────────────────────
@@ -310,17 +310,39 @@ export function readGitHead(workspaceRoot: string): Promise<string | null> {
 
 // ── One check ─────────────────────────────────────────────────────────────────
 
+/**
+ * What the loop reads from ONE writer pass. Both writers it can drive return it:
+ * `WsIndexWriterReport` (the `ws-` collection) and `SupplementIndexReport` (the
+ * `sup-` collection, roo-extensions#5821) — same status vocabulary, same counts.
+ */
+export interface RefreshPassReport {
+	status: 'success' | 'partial' | 'failed' | 'dry_run';
+	files_indexed?: number;
+	files_removed?: number;
+	points_written?: number;
+	points_deleted?: number;
+	elapsed_ms?: number;
+	truncated?: boolean;
+	files_failed?: { path: string; error: string }[];
+	warnings?: string[];
+}
+
+/** Which corpus a check refreshes — the escalation label and messageId follow it. */
+export type RefreshCheckKind = 'ws' | 'supplement';
+
 export interface WsRefreshCheckDeps {
 	workspaceRoot: string;
 	writer: string;
 	hashPathPrefix: string;
 	pollSeconds: number;
+	/** Default 'ws'. A 'supplement' check keeps its own state file and escalation ids. */
+	kind?: RefreshCheckKind;
 	/**
 	 * One guarded writer pass over the workspace. Injected by the host so this
 	 * module stays free of the qdrant/embedding chains (same pattern as the
 	 * dashboard reconcile daemon, which cannot import the tool module either).
 	 */
-	runWriter: () => Promise<WsIndexWriterReport>;
+	runWriter: () => Promise<RefreshPassReport>;
 	/**
 	 * Posts the degraded signal (injected like runWriter: the loop module stays
 	 * free of the dashboard chain). Absent = the loop never escalates.
@@ -348,6 +370,10 @@ export interface WsRefreshCheckResult {
 	state: WsRefreshState;
 }
 
+function refreshLogLabel(kind: RefreshCheckKind | undefined): string {
+	return kind === 'supplement' ? 'SupRefresh' : 'WsRefresh';
+}
+
 /**
  * At-least-once on purpose: the escalation id is persisted BEFORE its first
  * post (a crash never re-opens one episode under a second id), every post is
@@ -362,10 +388,11 @@ async function settleDegradedEscalation(
 	log: (message: string) => void,
 ): Promise<void> {
 	if (!deps.signal) return;
+	const label = refreshLogLabel(deps.kind);
 	const persist = () => writeWsRefreshState(statePath, state);
 	if (state.consecutive_failures >= WS_REFRESH_DEGRADED_AFTER_FAILURES && !state.degraded_escalation) {
 		state.degraded_escalation = {
-			message_id: wsRefreshDegradedMessageId(state.writer, now().iso),
+			message_id: wsRefreshDegradedMessageId(state.writer, now().iso, deps.kind),
 			degraded_posted_at: null,
 			repaired_posted_at: null,
 		};
@@ -392,7 +419,7 @@ async function settleDegradedEscalation(
 		}
 	} catch (error) {
 		log(
-			`[WsRefresh] ${escalation.degraded_posted_at ? 'repaired' : 'degraded'} signal not posted, retry next tick: ` +
+			`[${label}] ${escalation.degraded_posted_at ? 'repaired' : 'degraded'} signal not posted, retry next tick: ` +
 			`${error instanceof Error ? error.message : String(error)}`
 		);
 	}
@@ -403,6 +430,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	const readHead = deps.readHead ?? readGitHead;
 	const now = deps.now ?? (() => ({ iso: new Date().toISOString(), ms: Date.now() }));
 	const log = deps.log ?? (() => {});
+	const label = refreshLogLabel(deps.kind);
 
 	const persisted = readWsRefreshState(statePath);
 	const state: WsRefreshState = persisted ?? {
@@ -436,7 +464,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			state.last_error = message;
 			state.updated_at = now().iso;
 			writeWsRefreshState(statePath, state);
-			log(`[WsRefresh] ${message}`);
+			log(`[${label}] ${message}`);
 		}
 		return { ran: false, reason: 'no-head', head: null, state };
 	}
@@ -454,14 +482,14 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 
 	const detectedMs = nowMs;
 	const startedIso = now().iso;
-	log(`[WsRefresh] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
+	log(`[${label}] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
 	try {
 		state.run_started_at = startedIso;
 		try {
 			writeWsRefreshState(statePath, state);
 		} catch (error) {
 			// The marker only informs the probe — never a reason to skip the pass.
-			log(`[WsRefresh] in-flight marker not written: ${error instanceof Error ? error.message : String(error)}`);
+			log(`[${label}] in-flight marker not written: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		const report = await deps.runWriter();
 		state.run_started_at = null;
@@ -491,7 +519,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			state.updated_at = finished.iso;
 			writeWsRefreshState(statePath, state);
 			log(
-				`[WsRefresh] ${head.slice(0, 10)} partly served: ${run.files_indexed} file(s) indexed before the ` +
+				`[${label}] ${head.slice(0, 10)} partly served: ${run.files_indexed} file(s) indexed before the ` +
 				`per-pass cap — the next tick goes on`
 			);
 			await settleDegradedEscalation(deps, statePath, state, now, log);
@@ -511,7 +539,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			state.updated_at = finished.iso;
 			writeWsRefreshState(statePath, state);
 			log(
-				`[WsRefresh] ${head.slice(0, 10)} served in ${state.last_refresh_ms} ms ` +
+				`[${label}] ${head.slice(0, 10)} served in ${state.last_refresh_ms} ms ` +
 				`(${run.files_indexed} file(s) indexed, ${run.points_deleted} stale point(s) purged) — ` +
 				`announced delay now ${state.announced_delay_s} s`
 			);
@@ -526,7 +554,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			: `run ${report.status}: ${report.files_failed?.map((f) => `${f.path} (${f.error})`).join('; ') || report.warnings?.slice(0, 3).join('; ') || 'no detail'}`;
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
-		log(`[WsRefresh] run ${run.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		log(`[${label}] run ${run.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
 		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	} catch (error) {
@@ -538,7 +566,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		state.last_error = message;
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
-		log(`[WsRefresh] run refused/failed on ${head.slice(0, 10)}: ${message} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		log(`[${label}] run refused/failed on ${head.slice(0, 10)}: ${message} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
 		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	}
