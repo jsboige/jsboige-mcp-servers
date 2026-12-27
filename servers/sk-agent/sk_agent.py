@@ -5840,7 +5840,9 @@ async def review_pr(
         f"To read a file as this PR leaves it, pass "
         f"ref=refs/pull/{pr_number}/head to read_file: its default ref is the "
         "default branch, and the ids on the `index` lines of a diff are blob "
-        "ids, not commits."
+        "ids, not commits. Use this same PR ref for every file in the PR's "
+        "repository, including files unchanged by the PR; for a different "
+        "repository, use its default branch."
     )
     if tier == 1:
         fetch_line = (
