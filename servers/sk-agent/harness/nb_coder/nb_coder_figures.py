@@ -268,8 +268,9 @@ def svg_findings(svg, cell):
     # A figure whose vertical axis is named (rotated label) but that shows no number cannot be
     # read: a curve, a scatter (20 circles or more) or a grid background (a path of runs).
     # Tables with a rotated row title carry none of those and stay out of the rule. Measured
-    # 27/12 on 732 C# and 426 Rust notebooks: a curve fires on 6 C# and 4 Rust notebooks, and
-    # scatter and grid backgrounds add none of the corpus (the scatter of CoursIA#34984 did).
+    # 27/12 on 732 C# and 426 Rust notebooks: the rule reads on 6 C# notebooks (10 cells) and
+    # none of the Rust ones; the scatter and grid backgrounds add none of the corpus (the
+    # scatter of CoursIA#34984 did).
     named = any(not t['upright'] and not _TICK.fullmatch(t['s']) for t in texts)
     curve = any(tag == 'polyline' and _open_curve(e.get('points', '')) for tag, e, _ in shapes)
     scatter = sum(1 for tag, e, m in shapes if tag == 'circle') >= 20
