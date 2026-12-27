@@ -682,9 +682,18 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   pointing at the source, not a data/config copy.
 - Source ranks above the copies that quote the query vocabulary verbatim: data/config
   files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under
-  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95). `score` reports the
-  demoted score and `min_score` filters on it, so a demoted hit can fall under the
-  threshold.
+  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95;
+  the pattern also covers the Python test names `test_*.py` and `*_test.py`). `score`
+  reports the demoted score and `min_score` filters on it, so a demoted hit can fall
+  under the threshold.
+- The candidate lot is a fixed size, whatever the page asked (#5820): the vector query
+  retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix`
+  (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the
+  one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493). Before,
+  the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a
+  target whose raw rank sat below the quoting tests, docs or copies never reached the
+  re-ranking at all. The lot only feeds the re-ranking above — maluses, block-overlap
+  merge, per-file cap — and only the requested page is returned.
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).

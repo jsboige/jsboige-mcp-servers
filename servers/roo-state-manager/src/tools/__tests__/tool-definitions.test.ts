@@ -1037,7 +1037,9 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
     it('codebase_search notes keep the ranking penalties, the score rule and the fixture exception', () => {
         const section = unwrapped(notesOf('codebase-search'));
         expect(section).toContain('a real `file:line` pointing at the source, not a data/config copy.');
-        expect(section).toContain('data/config files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95).');
+        expect(section).toContain('data/config files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95; the pattern also covers the Python test names `test_*.py` and `*_test.py`).');
+        expect(section).toContain("The candidate lot is a fixed size, whatever the page asked (#5820): the vector query retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix` (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493).");
+        expect(section).toContain('Before, the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a target whose raw rank sat below the quoting tests, docs or copies never reached the re-ranking at all.');
         expect(section).toContain('`score` reports the demoted score and `min_score` filters on it, so a demoted hit can fall under the threshold.');
         expect(section).toContain('A fixture hit carries no line fields: its stored lines point at the JSON container, not at the embedded code, so the tool omits them rather than render numbers that lead nowhere (#3172).');
     });
