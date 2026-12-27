@@ -1345,6 +1345,110 @@ def _csharp_member_exists(worktree: Path, nb_rel: str) -> bool:
     return False
 
 
+# The sentence this organ wrote on every C# delivery until 26/12 -- true of the hand-written
+# ports, false of every port that reaches scikit-learn through Python.NET (CoursIA lots 28
+# and 29). Measured 27/12 on CoursIA main: 58 pair files carry it, 1 carries its first wording
+# (LEGACY), and 2 carry the same claim in a lane's own prose (never rewritten, listed). It is
+# no longer written; the batch rewrite below replaces it where it stands.
+GENERIC_ENGINE_SENTENCE = (
+    "Parite semantic : portage ecrit a la main des deux cotes, sans moteur externe nommable "
+    "(le niveau natif des deux cotes en exige un par cote).")
+LEGACY_ENGINE_SENTENCE = (
+    "Parite semantic : moteur ecrit a la main des deux cotes, sans moteur externe nommable "
+    "(le niveau natif en exige un par cote).")
+GENERIC_ENGINE_SENTENCES = (GENERIC_ENGINE_SENTENCE, LEGACY_ENGINE_SENTENCE)
+LOOSE_ENGINE_PHRASE = "sans moteur externe nommable"
+
+# The bridge to Python (Python.NET) as a C# cell reads it: the package reference, the
+# runtime namespace, the loader script of the repo, an import, a GIL scope, an engine call.
+_PYTHONNET_RE = re.compile(
+    r'#r\s+"nuget:\s*pythonnet\b|^\s*using\s+Python\.Runtime\s*;'
+    r'|#load\s+"[^"\n]*PythonNetLoader\.cs"'
+    r"|\bPy\.(?:Import\w*|GIL\w*|WithGIL|CreateScope)\b|\bPythonEngine\.\w+", re.M)
+_PY_IMPORT_RE = re.compile(r'\bPy\.Import\w*(?:<[^<>\n]*>)?\(\s*"([^"\n]+)"')
+_NUGET_RE = re.compile(r'#r\s+"nuget:\s*([\w.-]+)\s*(?:,\s*([^"\n]+))?')
+
+
+def csharp_engine_sentence(worktree: Path, nb_rel: str, source_rel: str) -> str:
+    """What the C# side computes with, READ in the port's code cells and in the Python
+    twin's imports -- never a sentence written in advance (the generic claim was false of
+    every port that reaches scikit-learn through Python.NET). One line, ASCII, no quote and
+    no backslash: it sits in a YAML double-quoted scalar. Cells are numbered as the notebook
+    numbers them (markdown cells counted), the way every finding of the harness is."""
+    worktree = Path(worktree)
+    port = worktree / nb_rel
+    if not port.is_file():
+        return ("Parite semantic : portage C# (carnet absent de l'arbre a l'enregistrement : "
+                "moteurs non lus).")
+    cells = [(i, _join(c.get("source"))) for i, c in enumerate(_notebook_cells(port))
+             if c.get("cell_type") == "code"]
+    bridge = [i for i, t in cells if _PYTHONNET_RE.search(t)]
+    modules = sorted({m.group(1) for _i, t in cells for m in _PY_IMPORT_RE.finditer(t)})
+    packages = sorted({m.group(1) + (f" {m.group(2).strip()}" if m.group(2) else "")
+                       for _i, t in cells for m in _NUGET_RE.finditer(t)})
+    twin = worktree / source_rel
+    common = ([m for m in sorted({x.split(".")[0] for x in modules})
+               if m in _python_libs(twin)] if twin.is_file() and modules else [])
+    pk = f" ; paquets NuGet lus dans ses cellules : {', '.join(packages)}" if packages else ""
+    if bridge:
+        mods = f" ; modules Python importes : {', '.join(modules)}" if modules else ""
+        both = (f" ; bibliotheques importees aussi par le jumeau Python : {', '.join(common)}"
+                if common else "")
+        return (f"Parite semantic : portage C# qui appelle Python a travers le pont Python.NET "
+                f"(lu dans {len(bridge)} cellule(s) de code : "
+                f"{', '.join(map(str, bridge))}){mods}{both}{pk}.")
+    return ("Parite semantic : portage C# ecrit a la main, sans appel a Python lu dans ses "
+            f"cellules (ni Python.Runtime, ni Py.Import, ni PythonEngine){pk}.")
+
+
+def _fiche_members(text: str) -> tuple[str | None, str | None]:
+    """(python, csharp) members of a pair file, line scan (pair files are flat mappings)."""
+    out = []
+    for key in ("python", "csharp"):
+        m = re.search(rf"^\s+{key}:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text, re.MULTILINE)
+        out.append(m.group(1).strip().replace("\\", "/") if m else None)
+    return out[0], out[1]
+
+
+def rewrite_generic_engine_sentences(worktree: Path) -> dict:
+    """Replace the generic engine sentence (either wording of this organ), in every pair file
+    that carries it, by the one READ in the port. Nothing else in a file moves: the
+    substitution is made inside the line, the rest byte for byte. A pair whose C# notebook is
+    not in the tree is skipped and named, never rewritten on a guess. A pair file where a lane
+    wrote the same claim in its own prose (`loose`) is listed, never rewritten. Idempotent:
+    a file holds the sentence once."""
+    worktree = Path(worktree)
+    out = {"scanned": 0, "with_generic": 0, "rewritten": [], "skipped": [], "loose": []}
+    for f in registry_fiches(worktree):
+        # read as written, line endings included: the rest of the file must come out byte
+        # for byte, a pair file checked out with CRLF as well as one written with LF
+        with open(f, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        out["scanned"] += 1
+        rel = f.relative_to(worktree).as_posix()
+        hits = [(p, text.count(p)) for p in GENERIC_ENGINE_SENTENCES if p in text]
+        if not hits:
+            if LOOSE_ENGINE_PHRASE in text:
+                out["loose"].append(rel)
+            continue
+        if sum(n for _p, n in hits) != 1:
+            raise RuntimeError(f"{rel}: the generic engine sentence stands more than once "
+                               f"({[(n, p[:60]) for p, n in hits]}) -- not rewritten")
+        out["with_generic"] += 1
+        _py, cs = _fiche_members(text)
+        if not cs or not (worktree / cs).is_file():
+            out["skipped"].append({"file": rel, "csharp": cs})
+            continue
+        sentence = csharp_engine_sentence(worktree, cs, _py or "")
+        assert sentence.isascii() and not any(ch in sentence for ch in '"\\\n'), sentence
+        if LOOSE_ENGINE_PHRASE in sentence or not sentence.startswith("Parite semantic :"):
+            raise RuntimeError(f"engine sentence not measured for {cs}: {sentence}")
+        with open(f, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text.replace(hits[0][0], sentence))
+        out["rewritten"].append({"file": rel, "csharp": cs, "sentence": sentence})
+    return out
+
+
 def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
                   facts: dict | None = None) -> dict:
     """Register the NEW pair (source twin + new C# notebook) at delivery —
@@ -1366,7 +1470,12 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
     on two deliveries (CoursIA Integrales-01, 23/11; CoursIA#28196 Chaines-09,
     25/11), each contest costing a review round. The delivery record says why
     the level is `semantic` and why no verdict is carried, so their absence is
-    read as a decision, not as an oversight."""
+    read as a decision, not as an oversight.
+
+    What the C# side computes with is READ in the port (csharp_engine_sentence),
+    never claimed in advance: until 26/12 the entry said « sans moteur externe
+    nommable » of every port, false of the ones that call scikit-learn through
+    Python.NET (CoursIA lots 28 and 29). The level itself is unchanged here."""
     source_rel = source_rel.replace("\\", "/")
     nb_rel = nb_rel.replace("\\", "/")
     base_stem, lang = split_port_name(nb_rel)
@@ -1399,12 +1508,11 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
         f"0 erreur. Verification independente : {facts.get('verdict', 'n/a')}. "
         f"Premiere attestation ecrite par l'integration de livraison (check_twin_parity "
         f"--update), en DERNIERE operation (cf #8957). "
-        # Why the level is semantic and why no verdict is carried (ASCII, as
-        # the rest of the entry). Neither registry identifier is spelled in
-        # this prose: a registry-wide grep for a level or for a verdict must
-        # only ever hit a field (CoursIA#28196).
-        f"Parite semantic : portage ecrit a la main des deux cotes, sans moteur "
-        f"externe nommable (le niveau natif des deux cotes en exige un par cote). "
+        # What the C# side computes with, read in the port (ASCII, as the rest of
+        # the entry). Neither registry identifier is spelled in this prose: a
+        # registry-wide grep for a level or for a verdict must only ever hit a
+        # field (CoursIA#28196).
+        f"{csharp_engine_sentence(worktree, nb_rel, source_rel)} "
         f"Aucun verdict de pont porte : jugement de premiere main, laisse a la review.\"\n")
     root, fiches = worktree / TWIN_PAIRS_DIR, registry_fiches(worktree)
     file_name = f"{_slug(name)}.yaml"
@@ -5186,10 +5294,17 @@ def main(argv: list[str] | None = None) -> int:
         description="Integrate an nb_coder port notebook into the repo's "
                     "guards (README row, inbound nav link, twin-parity reseal).")
     ap.add_argument("--worktree", required=True, help="CoursIA worktree root")
-    ap.add_argument("--notebook", required=True,
+    ap.add_argument("--notebook",
                     help="repo-relative path of the NEW notebook")
-    ap.add_argument("--source-nb", required=True, dest="source_nb",
+    ap.add_argument("--source-nb", dest="source_nb",
                     help="repo-relative path of its Python source twin")
+    ap.add_argument("--rewrite-engine-sentences", action="store_true",
+                    dest="rewrite_engine_sentences",
+                    help="batch, no notebook needed: in every pair file that carries the "
+                         "generic « sans moteur externe nommable » sentence (either wording of "
+                         "this organ), replace it by the one read in the C# port; nothing else "
+                         "moves. Prints a JSON summary (scanned / with_generic / rewritten / "
+                         "skipped / loose)")
     ap.add_argument("--check-only", action="store_true",
                     help="plan only: report what would change, write nothing")
     ap.add_argument("--sync-main", action="store_true", dest="sync_main",
@@ -5205,6 +5320,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     wt = Path(args.worktree)
     facts = json.loads(args.facts) if args.facts else None
+
+    if args.rewrite_engine_sentences:
+        result = rewrite_generic_engine_sentences(wt)
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+        return 0 if not result["skipped"] else 1
+
+    if not args.notebook or not args.source_nb:
+        ap.error("--notebook and --source-nb are required unless --rewrite-engine-sentences")
 
     if args.check_only:
         result = plan_only(wt, args.notebook, args.source_nb)

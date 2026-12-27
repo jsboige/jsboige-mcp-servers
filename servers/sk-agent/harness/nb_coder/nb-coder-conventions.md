@@ -49,6 +49,14 @@ de l'issue, il fixe la forme attendue quand le corps de l'issue est long.
 - Termine par `;` un bloc final de valeur unité pour éviter d'afficher `()` sous evcxr.
 - Une fermeture rangée dans une variable de premier niveau ne persiste pas sous evcxr : range-la dans un `Box<dyn Fn(...) -> ...>` (`let f: Box<dyn Fn(f64) -> f64> = Box::new(move |x| …);`), écris une `fn`, ou garde-la dans un bloc `{ … }` avec ses appels ; jamais de ligne `;` seule en fin de cellule.
 
+## Carnets C# (.NET Interactive)
+
+- Culture invariante épinglée dans la première cellule de code : `CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;` et `CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;`. `CultureInfo.CurrentCulture = …` et `CurrentUICulture = …` seuls ne tiennent pas d'une soumission à la suivante (mesuré le 27/12 sur le noyau du dépôt, lot 29 : le carnet qui les pose seuls a imprimé 42 valeurs calculées à virgule ; les deux qui posent les deux `DefaultThread…` impriment les leurs au point, 60 et 11 valeurs). Chaque cellule qui utilise `CultureInfo` porte `using System.Globalization;`. Les sorties numériques prennent le point décimal, comme la source ; la porte `culture-decimal` compare chaque valeur à virgule à celle du jumeau.
+- Aucun avertissement nullable (`CS8632`) dans les sorties : une cellule qui annote un type référence avec `?` commence par `#nullable enable` ; sinon elle retire le `?` (mesuré le 27/12, lot 29 : 10 avertissements dans chacun des deux carnets qui annotent sans cette directive, 0 dans celui dont les trois cellules annotées la portent).
+- Quand la fiche du lot demande le pont Python.NET (`pythonnet`) : une mesure que la source obtient par un appel de bibliothèque Python vient du même appel à travers le pont, jamais d'une réécriture.
+- Chaque valeur qu'une figure trace est imprimée par une sortie réelle et vérifiée par une assertion qui peut échouer.
+- Figure à fond de grille : mailles voisines d'une ligne fusionnées, un seul `<path>` par classe (règle GRILLE des prompts) ; un carnet exécuté plus lourd que 2 Mo est arrêté (porte `notebook-size`). Mesuré le 27/12 : un carnet de 12,2 Mo est revenu à 0,66 Mo par cette seule réécriture, grille de la source conservée, sorties texte identiques.
+
 ## Interdits (hors périmètre du harnais)
 
 - Erreur volontaire dans un stub (C.1).

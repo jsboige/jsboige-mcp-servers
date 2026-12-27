@@ -545,6 +545,208 @@ def test_register_pair_never_upgrades_a_read_kernel_to_an_execution():
         assert text.isascii()
 
 
+BRIDGE_HEAD = ('#r "nuget: MathNet.Numerics, 5.0.0"\n#r "nuget: pythonnet, 3.1.0"\n'
+               '#load "../../../Config/PythonNetLoader.cs"\nusing Python.Runtime;\n')
+TWIN_IMPORTS = "import numpy as np\nfrom sklearn.model_selection import train_test_split\n"
+
+
+def _port_and_twin(wt: Path, code: list[str], twin: str = TWIN_IMPORTS) -> None:
+    _nb(wt / "N" / "S-Python.ipynb", [_code(twin)])
+    _nb(wt / "N" / "S-CSharp.ipynb", [_code(c) for c in code])
+
+
+def test_engine_sentence_is_read_in_a_port_that_calls_python():
+    """27/12: the entry said « sans moteur externe nommable » of every C# port. False of
+    the ones that reach scikit-learn through Python.NET (CoursIA lots 28 and 29: the
+    coordinator contested it on PR #35034). The sentence is now READ in the port and in
+    the twin's imports."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        _nb(wt / "N" / "S-Python.ipynb", [_code(TWIN_IMPORTS)])
+        # a markdown cell first, as every notebook of the repo begins: cells are numbered
+        # as the notebook numbers them (the bridge of MLC-07 is its cell 1)
+        _nb(wt / "N" / "S-CSharp.ipynb",
+            [_md("# titre"), _code(BRIDGE_HEAD + 'dynamic np = Py.Import("numpy");'),
+             _code("var k = 3;"),
+             _code('using Python.Runtime;\ndynamic acc = Py.Import("sklearn.metrics");')])
+        s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert s.startswith("Parite semantic : portage C# qui appelle Python a travers le pont Python.NET")
+        assert "(lu dans 2 cellule(s) de code : 1, 3)" in s          # cell 2 has no bridge
+        assert "modules Python importes : numpy, sklearn.metrics" in s
+        assert "bibliotheques importees aussi par le jumeau Python : numpy, sklearn" in s
+        assert "paquets NuGet lus dans ses cellules : MathNet.Numerics 5.0.0, pythonnet 3.1.0" in s
+        assert s.isascii() and not any(ch in s for ch in '"\\\n')
+        assert nbci.GENERIC_ENGINE_SENTENCE not in s
+
+
+def test_engine_sentence_of_a_port_written_by_hand():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        _port_and_twin(wt, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+        s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert s.startswith("Parite semantic : portage C# ecrit a la main, sans appel a Python")
+        assert "MathNet.Numerics 5.0.0" in s and "pont Python.NET" not in s and "bibliotheques" not in s
+        assert s.isascii()
+
+
+def test_engine_sentence_says_so_when_the_port_is_not_in_the_tree():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        s = nbci.csharp_engine_sentence(Path(td), "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert "carnet absent de l'arbre" in s and "moteurs non lus" in s and s.isascii()
+
+
+def test_register_pair_writes_the_sentence_read_in_the_port():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        (wt / "scripts" / "notebook_tools" / "twin_pairs.d").mkdir(parents=True)
+        _port_and_twin(wt, [BRIDGE_HEAD + 'dynamic clf = Py.Import("sklearn.svm");'])
+        cs = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane",
+                                facts={"kernel": ".net-csharp",
+                                       "executed_cells": 12, "verdict": "approve"})
+        text = (wt / cs["file"]).read_text(encoding="utf-8")
+        assert "pont Python.NET" in text and "sklearn.svm" in text
+        assert nbci.GENERIC_ENGINE_SENTENCE not in text and "sans moteur externe nommable" not in text
+        assert _parity_level_line(text) == "semantic"        # the level is not this organ's call
+        assert "laisse a la review" in text and text.isascii()
+
+
+def _card(name: str, cs: str, py: str, generic: bool | str = True) -> str:
+    engine = (nbci.GENERIC_ENGINE_SENTENCE if generic is True
+              else nbci.LEGACY_ENGINE_SENTENCE if generic == "legacy"
+              else "Parite semantic : portage C# ecrit a la main, sans appel a Python lu dans ses cellules.")
+    return (f"- name: \"{name}\"\n  family: N\n  python: {py}\n  csharp: {cs}\n"
+            f"  parity_level: semantic\n  known_differences:\n"
+            f"    - \"Enregistrement de livraison (lane, harnais nb_coder stages 0-5) : portage C#. "
+            f"Execution reelle sur kernel .net-csharp : 12 cellules, 0 erreur. "
+            f"{engine} Aucun verdict de pont porte : jugement de premiere main, laisse a la review.\"\n")
+
+
+def test_batch_rewrite_replaces_the_generic_sentence_and_nothing_else():
+    """Measured 27/12 on CoursIA main: 58 pair files carry the generic sentence. They are
+    rewritten in one pass by the corrected organ: the sentence alone moves, the rest byte
+    for byte; a pair whose C# notebook is not in the tree is skipped and named, never
+    guessed."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        reg = wt / "scripts" / "notebook_tools" / "twin_pairs.d"
+        reg.mkdir(parents=True)
+        _port_and_twin(wt, [BRIDGE_HEAD + 'dynamic svc = Py.Import("sklearn.svm");'])
+        (reg / "a-bridge.yaml").write_text(_card("A C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb"),
+                                           encoding="utf-8", newline="")
+        (reg / "b-absent.yaml").write_text(_card("B C#", "N/Gone-CSharp.ipynb", "N/Gone-Python.ipynb"),
+                                           encoding="utf-8", newline="")
+        (reg / "c-fresh.yaml").write_text(_card("C C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb", generic=False),
+                                          encoding="utf-8", newline="")
+        (reg / "0001-2026-12-27-lane.yaml").write_text(_card("D C#", "N/S-CSharp.ipynb",
+                                                             "N/S-Python.ipynb"), encoding="utf-8", newline="")
+        before = {f.name: f.read_bytes() for f in reg.iterdir()}
+        out = nbci.rewrite_generic_engine_sentences(wt)
+        assert out["scanned"] == 3                 # the attestation file is not a pair file
+        assert out["with_generic"] == 2 and len(out["rewritten"]) == 1
+        assert out["skipped"] == [{"file": "scripts/notebook_tools/twin_pairs.d/b-absent.yaml",
+                                   "csharp": "N/Gone-CSharp.ipynb"}]
+        a = (reg / "a-bridge.yaml").read_bytes()
+        s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert a == before["a-bridge.yaml"].decode("utf-8").replace(
+            nbci.GENERIC_ENGINE_SENTENCE, s).encode("utf-8")
+        assert b"sklearn.svm" in a and b"sans moteur externe nommable" not in a
+        assert out["loose"] == []
+        assert (reg / "b-absent.yaml").read_bytes() == before["b-absent.yaml"]
+        assert (reg / "c-fresh.yaml").read_bytes() == before["c-fresh.yaml"]
+        assert (reg / "0001-2026-12-27-lane.yaml").read_bytes() == before["0001-2026-12-27-lane.yaml"]
+        # idempotent: the rewritten file is left alone; only the pair without its port
+        # still carries the sentence, skipped again and never guessed
+        again = nbci.rewrite_generic_engine_sentences(wt)
+        assert again["with_generic"] == 1 and again["rewritten"] == []
+        assert [s["file"].rsplit("/", 1)[1] for s in again["skipped"]] == ["b-absent.yaml"]
+        assert (reg / "a-bridge.yaml").read_bytes() == a
+
+
+def test_batch_rewrite_keeps_the_line_endings_of_a_pair_file():
+    """A pair file checked out with CRLF keeps them line for line: only the sentence moves."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        reg = wt / "scripts" / "notebook_tools" / "twin_pairs.d" / "ML" / "02-Cours"
+        reg.mkdir(parents=True)                      # pair files now sit by series
+        _port_and_twin(wt, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+        card = _card("A C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb").replace("\n", "\r\n")
+        (reg / "a.yaml").write_bytes(card.encode("utf-8"))
+        out = nbci.rewrite_generic_engine_sentences(wt)
+        assert out["scanned"] == 1 and len(out["rewritten"]) == 1
+        assert out["rewritten"][0]["file"] == "scripts/notebook_tools/twin_pairs.d/ML/02-Cours/a.yaml"
+        raw = (reg / "a.yaml").read_bytes()
+        assert raw.count(b"\r\n") == card.count("\r\n") and raw.count(b"\n") == card.count("\n")
+        s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert raw.decode("utf-8") == card.replace(nbci.GENERIC_ENGINE_SENTENCE, s)
+
+
+def test_batch_rewrite_takes_the_first_wording_too_and_leaves_a_lanes_own_prose():
+    """Measured 27/12 on CoursIA main: beside the 58 pair files with the current sentence,
+    1 carries its first wording (same claim, written by this organ), and 2 carry the claim
+    in a lane's own delivery prose -- those are listed, never rewritten."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        reg = wt / "scripts" / "notebook_tools" / "twin_pairs.d"
+        reg.mkdir(parents=True)
+        _port_and_twin(wt, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+        (reg / "l-legacy.yaml").write_text(_card("L C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb",
+                                                 generic="legacy"), encoding="utf-8", newline="")
+        own = ("- name: \"O C#\"\n  family: N\n  python: N/S-Python.ipynb\n  csharp: N/S-CSharp.ipynb\n"
+               "  parity_level: semantic\n  known_differences:\n"
+               "    - \"Enregistrement de livraison (une autre lane, portage ecrit a la main, sans "
+               "harnais nb_coder) : le portage est ecrit a la main, sans moteur externe nommable.\"\n")
+        (reg / "o-own.yaml").write_text(own, encoding="utf-8", newline="")
+        out = nbci.rewrite_generic_engine_sentences(wt)
+        assert out["with_generic"] == 1 and len(out["rewritten"]) == 1
+        assert out["rewritten"][0]["file"].endswith("l-legacy.yaml")
+        assert "MathNet.Numerics 5.0.0" in out["rewritten"][0]["sentence"]
+        assert out["loose"] == ["scripts/notebook_tools/twin_pairs.d/o-own.yaml"]
+        assert (reg / "o-own.yaml").read_bytes() == own.encode("utf-8")
+        again = nbci.rewrite_generic_engine_sentences(wt)
+        assert again["with_generic"] == 0 and again["rewritten"] == []
+        assert again["loose"] == ["scripts/notebook_tools/twin_pairs.d/o-own.yaml"]
+
+
+def test_batch_rewrite_refuses_a_file_that_carries_the_sentence_twice(tmp_path):
+    _port_and_twin(tmp_path, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+    reg = tmp_path / "scripts" / "notebook_tools" / "twin_pairs.d"
+    reg.mkdir(parents=True)
+    card = _card("T C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+    twice = card.replace(" laisse a la review.",
+                         f" laisse a la review. {nbci.GENERIC_ENGINE_SENTENCE} Fin.")
+    (reg / "t.yaml").write_text(twice, encoding="utf-8", newline="")
+    import pytest
+    with pytest.raises(RuntimeError, match="more than once"):
+        nbci.rewrite_generic_engine_sentences(tmp_path)
+    assert (reg / "t.yaml").read_text(encoding="utf-8") == twice
+
+
+def test_cli_rewrites_the_engine_sentences(capsys):
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        reg = wt / "scripts" / "notebook_tools" / "twin_pairs.d"
+        reg.mkdir(parents=True)
+        _port_and_twin(wt, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+        (reg / "a.yaml").write_text(_card("A C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb"),
+                                    encoding="utf-8", newline="")
+        rc = nbci.main(["--worktree", str(wt), "--rewrite-engine-sentences"])
+        shown = json.loads(capsys.readouterr().out)
+        assert rc == 0 and shown["with_generic"] == 1 and len(shown["rewritten"]) == 1
+        # the other modes still need their two notebooks (argparse exits 2)
+        import pytest
+        with pytest.raises(SystemExit) as e:
+            nbci.main(["--worktree", str(wt), "--check-only"])
+        assert e.value.code == 2
+
+
 # ---------------------------------------------------------------- sync-main
 
 def _git_repo(td: Path) -> Path:
