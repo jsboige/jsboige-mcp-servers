@@ -639,16 +639,13 @@ export const listConversationsTool = {
                 const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
                 // roo-extensions#5830 — `source: 'all'` reads both the shared cache
                 // (which already holds the Claude skeletons background services
-                // loaded) and this scan, so the same session could enter twice.
-                // The cache copy wins (same rule as archives and the PG tier: a
-                // local skeleton already loaded is preferred) — append only the
-                // taskIds not seen yet.
-                const seenTaskIds = new Set(allSkeletons.map(s => s.taskId));
-                for (const skeleton of claudeSkeletons) {
-                    if (seenTaskIds.has(skeleton.taskId)) continue;
-                    seenTaskIds.add(skeleton.taskId);
-                    allSkeletons.push(skeleton);
-                }
+                // loaded) and this scan, so the same session enters twice here.
+                // roo-extensions#5856 — every scanned session is appended, cache
+                // copy or not: the cache is add-only and its copy can be older
+                // than the file. Which copy is served is decided once over the
+                // merged tiers (most recent `lastActivity` wins — see
+                // `keepMostRecentPerTaskId`, below), never by the tier order.
+                allSkeletons = allSkeletons.concat(claudeSkeletons);
             } catch (claudeError) {
                 console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
             }
@@ -725,7 +722,11 @@ export const listConversationsTool = {
 
                     for (const [taskId, skeleton] of scsCache.entries()) {
                         const dataSource = (skeleton as any).metadata?.dataSource;
-                        if (dataSource !== 'gdrive-archive' || conversationCache.has(taskId)) {
+                        // roo-extensions#5856 — a stub is appended even when the
+                        // cache or the disk scan already holds its id: the
+                        // per-id arbitration right after this block decides
+                        // which copy is served.
+                        if (dataSource !== 'gdrive-archive') {
                             continue;
                         }
                         // #1747 follow-up — Tier 3 must honor `source` like Tiers 1/2
@@ -764,6 +765,15 @@ export const listConversationsTool = {
                 ...(tier3Status === 'ready' ? { source: 'gdrive' as const } : {}),
             };
         }
+
+        // roo-extensions#5856 — one row per id over the tiers just merged
+        // (shared cache, Claude disk scan, Tier 3 archive stubs): the row with
+        // the most recent `lastActivity` wins. Before, the tier order alone
+        // decided (the cache's copy over a fresher scan or stub, a stub over a
+        // fresher scan), so a session that had moved on since the cache loaded
+        // it was served, and sorted, at its old rank. It runs before the
+        // filters and the counts below, which therefore see distinct ids.
+        allSkeletons = keepMostRecentPerTaskId(allSkeletons);
 
         // Tier PG (unified store) — opt-in behind UNIFIED_STORE_CONVERSATION_READ_PG.
         //
@@ -1978,6 +1988,36 @@ async function extractClaudeJsonlMetadata(filePath: string, fileSize: number): P
  */
 function isClaudeTaskId(taskId: string): boolean {
     return taskId.startsWith('claude-');
+}
+
+/**
+ * roo-extensions#5856 — one row per taskId over the tiers the list merges in
+ * memory (shared cache, Claude disk scan, Tier 3 archive stubs): the row with
+ * the most recent `metadata.lastActivity` wins.
+ *
+ * - a row whose date is missing or cannot be read never unseats the row in
+ *   place (a readable date unseats an unreadable one);
+ * - on equal dates the first row read stays, so the tier order holds.
+ *
+ * The first occurrence keeps its position: the order of the distinct ids is
+ * that of the tiers. The PG tier is outside this rule on purpose — it stays
+ * additive (#4151 S1: a local skeleton carries the sequence, a PG row does
+ * not); its loader drops an id the earlier tiers produced before this tool
+ * sees the row.
+ */
+function keepMostRecentPerTaskId(skeletons: StoredConversation[]): StoredConversation[] {
+    const latest = new Map<string, { skeleton: StoredConversation; ts: number }>();
+    for (const skeleton of skeletons) {
+        const raw = skeleton?.metadata?.lastActivity;
+        const ts = typeof raw === 'string' ? Date.parse(raw) : NaN;
+        const incumbent = latest.get(skeleton.taskId);
+        if (incumbent === undefined) {
+            latest.set(skeleton.taskId, { skeleton, ts });
+        } else if (!Number.isNaN(ts) && (Number.isNaN(incumbent.ts) || ts > incumbent.ts)) {
+            latest.set(skeleton.taskId, { skeleton, ts });
+        }
+    }
+    return Array.from(latest.values(), entry => entry.skeleton);
 }
 
 // --- Claude session scan cache ---
