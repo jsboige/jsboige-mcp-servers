@@ -705,7 +705,10 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - Source ranks above the copies that quote the query vocabulary verbatim: data/config
   files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under
   `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95;
-  the pattern also covers the Python test names `test_*.py` and `*_test.py`). `score`
+  the pattern also covers the Python test names `test_*.py` and `*_test.py`). Archived
+  documents take the archive malus, ×0.7, wherever they sit — a path segment `archive`
+  or `_archive` (since #5820 PR 2; was `docs/archive/` alone; segment-exact, so
+  `archives/` and `archive-configuration/` are not in the class). `score`
   reports the demoted score and `min_score` filters on it, so a demoted hit can fall
   under the threshold.
 - The candidate lot is a fixed size, whatever the page asked (#5820): the vector query
@@ -715,7 +718,11 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a
   target whose raw rank sat below the quoting tests, docs or copies never reached the
   re-ranking at all. The lot only feeds the re-ranking above — maluses, block-overlap
-  merge, per-file cap — and only the requested page is returned.
+  merge, per-file cap — and only the requested page is returned. That re-ranking walks
+  the sorted lot only as far as the page needs (since #5820 PR 2): the page is the one a
+  walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged`
+  count the hits the walk examined — echoes past a full page are not looked at, so not
+  counted.
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).

@@ -92,6 +92,7 @@ import {
 	getServedBuildId,
 	dropOverlappingWindows,
 	dropIdenticalChunks,
+	selectRankedHits,
 	// #5493: directory_prefix is enforced by a filePath post-filter (ws-* points carry no pathSegments)
 	directoryPrefixSegments,
 	filePathMatchesDirectoryPrefix
@@ -1526,9 +1527,10 @@ describe('search-codebase.tool', () => {
 				expect(parsed.data_file_malus_applied).toBeUndefined();
 			});
 
-			test('scope — living documentation is untouched; the malus targets docs/archive/ only', async () => {
+			test('scope — living documentation is untouched; the malus targets archive path segments only', async () => {
 				// docs/harness/reference/** is curated current documentation — a legitimate
-				// answer that must keep its raw score. Only the archive subtree demotes.
+				// answer that must keep its raw score. Only an archive path segment demotes
+				// (#5820 PR 2: `archive` or `_archive` wherever it sits, no longer docs/archive/ alone).
 				mockQdrant.query.mockResolvedValue({
 					points: [
 						{ score: 0.80, payload: { filePath: 'docs\\harness\\reference\\roosync-tools-guide.md', codeChunk: '## Dashboard', startLine: 198, endLine: 207 } },
@@ -1542,6 +1544,55 @@ describe('search-codebase.tool', () => {
 				expect(md.score).toBeCloseTo(0.80, 5);
 				expect(parsed.archive_malus_applied).toBeUndefined();
 				expect(parsed.data_file_malus_applied).toBeUndefined();
+			});
+
+			// #5820 PR 2 (decision ai-01, 2026-12-27): an archive is a PATH SEGMENT `archive` or
+			// `_archive`. On the PR 1 bench these were on the pages at full score as ordinary
+			// documents (golden rank 15, s3-recorded rank 14, p1 ranks 6–8).
+			test('#5820 PR 2 — docs/_archive, docs/roosync/archive and scripts/_archive take the same ×0.7', async () => {
+				const archives = [
+					'docs\\_archive\\v2.1\\GUIDE_UTILISATION_ROOSYNC.md',
+					'docs\\roosync\\archive\\integration\\01-grounding-semantique-roo-state-manager.md',
+					'scripts\\_archive\\cleanup-3323-2026-08-31\\README.md',
+					'docs\\architecture\\archive\\inventaire-outils-mcp-avant-sync.md'
+				];
+				mockQdrant.query.mockResolvedValue({
+					points: [
+						...archives.map((filePath, i) => ({ score: 0.80 - i * 0.001, payload: { filePath, codeChunk: `archived passage ${i}`, startLine: 1, endLine: 9 } })),
+						{ score: 0.70, payload: { filePath: 'src\\tools\\roosync\\dashboard.ts', codeChunk: 'export function condense()', startLine: 10, endLine: 20 } }
+					]
+				});
+
+				const result = await handleCodebaseSearch({ query: 'dashboard condense grounding', workspace: '/ws', limit: 5 });
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				// The source now leads; the four archived documents stay visible at ×0.7.
+				expect(parsed.results[0].file_path).toBe('src\\tools\\roosync\\dashboard.ts');
+				expect(parsed.archive_malus_applied).toBe(4);
+				const rawOf = new Map(archives.map((filePath, i) => [filePath, 0.80 - i * 0.001]));
+				expect(parsed.results.slice(1).length).toBe(4);
+				for (const r of parsed.results.slice(1)) expect(r.score).toBeCloseTo(rawOf.get(r.file_path)! * 0.7, 5);
+			});
+
+			test('#5820 PR 2 — what only looks like an archive keeps its raw score (segment-exact)', async () => {
+				// Living directories, the plural, and a file merely NAMED archive: none is in the class.
+				const paths = [
+					'docs\\dev\\archive-configuration\\configuration-mcp-roo.md',
+					'mcps\\internal\\servers\\roo-state-manager\\src\\services\\task-archiver\\TaskArchiver.ts',
+					'docs\\meta-analysis\\myia-po-2026\\archives\\2026-03\\INDEX.md',
+					'docs\\harness\\archive.md',
+					'archive-notes.md'
+				];
+				mockQdrant.query.mockResolvedValue({
+					points: paths.map((filePath, i) => ({ score: 0.80 - i * 0.001, payload: { filePath, codeChunk: `passage ${i}`, startLine: i + 1, endLine: i + 9 } }))
+				});
+
+				const result = await handleCodebaseSearch({ query: 'archive notes', workspace: '/ws', limit: 5 });
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				expect(parsed.results.map((r: any) => r.file_path)).toEqual(paths);
+				for (const [i, r] of parsed.results.entries()) expect(r.score).toBeCloseTo(0.80 - i * 0.001, 5);
+				expect(parsed.archive_malus_applied).toBeUndefined();
 			});
 		});
 
@@ -2849,6 +2900,111 @@ describe('search-codebase.tool', () => {
 		});
 	});
 
+	describe('selectRankedHits (#5820 PR 2) — the pre-pass bounded by the page', () => {
+		type PoolHit = { point: any; score: number };
+		const mergeKey = (fp: string) => fp.replace(/(^|[\\/])build(-[a-f0-9]{8,}|-out)?[\\/]/ig, '');
+		const capKey = (fp: string) => mergeKey(fp);
+		const hit = (fp: string, s: number, e: number, score: number, text = `chunk ${s}`): PoolHit => ({
+			point: { payload: { filePath: fp, codeChunk: text, startLine: s, endLine: e } },
+			score,
+		});
+		// The handler's range pre-pass reduced to what the selector reads: the stored lines as the
+		// range (a block expansion moves that range; it is exercised end to end below).
+		const rangeOf = (a: PoolHit) => ({
+			point: a.point, score: a.score, expanded: null, range: { s: a.point.payload.startLine, e: a.point.payload.endLine },
+		});
+		// The whole-pool walk whose page the selector must return: the code of PR 1, in the test.
+		const wholePool = (sorted: PoolHit[], limit: number) => {
+			const { kept: windowDeduped, merged: overlapping } = dropOverlappingWindows(sorted.map(rangeOf), mergeKey);
+			const { kept: deduped, merged: identical } = dropIdenticalChunks(windowDeduped, mergeKey);
+			const perFileCount = new Map<string, number>();
+			const picked: ReturnType<typeof rangeOf>[] = [];
+			const leftovers: ReturnType<typeof rangeOf>[] = [];
+			for (const a of deduped) {
+				const k = capKey(String(a.point.payload.filePath || ''));
+				if ((perFileCount.get(k) || 0) < 2) {
+					picked.push(a);
+					perFileCount.set(k, (perFileCount.get(k) || 0) + 1);
+				} else {
+					leftovers.push(a);
+				}
+			}
+			for (const a of leftovers) {
+				if (picked.length >= limit) break;
+				picked.push(a);
+			}
+			return { page: picked.slice(0, limit), overlapping, identical };
+		};
+		const pageOf = (page: { point: any; range: { s: number; e: number } | null }[]) =>
+			page.map(a => `${a.point.payload.filePath}:${a.range?.s}-${a.range?.e}`);
+
+		test('same page as the whole-pool walk — 400 random pools, echoes and cap included, every limit 1 to 15', () => {
+			let seed = 0x5820;
+			const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+			const files = ['src/a.ts', 'src/b.ts', 'docs/guide.md', 'scripts/c.py', 'build-aaa11111/src/a.ts', 'src/a.test.ts'];
+			for (let round = 0; round < 400; round++) {
+				const n = 1 + Math.floor(rnd() * 60);
+				const sorted = Array.from({ length: n }, (_, i) => hit(
+					files[Math.floor(rnd() * files.length)],
+					1 + Math.floor(rnd() * 40),
+					0,
+					1 - i * 0.01,
+					rnd() < 0.25 ? 'echo' : `c${i}`
+				));
+				for (const a of sorted) a.point.payload.endLine = a.point.payload.startLine + Math.floor(rnd() * 3) * 5;
+				const limit = 1 + Math.floor(rnd() * 15);
+				const ref = wholePool(sorted, limit);
+				const out = selectRankedHits(sorted, limit, rangeOf, mergeKey, capKey, 2);
+				expect(pageOf(out.ranked), `round ${round}`).toEqual(pageOf(ref.page));
+				// Stopped short of the end: the page is full; at the end: the walk WAS the whole-pool one.
+				if (out.examined < sorted.length) {
+					expect(out.ranked).toHaveLength(limit);
+					expect(out.overlappingMerged).toBeLessThanOrEqual(ref.overlapping);
+					expect(out.identicalMerged).toBeLessThanOrEqual(ref.identical);
+				} else {
+					expect(out.overlappingMerged).toBe(ref.overlapping);
+					expect(out.identicalMerged).toBe(ref.identical);
+				}
+			}
+		});
+
+		test('stops on a full page: the pool past it is never ranged, and the counters are those of the examined prefix', () => {
+			// 10 files, each twice at overlapping lines (an echo), then 5 distinct files.
+			const sorted: PoolHit[] = [];
+			for (let p = 0; p < 10; p++) {
+				sorted.push(hit(`src/f${p}.ts`, 10, 20, 0.9 - p * 0.01, 'same passage'));
+				sorted.push(hit(`src/f${p}.ts`, 20, 30, 0.895 - p * 0.01, 'same passage'));
+			}
+			for (let k = 0; k < 5; k++) sorted.push(hit(`src/g${k}.ts`, 1, 3, 0.5 - k * 0.01));
+			const ranged: string[] = [];
+			const out = selectRankedHits(sorted, 3, (a) => { ranged.push(String(a.point.payload.filePath)); return rangeOf(a); }, mergeKey, capKey, 2);
+
+			// Lots of 3 then 5: f0's echo and f1's echo merged, f0, f1, f2 picked — full.
+			expect(out.examined).toBe(5);
+			expect(ranged).toEqual(['src/f0.ts', 'src/f0.ts', 'src/f1.ts', 'src/f1.ts', 'src/f2.ts']);
+			expect(pageOf(out.ranked)).toEqual(['src/f0.ts:10-20', 'src/f1.ts:10-20', 'src/f2.ts:10-20']);
+			expect(pageOf(out.ranked)).toEqual(pageOf(wholePool(sorted, 3).page));
+			// The whole pool holds 10 echoes; only the examined ones are counted — and reported.
+			expect(wholePool(sorted, 3).overlapping).toBe(10);
+			expect(out.overlappingMerged).toBe(2);
+			expect(out.identicalMerged).toBe(0);
+		});
+
+		test('a pool shorter than the page is walked to its end; the per-file cap backfills from its leftovers', () => {
+			const sorted = [
+				hit('src/a.ts', 1, 2, 0.90), hit('src/a.ts', 10, 11, 0.89), hit('src/a.ts', 20, 21, 0.88),
+				hit('src/b.ts', 1, 2, 0.80), hit('src/b.ts', 30, 31, 0.79)
+			];
+			const out = selectRankedHits(sorted, 10, rangeOf, mergeKey, capKey, 2);
+			expect(out.examined).toBe(5);
+			// Two per file by the cap, then the backfill returns a.ts's third chunk — PR 1's order.
+			expect(pageOf(out.ranked)).toEqual([
+				'src/a.ts:1-2', 'src/a.ts:10-11', 'src/b.ts:1-2', 'src/b.ts:30-31', 'src/a.ts:20-21'
+			]);
+			expect(pageOf(out.ranked)).toEqual(pageOf(wholePool(sorted, 10).page));
+		});
+	});
+
 	describe('identical-chunk merge — end to end (#4352)', () => {
 		beforeEach(() => {
 			vi.clearAllMocks();
@@ -3861,6 +4017,93 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(parsed.results[0].file_path).toBe('scripts/hooks/guard-credential-read.js');
 			expect(parsed.results[0].score).toBe(0.70);
 			expect(parsed.test_file_malus_applied).toBe(14);
+		});
+	});
+
+	// ============================================================
+	// #5820 PR 2 — the block-expansion pre-pass bounded by the page
+	// ============================================================
+	describe('handleCodebaseSearch - bounded pre-pass (#5820 PR 2)', () => {
+		// Same synthetic file as the block-expansion suite: body lines 6 and 7 are ADJACENT
+		// stored chunks that both expand to the SAME block (5-9).
+		const TS_CONTENT = [
+			"import { join } from 'path';",
+			'',
+			'const VALUE = 42;',
+			'',
+			'export async function searchSemantic(query: string): Promise<Result> {',
+			'\tconst filter = buildFilter(query);',
+			'\tconst rows = await joinWithPostgres(filter);',
+			'\treturn { rows, filter };',
+			'}',
+			'',
+			'export function other() {',
+			'\treturn 1;',
+			'}'
+		].join('\n');
+		const LINE_6 = '\tconst filter = buildFilter(query);';
+		const LINE_7 = '\tconst rows = await joinWithPostgres(filter);';
+		const point = (filePath: string, line: number, codeChunk: string, score: number) => ({
+			score, payload: { filePath, codeChunk, startLine: line, endLine: line }
+		});
+		const filesRead = () => mockReadFileSync.mock.calls.map(c => String(c[0]).replace(/\\/g, '/'));
+
+		beforeEach(() => {
+			vi.clearAllMocks();
+			mockGetQdrantClient.mockReturnValue(mockQdrant);
+			mockExistsSync.mockReturnValue(true);
+			mockReaddirSync.mockReturnValue([]);
+			mockStatSync.mockReturnValue({ size: 1000 });
+			mockReadFileSync.mockReturnValue(TS_CONTENT);
+			process.env.EMBEDDING_API_KEY = 'test-key';
+			mockQdrant.getCollection.mockResolvedValue({ status: 'green' });
+			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
+		});
+
+		afterEach(() => {
+			delete process.env.EMBEDDING_API_KEY;
+		});
+
+		test('the walk stops on a full page: a pool of 30 is ranged over its first 3 hits, and 3 files are read', async () => {
+			// 30 distinct source files, one hit each. The whole-pool pre-pass expanded all 30
+			// (30 files read) to serve 3; the bounded walk ranges the page and stops.
+			mockQdrant.query.mockResolvedValue({
+				points: Array.from({ length: 30 }, (_, i) => point(`src/f${i}.ts`, 7, LINE_7, 0.9 - i * 0.01))
+			});
+
+			const result = await handleCodebaseSearch({ query: 'postgres join', workspace: '/ws', limit: 3 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual(['src/f0.ts', 'src/f1.ts', 'src/f2.ts']);
+			// Rendered as blocks, exactly as before.
+			expect(parsed.block_expansion_applied).toBe(3);
+			expect(parsed.results[0].start_line).toBe(5);
+			expect(parsed.results[0].end_line).toBe(9);
+			expect(parsed.results[0].match_lines).toBe('7-7');
+			expect(filesRead().filter(p => p.includes('/src/f'))).toEqual(['/ws/src/f0.ts', '/ws/src/f1.ts', '/ws/src/f2.ts']);
+			expect(mockReadFileSync).toHaveBeenCalledTimes(3);
+		});
+
+		test('an echo on the page extends the walk by a lot, never to the whole pool; the counter counts what was examined', async () => {
+			// 5 files × 2 adjacent lines (each pair expands to the same block), page of 4. Lots of
+			// 4, 6 then 9 hits: 8 make the page's four files; the 9th (the first line of the 5th
+			// file) is ranged for the round that ends the walk. The 10th is past the full page.
+			const points: ReturnType<typeof point>[] = [];
+			for (let f = 0; f < 5; f++) {
+				points.push(point(`src/e${f}.ts`, 7, LINE_7, 0.9 - f * 0.02));
+				points.push(point(`src/e${f}.ts`, 6, LINE_6, 0.89 - f * 0.02));
+			}
+			mockQdrant.query.mockResolvedValue({ points });
+
+			const result = await handleCodebaseSearch({ query: 'postgres join', workspace: '/ws', limit: 4 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual(['src/e0.ts', 'src/e1.ts', 'src/e2.ts', 'src/e3.ts']);
+			// One read per examined file (e4 once for its first line): the echo of e4 — the 10th
+			// hit — is past the full page, so it is neither read nor counted: the pool holds 5
+			// echoes, 4 are examined and reported.
+			expect(filesRead().map(p => p.replace(/^.*?\/ws\//, ''))).toEqual(['src/e0.ts', 'src/e1.ts', 'src/e2.ts', 'src/e3.ts', 'src/e4.ts']);
+			expect(parsed.overlapping_chunks_merged).toBe(4);
 		});
 	});
 

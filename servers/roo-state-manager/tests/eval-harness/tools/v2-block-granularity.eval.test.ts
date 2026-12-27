@@ -94,10 +94,11 @@ const SCENARIO_3_ARGS = {
 } as const;
 
 // Same classification the tool applies (kept in sync by the block-expansion contract)
-// roo-extensions#5820: the Python test names (`test_*.py`, `*_test.py`) are tests for the tool too.
+// roo-extensions#5820: the Python test names (`test_*.py`, `*_test.py`) are tests for the tool too,
+// and an archive is a path segment `archive` or `_archive`, wherever it sits (PR 2).
 const TEST_FILE_RE = /[\\/]__tests__[\\/]|\.test\.|\.spec\.|(^|[\\/])tests[\\/]manual[\\/]|(^|[\\/])test_[^\\/]*\.py$|(^|[\\/])[^\\/]*_test\.py$/;
 const FIXTURE_FILE_RE = /(^|[\\/])tests[\\/]fixtures[\\/]/;
-const ARCHIVE_FILE_RE = /(^|[\\/])docs[\\/]archive[\\/]/;
+const ARCHIVE_FILE_RE = /(^|[\\/])_?archive[\\/]/;
 const BUILD_DIR_RE = /(^|[\\/])build(-[a-z0-9]+)?[\\/]/i;
 const DATA_FILE_RE = /\.(json|jsonc|json5|ya?ml|csv|tsv|ini|toml|lock)$/i;
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|psm1|ps1|go|rs|java|cs|cpp|cc|c|h|hpp)$/i;
