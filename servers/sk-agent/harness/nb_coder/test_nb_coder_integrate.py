@@ -614,6 +614,239 @@ def test_register_pair_writes_the_sentence_read_in_the_port():
         assert "laisse a la review" in text and text.isascii()
 
 
+# ------------------------------------------------------------------ engines of a pair (#34219)
+
+def _engines(wt: Path, twin: str, port: str) -> dict:
+    _port_and_twin(wt, [port], twin)
+    return nbci.pair_engines(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb")
+
+
+def _said(read: dict) -> None:
+    """What is written must be writable as the registry writes it: ASCII, no quote, no
+    backslash (a YAML flow mapping in double quotes), and accepted by the registry's rule."""
+    for side, engine in read["engines"].items():
+        assert set(engine) == {"engine", "entry"}, (side, engine)
+        assert all(engine[k] and engine[k].isascii() and not any(c in engine[k] for c in '"\\\n')
+                   for k in engine), engine
+    assert not nbci.engine_errors(read["engines"], read["implementation_independence"],
+                                  tuple(read["engines"])), read
+
+
+def test_engines_of_a_port_that_calls_the_libraries_of_its_twin():
+    """27/12, PR CoursIA#35034: a port that reaches scikit-learn through Python.NET runs the
+    engine of its twin. One name for the two sides, and the reading is certain."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        read = _engines(Path(td), TWIN_IMPORTS, BRIDGE_HEAD + 'dynamic clf = Py.Import("sklearn.svm");')
+        assert read["reading"] == "certain"
+        assert read["implementation_independence"] == "same-engine"
+        python, csharp = read["engines"]["python"], read["engines"]["csharp"]
+        assert python["engine"] == csharp["engine"] == "scikit-learn"
+        assert "sklearn.svm (cellules 0)" in csharp["entry"] and "pythonnet 3.1.0" in csharp["entry"]
+        assert "sklearn.model_selection" in python["entry"]
+        _said(read)
+
+
+def test_the_python_text_a_port_hands_to_the_bridge_is_read():
+    """49 ports of the tree import nothing by `Py.Import`: the modules sit in the Python text
+    they hand to `scope.Exec` (measured 27/12)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        read = _engines(Path(td), TWIN_IMPORTS, BRIDGE_HEAD + 'using (Py.GIL())\n'
+                        'scope.Exec(@"\nimport numpy as np\nfrom sklearn.svm import SVC\n");')
+        assert read["implementation_independence"] == "same-engine" and read["reading"] == "certain"
+        assert read["engines"]["csharp"]["engine"] == "NumPy et scikit-learn"
+        _said(read)
+
+
+def test_engines_of_a_port_written_by_hand():
+    """The standard library alone: a rewrite, certain. A NuGet package beside a twin that names
+    a library: two named things face each other, and no cell says whether the package does the
+    notebook's work -- the reading says so."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        plain = _engines(wt, TWIN_IMPORTS, "var m = 2 * 2;")
+        assert plain["reading"] == "certain"
+        assert plain["implementation_independence"] == "independent-rewrite"
+        assert plain["engines"]["csharp"]["engine"] == nbci.OWN_CODE
+        assert plain["engines"]["python"]["engine"] == "NumPy et scikit-learn"
+        _said(plain)
+        package = _engines(wt, TWIN_IMPORTS, '#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;')
+        assert package["reading"] == "imports-only"
+        assert package["implementation_independence"] == "distinct-engines"
+        assert package["engines"]["csharp"]["engine"] == "MathNet.Numerics"
+        assert "MathNet.Numerics 5.0.0" in package["engines"]["csharp"]["entry"]
+        _said(package)
+        # a twin that imports nothing but the standard library has no engine to be distinct from
+        helper = _engines(wt, "import json\n", '#r "nuget: dotNetRDF, 3.5.2"\nvar g = new VDS.RDF.Graph();')
+        assert helper["engines"]["python"]["engine"] == nbci.OWN_CODE
+        assert helper["engines"]["csharp"]["engine"] == "code du carnet + dotNetRDF"
+        assert helper["implementation_independence"] == "independent-rewrite"
+        _said(helper)
+
+
+def test_the_same_engine_through_two_apis():
+    """`z3-python-*` and `planners-7-or-tools` on the registry: the NuGet package beside the
+    Python module is one engine, `same-engine`."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        z3 = _engines(wt, "import z3\n", '#r "nuget: Microsoft.Z3, 4.12.2"\nvar s = new Microsoft.Z3.Solver();')
+        assert z3["reading"] == "certain" and z3["implementation_independence"] == "same-engine"
+        assert z3["engines"]["python"]["engine"] == z3["engines"]["csharp"]["engine"] == "Z3"
+        _said(z3)
+        cp_sat = _engines(wt, "from ortools.sat.python import cp_model\n",
+                          '#r "nuget: Google.OrTools.Sat, 9.15"\nvar s = new Google.OrTools.Sat.CpSolver();')
+        assert cp_sat["implementation_independence"] == "same-engine"
+        assert cp_sat["engines"]["csharp"]["engine"] == "OR-Tools CP-SAT"
+        # another twin: the package is not the engine it is known to be beside
+        beside = _engines(wt, "import numpy as np\n", '#r "nuget: Microsoft.Z3, 4.12.2"\nvar s = 1;')
+        assert beside["implementation_independence"] == "distinct-engines"
+        assert beside["engines"]["csharp"]["engine"] == "Microsoft.Z3"
+
+
+def test_engines_say_so_when_a_notebook_is_not_in_the_tree():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        read = nbci.pair_engines(Path(td), "N/S-Python.ipynb", "N/S-CSharp.ipynb")
+        assert read["reading"] == "unread"
+        assert read["implementation_independence"] == "independent-rewrite"   # the free value
+        assert all(e["engine"] == nbci.UNREAD for e in read["engines"].values())
+        _said(read)
+
+
+def test_the_value_follows_the_names():
+    of = nbci.independence_of
+    assert of({"python": "Z3", "csharp": "Z3", "rust": "Z3"}) == "same-engine"
+    assert of({"python": "Z3", "csharp": "Z3", "rust": "smartcore"}) == "distinct-engines"
+    assert of({"python": "NumPy", "csharp": "code du carnet"}) == "independent-rewrite"
+    assert of({"python": "code du carnet", "csharp": "code du carnet + dotNetRDF",
+               "rust": "code du carnet"}) == "independent-rewrite"
+    assert of({"python": "pyperplan", "csharp": "FastDownward", "rust": "code du carnet"}) == "distinct-engines"
+    errors = nbci.engine_errors
+    assert errors({"python": {"engine": "Z3", "entry": "a"}, "csharp": {"engine": "Z3", "entry": "b"}},
+                   "same-engine", ("python", "csharp")) == []
+    assert errors({"python": {"engine": "Z3", "entry": "a"}, "csharp": {"engine": "BCL", "entry": "b"}},
+                   "same-engine", ("python", "csharp"))
+    assert errors({"python": {"engine": "Z3", "entry": "a"}, "csharp": {"engine": "Z3", "entry": "b"}},
+                   "distinct-engines", ("python", "csharp"))
+    assert errors({"python": {"engine": "Z3", "entry": "a"}}, "same-engine", ("python", "csharp"))
+    assert errors({"python": {"engine": "Z3", "entry": ""}, "csharp": {"engine": "Z3", "entry": "b"}},
+                   "same-engine", ("python", "csharp"))
+    assert errors({"python": {"engine": "Z3", "entry": "a"}}, "native", ("python",))          # no enum
+    assert errors(None, None) and errors("x", "same-engine")
+
+
+def test_register_pair_writes_the_engines_read_in_the_notebooks():
+    """27/12: the entry of PR CoursIA#35034 was registered without the two fields; `--check`
+    alone passed and only the CI's per-pair audit refused it."""
+    import tempfile
+    import pytest
+    yaml = pytest.importorskip("yaml")
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        (wt / "scripts" / "notebook_tools" / "twin_pairs.d").mkdir(parents=True)
+        _port_and_twin(wt, [BRIDGE_HEAD + 'dynamic clf = Py.Import("sklearn.svm");'])
+        cs = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane",
+                                facts={"kernel": ".net-csharp",
+                                       "executed_cells": 12, "verdict": "approve"})
+        assert cs["registered"] and cs["reading"] == "certain"
+        text = (wt / cs["file"]).read_text(encoding="utf-8")
+        pair = yaml.safe_load(text)[0]
+        assert pair["engines"] == cs["engines"] == {
+            "python": {"engine": "scikit-learn", "entry": pair["engines"]["python"]["entry"]},
+            "csharp": {"engine": "scikit-learn", "entry": pair["engines"]["csharp"]["entry"]}}
+        assert pair["implementation_independence"] == cs["implementation_independence"] == "same-engine"
+        assert text.isascii() and text.count("\n  engines:\n") == 1
+        # the registry's identifiers are fields: a grep of the whole registry finds the value
+        # in the field's row and nowhere in the prose
+        assert [ln for ln in text.splitlines() if "same-engine" in ln] == [
+            "  implementation_independence: same-engine"]
+        assert "Moteurs des deux cotes lus dans leurs cellules de code." in text
+        assert _parity_level_line(text) == "semantic" and "laisse a la review" in text
+        assert "engines:" in text.splitlines()[text.splitlines().index("  parity_level: semantic") + 1]
+
+
+def test_register_pair_says_when_the_reading_is_the_imports_alone():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        (wt / "scripts" / "notebook_tools" / "twin_pairs.d").mkdir(parents=True)
+        _port_and_twin(wt, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+        cs = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane")
+        assert cs["reading"] == "imports-only" and cs["implementation_independence"] == "distinct-engines"
+        text = (wt / cs["file"]).read_text(encoding="utf-8")
+        assert "valeur a confirmer par qui a lu le portage." in text and text.isascii()
+        assert nbci._READING_SAID["certain"] not in text
+
+
+def test_an_operator_declares_what_the_cells_cannot_say():
+    """The reading of the names is a default where the cells do not decide: whoever read the
+    port states the fields, and the registry's own rule refuses a declaration that does not
+    hold -- by name, before anything is written."""
+    import tempfile
+    import pytest
+    yaml = pytest.importorskip("yaml")
+    declared = {"engines": {"python": {"engine": "code du carnet", "entry": "rdflib importé pour mesurer son échec"},
+                            "csharp": {"engine": "code du carnet + dotNetRDF 3.5.2", "entry": "VDS.RDF Graph"}},
+                "implementation_independence": "independent-rewrite"}
+    facts = {"kernel": ".net-csharp", "executed_cells": 12, "verdict": "approve"}
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        (wt / "scripts" / "notebook_tools" / "twin_pairs.d").mkdir(parents=True)
+        _port_and_twin(wt, ['#r "nuget: dotNetRDF, 3.5.2"\nvar g = new VDS.RDF.Graph();'])
+        read_first = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane", facts=facts)
+        assert read_first["implementation_independence"] == "distinct-engines"    # the names alone
+        (wt / read_first["file"]).unlink()
+        cs = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane", facts=facts | declared)
+        assert cs["registered"] and cs["reading"] == "declared"
+        pair = yaml.safe_load((wt / cs["file"]).read_text(encoding="utf-8"))[0]
+        assert pair["engines"] == declared["engines"]          # accents kept, as declared
+        assert pair["implementation_independence"] == "independent-rewrite"
+        assert "Moteurs declares par l'operateur qui a lu le portage." in pair["known_differences"][0]
+        (wt / cs["file"]).unlink()          # the rule alone must be the cause of each refusal
+        refused = nbci.register_pair(
+            wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane",
+            facts=facts | declared | {"implementation_independence": "same-engine"})
+        assert not refused["registered"] and "same-engine, mais les moteurs declares different" in refused["why"]
+        half = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane",
+                                  facts=facts | {"engines": declared["engines"]})
+        assert not half["registered"] and "la valeur etre l'une de" in half["why"]
+        one_side = nbci.register_pair(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb", "lane",
+                                      facts=facts | declared | {"engines": {"python": declared["engines"]["python"]}})
+        assert not one_side["registered"] and "cotes declares" in one_side["why"]
+        assert not list((wt / "scripts" / "notebook_tools" / "twin_pairs.d").iterdir())   # nothing written
+
+
+def test_the_ci_per_pair_audit_is_replayed_where_the_tool_carries_it(tmp_path, monkeypatch):
+    """The CI's own command on the registry: the one check that refuses an entry added without
+    its engines. A checkout of the repository older than the mode replays nothing of it."""
+    from types import SimpleNamespace
+    seen = []
+
+    def fake(cmd, cwd=None, timeout=None, grace=None):
+        seen.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="", timed_out=False)
+
+    monkeypatch.setattr(nbci, "GUARDS", ())
+    monkeypatch.setattr(nbci, "run_guard_bounded", fake)
+    assert nbci.replay_guards(tmp_path) == []                        # no tool in the tree
+    tool = tmp_path / nbci.TWIN_PARITY_CHECK
+    tool.parent.mkdir(parents=True)
+    tool.write_text("import sys\n", encoding="utf-8")
+    assert nbci.replay_guards(tmp_path) == [] and seen == []
+    tool.write_text("import sys\n# --check --per-pair --base origin/main\n", encoding="utf-8")
+    rows = nbci.replay_guards(tmp_path)
+    assert [g["guard"] for g in rows] == ["twin-parity-audit"]
+    assert seen == [[nbci.TWIN_PARITY_CHECK, "--check", "--per-pair", "--base", "origin/main"]]
+    assert nbci.red_guards(rows) == []
+    monkeypatch.setattr(nbci, "run_guard_bounded",
+                        lambda *a, **k: SimpleNamespace(returncode=1, stdout="SCHEMA ERROR: …", stderr=""))
+    rows = nbci.replay_guards(tmp_path)
+    assert nbci.red_guards(rows) == ["twin-parity-audit"] and "SCHEMA ERROR" in rows[0]["tail"]
+
+
 def _card(name: str, cs: str, py: str, generic: bool | str = True) -> str:
     engine = (nbci.GENERIC_ENGINE_SENTENCE if generic is True
               else nbci.LEGACY_ENGINE_SENTENCE if generic == "legacy"

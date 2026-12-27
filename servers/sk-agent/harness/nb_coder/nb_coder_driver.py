@@ -3255,18 +3255,37 @@ PORT_CONTENT_RULES = (
     # 27/12, CoursIA lot 29 (#34983, #34985): two C# ports wrote one `<rect>` per mesh of a
     # decision-boundary grid -- 11.6 Mo executed each, 10.2 Mo and 10.1 Mo of it SVG, 115 221
     # and 120 032 `<rect>` -- for figures their Python twin draws in notebooks of 0.9 Mo and
-    # 0.6 Mo. Merged, one class is one `<path>`: MLC-07 re-executed the same day with its
-    # runs merged and the grid of the source (300 x 300) weighs 688 495 bytes, 0.55 Mo of
-    # SVG, 21 `<rect>`, text outputs identical; its 8 backgrounds are 16 `<path>` holding
-    # 10 519 rectangles for 720 000 meshes, the two classes tiling each panel exactly. (The
-    # CoursIA coordinator had counted 3 344 runs for 115 200 meshes on the 120 x 120 build.)
-    # The gate `notebook-size` stops the build before the verifier.
+    # 0.6 Mo. Merged, one class is one `<path>`: MLC-07 re-executed the same day with its runs
+    # merged and the grid of the source (300 x 300) weighs 688 495 bytes instead of 12 157 197,
+    # text outputs identical. That first merge closed each run after one H and one V
+    # (`M x0 y H x1 V y' Z`): a triangle, half of every run painted, the background hatched with
+    # white. The repo's coordinator read it on the rendered figure; the size gate and a structure
+    # measure that took each run's bounding box for its area had passed it. The same review found
+    # the three-panel figures drawing 470-wide panels at a 450 step in a 1 350 image, the third
+    # cut by 70 px. Comparing the rendered figures with the source's own then found no axis
+    # graduated at all. Final MLC-07 (#35034): 777 955 bytes, 16 `<path>` of 9 469 runs closed
+    # on four sides, 8 panels painted whole, every axis graduated as matplotlib's AutoLocator
+    # graduates it. `figure-geometry` (C#) and `rust-figures` (Rust) read subpaths as polygons
+    # and shapes against the image now; `notebook-size` stops a build that weighs too much.
     "- GRILLE : une figure à fond de grille (frontière de décision, carte de prédictions, "
     "carte de chaleur) se dessine en FONDANT les mailles : sur chaque ligne, les mailles "
     "voisines de même classe (même couleur) forment UN rectangle, et tous les rectangles "
     "d'une classe sont écrits dans UN seul `<path fill=\"…\" fill-opacity=\"…\" "
-    "shape-rendering=\"crispEdges\" d=\"M{x0} {y}H{x1}V{y'}Z M…\"/>` (un seul élément par "
-    "classe, son `d` est la concaténation des rectangles de la classe). JAMAIS un `<rect>` "
+    "shape-rendering=\"crispEdges\" d=\"M{x0} {y}H{x1}V{y'}H{x0}Z M…\"/>` (un seul élément par "
+    "classe, son `d` est la concaténation des rectangles de la classe). Chaque rectangle est "
+    "fermé par ses QUATRE côtés, `M x0 y H x1 V y' H x0 Z` : refermé après un seul H et un "
+    "seul V (`M x0 y H x1 V y' Z`), le sous-tracé se referme en diagonale, c'est un triangle "
+    "-- le fond est peint à moitié, hachuré de blanc (mesuré 27/12 : chaque panneau peint "
+    "89 300 px² sur 178 600). Les panneaux tiennent dans l'image : marge + n × largeur + "
+    "(n − 1) × écart + marge = largeur de l'image (mesuré 27/12 : trois panneaux de 470 au "
+    "pas de 450 dans 1 350, le troisième coupé de 70 px). Les axes se lisent comme ceux de "
+    "la source : chaque axe porte ses graduations chiffrées (le même pas qu'elle, sinon le "
+    "plus petit pas de 1, 2, 2,5 ou 5 fois une puissance de 10 qui laisse au plus 9 "
+    "intervalles) et son nom ; une figure aux axes nus n'est pas la jumelle de la sienne "
+    "(mesuré 27/12 : les sept figures d'un portage avaient des axes sans graduation, la "
+    "source graduait les siennes). Le nom de l'axe vertical, tourné, reste à 15 px au moins "
+    "du bord gauche de l'image (mesuré 27/12 : « x2 » posé à 8 px du bord le touche au "
+    "rendu). JAMAIS un `<rect>` "
     "par maille (mesuré 27/12, lot C# 29 : deux carnets de 11,6 Mo, dont plus de 10 Mo de "
     "SVG et 115 000 à 120 000 éléments `<rect>`, pour quatre et deux figures ; le premier "
     "réécrit avec cette fusion, grille de la source, pèse 0,66 Mo, sorties texte "
@@ -3274,7 +3293,8 @@ PORT_CONTENT_RULES = (
     "garde la résolution de la source (`np.linspace(…, 300)`, `np.meshgrid(…)`) : baisser "
     "la résolution pour gagner de la place change la figure. La porte `notebook-size` "
     "arrête un carnet exécuté plus lourd que 2 Mo (ou que le double de son jumeau "
-    "Python).\n")
+    "Python) ; la porte `figure-geometry` un fond peint à moitié ou une forme qui dépasse "
+    "l'image.\n")
 
 
 # The shared port doctrine stays, minus its copied-output comparison instructions and
@@ -9198,6 +9218,11 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
             gates.extend(rust_figures_gates(src_nb, built_nb))
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb"):
+        # 27/12 (CoursIA lot 29, #35034): the 14 gates and the CI had passed a merged
+        # background closed on the diagonal (half of every panel painted) and three-panel
+        # figures wider than their image; the repo's coordinator read both on the render.
+        gates.append(csharp_figure_gate(built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -9331,14 +9356,46 @@ def csharp_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
+def _figures_module():
+    """`nb_coder_figures.py`, beside this file: renderer-free checks on executed figures."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# 27/12, CoursIA lot 29 (#35034): the two figure rules charged on a C# port. Measured the
+# same day on every executed C# and Rust notebook of CoursIA (732 and 426 notebooks, 467 and
+# 301 SVG outputs): a background closed on the diagonal in 1 notebook -- MLC-07's first merge,
+# none once corrected -- and a shape past the image in 10 (14 cells; 9 and 12 cells once MLC-07
+# is corrected) and in 2 Rust notebooks (2 cells).
+# The other rules of `nb_coder_figures` -- a text past the image or overlapping, read from an
+# ESTIMATED text width -- would read on 33 and 33 notebooks: not charged here.
+CSHARP_FIGURE_RULES = ("fond-peint-a-moitie", "forme-hors-cadre")
+
+
+def csharp_figure_gate(built_nb: Path) -> dict:
+    """`figure-geometry` (C#): a grid background whose runs close on the diagonal (a triangle
+    each, half the panel painted), a shape past the image (the browser cuts it). Judged on
+    the file the kernel wrote, on the SVG it holds; a checker crash is explicitly unmeasured."""
+    try:
+        mod = _figures_module()
+        built = json.loads(built_nb.read_text(encoding="utf-8"))
+        found = [f for f in mod.figure_findings(built) if f.get("rule") in CSHARP_FIGURE_RULES]
+    except Exception as e:
+        return {"gate": "figure-geometry", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "figure-geometry", "ok": not found,
+            "detail": {"measured": True, "cells": sorted({f["cell"] for f in found})[:10],
+                       "findings": found[:REPO_GUARD_FINDINGS_MAX]}}
+
+
 def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
     """Measure figures and lesson defects; a checker crash is explicitly unmeasured."""
-    import importlib.util
     try:
-        spec = importlib.util.spec_from_file_location(
-            "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _figures_module()
         source = json.loads(src_nb.read_text(encoding="utf-8"))
         built = json.loads(built_nb.read_text(encoding="utf-8"))
         groups = [mod.figure_findings(built), mod.lesson_findings(source, built)]
@@ -12212,9 +12269,22 @@ _GATE_FIX_TEXT = {
                      "prédictions), jamais un `<rect>` par maille : sur chaque ligne, "
                      "fusionne les mailles voisines de même classe en UN rectangle, et "
                      "écris tous les rectangles d'une classe dans UN seul `<path fill=\"#D73027\" "
-                     "shape-rendering=\"crispEdges\" d=\"M…H…V…Z…\"/>` (un `d` = la "
-                     "concaténation des rectangles de la classe) ; la grille garde la "
+                     "shape-rendering=\"crispEdges\" d=\"M…H…V…H…Z…\"/>` (un `d` = la "
+                     "concaténation des rectangles de la classe, chacun fermé par ses quatre "
+                     "côtés `M x0 y H x1 V y' H x0 Z`) ; la grille garde la "
                      "résolution de la source (règle GRILLE)",
+    # 27/12, CoursIA lot 29 (#35034), read on the rendered figures by the repo's coordinator:
+    # a merged background closed after one H and one V (a triangle per run, half the panel
+    # painted), and three-panel figures wider than their image. Neither the 14 gates nor
+    # the CI had seen either.
+    "figure-geometry": "corrige la géométrie des figures SVG. Un fond de grille ferme chacun "
+                       "de ses rectangles par ses quatre côtés : `M x0 y H x1 V y' H x0 Z` ; "
+                       "`M x0 y H x1 V y' Z` referme en diagonale, c'est un triangle, la "
+                       "moitié du rectangle est peinte. Aucune forme ne dépasse l'image, le "
+                       "navigateur la coupe : accorde la largeur des panneaux, leur pas et "
+                       "celle de l'image (marge + n × largeur + (n − 1) × écart + marge = "
+                       "largeur de l'image). Les sorties ne se retouchent jamais à la main : "
+                       "une figure ne revient juste que par la ré-exécution",
     # 27/12, CoursIA lot 29 (#34984): 42 computed values printed at the decimal comma by a
     # port that pinned `CultureInfo.CurrentCulture` alone. The two ports of the lot that
     # pin `DefaultThreadCurrentCulture` print at the point.

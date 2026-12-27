@@ -152,3 +152,21 @@ def test_the_conventions_carry_the_csharp_clauses():
                    "using System.Globalization;", "CS8632", "#nullable enable",
                    "un seul `<path>` par classe"):
         assert needle in text, needle
+    for needle in ("chaque rectangle fermé par ses quatre côtés", "porte `figure-geometry`",
+                   "ses graduations chiffrées et son nom", "à 15 px au moins du bord gauche"):
+        assert needle in text, needle
+
+
+def test_the_grid_rule_closes_a_run_on_four_sides_and_graduates_the_axes():
+    """27/12, CoursIA#35034: the rule of the first merge gave `H{x1}V{y'}Z` as its example -- a
+    triangle per run. Read on the rendered figure by the repo's coordinator, after 14 gates and
+    the CI; the same reading found the axes of the twin bare where the source graduates its own."""
+    for rules in (nbcd.PORT_CONTENT_RULES, nbcd.RUST_PORT_CONTENT_RULES):
+        assert "H{x1}V{y'}H{x0}Z M…" in rules                 # the example closes on four sides
+        assert "H{x1}V{y'}Z M" not in rules                   # the triangle is no example
+        assert "fermé par ses QUATRE côtés" in rules
+        assert "marge + n × largeur + (n − 1) × écart + marge = largeur de l'image" in rules
+        assert "`figure-geometry`" in rules
+        assert "ses graduations chiffrées" in rules and "15 px au moins" in rules
+    hint = nbcd._GATE_FIX_TEXT["figure-geometry"]
+    assert "quatre côtés" in hint and "image" in hint and "se retouchent jamais" in hint

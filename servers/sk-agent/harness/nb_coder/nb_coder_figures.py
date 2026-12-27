@@ -75,6 +75,130 @@ def _open_curve(points):
     return len(v) >= 6 and v[:2] != v[len(v) // 2 * 2 - 2:len(v) // 2 * 2]
 
 
+# 27/12, CoursIA lot 29 (#35034): a grid background merged into one `<path>` per class closed
+# each run after one H and one V (`M x0 haut H x1 V bas Z`). Z joins (x1, bas) to (x0, haut):
+# a triangle, half of the run painted. The 8 backgrounds of MLC-07 painted 89 300 of the
+# 178 600 px2 of each panel, hatched with white. The repo's coordinator read it on the rendered
+# figure; `notebook-size` and a structure measure that took each run's bounding box for its
+# area had both passed it. The same review found the three-panel figures drawing 470-wide
+# panels at a 450 step in a 1 350 image: the third ended at 1 420, cut by 70 px.
+_PATH_TOKEN = re.compile(r'[MmHhVvLlZzCcSsQqTtAa]|' + _NUM)
+# Below this many closed runs, three-point subpaths are not read as a background (measured on
+# MLC-07: 239 to 4 626 runs per background).
+RUN_PATH_MIN = 8
+# Two-decimal coordinates and half a stroke: beyond this a shape is really cut.
+FRAME_TOL_PX = 2.5
+
+
+def _path_runs(d):
+    """(closed axis-aligned runs, of those closed on the diagonal) in a `d` of straight
+    segments. A run is `M x0 y H x1 V y1 H x0 Z`; closed after one H and one V it is a triangle."""
+    toks = _PATH_TOKEN.findall(d or '')
+    runs = triangles = 0
+    pts, x, y, sx, sy, axis, closed = [], 0., 0., 0., 0., True, False
+
+    def count():
+        nonlocal runs, triangles
+        # At Z the start point is appended again: the vertices are the points but the last.
+        verts = pts[:-1] if closed and len(pts) >= 2 and pts[0] == pts[-1] else pts
+        if closed and len(verts) >= 3 and axis and max(p[0] for p in pts) > min(p[0] for p in pts) + 1e-6 \
+                and max(p[1] for p in pts) > min(p[1] for p in pts) + 1e-6:
+            runs += 1
+            diag = sum(1 for a, b in zip(pts, pts[1:]) if a[0] != b[0] and a[1] != b[1])
+            triangles += len(verts) == 3 and diag == 1
+
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        i += 1
+        if t in 'Mm':
+            count()
+            x, y = (x + float(toks[i]), y + float(toks[i + 1])) if t == 'm' else (float(toks[i]), float(toks[i + 1]))
+            sx, sy, pts, axis, closed = x, y, [(x, y)], True, False
+            i += 2
+        elif t in 'HhVvLl' and i < len(toks):
+            if t in 'Ll':
+                a, b = float(toks[i]), float(toks[i + 1])
+                x, y = (x + a, y + b) if t == 'l' else (a, b)
+                i += 2
+            elif t in 'Hh':
+                a = float(toks[i])
+                x = x + a if t == 'h' else a
+                i += 1
+            else:
+                b = float(toks[i])
+                y = y + b if t == 'v' else b
+                i += 1
+            pts.append((x, y))
+        elif t in 'Zz':
+            if pts:
+                pts.append((sx, sy))
+                closed = True
+            count()
+            pts, closed, x, y = [], False, sx, sy
+        else:
+            axis = False
+            while i < len(toks) and toks[i] not in 'MmHhVvLlZzCcSsQqTtAa':
+                i += 1
+    return runs, triangles
+
+
+def _path_box(d, m):
+    """Box of a `d` of straight segments only (curves: None, not proof of anything)."""
+    toks = _PATH_TOKEN.findall(d or '')
+    if any(t in 'CcSsQqTtAa' for t in toks) or not toks:
+        return None
+    x = y = 0.
+    xs, ys = [], []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        i += 1
+        if t in 'MmLl':
+            x, y = (x + float(toks[i]), y + float(toks[i + 1])) if t in 'ml' else (float(toks[i]), float(toks[i + 1]))
+            xs.append(x); ys.append(y)
+            i += 2
+        elif t in 'Hh':
+            x = x + float(toks[i]) if t == 'h' else float(toks[i])
+            xs.append(x); ys.append(y)
+            i += 1
+        elif t in 'Vv':
+            y = y + float(toks[i]) if t == 'v' else float(toks[i])
+            xs.append(x); ys.append(y)
+            i += 1
+    if not xs:
+        return None
+    corners = [_point(m, a, b) for a in (min(xs), max(xs)) for b in (min(ys), max(ys))]
+    return (min(p[0] for p in corners), min(p[1] for p in corners),
+            max(p[0] for p in corners), max(p[1] for p in corners))
+
+
+def _shape_box(tag, e, m):
+    """Box of a shape, in image coordinates; None for a shape this does not read."""
+    if tag == 'rect':
+        a, b = _point(m, _number(e.get('x')), _number(e.get('y'))), _point(m, _number(e.get('x')) + _number(e.get('width')), _number(e.get('y')) + _number(e.get('height')))
+    elif tag in ('circle', 'ellipse'):
+        r0, r1 = (_number(e.get('r')),) * 2 if tag == 'circle' else (_number(e.get('rx')), _number(e.get('ry')))
+        cx, cy = _number(e.get('cx')), _number(e.get('cy'))
+        a, b = _point(m, cx - r0, cy - r1), _point(m, cx + r0, cy + r1)
+    elif tag == 'line':
+        p = [_point(m, _number(e.get(k)), _number(e.get(v))) for k, v in (('x1', 'y1'), ('x2', 'y2'))]
+        a, b = (min(q[0] for q in p), min(q[1] for q in p)), (max(q[0] for q in p), max(q[1] for q in p))
+    elif tag in ('polyline', 'polygon'):
+        v = [float(n) for n in re.findall(_NUM, e.get('points', ''))]
+        p = [_point(m, v[k], v[k + 1]) for k in range(0, len(v) - 1, 2)]
+        if not p:
+            return None
+        a, b = (min(q[0] for q in p), min(q[1] for q in p)), (max(q[0] for q in p), max(q[1] for q in p))
+    elif tag == 'path':
+        return _path_box(e.get('d', ''), m)
+    else:
+        return None
+    if m[1] or m[2]:
+        return None
+    return (a[0], a[1], b[0], b[1])
+
+
 def _finding(cell, kind, message, blocking=True):
     return {'cell': cell, 'rule': kind, 'text': f'cellule {cell} : {message}', 'blocking': blocking}
 
@@ -89,9 +213,11 @@ def svg_findings(svg, cell):
     view = _frame(root)
     if not view:
         return []
-    texts, shapes = [], []
+    texts, shapes, beyond, hatched = [], [], [], []
+    # Drawn at another place or cut on purpose: nothing there is read against the image edge.
+    NOT_DRAWN = ('defs', 'symbol', 'marker', 'mask', 'clipPath', 'pattern')
 
-    def walk(e, matrix, font, anchor):
+    def walk(e, matrix, font, anchor, drawn=True):
         transform = _transform(e.get('transform'))
         if transform is None:
             return
@@ -99,6 +225,7 @@ def svg_findings(svg, cell):
         font = _number(_style(e, 'font-size'), font)
         anchor = _style(e, 'text-anchor', anchor)
         tag = e.tag.split('}')[-1]
+        drawn = drawn and tag not in NOT_DRAWN and not e.get('clip-path') and not (tag == 'svg' and e is not root)
         if tag == 'text':
             s = ''.join(e.itertext()).strip()
             x, y = _number(e.get('x')), _number(e.get('y'))
@@ -109,8 +236,21 @@ def svg_findings(svg, cell):
                 texts.append({'s': s, 'box': (min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)), 'pos': _point(matrix, x, y), 'anchor': anchor, 'upright': matrix[1] == 0})
         elif tag in ('rect', 'line', 'circle', 'polyline', 'path'):
             shapes.append((tag, e, matrix))
+        if drawn and tag in ('rect', 'line', 'circle', 'ellipse', 'polyline', 'polygon', 'path'):
+            box = _shape_box(tag, e, matrix)
+            if box:
+                # (how far past the image, which side, the coordinate that passes, where the image stops)
+                sides = ((box[2] - view[2], 'droit', box[2], view[2]), (view[0] - box[0], 'gauche', box[0], view[0]),
+                         (box[3] - view[3], 'bas', box[3], view[3]), (view[1] - box[1], 'haut', box[1], view[1]))
+                far = max(sides, key=lambda s: s[0])
+                if far[0] > FRAME_TOL_PX:
+                    beyond.append(far)
+            if tag == 'path':
+                runs, triangles = _path_runs(e.get('d', ''))
+                if runs >= RUN_PATH_MIN and triangles * 2 >= runs:
+                    hatched.append((runs, triangles))
         for child in e:
-            walk(child, matrix, font, anchor)
+            walk(child, matrix, font, anchor, drawn)
     walk(root, (1., 0., 0., 1., 0., 0.), 12., 'start')
     out = []
     for t in texts:
@@ -131,6 +271,10 @@ def svg_findings(svg, cell):
             and any(tag == 'polyline' and _open_curve(e.get('points', '')) for tag, e, _ in shapes)
             and sum(bool(_TICK.fullmatch(t['s'])) for t in texts) < 2):
         out.append(_finding(cell, 'axes-sans-graduations', "la figure nomme un axe vertical mais aucun axe n'est gradué ; ajoute des graduations chiffrées sur les deux axes"))
+    # A panel frame is empty and stroked. White-filled stroked rects (legend boxes, table cells)
+    # were tried as frames on 27/12 and refused: `figure-sans-donnees`, blocking on Rust, went from
+    # 1 to 12 C# notebooks and from 3 to 10 Rust ones, for one C# notebook less of
+    # `graduations-identiques` (not charged on C#, a reserve on Rust).
     frames = []
     for tag, e, m in shapes:
         if tag == 'rect' and _style(e, 'fill', 'black') == 'none' and _style(e, 'stroke', 'none') != 'none':
@@ -237,6 +381,12 @@ def svg_findings(svg, cell):
                 other = any(c != color and len(g) >= 5 and sum(right[0] <= b[0] < right[2] for b in g) >= 5 for c,g in bars.items())
                 if starts >= 5 and intrude >= 2 and other:
                     out.append(_finding(cell,'panneaux-superposes', 'des barres du premier panneau entrent dans le second ; recalcule les bornes des panneaux'))
+    if hatched:
+        runs, triangles = sum(r for r, _ in hatched), sum(t for _, t in hatched)
+        out.append(_finding(cell, 'fond-peint-a-moitie', f"{len(hatched)} fond(s) de grille : {triangles} des {runs} rectangles se referment en diagonale (`M x y H x' V y' Z` : Z rejoint le point de départ, c'est un triangle, la moitié du rectangle est peinte) ; ferme chacun par ses quatre côtés : `M x y H x' V y' H x Z`"))
+    if beyond:
+        far = max(beyond, key=lambda s: s[0])
+        out.append(_finding(cell, 'forme-hors-cadre', f"{len(beyond)} élément(s) dépassent l'image : le bord {far[1]} de l'un atteint {far[2]:.0f} là où elle s'arrête à {far[3]:.0f}, le navigateur le coupe ; accorde la largeur des panneaux, leur pas et celle de l'image (marge + n × largeur + (n − 1) × écart + marge = largeur de l'image)"))
     return out[:MAX_PER_CELL]
 
 

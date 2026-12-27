@@ -1401,6 +1401,255 @@ def csharp_engine_sentence(worktree: Path, nb_rel: str, source_rel: str) -> str:
             f"cellules (ni Python.Runtime, ni Py.Import, ni PythonEngine){pk}.")
 
 
+# ------------------------------------------------------------------ engines of a pair (#34219)
+
+# An entry ADDED to the registry carries `engines` (the engine and the entry point of every
+# declared side) and `implementation_independence`. The CI reads them with
+# `check_twin_parity.py --check --per-pair --base origin/main`; `--check` alone does not see
+# them (PR CoursIA#35034, 27/12: the entry was registered without them and only the CI went
+# red). Both are READ in the code cells of the notebooks, never written in advance.
+OWN_CODE = "code du carnet"       # a side whose cells reach no library
+UNREAD = "non lu"                 # the notebook is not in the tree at the registration
+TWIN_PARITY_CHECK = "scripts/notebook_tools/check_twin_parity.py"
+INDEPENDENCES = ("same-engine", "distinct-engines", "independent-rewrite")
+PAIR_SIDES = ("python", "csharp", "rust")
+# The name a library is known by in the registry (58 entries carrying the fields, read 27/12).
+_ENGINE_NAMES = {"sklearn": "scikit-learn", "numpy": "NumPy", "scipy": "SciPy", "z3": "Z3",
+                 "ortools": "OR-Tools CP-SAT", "torch": "PyTorch", "sympy": "SymPy",
+                 "PIL": "Pillow", "cv2": "OpenCV", "matplotlib": "Matplotlib",
+                 "networkx": "NetworkX"}
+# One engine reached through two APIs: the NuGet package a port reads and the module its twin
+# imports (`z3-python-*`, `planners-7-or-tools`: same-engine on the 58 entries).
+_SAME_ENGINE = {"Microsoft.Z3": ("z3", "Z3"), "Google.OrTools": ("ortools", "OR-Tools CP-SAT")}
+_STDLIB = frozenset(getattr(sys, "stdlib_module_names", ()))
+# A module imported on its own line: in a Python cell, or in the Python text a port hands to
+# `scope.Exec` (a verbatim string of C#, whose lines begin at the column).
+_PY_MODULE_RE = re.compile(r"(?m)^\s*(?:import|from)\s+(\w[\w.]*)")
+_RUST_DEP_RE = re.compile(r"^\s*:dep\s+([\w.-]+)")
+_RUST_VERSION_RE = re.compile(r'version\s*=\s*"([^"+][^"]*)"')
+_RUST_STRING_RE = re.compile(r'\s*=\s*"([^"+][^"]*)"')
+_ENGINE_LIST_MAX = 12
+_READING_SAID = {
+    "certain": "Moteurs des deux cotes lus dans leurs cellules de code.",
+    "imports-only": "Moteurs lus dans les imports seuls (une cellule ne dit pas si un paquet fait "
+                    "le travail du carnet ou s'il aide seulement le calcul ecrit) : valeur a "
+                    "confirmer par qui a lu le portage.",
+    "declared": "Moteurs declares par l'operateur qui a lu le portage.",
+}
+
+
+def _code_cells(path: Path) -> list[tuple[int, str]]:
+    """`(index, source)` of the code cells of a notebook, numbered as the harness numbers them
+    (markdown cells counted); empty when the notebook is not in the tree."""
+    if not Path(path).is_file():
+        return []
+    return [(i, _join(c.get("source"))) for i, c in enumerate(_notebook_cells(path))
+            if c.get("cell_type") == "code"]
+
+
+def _clip(items) -> str:
+    items = [str(x) for x in items]
+    return ", ".join(items[:_ENGINE_LIST_MAX]) + (
+        f" et {len(items) - _ENGINE_LIST_MAX} autres" if len(items) > _ENGINE_LIST_MAX else "")
+
+
+def _join_names(names) -> str:
+    names = list(dict.fromkeys(names))
+    if len(names) > 2:
+        return ", ".join(names[:-1]) + " et " + names[-1]
+    return " et ".join(names)
+
+
+def _roots(modules) -> set[str]:
+    return {m.split(".")[0] for m in modules}
+
+
+def _engine_name(root: str) -> str:
+    return _ENGINE_NAMES.get(root, root)
+
+
+def independence_of(names: dict[str, str]) -> str:
+    """The value that follows the names READ: two engines that differ -> `distinct-engines`;
+    the same engine on every side -> `same-engine`; a side that reaches none -> a rewrite by
+    hand, `independent-rewrite` (the one value the registry's rule leaves free)."""
+    engines = {n.casefold() for n in names.values() if n not in (OWN_CODE, UNREAD)}
+    if len(engines) > 1:
+        return "distinct-engines"
+    if any(n in (OWN_CODE, UNREAD) for n in names.values()):
+        return "independent-rewrite"
+    return "same-engine"
+
+
+def engine_errors(engines, value, sides=PAIR_SIDES) -> list[str]:
+    """The registry's own rules on the two fields (`twin_parity_base.erreurs_moteurs`, #34219):
+    every declared side has a non-empty `engine` and `entry`, and the value holds against the
+    names. What a delivery DECLARES is checked here before it is written."""
+    if not isinstance(engines, dict) or value not in INDEPENDENCES:
+        return [f"engines doit associer a chaque cote declare un `engine` et un `entry`, et la "
+                f"valeur etre l'une de : {', '.join(INDEPENDENCES)}"]
+    errs, texts = [], []
+    if sorted(map(str, engines)) != sorted(sides):
+        errs.append(f"engines nomme {sorted(map(str, engines))} ; cotes declares : {sorted(sides)}")
+    for side in sides:
+        got = engines.get(side)
+        engine, entry = (got.get("engine"), got.get("entry")) if isinstance(got, dict) else (None, None)
+        if not str(engine or "").strip() or not str(entry or "").strip():
+            errs.append(f"engines.{side} requiert `engine` et `entry` non vides")
+        else:
+            texts.append(str(engine).strip())
+    if not errs:
+        names = {t.casefold() for t in texts}
+        if value == "same-engine" and len(names) > 1:
+            errs.append(f"same-engine, mais les moteurs declares different : {', '.join(texts)}")
+        if value == "distinct-engines" and len(names) == 1:
+            errs.append(f"distinct-engines, mais tous les cotes declarent le meme moteur ({texts[0]})")
+    return errs
+
+
+def _python_side(worktree: Path, source_rel: str) -> tuple[str, str, list[str]]:
+    """(engine, entry, modules) of the Python twin: the modules it imports beyond the standard
+    library, or its own code."""
+    path = worktree / source_rel
+    cells = _code_cells(path)
+    if not path.is_file():
+        return UNREAD, "carnet absent de l'arbre a l'enregistrement, moteurs non lus", []
+    mods, said = [], []
+    for i, text in cells:
+        found = [m.group(1) for m in _PY_MODULE_RE.finditer(text)
+                 if m.group(1).split(".")[0] not in _STDLIB]
+        if found:
+            said.append(i)
+            mods += found
+    mods = sorted(set(mods), key=lambda m: (_engine_name(m.split(".")[0]).casefold(), m))
+    if not mods:
+        return (OWN_CODE, f"bibliotheque standard Python seule, aucun module importe hors "
+                f"standard ({len(cells)} cellule(s) de code)", [])
+    names = [_engine_name(r) for r in sorted(_roots(mods), key=lambda r: _engine_name(r).casefold())]
+    return _join_names(names), f"importe par le jumeau Python (cellules {_clip(said)}) : {_clip(mods)}", mods
+
+
+def _nuget_family(name: str) -> str:
+    """`Google.OrTools.Sat` -> `Google.OrTools`, `Microsoft.ML.Probabilistic` -> `Microsoft.ML`;
+    a name of one or two parts stays."""
+    return ".".join(name.split(".")[:2])
+
+
+def _csharp_side(worktree: Path, nb_rel: str, py_mods: list[str]) -> tuple[str, str, str, bool]:
+    """(engine, entry, reading, shared) of the C# port.
+
+    `shared`: the port calls, through Python.NET, libraries its twin imports too -- the engine
+    of both sides is then the same and the reading is `certain`. `certain` again when the port
+    reaches nothing but the standard library. `imports-only` when a port reads a NuGet package
+    (or other Python modules than its twin's): nothing in a cell says whether that package does
+    the notebook's work or only helps the code written in the notebook."""
+    path = worktree / nb_rel
+    cells = _code_cells(path)
+    if not path.is_file():
+        return UNREAD, "carnet absent de l'arbre a l'enregistrement, moteurs non lus", "unread", False
+    bridge = {i for i, text in cells if _PYTHONNET_RE.search(text)}
+    modules = sorted({m.group(1) for i, text in cells if i in bridge
+                      for m in [*_PY_IMPORT_RE.finditer(text), *_PY_MODULE_RE.finditer(text)]})
+    nuget = sorted({m.group(1) + (f" {m.group(2).strip()}" if m.group(2) else "")
+                    for _i, text in cells for m in _NUGET_RE.finditer(text)})
+    said = f"cellules {_clip(sorted(bridge))}" if bridge else f"{len(cells)} cellule(s) de code"
+    net = next((p.split(" ", 1)[1] for p in nuget if p.split(" ")[0] == "pythonnet" and " " in p), "")
+    how = f"pont Python.NET (pythonnet {net}) : " if bridge else ""
+    if bridge:
+        shared = sorted(_roots(modules) & _roots(py_mods), key=lambda r: _engine_name(r).casefold())
+        names = [_engine_name(r) for r in shared or sorted(_roots(modules),
+                                                           key=lambda r: _engine_name(r).casefold())]
+        entry = f"{how}{_clip(modules)} ({said}) ; paquets NuGet : {', '.join(nuget) or 'aucun'}"
+        if shared:
+            return _join_names(names), entry, "certain", True
+        return (_join_names(names) if names else OWN_CODE), entry, "imports-only", False
+    other = [p for p in nuget if p.split(" ")[0] != "pythonnet"]
+    if not other:
+        return (OWN_CODE, f".NET seul : aucun paquet NuGet, aucun appel a Python ({said})",
+                "certain", False)
+    families = sorted({_nuget_family(p.split(" ")[0]) for p in other})
+    same = [engine for family in families
+            for root, engine in [_SAME_ENGINE.get(family, (None, None))] if root in _roots(py_mods)]
+    if same:
+        return (same[0], f"paquet NuGet {families[0]} : le moteur {same[0]} par son API .NET "
+                f"({said}) ; aucun appel a Python", "certain", True)
+    engine = _join_names(families)
+    if not py_mods:
+        engine = f"{OWN_CODE} + {engine}"
+    return (engine, f"paquets NuGet lus dans ses cellules : {', '.join(other)} ; calcul ecrit dans "
+            f"le carnet, aucun appel a Python ({said})", "imports-only", False)
+
+
+def rust_side_engine(worktree: Path, nb_rel: str) -> dict:
+    """`{engine, entry}` of a Rust port: the crates its cells load by `:dep`, or the standard
+    library alone. ASCII, no quote and no backslash."""
+    path = Path(worktree) / nb_rel
+    cells = _code_cells(path)
+    if not path.is_file():
+        return {"engine": UNREAD, "entry": "carnet absent de l'arbre a l'enregistrement, moteurs non lus"}
+    deps, said = [], []
+    for i, text in cells:
+        found = []
+        for line in text.splitlines():
+            m = _RUST_DEP_RE.match(line)
+            if not m:
+                continue
+            # `:dep x = { version = "0.7", … }` or `:dep x = "0.7"`
+            version = _RUST_VERSION_RE.search(line) or _RUST_STRING_RE.match(line, m.end())
+            found.append(m.group(1) + (f" {version.group(1).strip()}" if version else ""))
+        if found:
+            said.append(i)
+            deps += found
+    if not deps:
+        return {"engine": OWN_CODE,
+                "entry": f"bibliotheque standard seule (noyau evcxr), aucun :dep ({len(cells)} cellule(s) de code)"}
+    return {"engine": _join_names(_engine_name(d.split(" ")[0]) for d in sorted(set(deps))),
+            "entry": f"crates charges par :dep (cellules {_clip(said)}) : {_clip(deps)}"}
+
+
+def pair_engines(worktree: Path, source_rel: str, nb_rel: str,
+                 rust_rel: str | None = None) -> dict:
+    """`engines`, `implementation_independence` and `reading` of a pair, READ in the code cells
+    of its notebooks (#34219) -- never written in advance.
+
+    A side's engine is what its cells reach: the modules the Python twin imports, the Python
+    modules a port imports through Python.NET, the NuGet packages a port reads, the crates a
+    Rust port loads; a side that reaches none computes with its own code. The value follows the
+    names (`independence_of`).
+
+    `reading` says how far the cells decide. `certain`: the port reaches nothing but the
+    standard library, or it calls the very libraries its twin imports. `imports-only`: a port
+    reads a NuGet package, or other Python modules than its twin's, and nothing in a cell says
+    whether it does the notebook's work -- the value is the reading of the names, said so in the
+    entry. `unread`: a notebook is not in the tree."""
+    worktree = Path(worktree)
+    py_engine, py_entry, py_mods = _python_side(worktree, source_rel)
+    cs_engine, cs_entry, reading, shared = _csharp_side(worktree, nb_rel, py_mods)
+    if shared:                       # both sides run the same libraries: one name for both
+        py_engine = cs_engine
+    engines = {"python": {"engine": py_engine, "entry": py_entry},
+               "csharp": {"engine": cs_engine, "entry": cs_entry}}
+    if rust_rel:
+        engines["rust"] = rust_side_engine(worktree, rust_rel)
+    value = independence_of({side: e["engine"] for side, e in engines.items()})
+    if engine_errors(engines, value, tuple(engines)):
+        value = "independent-rewrite"         # never an entry the registry's rule refuses
+    return {"engines": engines, "implementation_independence": value,
+            "reading": "unread" if "unread" in reading else reading}
+
+
+def _engine_line(side: str, engine: dict, pad: str) -> str:
+    return (f"{pad}{side}: {{engine: {json.dumps(str(engine['engine']))}, "
+            f"entry: {json.dumps(str(engine['entry']))}}}")
+
+
+def engines_block(engines: dict, value: str, pad: str = "  ") -> str:
+    """The two fields as the registry writes them (`z3-python-03-tactics`: a flow mapping by
+    side, the value on its own row)."""
+    rows = [f"{pad}engines:", *(_engine_line(side, engine, pad + "    ")
+                                for side, engine in engines.items() if engine)]
+    return "\n".join([*rows, f"{pad}implementation_independence: {value}"]) + "\n"
+
+
 def _fiche_members(text: str) -> tuple[str | None, str | None]:
     """(python, csharp) members of a pair file, line scan (pair files are flat mappings)."""
     out = []
@@ -1475,7 +1724,14 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
     What the C# side computes with is READ in the port (csharp_engine_sentence),
     never claimed in advance: until 26/12 the entry said « sans moteur externe
     nommable » of every port, false of the ones that call scikit-learn through
-    Python.NET (CoursIA lots 28 and 29). The level itself is unchanged here."""
+    Python.NET (CoursIA lots 28 and 29). The level itself is unchanged here.
+
+    The entry carries the engine and the entry point of each side and the
+    independence value (#34219), READ in the code cells (`pair_engines`), or
+    DECLARED by an operator who read the port (`facts["engines"]`,
+    `facts["implementation_independence"]`: checked against the registry's rule
+    before anything is written). Until 27/12 the entry carried neither and only
+    the CI's per-pair audit refused it (PR CoursIA#35034)."""
     source_rel = source_rel.replace("\\", "/")
     nb_rel = nb_rel.replace("\\", "/")
     base_stem, lang = split_port_name(nb_rel)
@@ -1490,12 +1746,27 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
         if nb_rel.startswith("MyIA.AI.Notebooks/") else Path(nb_rel).parent.as_posix()
     name = f"{base_stem} C#"
     facts = facts or {}
+    read = pair_engines(worktree, source_rel, nb_rel)
+    engines, value = read["engines"], read["implementation_independence"]
+    reading = read["reading"]
+    declared = {key: facts.get(key) for key in ("engines", "implementation_independence")}
+    if any(item is not None for item in declared.values()):
+        # An operator who read the port states what the cells cannot say; the registry's own
+        # rule decides whether it holds, and a declaration that does not is refused by name.
+        errors = engine_errors(declared["engines"], declared["implementation_independence"],
+                               ("python", "csharp"))
+        if errors:
+            return {"registered": False, "why": "; ".join(errors)}
+        engines = {side: declared["engines"][side] for side in ("python", "csharp")}
+        value, reading = declared["implementation_independence"], "declared"
+    said = _READING_SAID.get(reading, "")
     entry = (
         f"- name: \"{name}\"\n"
         f"  family: {family}\n"
         f"  python: {source_rel}\n"
         f"  csharp: {nb_rel}\n"
         f"  parity_level: semantic\n"
+        f"{engines_block(engines, value)}"
         f"  known_differences:\n"
         f"    - \"Enregistrement de livraison ({lane}, harnais nb_coder stages 0-5) : "
         f"portage C# de {Path(source_rel).name}. "
@@ -1513,6 +1784,7 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
         # registry-wide grep for a level or for a verdict must only ever hit a
         # field (CoursIA#28196).
         f"{csharp_engine_sentence(worktree, nb_rel, source_rel)} "
+        f"{said + ' ' if said else ''}"
         f"Aucun verdict de pont porte : jugement de premiere main, laisse a la review.\"\n")
     root, fiches = worktree / TWIN_PAIRS_DIR, registry_fiches(worktree)
     file_name = f"{_slug(name)}.yaml"
@@ -1525,7 +1797,8 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(entry, encoding="utf-8", newline="")
     return {"registered": True, "file": dest.relative_to(worktree).as_posix(),
-            "pair": name}
+            "pair": name, "engines": engines, "implementation_independence": value,
+            "reading": reading}
 
 
 # ------------------------------------------------------------------ rust side of a pair
@@ -1664,12 +1937,60 @@ def _insert_below(text: str, pos: int, line: str) -> str:
     return text[:at] + line + eol + text[at:]
 
 
-def with_rust_side(text: str, nb_rel: str, note: str) -> str | None:
+def with_rust_engine(text: str, engine: dict) -> str | None:
+    """The pair file with `engine` declared for the Rust side of an entry that carries the
+    engines of its other sides (#34219: every declared side has one). Called once `rust:` is
+    declared.
+
+    The value stands when the registry's rule still accepts it beside the third name: a
+    judgment written by hand is not replaced by the reading of the names. It is read again,
+    from the three names, only when the rule refuses it (`same-engine` beside a Rust port
+    that loads another crate).
+
+    The text itself when there is nothing to add: an entry written before the field (never
+    completed here), or one that already names Rust. None when the result does not read back
+    as exactly that."""
+    old = _pair_mapping(_strict_yaml(text))
+    if (old is None or "rust" not in old or not isinstance(old.get("engines"), dict)
+            or not old["engines"] or "rust" in old["engines"]):
+        return text
+    nodes = _pair_nodes(text)
+    block = nodes.get("engines") if nodes else None
+    if not block or block[1].flow_style or not block[1].value:
+        return None
+    last = block[1].value[-1]
+    new = _insert_below(text, last[1].end_mark.index,
+                        _engine_line("rust", engine, " " * last[0].start_mark.column))
+    engines = old["engines"] | {"rust": engine}
+    names = {side: str((e.get("engine") if isinstance(e, dict) else e) or "")
+             for side, e in engines.items()}
+    held = old.get("implementation_independence")
+    value = held if isinstance(held, str) and not engine_errors(engines, held, tuple(engines)) \
+        else independence_of(names)
+    again = _pair_nodes(new) if _strict_yaml(new) is not None else None
+    if not again:
+        return None
+    if again.get("implementation_independence"):
+        node = again["implementation_independence"][1]
+        new = new[:node.start_mark.index] + value + new[node.end_mark.index:]
+    else:
+        new = _insert_below(new, again["engines"][1].value[-1][1].end_mark.index,
+                            " " * block[0].start_mark.column + f"implementation_independence: {value}")
+    want = old | {"engines": engines, "implementation_independence": value}
+    return new if _pair_mapping(_strict_yaml(new)) == want else None
+
+
+def with_rust_side(text: str, nb_rel: str, note: str,
+                   rust_engine: dict | None = None) -> str | None:
     """The pair file with `rust:` declared and `note` appended to `known_differences`, every
     other byte kept; None when the result does not read back as exactly that.
 
     Placed by the YAML marks, not by line shapes (22/12, 551 real files: a quoted item wrapped
-    at the dash column, or closed alone at column 0, took the note INSIDE its text)."""
+    at the dash column, or closed alone at column 0, took the note INSIDE its text).
+
+    `rust_engine` = what the Rust port computes with (`rust_side_engine`): an entry that
+    carries the engines of its sides receives the Rust side's too, never an entry written
+    before the field."""
     old = _pair_mapping(_strict_yaml(text))
     if old is None or "rust" in old:
         return None
@@ -1703,6 +2024,15 @@ def with_rust_side(text: str, nb_rel: str, note: str) -> str | None:
         return None
     new = _insert_below(new, again[anchor[0].value][1].end_mark.index, f"{pad}rust: {value}")
     want = old | {"rust": nb_rel, "known_differences": [*(old.get("known_differences") or []), note]}
+    if rust_engine and isinstance(old.get("engines"), dict):
+        settled = with_rust_engine(new, rust_engine)      # it reads its own result back
+        if settled is None:
+            return None
+        new = settled
+        want = (old | {"rust": nb_rel,
+                       "known_differences": [*(old.get("known_differences") or []), note]}
+                | {k: v for k, v in (_pair_mapping(_strict_yaml(new)) or {}).items()
+                   if k in ("engines", "implementation_independence")})
     return new if _pair_mapping(_strict_yaml(new)) == want else None
 
 
@@ -1829,16 +2159,21 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
         return out | {"why": f"the pair declares another Rust notebook: {held}"}
     note = rust_side_note(worktree, nb_rel, source_rel, lane)
     engine = rust_engine_sentence(worktree, nb_rel, source_rel)
+    # An entry that carries the engines of its sides carries the Rust side's too (#34219); an
+    # entry written before the field is left as it is.
+    side_engine = rust_side_engine(worktree, nb_rel) if isinstance(pair.get("engines"), dict) else None
     if held:
         fresh = with_rust_in_reason(with_fresh_note(text, Path(nb_rel).name, note), engine)
         new = with_known_differences(fresh, notes)
+        if new is not None and side_engine:
+            new = with_rust_engine(new, side_engine)
         if new is None:
             return out | {"held": True, "why": f"unknown shape, operator notes not written: {intent['file']}"}
         if new == text:
             return out | {"held": True, "why": "already declared"}
         path.write_bytes(new.encode("utf-8"))
         return out | {"held": True, "file": intent["file"], "why": "already declared, note refreshed"}
-    new = with_rust_side(text, nb_rel, note)
+    new = with_rust_side(text, nb_rel, note, side_engine)
     new = new and with_known_differences(new, notes)
     if new is None:
         return out | {"why": f"unknown shape: {intent['file']}"}
@@ -4942,6 +5277,15 @@ def warm_worktree(worktree: Path) -> dict:
 
 # ------------------------------------------------------------------ guards
 
+def _carries(path: Path, flag: str) -> bool:
+    """True when the script `path` is in the tree and its text names `flag` (a mode an older
+    checkout of the consumed repository does not have is not replayed there)."""
+    try:
+        return flag in Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
 def replay_guards(worktree: Path, notebook: str | None = None) -> list[dict]:
     """Replay the guards with the exact commands the lot-1 review
     comments published. Read-only against git; run AFTER the integration
@@ -4956,6 +5300,12 @@ def replay_guards(worktree: Path, notebook: str | None = None) -> list[dict]:
     if notebook and is_rust_port(notebook) and (Path(worktree) / conformance_file(notebook)).is_file():
         guards.append(("rust-conformance",
                        [CONFORMANCE_CHECKER, "--entry", conformance_file(notebook).name]))
+    # The CI's per-pair audit of the registry, with its command: it is the only check that
+    # refuses an entry added without its engines (#34219), `--check --pair` does not see them
+    # (PR CoursIA#35034, 27/12). Only where the repository carries the mode.
+    if _carries(Path(worktree) / TWIN_PARITY_CHECK, "--per-pair"):
+        guards.append(("twin-parity-audit",
+                       [TWIN_PARITY_CHECK, "--check", "--per-pair", "--base", "origin/main"]))
 
     def _replay(item: tuple) -> dict:
         name, cmd = item

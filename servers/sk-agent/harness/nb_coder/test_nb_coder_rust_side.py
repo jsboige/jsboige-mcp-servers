@@ -144,6 +144,101 @@ def test_the_engine_sentence_is_measured_on_the_two_notebooks(tmp_path):
     assert N.rust_engine_sentence(wt, RS, PY) == "Côté Rust (evcxr) : crates plotters, rand."
 
 
+def _cells(wt, rel, *codes):
+    (wt / rel).write_text(json.dumps({"cells": [{"cell_type": "code", "source": c} for c in codes]}),
+                          encoding="utf-8")
+
+
+def test_the_engine_of_a_rust_port_is_read_in_its_cells(tmp_path):
+    wt = _repo(tmp_path)
+    _cells(wt, RS, "fn main() {}", ':dep smartcore = { version = "0.7.0", features = ["datasets"] }',
+           ":dep rand = \"0.8\"\nlet x = 1;")
+    assert N.rust_side_engine(wt, RS) == {
+        "engine": "rand et smartcore",
+        "entry": "crates charges par :dep (cellules 1, 2) : smartcore 0.7.0, rand 0.8"}
+    _cells(wt, RS, "fn main() {}")
+    assert N.rust_side_engine(wt, RS) == {
+        "engine": N.OWN_CODE,
+        "entry": "bibliotheque standard seule (noyau evcxr), aucun :dep (1 cellule(s) de code)"}
+    absent = N.rust_side_engine(wt, "MyIA.AI.Notebooks/S/S-09-Absent-Rust.ipynb")
+    assert absent == {"engine": N.UNREAD,
+                      "entry": "carnet absent de l'arbre a l'enregistrement, moteurs non lus"}
+
+
+ENGINES = ('  engines:\n    python: {engine: "Z3", entry: "z3-solver, API Python"}\n'
+           '    csharp: {engine: "Z3", entry: "NuGet Microsoft.Z3"}\n'
+           '  implementation_independence: same-engine\n')
+CRATE = {"engine": "smartcore", "entry": "crates charges par :dep (cellules 2) : smartcore 0.7.0"}
+
+
+@pytest.mark.parametrize("tail", ["  known_differences:\n    - une note\n", ""])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_the_rust_side_of_an_entry_with_engines_gets_its_own(tail, eol):
+    """#34219: every declared side has an engine. `same-engine` beside a Rust port that loads
+    another crate no longer holds: the value is read again, from the three names."""
+    text = (HEAD + ENGINES + tail).replace("\n", eol)
+    new = N.with_rust_side(text, RS, NOTE, CRATE)
+    old, got = yaml.safe_load(text)[0], yaml.safe_load(new)[0]
+    assert got.pop("rust") == RS
+    assert got.pop("known_differences") == [*(old.pop("known_differences", None) or []), NOTE]
+    assert got.pop("engines") == old.pop("engines") | {"rust": CRATE}
+    assert got.pop("implementation_independence") == "distinct-engines"
+    assert old.pop("implementation_independence") == "same-engine" and got == old
+    # every line kept, in order, but the one whose value is read again
+    kept = [line for line in text.splitlines() if not line.startswith("  implementation_independence:")]
+    rest = iter(new.splitlines())
+    assert all(line in rest for line in kept) and len(kept) == len(text.splitlines()) - 1
+    assert re.search(r'csharp: \{engine: "Z3"[^\r\n]*\}\r?\n    rust: \{engine: "smartcore"', new)
+    assert re.search(r"\}\r?\n  implementation_independence: distinct-engines(\r?\n|$)", new)
+    assert ("\r\n" in new) == (eol == "\r\n") and not re.search(r"(?<!\r)\n", new if eol == "\r\n" else "")
+    assert N.with_rust_engine(new, CRATE) == new                  # already named: nothing moves
+
+
+def test_a_value_the_rule_still_accepts_is_not_read_again():
+    """A judgment written by hand is not replaced by the reading of the names: the value moves
+    only when the registry's rule refuses it beside the third name."""
+    same = HEAD + ENGINES + "  known_differences:\n    - une note\n"
+    z3 = {"engine": "Z3", "entry": "crate `z3`, liaisons libz3"}
+    got = yaml.safe_load(N.with_rust_side(same, RS, NOTE, z3))[0]
+    assert got["implementation_independence"] == "same-engine" and got["engines"]["rust"] == z3
+    hand = (HEAD + ENGINES.replace("same-engine", "independent-rewrite")
+            .replace('csharp: {engine: "Z3", entry: "NuGet Microsoft.Z3"}',
+                     'csharp: {engine: ".NET BCL", entry: "ecrit dans le carnet"}')
+            + "  known_differences: [a]\n")
+    std = {"engine": N.OWN_CODE, "entry": "bibliotheque standard seule"}
+    got = yaml.safe_load(N.with_rust_side(hand, RS, NOTE, std))[0]
+    assert got["implementation_independence"] == "independent-rewrite" and got["engines"]["rust"] == std
+    # without the rule's word on it: the entry has no value, the three names decide
+    quiet = N.with_rust_side(HEAD + ENGINES.replace("  implementation_independence: same-engine\n", "")
+                             + "  known_differences: [a]\n", RS, NOTE, std)
+    assert yaml.safe_load(quiet)[0]["implementation_independence"] == "independent-rewrite"
+    assert re.search(r'\}\n  implementation_independence: independent-rewrite\n', quiet)
+
+
+def test_an_entry_written_before_the_field_is_never_completed():
+    text = HEAD + "  parity_level: semantic\n  known_differences:\n    - une note\n"
+    new = N.with_rust_side(text, RS, NOTE, CRATE)
+    assert new is not None and "engines" not in new and "independence" not in new
+    assert N.with_rust_engine(new, CRATE) == new
+    # a caller that did not read the Rust port's engine declares the side and nothing else
+    plain = N.with_rust_side(HEAD + ENGINES + "  known_differences: [a]\n", RS, NOTE)
+    assert "rust" not in yaml.safe_load(plain)[0]["engines"]
+
+
+def test_a_rust_side_declared_by_hand_receives_its_engine(tmp_path):
+    """An entry that carries the engines of Python and C# and declares Rust without one is
+    refused by the registry's rule; the declaration pass completes it."""
+    pair = HEAD + f"  rust: {RS}\n" + ENGINES + "  known_differences:\n    - une note\n"
+    wt = _repo(tmp_path, pair=pair)
+    done = N.register_rust_side(wt, "Demo Pair", RS, PY, "myia-ai-01:vllm")
+    assert done["held"] and done["file"]
+    got = yaml.safe_load(_pair(wt).decode("utf-8"))[0]
+    assert got["engines"]["rust"]["engine"] == N.OWN_CODE
+    assert got["implementation_independence"] == "independent-rewrite"   # `same-engine` beside `code du carnet`
+    again = N.register_rust_side(wt, "Demo Pair", RS, PY, "myia-ai-01:vllm")
+    assert again["why"] == "already declared" and again["held"]
+
+
 def test_the_first_delivery_and_a_revision_both_write_the_reason(tmp_path):
     pair = HEAD + '  bridge_verdict_reason: "Les deux carnets simulent."\n'
     wt = _repo(tmp_path, pair=pair)
