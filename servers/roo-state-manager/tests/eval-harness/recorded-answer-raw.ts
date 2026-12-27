@@ -2,8 +2,9 @@
  * recorded-answer-raw.ts — the live half of the thermometer (roo-extensions#5818).
  *
  * The tool's response cannot say how FAR the known-answer line is: at `limit: 15`
- * it fetches `min(limit × 3, 50)` points and applies its maluses inside that page
- * (search-codebase.tool.ts, step 5), while the 2026-06-16 answer line sits beyond
+ * it fetches a fixed lot of 150 points (300 with a `directory_prefix`;
+ * `min(limit × 3, 50)` until roo-extensions#5820) and applies its maluses inside
+ * that lot (search-codebase.tool.ts, step 5), while the 2026-06-16 answer line sits beyond
  * rank 3 000 (ai-01, 2026-12-25). This module asks the collection directly, with
  * the tool's own query — same embedder, same model, same base filter, same
  * `hnsw_ef` — for two readings:
