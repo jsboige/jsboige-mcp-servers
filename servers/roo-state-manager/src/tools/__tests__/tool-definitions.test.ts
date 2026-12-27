@@ -1044,6 +1044,12 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         expect(section).toContain('A fixture hit carries no line fields: its stored lines point at the JSON container, not at the embedded code, so the tool omits them rather than render numbers that lead nowhere (#3172).');
     });
 
+    it('codebase_search notes keep the archive segment rule and the scope of the merge counters (#5820 PR 2)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('Archived documents take the archive malus, ×0.7, wherever they sit — a path segment `archive` or `_archive` (since #5820 PR 2; was `docs/archive/` alone; segment-exact, so `archives/` and `archive-configuration/` are not in the class).');
+        expect(section).toContain('the page is the one a walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged` count the hits the walk examined — echoes past a full page are not looked at, so not counted.');
+    });
+
     it('roosync_compare_config notes keep the per-level severity mapping of the baseline comparison', () => {
         const section = unwrapped(notesOf('roosync-compare-config'));
         expect(section).toContain('The severity is not one per level.');

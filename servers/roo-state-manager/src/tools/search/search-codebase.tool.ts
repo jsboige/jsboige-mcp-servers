@@ -619,6 +619,79 @@ export function dropIdenticalChunks<T extends { point: any; score: number }>(
 	return { kept, merged };
 }
 
+/**
+ * A pool hit after the range pre-pass — the shape both merges and the cap walk read.
+ * `expanded` is the block expansion when one applied (the renderer reuses it, never recomputes).
+ */
+export type RangedHit = {
+	point: any;
+	score: number;
+	expanded: ReturnType<typeof expandHitBlock>;
+	range: { s: number; e: number } | null;
+};
+
+/**
+ * #5820 PR 2 (decision ai-01, 2026-12-27): the range pre-pass, both merges and the per-file
+ * cap walk, run on a PREFIX of the sorted pool that grows until the page is full.
+ *
+ * Why a prefix yields the page of the whole pool. Each step — the overlap merge, the
+ * identical-text merge, the cap walk — only ever KEEPS a hit or DROPS it, reading nothing but
+ * the hits before it; nothing is reordered. The walk over a prefix is thus the head of the
+ * walk over the pool: `picked` and both merge counters of the pool EXTEND those of every
+ * prefix. Once a prefix holds `limit` picked hits, the leftovers backfill of the pool has
+ * nothing left to add (it runs only while `picked` is short) and the first `limit` picked hits
+ * are already final — no hit beyond the prefix can enter, move or evict one of them. Short of
+ * that the prefix is extended; at the end of the pool this IS the whole-pool walk.
+ *
+ * `rangeOf` is the costly step (a block expansion reads the file): it runs once per examined
+ * hit and never for the rest. The two counters are those of the examined prefix — hits past a
+ * full page are never looked at, so their echoes are not counted.
+ *
+ * PRECONDITION: `sorted` sorted by score descending (the caller sorts before capping).
+ */
+export function selectRankedHits(
+	sorted: { point: any; score: number }[],
+	limit: number,
+	rangeOf: (hit: { point: any; score: number }) => RangedHit,
+	mergeKeyOf: (filePath: string) => string,
+	capKeyOf: (filePath: string) => string,
+	maxChunksPerFile: number,
+): { ranked: RangedHit[]; examined: number; overlappingMerged: number; identicalMerged: number } {
+	const prefix: RangedHit[] = [];
+	let overlappingMerged = 0;
+	let identicalMerged = 0;
+	let picked: RangedHit[] = [];
+	let leftovers: RangedHit[] = [];
+	// First lot: the page itself. Then half again as much: each round replays the merges and the
+	// cap walk on the prefix (no file read) and takes up to half again as many hits, which bounds
+	// that replay to three times the examined length whatever the page has to skip.
+	for (let lot = Math.min(sorted.length, limit); ; lot = Math.min(sorted.length, Math.ceil(lot * 1.5))) {
+		while (prefix.length < lot) prefix.push(rangeOf(sorted[prefix.length]));
+		const { kept: windowDeduped, merged: overlapping } = dropOverlappingWindows(prefix, mergeKeyOf);
+		const { kept: deduped, merged: identical } = dropIdenticalChunks(windowDeduped, mergeKeyOf);
+		overlappingMerged = overlapping;
+		identicalMerged = identical;
+		picked = [];
+		leftovers = [];
+		const perFileCount = new Map<string, number>();
+		for (const a of deduped) {
+			const capKey = capKeyOf(String(a.point.payload.filePath || ''));
+			if ((perFileCount.get(capKey) || 0) < maxChunksPerFile) {
+				picked.push(a);
+				perFileCount.set(capKey, (perFileCount.get(capKey) || 0) + 1);
+			} else {
+				leftovers.push(a);
+			}
+		}
+		if (picked.length >= limit || lot >= sorted.length) break;
+	}
+	for (const a of leftovers) {
+		if (picked.length >= limit) break;
+		picked.push(a);
+	}
+	return { ranked: picked.slice(0, limit), examined: prefix.length, overlappingMerged, identicalMerged };
+}
+
 /** Test hook — clears the TTL cache between suites. */
 export function clearCoverageCache(): void {
 	coverageCache.clear();
@@ -1010,6 +1083,9 @@ const PREFIX_OVERFETCH_CAP = 500;
 // (stage medians over 5 pairs; the HNSW cost, hnsw_ef, is unchanged). A call that carries
 // a directory_prefix gets 300: the prefix is a post-filter on the lot (#5493), and the
 // target of p57 sits 6th under its prefix at raw rank 233.
+// PR 2 (same seat, collection, probes and 468 pairs) bounds that pre-pass to the prefix the
+// page needs: -36 ms of paired median latency (95 % CI -76 to -5), the stage itself -26 ms
+// (the note at the call site), and no page changed by the walk itself.
 const CANDIDATE_LOT = 150;
 const CANDIDATE_LOT_WITH_PREFIX = 300;
 
@@ -2771,7 +2847,18 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// chunk: the indexer drops nodes under MIN_BLOCK_CHARS=50 (roo-code
 		// parser.ts:180/226) and the const is 43 chars — "definition in top-3"
 		// can only mean the declaration site, on a corpus that holds the file.
-		const ARCHIVE_FILE_RE = /(^|[\\/])docs[\\/]archive[\\/]/;
+		// #5820 PR 2 (decision ai-01, 2026-12-27) — the class is a PATH SEGMENT, `archive` or
+		// `_archive`, wherever it sits. On roo-extensions (git ls-files, 27/12) `docs/archive/` is
+		// 65 tracked files; the same stale-by-design documents sit under the same name elsewhere —
+		// `scripts/_archive/` (77), `docs/_archive/` (29), `docs/roosync/archive/` (23),
+		// `docs/architecture/archive/` (21), `docs/suivi/archive/` (19), `docs/dev/*/archive/`
+		// (36), `docs/mcp/archive/` (5), `docs/audit/archive/` (3) — and were on the pages at full
+		// score as ordinary documents (PR 1 bench, §4). Segment-exact: `archive-configuration/` and
+		// `task-archiver/` are living directories, and the plural `archives/` is not in the class.
+		// The existing ×0.7, nothing new to tune. Measured (PR 2 bench): on 4 of the 13 probes
+		// an archived document left the page for a living one — golden 2, s3-recorded 3, s3-50 4, p1 3
+		// — and 1 of the 14 probe targets moved, the source hit of s3-50 from rank 8 to 7.
+		const ARCHIVE_FILE_RE = /(^|[\\/])_?archive[\\/]/;
 		const ARCHIVE_FILE_MALUS = 0.7;
 		// #2609 V2(a) — compiled-build malus (×0.7): `build-<hash>/` vintages and the
 		//     `build-out/` staging dir are compiled derivatives of the source — a
@@ -2926,43 +3013,32 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// on stored lines cannot see it, so each hit's range is computed (expanded block
 		// when expansion applies, stored lines otherwise — the same predicate as render)
 		// and the merge runs on those ranges, BEFORE the cap, so the freed budget
-		// backfills with a distinct file instead of a near-duplicate echo. Bounded by
-		// the over-fetch pool (fetchLimit — the fixed candidate lot, #5820), file reads cached per file.
-		const withRanges = adjusted.map((a: { point: any; score: number }) => {
-			const fp = String(a.point.payload.filePath || '');
-			const { isFixtureFile, isArchiveFile, isDataFile, isLocaleFile } = classifyFilePath(fp);
-			const expandable = !isFixtureFile && !isArchiveFile && !isDataFile && !isLocaleFile
-				&& BLOCK_EXPANSION_SOURCE_RE.test(fp)
-				&& typeof a.point.payload.startLine === 'number';
-			const expanded = expandable
-				? expandHitBlock(fp, a.point.payload.startLine, String(a.point.payload.codeChunk || ''), workspace, fileLinesCache)
-				: null;
-			const s = expanded ? expanded.startLine
-				: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
-			const e = expanded ? expanded.endLine
-				: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
-			return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null };
-		});
-		const { kept: windowDeduped, merged: overlappingChunksMerged } = dropOverlappingWindows(withRanges, mergeKeyOf);
-		const { kept: dedupedAdjusted, merged: identicalChunksMerged } = dropIdenticalChunks(windowDeduped, mergeKeyOf);
-		const perFileCount = new Map<string, number>();
-		const picked: { point: any; score: number; expanded: any }[] = [];
-		const leftovers: { point: any; score: number; expanded: any }[] = [];
-		for (const a of dedupedAdjusted) {
-			const fp = String(a.point.payload.filePath || '');
-			const capKey = capKeyOf(fp);
-			if ((perFileCount.get(capKey) || 0) < MAX_CHUNKS_PER_FILE) {
-				picked.push(a);
-				perFileCount.set(capKey, (perFileCount.get(capKey) || 0) + 1);
-			} else {
-				leftovers.push(a);
-			}
-		}
-		for (const a of leftovers) {
-			if (picked.length >= effectiveLimit) break;
-			picked.push(a);
-		}
-		const rankedHits = picked.slice(0, effectiveLimit);
+		// backfills with a distinct file instead of a near-duplicate echo.
+		// #5820 PR 2: not on the whole lot any more. With the fixed lot of 150 this pre-pass
+		// expanded every candidate — per call, medians of the 13-probe bench over pages of 3 to
+		// 50: 84 expansions, 41 files read and +36 ms on this stage (PR 1 bench).
+		// selectRankedHits walks the sorted pool in a prefix that stops once the page is full;
+		// the page is the one the whole-pool walk returns (its note; 78 of 78 measured calls,
+		// replayed on the same pool). PR 2 bench, same seat and collection, 195 paired calls:
+		// the stage reads 39 ms at PR 1 and 10 ms here — paired median -26 ms over the 5 pairs
+		// (-27, -25, -27, -26, -23) — for medians of 12 candidates examined, 9
+		// expanded, 6 files read. File reads cached per file.
+		const { ranked: rankedHits, overlappingMerged: overlappingChunksMerged, identicalMerged: identicalChunksMerged }
+			= selectRankedHits(adjusted, effectiveLimit, (a) => {
+				const fp = String(a.point.payload.filePath || '');
+				const { isFixtureFile, isArchiveFile, isDataFile, isLocaleFile } = classifyFilePath(fp);
+				const expandable = !isFixtureFile && !isArchiveFile && !isDataFile && !isLocaleFile
+					&& BLOCK_EXPANSION_SOURCE_RE.test(fp)
+					&& typeof a.point.payload.startLine === 'number';
+				const expanded = expandable
+					? expandHitBlock(fp, a.point.payload.startLine, String(a.point.payload.codeChunk || ''), workspace, fileLinesCache)
+					: null;
+				const s = expanded ? expanded.startLine
+					: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
+				const e = expanded ? expanded.endLine
+					: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
+				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null };
+			}, mergeKeyOf, capKeyOf, MAX_CHUNKS_PER_FILE);
 		let testFileMalusApplied = 0;
 		let fixtureMalusApplied = 0;
 		let dataFileMalusApplied = 0;
@@ -3209,7 +3285,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			...(fixtureMalusApplied > 0 ? { fixture_malus_applied: fixtureMalusApplied } : {}),
 			// #2609 V2: data/config-file malus observability — hits from data/config files demoted ×0.75.
 			...(dataFileMalusApplied > 0 ? { data_file_malus_applied: dataFileMalusApplied } : {}),
-			// #3174 (defect 3): archive-file malus observability — hits from docs/archive/** demoted ×0.7.
+			// #3174 (defect 3), #5820 PR 2: archive-file malus observability — hits under a path
+			// segment `archive` or `_archive` demoted ×0.7.
 			...(archiveMalusApplied > 0 ? { archive_malus_applied: archiveMalusApplied } : {}),
 			// #2609 V2(a): compiled-build malus observability — hits from build(-<hash>)/** demoted ×0.7.
 			...(buildDirMalusApplied > 0 ? { build_dir_malus_applied: buildDirMalusApplied } : {}),
@@ -3229,10 +3306,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// stale indexed position in `stored_match_lines`.
 			...(staleAnchorsRelocated > 0 ? { stale_anchors_relocated: staleAnchorsRelocated } : {}),
 			// #2609 V2 follow-up: overlapping-window merge observability — same-file
-			// chunks whose line windows overlap (or abut ≤2 lines) were folded into the
-			// higher-scored window, freeing their slot(s) for a distinct file.
+			// chunks whose line windows overlap were folded into the higher-scored window,
+			// freeing their slot(s) for a distinct file. #5820 PR 2: counted over the
+			// candidates the pre-pass examined — it stops once the page is full
+			// (selectRankedHits), so echoes beyond a full page are not looked at, not counted.
 			...(overlappingChunksMerged > 0 ? { overlapping_chunks_merged: overlappingChunksMerged } : {}),
 			// #4352: same-file hits with identical chunk text, folded into the higher-scored one.
+			// Same scope as the counter above: the examined prefix of the sorted pool.
 			...(identicalChunksMerged > 0 ? { identical_chunks_merged: identicalChunksMerged } : {}),
 			...(allDead ? { warning: 'all hits resolved to dead paths — workspace root may be wrong or drive unmounted; returning raw results unfiltered' } : {}),
 			// #2609: the repair hint must match the store it names — dead-path vectors live in
