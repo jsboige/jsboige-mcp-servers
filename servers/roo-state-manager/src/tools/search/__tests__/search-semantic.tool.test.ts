@@ -6077,3 +6077,111 @@ describe('#5822 envelopes the bin knew are harness turns; a page with no human p
 		expect(parsed.current_machine.human_passage_advisory.reason).toBe('no_certified_human_passage');
 	});
 });
+
+// ============================================================
+// #5822 — P1/P2 of the myia-ai-01 review of ms#2481 (26/12)
+// ============================================================
+//
+// P1: the VS Code extension puts an `<ide_…>` tag ahead of what the user types,
+// in the SAME message. Measured on ai-01 over the user-words journal (3 098
+// messages): 43 messages open with an `<ide_…>` tag and ALL 43 carry typed text
+// after it. The tag alone is context, not a harness turn.
+// P2: a slash command typed with arguments (`/reprise vérifie d'abord la PR
+// 5831`) is delivered as `<command-name>` + `<command-args>` — the args are the
+// user's own words. Only a bare / empty-args command stays `local_command`.
+describe('#5822 review P1/P2: the IDE block alone is context, typed words after it are human', () => {
+	const IDE_OPENED_HUMAN = '<ide_opened_file>The user opened the file c:\\dev\\roo-extensions\\docs\\x.md in the IDE.</ide_opened_file>\nBonjour, peux-tu relire la PR ?';
+	const IDE_SELECTION_HUMAN = '<ide_selection>The user selected the lines 3 to 8 from c:\\dev\\roo-extensions\\docs\\x.md:\npremière ligne du passage</ide_selection>\nBonjour, peux-tu relire la PR ?';
+	const IDE_TWO_BLOCKS_HUMAN = '<ide_opened_file>The user opened the file a.md in the IDE.</ide_opened_file>\n<ide_selection>The user selected the lines 1 to 2 from a.md:\nab</ide_selection>\nRelis ce passage stp.';
+	const IDE_ALONE = '<ide_opened_file>The user opened the file a.md in the IDE.</ide_opened_file>';
+	const IDE_SKILL_HEAD = '<ide_opened_file>The user opened the file c:\\dev\\roo-extensions\\.claude\\skills\\execute-notebook\\SKILL.md in the IDE.</ide_opened_file>\nBase directory for this skill: c:\\dev\\roo-extensions\\.claude\\skills\\execute-notebook\n\n# Execute notebook';
+	const IDE_TASK_NOTIFICATION = '<ide_opened_file>The user opened the file a.md in the IDE.</ide_opened_file>\n<task-notification>\n<task-id>bd92f3e</task-id>\n</task-notification>';
+	const TYPED_COMMAND = '<command-message>reprise</command-message>\n<command-name>/reprise</command-name>\n<command-args>vérifie d\'abord la PR 5831</command-args>';
+	const BARE_COMMAND = '<command-message>executor</command-message>\n<command-name>/executor</command-name>';
+	const EMPTY_ARGS_COMMAND = '<command-message>executor</command-message>\n<command-name>/executor</command-name>\n<command-args>   </command-args>';
+	const STDOUT_WITH_ARGS = '<local-command-stdout>echo</local-command-stdout>\n<command-args>echo</command-args>';
+
+	const run = async (points: unknown[]) => {
+		mockQdrantClient.query.mockResolvedValue(points);
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'relire la PR' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+		return JSON.parse(getTextContent(result));
+	};
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		mockQdrantClient.retrieve.mockResolvedValue([]);
+		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		delete process.env.SEMANTIC_FRAGMENT_MALUS;
+		delete process.env.SEMANTIC_REQUEST_MALUS;
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+	});
+
+	test('P1: an ide block ahead of typed words is not a harness turn; alone or ahead of a harness form it is', () => {
+		expect(classifyHarnessTurn(IDE_OPENED_HUMAN)).toBeNull();
+		expect(classifyHarnessTurn(IDE_SELECTION_HUMAN)).toBeNull();
+		expect(classifyHarnessTurn(IDE_TWO_BLOCKS_HUMAN)).toBeNull();
+		expect(classifyHarnessTurn(IDE_ALONE)).toBe('ide_context');
+		expect(classifyHarnessTurn(IDE_SKILL_HEAD)).toBe('ide_context');
+		expect(classifyHarnessTurn(IDE_TASK_NOTIFICATION)).toBe('ide_context');
+		// An IDE block ahead of a typed command WITH args is the user's words too.
+		expect(classifyHarnessTurn(`<ide_opened_file>a.md</ide_opened_file>\n${TYPED_COMMAND}`)).toBeNull();
+		// The bin follows the same reading: typed prose after the block stays human.
+		expect(classifyAuthorshipBin('claude-code', 'user', IDE_OPENED_HUMAN)).toBe('human_passages');
+		expect(classifyAuthorshipBin('claude-code', 'user', IDE_SELECTION_HUMAN)).toBe('human_passages');
+		expect(effectiveAuthorshipBin('claude-code', 'user', IDE_SELECTION_HUMAN)).toBe('human_passages');
+	});
+
+	test('P1: through the handler, an ide-prefixed typed message keeps its bin and its score intact', async () => {
+		const parsed = await run([
+			{ score: 0.84, payload: { task_id: 'task-skill', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: IDE_SKILL_HEAD, host_os: 'h1' } },
+			{ score: 0.82, payload: { task_id: 'task-typed-ide', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: IDE_SELECTION_HUMAN, host_os: 'h1' } },
+		]);
+		const byTask = new Map<string, any>(parsed.results.map((r: any) => [r.taskId, r.chunks[0]]));
+		// No malus on the typed message: raw 0.82 outranks the skill body 0.84 × 0.85.
+		expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-typed-ide', 'task-skill']);
+		expect(byTask.get('task-typed-ide').score).toBeCloseTo(0.82, 8);
+		expect(byTask.get('task-typed-ide').authorship_bin).toBe('human_passages');
+		expect(byTask.get('task-typed-ide').harness_turn_kind).toBeUndefined();
+		expect(byTask.get('task-skill').score).toBeCloseTo(0.84 * 0.85, 8);
+		expect(byTask.get('task-skill').harness_turn_kind).toBe('ide_context');
+		expect(byTask.get('task-skill').authorship_bin ?? null).toBeNull();
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ ide_context: 1 });
+	});
+
+	test('P2: a slash command with non-empty command-args is human; bare or empty args stay harness; stdout stays machine', () => {
+		expect(classifyHarnessTurn(TYPED_COMMAND)).toBeNull();
+		expect(classifyHumanPassageExclusion(TYPED_COMMAND)).toBeNull();
+		expect(classifyAuthorshipBin('claude-code', 'user', TYPED_COMMAND)).toBe('human_passages');
+		expect(classifyHarnessTurn(BARE_COMMAND)).toBe('local_command');
+		expect(classifyHumanPassageExclusion(BARE_COMMAND)).toBe('local_command');
+		expect(classifyAuthorshipBin('claude-code', 'user', BARE_COMMAND)).toBeNull();
+		expect(classifyHarnessTurn(EMPTY_ARGS_COMMAND)).toBe('local_command');
+		expect(classifyHumanPassageExclusion(EMPTY_ARGS_COMMAND)).toBe('local_command');
+		expect(classifyHarnessTurn(STDOUT_WITH_ARGS)).toBe('local_command');
+		expect(classifyHumanPassageExclusion(STDOUT_WITH_ARGS)).toBe('local_command');
+	});
+
+	test('P2: through the handler, a typed command keeps its bin and score; a bare command pays the malus', async () => {
+		const parsed = await run([
+			{ score: 0.86, payload: { task_id: 'task-bare', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: BARE_COMMAND, host_os: 'h1' } },
+			{ score: 0.82, payload: { task_id: 'task-typed', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: TYPED_COMMAND, host_os: 'h1' } },
+		]);
+		const byTask = new Map<string, any>(parsed.results.map((r: any) => [r.taskId, r.chunks[0]]));
+		expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-typed', 'task-bare']);
+		expect(byTask.get('task-typed').score).toBeCloseTo(0.82, 8);
+		expect(byTask.get('task-typed').authorship_bin).toBe('human_passages');
+		expect(byTask.get('task-typed').harness_turn_kind).toBeUndefined();
+		expect(byTask.get('task-bare').score).toBeCloseTo(0.86 * 0.85, 8);
+		expect(byTask.get('task-bare').harness_turn_kind).toBe('local_command');
+		expect(byTask.get('task-bare').authorship_bin ?? null).toBeNull();
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ local_command: 1 });
+		expect(parsed.current_machine.authorship_bins).toMatchObject({ human_passages: 1 });
+	});
+});

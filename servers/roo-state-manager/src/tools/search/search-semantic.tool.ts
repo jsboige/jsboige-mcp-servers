@@ -592,12 +592,44 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     // « The previous response failed to produce a valid tool call. Please retry
     // the tool call now. »
     { kind: 'retry_prompt', pattern: /^The previous response failed to produce a valid tool call/ },
-    // #5822: the IDE context block Claude Code prepends to an injected turn
-    // (`<ide_opened_file>The user opened the file …</ide_opened_file>`, followed
-    // by the skill body), measured on the p34 replay. Anchored: a passage that
-    // merely mentions the tag stays prose.
-    { kind: 'ide_context', pattern: /^<ide_opened_file>/ },
+    // #5822 (P1 of the ai-01 review): `ide_context` is NOT a plain opening — see
+    // `classifyHarnessTurn` below. Measured on ai-01 (3 098 messages of the
+    // user-words journal), 43 messages open with an `<ide_…>` tag and ALL 43
+    // carry text the user typed after it: the tag alone proves nothing.
 ];
+
+/**
+ * #5822 (P1 of the ai-01 review): strips the `<ide_…>` blocks Claude Code
+ * prepends to a delivered turn (`<ide_opened_file>…</ide_opened_file>`,
+ * `<ide_selection>…</ide_selection>`) and returns what follows. A leading tag
+ * left unclosed (a chunk cut inside the block) returns the empty string: no
+ * typed text can be read after it.
+ */
+function stripLeadingIdeBlocks(head: string): string {
+    let rest = head;
+    for (;;) {
+        const block = /^<ide_[a-z_]+(?:\s[^>]*)?>[\s\S]*?<\/ide_[a-z_]+>/.exec(rest);
+        if (block) {
+            rest = rest.slice(block[0].length).trimStart();
+            continue;
+        }
+        return /^<ide_[a-z_]+(?:\s[^>]*)?>/.test(rest) ? '' : rest;
+    }
+}
+
+/**
+ * #5822 (P2 of the ai-01 review): a slash command the USER typed with arguments
+ * (`/reprise vérifie d'abord la PR 5831`) is delivered as
+ * `<command-message>…</command-message>\n<command-name>/reprise</command-name>\n<command-args>…</command-args>`
+ * — the `<command-args>` text is the user's own words. A bare command (no
+ * `<command-args>`, or an empty one) stays a harness turn; a
+ * `<local-command-stdout>` output block stays machine output whatever it echoes.
+ */
+function hasTypedCommandArgs(content: string): boolean {
+    const args = /<command-args>([\s\S]*?)(?:<\/command-args>|$)/.exec(content);
+    if (!args || !args[1].trim()) return false;
+    return !content.includes('<local-command-stdout>');
+}
 
 export function isHarnessTurnMalusEnabled(): boolean {
     return process.env.SEMANTIC_HARNESS_TURN_MALUS !== '0';
@@ -613,8 +645,23 @@ export function isHarnessTurnMalusEnabled(): boolean {
 export function classifyHarnessTurn(content: string): HarnessTurnKind | null {
     const head = content.trimStart();
     if (!head) return null;
+    // #5822 (P1 of the ai-01 review): an `<ide_…>` block is context, not a
+    // harness turn on its own. `ide_context` only when nothing typed follows it,
+    // or what follows opens with a harness form itself (the skill body, a
+    // listed envelope). An IDE block ahead of typed prose (`Bonjour, peux-tu
+    // relire la PR ?`) leaves the message human.
+    if (/^<ide_[a-z_]+(?:\s[^>]*)?>/.test(head)) {
+        const rest = stripLeadingIdeBlocks(head);
+        if (!rest) return 'ide_context';
+        if (/^Base directory for this skill\b/.test(rest)) return 'ide_context';
+        return classifyHarnessTurn(rest) !== null ? 'ide_context' : null;
+    }
     for (const opening of HARNESS_TURN_OPENINGS) {
-        if (opening.pattern.test(head)) return opening.kind;
+        if (!opening.pattern.test(head)) continue;
+        // #5822 (P2 of the ai-01 review): a slash command typed with arguments
+        // is the user's words, not a harness turn.
+        if (opening.kind === 'local_command' && hasTypedCommandArgs(head)) return null;
+        return opening.kind;
     }
     return null;
 }
@@ -964,6 +1011,10 @@ export function classifyHumanPassageExclusion(content: string): HumanPassageExcl
     const head = String(content ?? '').trimStart();
     if (!head) return null;
     for (const exclusion of HUMAN_PASSAGE_EXCLUSIONS) {
+        // #5822 (P2 of the ai-01 review): a slash command typed with arguments
+        // is the user's own words — the `<command-name>` wrapper does not make
+        // it a harness envelope (a `<local-command-stdout>` block still does).
+        if (exclusion.kind === 'local_command' && hasTypedCommandArgs(head)) continue;
         if (exclusion.pattern.test(head)) return exclusion.kind;
     }
     return null;
