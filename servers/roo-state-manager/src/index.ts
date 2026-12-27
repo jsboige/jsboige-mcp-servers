@@ -734,7 +734,18 @@ class RooStateManagerServer {
                         );
                         continue;
                     }
-                    const record = await readWriterRecord(qdrant, collection);
+                    let record: { writer: string } | null;
+                    try {
+                        record = await readWriterRecord(qdrant, collection);
+                    } catch (error) {
+                        // #5821 review (P2): an unreadable sentinel is NOT "no writer" —
+                        // arming here would run against a collection another lane owns.
+                        logger.warn(
+                            `⚠️ [SupRefresh] ${target.workspaceRoot} (${collection}) non rafraîchi: ` +
+                            `sentinelle illisible (${error instanceof Error ? error.message : String(error)})`
+                        );
+                        continue;
+                    }
                     const decision = decideSupplementRefresh({
                         mode: supplementMode,
                         seatWriter: writer,

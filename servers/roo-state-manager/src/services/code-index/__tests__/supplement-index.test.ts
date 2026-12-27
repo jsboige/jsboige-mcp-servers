@@ -404,6 +404,32 @@ describe('single-writer guard (#4352 a3)', () => {
 		expect(again.claimed).toBe(true);
 		expect((await readWriterRecord(client, COLLECTION))?.writer).toBe('web2:roo-extensions');
 	});
+
+	// ── #5821 review, P2: an unreadable sentinel is not "no writer" ────────────
+
+	test('an unreadable sentinel is a read error, never "no writer" (#5821 review P2)', async () => {
+		// Before the fix `catch { return null }` turned every failure into "no writer
+		// yet": `own` armed on a collection another lane owns, failed every tick and
+		// posted [DEGRADED] for a collection that was not its own.
+		const client = {
+			async retrieve() {
+				throw Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:6333'), { code: 'ECONNREFUSED' });
+			},
+		} as unknown as QdrantLike;
+		await expect(readWriterRecord(client, COLLECTION)).rejects.toThrow(/ECONNREFUSED/);
+	});
+
+	test('a PROVEN absence stays null: a missing collection or a 404 status', async () => {
+		// fake retrieve throws "not found" when the collection is absent — the one answer
+		// that may be read as "no writer yet"
+		expect(await readWriterRecord(new FakeQdrant(), COLLECTION)).toBeNull();
+		const http404 = {
+			async retrieve() {
+				throw Object.assign(new Error('Request failed with status code 404'), { status: 404 });
+			},
+		} as unknown as QdrantLike;
+		expect(await readWriterRecord(http404, COLLECTION)).toBeNull();
+	});
 });
 
 describe('vector template (#4352 a3)', () => {
@@ -856,5 +882,128 @@ describe('runSupplementIndex (#4352 a3)', () => {
 		// the cache answers even if git stops answering
 		unlinkSync(join(dir, '.git', 'config'));
 		expect(await resolveSupplementCollection(dir)).toBe(first);
+	});
+
+	// ── #5821 review, P1: cap and batch failures leave no hole ────────────────
+	// In a loop nobody reads the report twice: `status: success` moves indexed_head.
+	// Three witnesses, one per point of the review.
+
+	const bigFile = (tag: string, lines: number) => `# ${tag}\n` + 'Write-Host "step one"\n'.repeat(lines);
+
+	test('cap in the MIDDLE of a file: that file is left out whole, and a second pass indexes it (#5821 review P1)', async () => {
+		const dir = makeRepo();
+		const aText = bigFile('a.ps1', 60); // 2 chunks
+		const bText = bigFile('b.ps1', 120); // 3 chunks
+		expect(chunkTextByLines(aText, 'a.ps1')).toHaveLength(2);
+		expect(chunkTextByLines(bText, 'b.ps1')).toHaveLength(3);
+		writeFileSync(join(dir, 'a.ps1'), aText);
+		writeFileSync(join(dir, 'b.ps1'), bText);
+		execFileSync('git', ['-C', dir, 'add', '-A'], { stdio: 'ignore' });
+		const client = new FakeQdrant({ 'ws-served': { points: 100, size: 4 } });
+		const deps = {
+			client, workspaceRoot: dir, writer: 'web2:fixture', templateCollection: 'ws-served',
+			dryRun: false, batchSize: 100, throttleMs: 0,
+		};
+
+		// cap = 4 chunks: a fits whole (2), b would pass it (2 + 3 > 4). Before the fix a
+		// landed whole and b landed with its first 2 chunks carrying its FULL fileHash —
+		// the next pass saw the hash, skipped b, and its third chunk never came.
+		const first = await runSupplementIndex({ ...deps, maxChunks: 4, embed });
+		expect(first.truncated).toBe(true);
+		expect(first.files_indexed).toBe(1);
+		expect(first.points_written).toBe(2);
+		const filesAfterFirst = client
+			.pointsOf(first.collection)
+			.filter(([id]) => id !== SUPPLEMENT_SENTINEL_ID)
+			.map(([, p]) => p.payload.filePath);
+		expect(filesAfterFirst).toEqual(['a.ps1', 'a.ps1']);
+		expect(filesAfterFirst).not.toContain('b.ps1'); // no half-written b.ps1, no full hash over a hole
+
+		const second = await runSupplementIndex({ ...deps, maxChunks: 4, embed });
+		expect(second.truncated).toBe(false);
+		expect(second.files_skipped_unchanged).toBe(1);
+		expect(second.files_indexed).toBe(1);
+		expect(second.points_written).toBe(3);
+		const bPoints = client.pointsOf(second.collection).filter(([, p]) => p.payload.filePath === 'b.ps1');
+		expect(bPoints).toHaveLength(3);
+		const aPoints = client.pointsOf(second.collection).filter(([, p]) => p.payload.filePath === 'a.ps1');
+		expect(aPoints).toHaveLength(2);
+	});
+
+	test('cap EXACTLY at the end of a file: truncated is still set, and the next pass takes the rest (#5821 review P1)', async () => {
+		const dir = makeRepo();
+		const aText = bigFile('a.ps1', 60); // 2 chunks
+		const bText = bigFile('b.ps1', 60); // 2 chunks
+		const cText = bigFile('c.ps1', 40); // 1 chunk
+		expect(chunkTextByLines(aText, 'a.ps1')).toHaveLength(2);
+		expect(chunkTextByLines(bText, 'b.ps1')).toHaveLength(2);
+		expect(chunkTextByLines(cText, 'c.ps1')).toHaveLength(1);
+		writeFileSync(join(dir, 'a.ps1'), aText);
+		writeFileSync(join(dir, 'b.ps1'), bText);
+		writeFileSync(join(dir, 'c.ps1'), cText);
+		execFileSync('git', ['-C', dir, 'add', '-A'], { stdio: 'ignore' });
+		const client = new FakeQdrant({ 'ws-served': { points: 100, size: 4 } });
+		const deps = {
+			client, workspaceRoot: dir, writer: 'web2:fixture', templateCollection: 'ws-served',
+			dryRun: false, batchSize: 100, throttleMs: 0,
+		};
+
+		// cap = 4 chunks = exactly a + b; c is one chunk too many. Before the fix the
+		// outer break left truncated=false: the loop recorded the HEAD as served and c
+		// waited for the next commit.
+		const first = await runSupplementIndex({ ...deps, maxChunks: 4, embed });
+		expect(first.truncated).toBe(true);
+		expect(first.files_indexed).toBe(2);
+		expect(first.points_written).toBe(4);
+		const filesAfterFirst = client
+			.pointsOf(first.collection)
+			.filter(([id]) => id !== SUPPLEMENT_SENTINEL_ID)
+			.map(([, p]) => p.payload.filePath);
+		expect(filesAfterFirst).toHaveLength(4);
+		expect(filesAfterFirst).not.toContain('c.ps1');
+
+		const second = await runSupplementIndex({ ...deps, maxChunks: 4, embed });
+		expect(second.truncated).toBe(false);
+		expect(second.files_indexed).toBe(1);
+		expect(second.points_written).toBe(1);
+		const cPoints = client.pointsOf(second.collection).filter(([, p]) => p.payload.filePath === 'c.ps1');
+		expect(cPoints).toHaveLength(1);
+	});
+
+	test('one failed batch of two: the file is rolled back, and a second pass re-indexes it whole (#5821 review P1)', async () => {
+		const dir = makeRepo();
+		const aText = bigFile('a.ps1', 60); // 2 chunks
+		expect(chunkTextByLines(aText, 'a.ps1')).toHaveLength(2);
+		writeFileSync(join(dir, 'a.ps1'), aText);
+		execFileSync('git', ['-C', dir, 'add', '-A'], { stdio: 'ignore' });
+		const client = new FakeQdrant({ 'ws-served': { points: 100, size: 4 } });
+		let call = 0;
+		const flakyEmbed = async (texts: string[]) => {
+			call += 1;
+			if (call === 2) throw new Error('embedding API 503 — upstream unavailable');
+			return texts.map(() => [0.1, 0.2, 0.3, 0.4]);
+		};
+		const deps = {
+			client, workspaceRoot: dir, writer: 'web2:fixture', templateCollection: 'ws-served',
+			dryRun: false, batchSize: 1, throttleMs: 0,
+		};
+
+		const first = await runSupplementIndex({ ...deps, embed: flakyEmbed });
+		expect(first.status).toBe('partial');
+		expect(first.batches_failed).toBe(1);
+		expect(first.points_written).toBe(1); // chunk 1 landed, then was rolled back
+		expect(first.files_indexed).toBe(0);
+		expect(first.points_deleted).toBe(1);
+		expect(first.warnings.join('\n')).toMatch(/a\.ps1: incomplete \(1\/2 chunk/);
+		const contentAfterFirst = client.pointsOf(first.collection).filter(([id]) => id !== SUPPLEMENT_SENTINEL_ID);
+		expect(contentAfterFirst).toHaveLength(0); // no point carries the full fileHash over a hole
+
+		// before the fix the surviving chunk carried the full fileHash and the second pass
+		// skipped the file: half of a.ps1 was permanently unsearchable
+		const second = await runSupplementIndex({ ...deps, embed });
+		expect(second.files_to_index).toBe(1);
+		expect(second.files_indexed).toBe(1);
+		expect(second.points_written).toBe(2);
+		expect(client.pointsOf(second.collection).filter(([, p]) => p.payload.filePath === 'a.ps1')).toHaveLength(2);
 	});
 });
