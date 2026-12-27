@@ -8977,7 +8977,14 @@ def notebook_size_gate(src_nb: Path, built_nb: Path) -> dict:
     """`notebook-size`: an executed port does not weigh more than max(2 Mo, 2 x its Python
     twin). Judged on the file the kernel wrote. When it fails, one finding per heaviest CODE
     cell, saying how much of it is SVG and how many `<rect>` it holds: the idiom measured on
-    lot 29 is named in the remedy (`_GATE_FIX_TEXT`), never guessed from the count alone."""
+    lot 29 is named in the remedy (`_GATE_FIX_TEXT`), never guessed from the count alone.
+
+    Never an empty finding list while cells can be named. When the cells hold a quarter of
+    the file at least beside the outputs of their code (a huge source, a piece of data
+    written into a cell, an attachment), the cells that weigh there are named whatever
+    their type, and the finding says that the weight is not in the outputs -- the remedy
+    of the outputs does not reach it. A file whose cells do not carry its weight says so
+    (`note`)."""
     size = built_nb.stat().st_size
     twin = src_nb.stat().st_size if src_nb.is_file() else 0
     limit = max(NOTEBOOK_SIZE_MAX_BYTES, NOTEBOOK_SIZE_TWIN_FACTOR * twin)
@@ -8990,22 +8997,55 @@ def notebook_size_gate(src_nb: Path, built_nb: Path) -> dict:
             nb = {}
         heavy = []
         for i, c in enumerate((nb or {}).get("cells") or []):
-            if not isinstance(c, dict) or c.get("cell_type") != "code":
+            if not isinstance(c, dict):
+                continue
+            whole = len(json.dumps(c, ensure_ascii=False).encode("utf-8"))
+            if c.get("cell_type") != "code":
+                heavy.append({"cell": i, "type": str(c.get("cell_type")), "bytes": 0, "whole": whole,
+                              "svg_bytes": 0, "rects": 0})
                 continue
             outs = c.get("outputs") or []
             svg = "".join(_svg_text(o) for o in outs if isinstance(o, dict))
-            heavy.append({"cell": i, "bytes": len(json.dumps(outs, ensure_ascii=False)
-                                              .encode("utf-8")),
-                          "svg_bytes": len(svg.encode("utf-8")), "rects": svg.count("<rect")})
-        heavy = sorted((h for h in heavy if h["bytes"]),
-                       key=lambda h: (-h["bytes"], h["cell"]))
+            heavy.append({"cell": i, "type": "code",
+                          "bytes": len(json.dumps(outs, ensure_ascii=False).encode("utf-8")),
+                          "whole": whole, "svg_bytes": len(svg.encode("utf-8")),
+                          "rects": svg.count("<rect")})
+        weighed = sorted((h for h in heavy if h["bytes"]), key=lambda h: (-h["bytes"], h["cell"]))
         # A cell of a few bytes of output is not where the weight is acted on: named from
         # _SIZE_CELL_MIN_BYTES on, the heaviest first; never an empty finding list.
-        heavy = ([h for h in heavy if h["bytes"] >= _SIZE_CELL_MIN_BYTES][:REPO_GUARD_FINDINGS_MAX]
-                 or heavy[:1])
-        detail["cells"] = [h["cell"] for h in heavy]
-        detail["findings"] = [{"cell": h["cell"], "text": _size_cell_text(h)} for h in heavy]
+        named = ([h for h in weighed if h["bytes"] >= _SIZE_CELL_MIN_BYTES][:REPO_GUARD_FINDINGS_MAX]
+                 or weighed[:1])
+        for h in heavy:
+            h["beside"] = h["whole"] - h["bytes"]
+        # what the cells hold beside the outputs of their code: their source, a piece of
+        # data written into them, attachments. Named when they hold a quarter of the file
+        # at least (a long source beside a heavy figure is not where the weight is), each
+        # cell when that is where its own weight is; the least output of a code cell is
+        # then not named for it (it says nothing of the weight).
+        beside = [h for h in heavy if h["beside"] >= _SIZE_CELL_MIN_BYTES and h["beside"] > h["bytes"]]
+        if 4 * sum(h["beside"] for h in beside) < size:
+            beside = []
+        beside.sort(key=lambda h: (-h["beside"], h["cell"]))
+        if beside and (not named or beside[0]["beside"] > named[0]["bytes"]):
+            named = [h for h in named if h["bytes"] >= _SIZE_CELL_MIN_BYTES]
+        named = (named + [h for h in beside if h not in named])[:REPO_GUARD_FINDINGS_MAX]
+        detail["cells"] = [h["cell"] for h in named]
+        detail["findings"] = [{"cell": h["cell"], "text": _size_cell_text_elsewhere(h) if h in beside
+                               else _size_cell_text(h)} for h in named]
+        if not named or 2 * sum(h["whole"] for h in heavy) < size:
+            detail["note"] = (f"les cellules du carnet exécuté pèsent "
+                              f"{sum(h['whole'] for h in heavy) // 1024} Ko ensemble pour un "
+                              f"fichier de {size // 1024} Ko : le poids est hors des cellules "
+                              f"(métadonnées du carnet)")
     return {"gate": "notebook-size", "ok": size <= limit, "detail": detail}
+
+
+def _size_cell_text_elsewhere(h: dict) -> str:
+    text = f"cellule {h['cell']} ({h['type']}) : {h['whole'] // 1024} Ko dans la cellule"
+    if h["type"] == "code":
+        text += f", dont {h['bytes'] // 1024} Ko de sorties"
+    return text + (" : le poids est dans la source de la cellule ou dans une pièce jointe, "
+                   "pas dans les sorties")
 
 
 def _size_cell_text(h: dict) -> str:
@@ -9020,16 +9060,34 @@ def _size_cell_text(h: dict) -> str:
 
 
 # 27/12, CoursIA lot 29 (#34984, MLC-04b): the port pinned the culture in its first cell
-# with `CultureInfo.CurrentCulture` / `CurrentUICulture` and printed 42 computed values with
+# with `CultureInfo.CurrentCulture` / `CurrentUICulture` and printed its computed values with
 # a decimal comma where its Python twin prints them with a point -- the independent verifier
-# rejected it: text parity broken on every float. The two other builds of the lot pin
-# `CultureInfo.DefaultThreadCurrentCulture` / `DefaultThreadCurrentUICulture` and print
-# their computed values at the point (60 and 11, read the same day on the executed files).
+# rejected it. Replayed with this gate on the refused build (27/12): 46 values at the comma,
+# 38 of them printed by the twin at the point, in 6 cells out of 15 compared. The two other
+# builds of the lot pin `CultureInfo.DefaultThreadCurrentCulture` / `DefaultThreadCurrentUICulture`
+# and print their computed values at the point (60 and 11, read the same day on the executed
+# files); one notebook against two, the cause is not measured apart.
 # A number of the port at the comma whose digits the twin prints at the point, in the SAME
 # cell, is the culture of the thread; anything else at a comma is prose and is not judged.
-_COMMA_NUMBER_RE = re.compile(r"(?<![\d.,])\d+,\d+(?![\d.,])")
-_POINT_NUMBER_RE = re.compile(r"(?<![\d.,])\d+\.\d+(?![\d.,])")
+# A number is judged wherever it stands, before a point of prose as before a space (« La
+# moyenne vaut 3,14. »). A number grouped by thousands is compared digit to digit without
+# its separator: `1 234,56` (the space narrow or not) and `1.234,56` on the port's side,
+# `1 234.56` and `1,234.56` on the twin's. A comma that separates thousands (`1,234.56`,
+# `1,000 000`) is not a decimal comma. Review of 27/12 on ms#2484: the first pattern,
+# closed by `(?![\d.,])`, let a number followed by a point escape.
+_GROUP_SEP = " \u00a0\u202f"      # space, no-break space, narrow no-break space
+_COMMA_NUMBER_RE = re.compile(
+    rf"(?<![\d.,])(?:\d{{1,3}}(?:[{_GROUP_SEP}.]\d{{3}})+|\d+),\d+(?!\d|[.,]\d)")
+_POINT_NUMBER_RE = re.compile(
+    rf"(?<![\d.,])(?:\d{{1,3}}(?:[{_GROUP_SEP},]\d{{3}})+\.\d+|\d+\.\d+)(?!\d|[.,]\d)")
 _CULTURE_MAX_SHOWN = 3
+
+
+def _at_point(token: str, decimal: str, groups: str) -> str:
+    """A number read on either side, without its thousands separators: the same digits and
+    the same decimal part, to be compared."""
+    head, dec = token.rsplit(decimal, 1)
+    return re.sub(rf"[{groups}]", "", head) + "." + dec
 
 
 def _printed_text(c: dict) -> str:
@@ -9049,26 +9107,43 @@ def _printed_text(c: dict) -> str:
 def culture_decimal_gate(src_nb: Path, built_nb: Path) -> dict:
     """`culture-decimal`: a number the port prints with a decimal comma where its Python
     twin prints the same digits with a point, in the same cell. Judged on the file the
-    kernel wrote; a port whose cells are not aligned with its twin's, or whose twin was
-    never executed, raises no finding (nothing to compare, nothing claimed)."""
+    kernel wrote. A cell of the port is paired with the cell of the SAME INDEX of its twin:
+    true of every port that passes before the verifier, which compares cells one by one.
+    A cell is compared when the twin's is a code cell that prints text; a port whose cells
+    are not aligned with its twin's, or whose twin was never executed, compares nothing --
+    `measured` is then False: nothing compared is not an agreement (never a finding
+    either)."""
     src_cells, built_cells = _cells(src_nb), _cells(built_nb)
     hits = []
+    compared = 0
     for i, c in enumerate(built_cells):
-        if c.get("cell_type") != "code" or i >= len(src_cells):
+        if not isinstance(c, dict) or c.get("cell_type") != "code" or i >= len(src_cells):
             continue
+        twin_cell = src_cells[i]
+        twin_text = (_printed_text(twin_cell)
+                     if isinstance(twin_cell, dict) and twin_cell.get("cell_type") == "code" else "")
+        if not twin_text:
+            continue
+        compared += 1
         printed = _printed_text(c)
         commas = list(dict.fromkeys(m.group(0) for m in _COMMA_NUMBER_RE.finditer(printed)))
         if not commas:
             continue
-        twin = {m.group(0) for m in _POINT_NUMBER_RE.finditer(_printed_text(src_cells[i]))}
-        bad = [x for x in commas if x.replace(",", ".") in twin]
+        twin = {_at_point(m.group(0), ".", f"{_GROUP_SEP},")
+                for m in _POINT_NUMBER_RE.finditer(twin_text)}
+        bad = [(x, _at_point(x, ",", f"{_GROUP_SEP}.")) for x in commas]
+        bad = [(x, y) for x, y in bad if y in twin]
         if bad:
-            hits.append({"cell": i, "count": len(bad),
-                         "shown": [(x, x.replace(",", ".")) for x in bad[:_CULTURE_MAX_SHOWN]]})
-    return {"gate": "culture-decimal", "ok": not hits,
-            "detail": {"measured": True, "cells": [h["cell"] for h in hits][:10],
-                       "findings": [{"cell": h["cell"], "text": _culture_cell_text(h)}
-                                    for h in hits][:REPO_GUARD_FINDINGS_MAX]}}
+            hits.append({"cell": i, "count": len(bad), "shown": bad[:_CULTURE_MAX_SHOWN]})
+    detail = {"measured": compared > 0,      # nothing compared is not an agreement
+              "compared": compared,
+              "cells": [h["cell"] for h in hits][:10],
+              "findings": [{"cell": h["cell"], "text": _culture_cell_text(h)}
+                           for h in hits][:REPO_GUARD_FINDINGS_MAX]}
+    if not compared:
+        detail["note"] = ("aucune cellule comparée : aucune cellule de code du port ne "
+                          "répond à une cellule de code du jumeau Python qui imprime du texte")
+    return {"gate": "culture-decimal", "ok": not hits, "detail": detail}
 
 
 def _culture_cell_text(h: dict) -> str:
@@ -12269,7 +12344,11 @@ _GATE_FIX_TEXT = {
     # grid, 11.6 Mo executed each. The remedy is the idiom, not a lighter grid.
     "notebook-size": "le carnet exécuté dépasse son plafond de taille (2 Mo ; le double du "
                      "jumeau Python quand celui-ci pèse plus) : allège les sorties des "
-                     "cellules nommées sans retirer aucune figure ni aucun résultat. Pour "
+                     "cellules nommées sans retirer aucune figure ni aucun résultat. Quand "
+                     "une cellule nommée est dite « dans la cellule », le poids est dans sa "
+                     "source ou dans une pièce jointe, pas dans ses sorties : fais comme le "
+                     "jumeau Python, qui tient sous le plafond (une donnée lue où il la lit, "
+                     "jamais recopiée dans une cellule). Pour "
                      "une figure à fond de grille (frontière de décision, carte de "
                      "prédictions), jamais un `<rect>` par maille : sur chaque ligne, "
                      "fusionne les mailles voisines de même classe en UN rectangle, et "
@@ -12300,8 +12379,9 @@ _GATE_FIX_TEXT = {
                        "est celle de la machine. Dans la PREMIÈRE cellule de code, pose "
                        "`CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;` "
                        "et `CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;` "
-                       "— `CultureInfo.CurrentCulture = …` et `CurrentUICulture = …` seuls ne "
-                       "tiennent pas d'une soumission .NET Interactive à la suivante — et "
+                       "— ne les remplace pas par `CultureInfo.CurrentCulture = …` et "
+                       "`CurrentUICulture = …` seuls : le carnet du lot 29 qui les posait seuls a "
+                       "imprimé ses valeurs à virgule — et "
                        "chaque cellule qui utilise `CultureInfo` porte `using System.Globalization;`. "
                        "Les sorties ne se retouchent jamais à la main : les valeurs ne "
                        "reviennent au point que par la ré-exécution",

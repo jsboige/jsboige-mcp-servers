@@ -1361,12 +1361,92 @@ LOOSE_ENGINE_PHRASE = "sans moteur externe nommable"
 
 # The bridge to Python (Python.NET) as a C# cell reads it: the package reference, the
 # runtime namespace, the loader script of the repo, an import, a GIL scope, an engine call.
+# Read in the CODE of the cells (`_csharp_code_only`), not in their comments. NuGet ids are
+# case-insensitive: `PythonNet` is the bridge too.
 _PYTHONNET_RE = re.compile(
-    r'#r\s+"nuget:\s*pythonnet\b|^\s*using\s+Python\.Runtime\s*;'
+    r'#r\s+"nuget:\s*(?i:pythonnet)[\w.-]*|^\s*using\s+Python\.Runtime\s*;'
     r'|#load\s+"[^"\n]*PythonNetLoader\.cs"'
     r"|\bPy\.(?:Import\w*|GIL\w*|WithGIL|CreateScope)\b|\bPythonEngine\.\w+", re.M)
 _PY_IMPORT_RE = re.compile(r'\bPy\.Import\w*(?:<[^<>\n]*>)?\(\s*"([^"\n]+)"')
 _NUGET_RE = re.compile(r'#r\s+"nuget:\s*([\w.-]+)\s*(?:,\s*([^"\n]+))?')
+
+
+def _is_pythonnet(package_id: str) -> bool:
+    return package_id.casefold().startswith("pythonnet")
+
+
+def _skip_csharp_string(text: str, i: int, out: list) -> int:
+    """Pass the string literal that opens at `text[i]` through and return the index after
+    it. Three quotes or more: a raw string, closed by as many. A quote preceded by `@`: a
+    verbatim string, where `""` is one quote of content and a backslash a character. Any
+    other closes on its own line, as C# writes it: a quote that closes nowhere is a quote
+    in the text, and what follows is read as code."""
+    n = len(text)
+    if text[i:i + 3] == '"""':
+        j = text.find('"""', i + 3)
+        end = n if j < 0 else j + 3
+        while end < n and text[end] == '"':
+            end += 1
+        out.append(text[i:end])
+        return end
+    verbatim = (i > 0 and text[i - 1] == "@") or (i > 1 and text[i - 2:i] in ("$@", "@$"))
+    j = i + 1
+    while j < n:
+        c = text[j]
+        if c == '"':
+            if verbatim and text[j + 1:j + 2] == '"':
+                j += 2
+                continue
+            j += 1
+            break
+        if c == "\\" and not verbatim:
+            j += 2
+        elif c == "\n" and not verbatim:
+            out.append('"')
+            return i + 1
+        else:
+            j += 1
+    out.append(text[i:j])
+    return j
+
+
+def _csharp_code_only(text: str) -> str:
+    """The source of a C# cell with its comments blanked, same length and same lines: `//`
+    to the end of the line, `/* ... */`. What a cell is READ for (the bridge, a package, an
+    import) is its code. A comment marker inside a string literal is content: the literal
+    is passed through as written, the Python text of a `scope.Exec(@"...")` with its `#`
+    comments included. Limit: the code of an interpolation hole is passed through as text
+    of the string."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and text[i + 1:i + 2] == "/":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif c == "/" and text[i + 1:i + 2] == "*":
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("".join("\n" if x == "\n" else " " for x in text[i:j]))
+            i = j
+        elif c == '"':
+            i = _skip_csharp_string(text, i, out)
+        elif c == "'":
+            j = i + 1
+            while j < n and text[j] not in "'\n":
+                j += 2 if text[j] == "\\" else 1
+            if j < n and text[j] == "'":
+                out.append(text[i:j + 1])
+                i = j + 1
+            else:                      # not a character literal: a quote in the text
+                out.append(c)
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def csharp_engine_sentence(worktree: Path, nb_rel: str, source_rel: str) -> str:
@@ -1374,13 +1454,15 @@ def csharp_engine_sentence(worktree: Path, nb_rel: str, source_rel: str) -> str:
     twin's imports -- never a sentence written in advance (the generic claim was false of
     every port that reaches scikit-learn through Python.NET). One line, ASCII, no quote and
     no backslash: it sits in a YAML double-quoted scalar. Cells are numbered as the notebook
-    numbers them (markdown cells counted), the way every finding of the harness is."""
+    numbers them (markdown cells counted), the way every finding of the harness is. The
+    comments of a cell are not read: a `Py.Import` or a package reference written under
+    `//` is not a call."""
     worktree = Path(worktree)
     port = worktree / nb_rel
     if not port.is_file():
         return ("Parite semantic : portage C# (carnet absent de l'arbre a l'enregistrement : "
                 "moteurs non lus).")
-    cells = [(i, _join(c.get("source"))) for i, c in enumerate(_notebook_cells(port))
+    cells = [(i, _csharp_code_only(_join(c.get("source")))) for i, c in enumerate(_notebook_cells(port))
              if c.get("cell_type") == "code"]
     bridge = [i for i, t in cells if _PYTHONNET_RE.search(t)]
     modules = sorted({m.group(1) for _i, t in cells for m in _PY_IMPORT_RE.finditer(t)})
@@ -1543,7 +1625,8 @@ def _csharp_side(worktree: Path, nb_rel: str, py_mods: list[str]) -> tuple[str, 
     (or other Python modules than its twin's): nothing in a cell says whether that package does
     the notebook's work or only helps the code written in the notebook."""
     path = worktree / nb_rel
-    cells = _code_cells(path)
+    # read in the code of the cells: what a comment says of the bridge is not a call
+    cells = [(i, _csharp_code_only(t)) for i, t in _code_cells(path)]
     if not path.is_file():
         return UNREAD, "carnet absent de l'arbre a l'enregistrement, moteurs non lus", "unread", False
     bridge = {i for i, text in cells if _PYTHONNET_RE.search(text)}
@@ -1552,7 +1635,7 @@ def _csharp_side(worktree: Path, nb_rel: str, py_mods: list[str]) -> tuple[str, 
     nuget = sorted({m.group(1) + (f" {m.group(2).strip()}" if m.group(2) else "")
                     for _i, text in cells for m in _NUGET_RE.finditer(text)})
     said = f"cellules {_clip(sorted(bridge))}" if bridge else f"{len(cells)} cellule(s) de code"
-    net = next((p.split(" ", 1)[1] for p in nuget if p.split(" ")[0] == "pythonnet" and " " in p), "")
+    net = next((p.split(" ", 1)[1] for p in nuget if _is_pythonnet(p.split(" ")[0]) and " " in p), "")
     how = f"pont Python.NET (pythonnet {net}) : " if bridge else ""
     if bridge:
         shared = sorted(_roots(modules) & _roots(py_mods), key=lambda r: _engine_name(r).casefold())
@@ -1562,7 +1645,7 @@ def _csharp_side(worktree: Path, nb_rel: str, py_mods: list[str]) -> tuple[str, 
         if shared:
             return _join_names(names), entry, "certain", True
         return (_join_names(names) if names else OWN_CODE), entry, "imports-only", False
-    other = [p for p in nuget if p.split(" ")[0] != "pythonnet"]
+    other = [p for p in nuget if not _is_pythonnet(p.split(" ")[0])]
     if not other:
         return (OWN_CODE, f".NET seul : aucun paquet NuGet, aucun appel a Python ({said})",
                 "certain", False)
@@ -1659,15 +1742,29 @@ def _fiche_members(text: str) -> tuple[str | None, str | None]:
     return out[0], out[1]
 
 
-def rewrite_generic_engine_sentences(worktree: Path) -> dict:
+def _write_as_read(path: Path, text: str) -> None:
+    """Write `text` as it was read: the line endings are the text's, never the platform's."""
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+
+
+def rewrite_generic_engine_sentences(worktree: Path, check_only: bool = False) -> dict:
     """Replace the generic engine sentence (either wording of this organ), in every pair file
     that carries it, by the one READ in the port. Nothing else in a file moves: the
     substitution is made inside the line, the rest byte for byte. A pair whose C# notebook is
     not in the tree is skipped and named, never rewritten on a guess. A pair file where a lane
     wrote the same claim in its own prose (`loose`) is listed, never rewritten. Idempotent:
-    a file holds the sentence once."""
+    a file holds the sentence once.
+
+    The batch is ONE gesture: every file is read and every sentence measured before the
+    first write, and a write that fails puts back the files written before it -- a file that
+    raises (the sentence twice, a sentence not measured) leaves every file untouched.
+    `check_only` returns the plan (`planned`: what `rewritten` would hold) and writes
+    nothing."""
     worktree = Path(worktree)
-    out = {"scanned": 0, "with_generic": 0, "rewritten": [], "skipped": [], "loose": []}
+    out = {"scanned": 0, "with_generic": 0, "rewritten": [], "skipped": [], "loose": [],
+           "planned": [], "check_only": bool(check_only)}
+    pending = []  # (file, text as read, sentence to replace, what the plan says of it)
     for f in registry_fiches(worktree):
         # read as written, line endings included: the rest of the file must come out byte
         # for byte, a pair file checked out with CRLF as well as one written with LF
@@ -1692,9 +1789,26 @@ def rewrite_generic_engine_sentences(worktree: Path) -> dict:
         assert sentence.isascii() and not any(ch in sentence for ch in '"\\\n'), sentence
         if LOOSE_ENGINE_PHRASE in sentence or not sentence.startswith("Parite semantic :"):
             raise RuntimeError(f"engine sentence not measured for {cs}: {sentence}")
-        with open(f, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text.replace(hits[0][0], sentence))
-        out["rewritten"].append({"file": rel, "csharp": cs, "sentence": sentence})
+        pending.append((f, text, hits[0][0], {"file": rel, "csharp": cs, "sentence": sentence}))
+    out["planned"] = [item for _f, _t, _old, item in pending]
+    if check_only:
+        return out
+    n = -1
+    try:
+        for n, (f, text, old, item) in enumerate(pending):
+            _write_as_read(f, text.replace(old, item["sentence"]))
+    except OSError as exc:
+        not_back = []
+        for f, text, _old, item in reversed(pending[:n + 1]):
+            try:
+                _write_as_read(f, text)
+            except OSError:
+                not_back.append(item["file"])
+        raise RuntimeError(
+            f"batch stopped at {pending[n][3]['file']} ({type(exc).__name__}: {exc}); "
+            f"{n + 1 - len(not_back)} file(s) put back to their text before the batch"
+            + (f" -- NOT put back: {not_back}" if not_back else "")) from exc
+    out["rewritten"] = out["planned"]
     return out
 
 
@@ -5653,8 +5767,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="batch, no notebook needed: in every pair file that carries the "
                          "generic « sans moteur externe nommable » sentence (either wording of "
                          "this organ), replace it by the one read in the C# port; nothing else "
-                         "moves. Prints a JSON summary (scanned / with_generic / rewritten / "
-                         "skipped / loose)")
+                         "moves. One gesture: nothing is written before every sentence is "
+                         "measured. Prints a JSON summary (scanned / with_generic / "
+                         "rewritten / skipped / loose)")
     ap.add_argument("--check-only", action="store_true",
                     help="plan only: report what would change, write nothing")
     ap.add_argument("--sync-main", action="store_true", dest="sync_main",
@@ -5672,7 +5787,9 @@ def main(argv: list[str] | None = None) -> int:
     facts = json.loads(args.facts) if args.facts else None
 
     if args.rewrite_engine_sentences:
-        result = rewrite_generic_engine_sentences(wt)
+        # `--check-only` keeps its promise here too: the plan is printed (`planned`), no
+        # pair file is written
+        result = rewrite_generic_engine_sentences(wt, check_only=args.check_only)
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return 0 if not result["skipped"] else 1
 

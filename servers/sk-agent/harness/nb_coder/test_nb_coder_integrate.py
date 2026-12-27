@@ -598,6 +598,73 @@ def test_engine_sentence_says_so_when_the_port_is_not_in_the_tree():
         assert "carnet absent de l'arbre" in s and "moteurs non lus" in s and s.isascii()
 
 
+def test_the_engine_sentence_reads_the_code_and_not_the_comments():
+    """Review of 27/12 on jsboige-mcp-servers#2484: the patterns ran on the raw source of
+    the cells, so « // pas de Py.Import ici » made a hand-written port a bridge, and a
+    package written under a comment entered the sentence. A sentence that says « lu » is
+    right about comments."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        _port_and_twin(wt, ['// pas de Py.Import ici\n// #r "nuget: sklearn.net, 1.0.0"\n'
+                            '/* using Python.Runtime; dynamic np = Py.Import("numpy"); */\n'
+                            'var m = 2 * 2;'])
+        s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert s.startswith("Parite semantic : portage C# ecrit a la main, sans appel a Python")
+        assert "paquets NuGet" not in s and "bibliotheques" not in s and "pont" not in s
+        read = _engines(wt, TWIN_IMPORTS, '// #r "nuget: pythonnet, 3.1.0"\n// using Python.Runtime;\n'
+                        '// dynamic np = Py.Import("numpy");\n'
+                        '/* scope.Exec(@"\nimport numpy as np\n"); */\nvar m = 2 * 2;')
+        assert read["reading"] == "certain"
+        assert read["implementation_independence"] == "independent-rewrite"
+        assert read["engines"]["csharp"]["engine"] == nbci.OWN_CODE
+        assert ".NET seul" in read["engines"]["csharp"]["entry"]
+        _said(read)
+
+
+def test_a_comment_marker_inside_a_string_is_content_and_hides_no_code():
+    """The other side of the same review: blanking comments must not blank a string. A
+    `//` in a URL, a `/` or a quote in a character literal, the Python text handed to the
+    bridge (its own `#` comments, its `//` division) are content; the call written after
+    the URL on the same line is read."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        _port_and_twin(wt, [BRIDGE_HEAD
+                            + 'var u = "https://example.org/a"; dynamic np = Py.Import("numpy"); // appele\n'
+                            'var note = @"un guillemet "" et https://example.org/b";\n'
+                            "var sep = '/'; var q = '\"';\n"
+                            'using (Py.GIL())\n'
+                            'scope.Exec(@"\nimport pandas as pd   # http://pandas.pydata.org\n'
+                            'x = 10 // 3\n");'])
+        s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+        assert "modules Python importes : numpy" in s
+        read = nbci.pair_engines(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb")
+        assert read["reading"] == "certain" and read["implementation_independence"] == "same-engine"
+        assert read["engines"]["csharp"]["engine"] == "NumPy"             # shared with the twin
+        assert "numpy, pandas" in read["engines"]["csharp"]["entry"]     # both ways of reaching
+        _said(read)
+
+
+def test_the_pythonnet_package_is_read_whatever_its_case():
+    """NuGet ids are case-insensitive: `PythonNet` and `pythonnet_312` are the bridge too
+    (same review)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        for ref, said in (('#r "nuget: PythonNet, 3.1.0"', "PythonNet 3.1.0"),
+                          ('#r "nuget: pythonnet_312"', "pythonnet_312")):
+            _port_and_twin(wt, [ref + "\nvar m = 2 * 2;"])
+            s = nbci.csharp_engine_sentence(wt, "N/S-CSharp.ipynb", "N/S-Python.ipynb")
+            assert s.startswith("Parite semantic : portage C# qui appelle Python a travers le pont "
+                                "Python.NET"), ref
+            assert f"paquets NuGet lus dans ses cellules : {said}" in s, s
+            read = nbci.pair_engines(wt, "N/S-Python.ipynb", "N/S-CSharp.ipynb")
+            entry = read["engines"]["csharp"]["entry"]
+            assert entry.startswith("pont Python.NET") and "aucun appel a Python" not in entry, entry
+            _said(read)
+
+
 def test_register_pair_writes_the_sentence_read_in_the_port():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
@@ -978,6 +1045,83 @@ def test_cli_rewrites_the_engine_sentences(capsys):
         with pytest.raises(SystemExit) as e:
             nbci.main(["--worktree", str(wt), "--check-only"])
         assert e.value.code == 2
+
+
+def test_cli_check_only_plans_the_batch_and_writes_nothing(capsys):
+    """Review of 27/12 on jsboige-mcp-servers#2484 (P2): the branch `--rewrite-engine-
+    sentences` never looked at `--check-only`, whose help promises « plan only: report
+    what would change, write nothing » -- on a lot of 60 pair files, the operator who
+    asked for the plan wrote. The plan is printed (`planned`), nothing is written, and
+    the exit code keeps its rule in both modes (1 when a pair file is skipped)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        wt = Path(td)
+        reg = wt / "scripts" / "notebook_tools" / "twin_pairs.d"
+        reg.mkdir(parents=True)
+        _port_and_twin(wt, [BRIDGE_HEAD + 'dynamic svc = Py.Import("sklearn.svm");'])
+        (reg / "a.yaml").write_text(_card("A C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb"),
+                                    encoding="utf-8", newline="")
+        (reg / "b-absent.yaml").write_text(_card("B C#", "N/Gone-CSharp.ipynb", "N/Gone-Python.ipynb"),
+                                           encoding="utf-8", newline="")
+        before = {f.name: f.read_bytes() for f in reg.iterdir()}
+        rc = nbci.main(["--worktree", str(wt), "--rewrite-engine-sentences", "--check-only"])
+        plan = json.loads(capsys.readouterr().out)
+        assert rc == 1                                   # a pair file is skipped: said in both modes
+        assert plan["check_only"] is True and plan["with_generic"] == 2
+        assert [p["file"].rsplit("/", 1)[1] for p in plan["planned"]] == ["a.yaml"]
+        assert plan["rewritten"] == [] and len(plan["skipped"]) == 1
+        assert {f.name: f.read_bytes() for f in reg.iterdir()} == before
+        # the same call without the flag writes exactly what the plan said
+        rc = nbci.main(["--worktree", str(wt), "--rewrite-engine-sentences"])
+        done = json.loads(capsys.readouterr().out)
+        assert rc == 1 and done["check_only"] is False
+        assert done["rewritten"] == plan["planned"] and done["planned"] == plan["planned"]
+        assert (reg / "a.yaml").read_bytes() != before["a.yaml"]
+        assert (reg / "b-absent.yaml").read_bytes() == before["b-absent.yaml"]
+
+
+def test_the_batch_is_one_gesture_when_a_file_raises(tmp_path):
+    """Same review (P3): every file is read and every sentence measured BEFORE the first
+    write, so a file that raises leaves the files read before it untouched."""
+    _port_and_twin(tmp_path, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+    reg = tmp_path / "scripts" / "notebook_tools" / "twin_pairs.d"
+    reg.mkdir(parents=True)
+    (reg / "a.yaml").write_text(_card("A C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb"),
+                                encoding="utf-8", newline="")
+    twice = _card("T C#", "N/S-CSharp.ipynb", "N/S-Python.ipynb").replace(
+        " laisse a la review.", f" laisse a la review. {nbci.GENERIC_ENGINE_SENTENCE} Fin.")
+    (reg / "z.yaml").write_text(twice, encoding="utf-8", newline="")
+    before = (reg / "a.yaml").read_bytes()
+    import pytest
+    with pytest.raises(RuntimeError, match="more than once"):
+        nbci.rewrite_generic_engine_sentences(tmp_path)
+    assert (reg / "a.yaml").read_bytes() == before
+    assert (reg / "z.yaml").read_text(encoding="utf-8") == twice
+
+
+def test_a_write_that_fails_puts_the_batch_back(tmp_path, monkeypatch):
+    """Same review: the writes too are one gesture -- a write that fails puts the files
+    written before it back to their text, and names what it could not put back."""
+    _port_and_twin(tmp_path, ['#r "nuget: MathNet.Numerics, 5.0.0"\nvar m = 2 * 2;'])
+    reg = tmp_path / "scripts" / "notebook_tools" / "twin_pairs.d"
+    reg.mkdir(parents=True)
+    for name in ("a", "b"):
+        (reg / f"{name}.yaml").write_text(_card(f"{name.upper()} C#", "N/S-CSharp.ipynb",
+                                                "N/S-Python.ipynb"), encoding="utf-8", newline="")
+    before = {f.name: f.read_bytes() for f in reg.iterdir()}
+    real = nbci._write_as_read
+
+    def no_space(path, text):
+        # the second replacement only: the texts of the batch (the sentence still in them)
+        # go through, as the putting back does
+        if Path(path).name == "b.yaml" and nbci.GENERIC_ENGINE_SENTENCE not in text:
+            raise OSError(28, "No space left on device")
+        real(path, text)
+    monkeypatch.setattr(nbci, "_write_as_read", no_space)
+    import pytest
+    with pytest.raises(RuntimeError, match=r"batch stopped at .*b\.yaml .*; 2 file\(s\) put back"):
+        nbci.rewrite_generic_engine_sentences(tmp_path)
+    assert {f.name: f.read_bytes() for f in reg.iterdir()} == before
 
 
 # ---------------------------------------------------------------- sync-main

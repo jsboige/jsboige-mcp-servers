@@ -4,9 +4,10 @@
 # point) was measured on the CoursIA C# lot 29, #34984, ai-01:vllm conveyor, 26-27/12.
 # -----------------------------------------------------------------------------
 """culture-decimal gate (27/12, CoursIA lot 29): the MLC-04b port pinned its culture with
-`CultureInfo.CurrentCulture` / `CurrentUICulture` and printed 42 computed values at the
-decimal comma; the independent verifier rejected it. The gate compares, cell by cell, what
-the port prints at the comma with what the twin prints at the point."""
+`CultureInfo.CurrentCulture` / `CurrentUICulture` and printed its computed values at the
+decimal comma (46 read by this gate on the refused build, 42 by its first pattern); the
+independent verifier rejected it. The gate compares, cell by cell, what the port prints at
+the comma with what the twin prints at the point."""
 import importlib.util
 import json
 from pathlib import Path
@@ -42,6 +43,10 @@ def _out(text, name="stdout", kind="stream") -> dict:
         return {"output_type": "stream", "name": name, "text": text}
     return {"output_type": "execute_result", "metadata": {}, "execution_count": 1,
             "data": {"text/plain": text}}
+
+
+def _md(text="# t") -> dict:
+    return {"cell_type": "markdown", "source": text, "metadata": {}}
 
 
 def _run(tmp_path, src_cells, built_cells, rel=CS_REL, create=True):
@@ -118,6 +123,60 @@ def test_the_gate_is_charged_on_a_csharp_port_from_a_python_twin_only(tmp_path):
     assert _gate(_run(tmp_path, *cells, rel=RS_REL)[2], "culture-decimal") is None
 
 
+def test_a_number_followed_by_a_point_of_prose_is_judged(tmp_path):
+    """Review of 27/12 on jsboige-mcp-servers#2484: closed by `(?![\\d.,])`, the pattern let
+    « 3,14. » escape -- a number followed by a point was not captured."""
+    _src, _built, gates = _run(
+        tmp_path, [_code([_out("La moyenne vaut 3.14.\nEcart type 0.92 %\n")])],
+        [_code([_out("La moyenne vaut 3,14.\nEcart type 0,92 %\n")])])
+    g = _gate(gates, "culture-decimal")
+    assert g["ok"] is False and g["detail"]["cells"] == [0]
+    assert "« 3,14 », « 0,92 » à virgule décimale, que le jumeau imprime au point : « 3.14 », « 0.92 »" \
+        in g["detail"]["findings"][0]["text"]
+
+
+def test_a_number_grouped_by_thousands_is_compared_digit_to_digit(tmp_path):
+    """Same review: « 1 234,56 » was read « 234,56 », compared to « 1234.56 », and passed.
+    The thousands separator (a space, narrow or not, or a point) is not compared."""
+    port_twin = [("Prix moyen : 1\u202f234,56 EUR\n", "Prix moyen : 1234.56 EUR\n"),
+                 ("Prix moyen : 1 234,56 EUR\n", "Prix moyen : 1,234.56 EUR\n"),
+                 ("Prix moyen : 1 234,56 EUR\n", "Prix moyen : 1 234.56 EUR\n"),
+                 ("Prix moyen : 1.234,56 EUR\n", "Prix moyen : 1234.56 EUR\n")]
+    for port, twin in port_twin:
+        _src, _built, gates = _run(tmp_path, [_code([_out(twin)])], [_code([_out(port)])])
+        g = _gate(gates, "culture-decimal")
+        assert g["ok"] is False and g["detail"]["cells"] == [0], (port, twin)
+        assert f"« {port.split(': ', 1)[1].split(' EUR')[0]} » à virgule décimale, que le jumeau " \
+            "imprime au point : « 1234.56 »" in g["detail"]["findings"][0]["text"], (port, twin)
+    # the same number at the point on both sides, grouped or not, passes
+    _src, _built, gates = _run(tmp_path, [_code([_out("Prix moyen : 1,234.56 EUR\n")])],
+                               [_code([_out("Prix moyen : 1\u202f234.56 EUR\n")])])
+    assert _gate(gates, "culture-decimal")["ok"] is True
+
+
+def test_the_gate_says_unmeasured_when_no_cell_is_compared(tmp_path):
+    """Same review: `measured: True` and `ok: True` came back even when no cell had been
+    compared (a twin never executed, cells answering no code cell of the twin). Nothing
+    compared is not an agreement: the gate is then listed with the unmeasured ones."""
+    _src, _built, gates = _run(tmp_path, [_code([])], [_code([_out("accuracy : 0,850\n")])])
+    g = _gate(gates, "culture-decimal")
+    assert g["ok"] is True and g["detail"]["measured"] is False and g["detail"]["compared"] == 0
+    assert "aucune cellule comparée" in g["detail"]["note"]
+    measured, unmeasured = nbcd.split_gates(gates)
+    assert "culture-decimal" in unmeasured and "culture-decimal" not in measured
+    # a markdown cell of the twin answers no code cell of the port
+    _src, _built, gates = _run(tmp_path, [_md("le texte"), _md("la suite")],
+                               [_code([_out("accuracy : 0,850\n")])])
+    assert _gate(gates, "culture-decimal")["detail"]["measured"] is False
+    # two cells compared out of three: measured, and the count says how many
+    _src, _built, gates = _run(tmp_path, [_code([_out("accuracy : 0.850\n")]), _code([_out("ok\n")])],
+                               [_code([_out("accuracy : 0.850\n")]), _code([_out("ok\n")]),
+                                _code([_out("fin\n")])])
+    g = _gate(gates, "culture-decimal")
+    assert g["ok"] is True and g["detail"]["measured"] is True and g["detail"]["compared"] == 2
+    assert "note" not in g["detail"]
+
+
 def test_a_failed_culture_gate_is_repairable_with_the_two_assignments():
     rec = {"gates": [{"gate": "culture-decimal", "ok": False,
                       "detail": {"measured": True, "cells": [8],
@@ -135,6 +194,7 @@ def test_a_failed_culture_gate_is_repairable_with_the_two_assignments():
 
 def test_the_conventions_name_the_gate_and_the_measure():
     text = nbcd.read_conventions(str(nbcd.CONVENTIONS))
-    for needle in ("porte `culture-decimal`", "42 valeurs calculées à virgule",
+    for needle in ("porte `culture-decimal`", "46 valeurs calculées à virgule",
+                   "42 par le premier motif de la porte", "6 cellules sur 15 comparées",
                    "60 et 11 valeurs", "10 avertissements"):
         assert needle in text, needle

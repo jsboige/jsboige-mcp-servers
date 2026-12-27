@@ -117,6 +117,51 @@ def test_the_gate_is_charged_on_a_creation_from_a_python_twin_only(tmp_path):
     assert _gate(_run(tmp_path, *cells, src_kernel="rust")[2], "notebook-size") is None
 
 
+def test_a_port_that_weighs_beside_the_outputs_names_that_cell(tmp_path):
+    """Review of 27/12 on jsboige-mcp-servers#2484: the finding list was empty, or named a
+    cell of a few bytes of output, when the weight sat in a cell's source or in an
+    attachment. That cell is named, whatever its type, and the finding says where the
+    weight is."""
+    data = "x" * (2 * MB + 10_000)
+    joined = {"cell_type": "raw", "source": "a", "metadata": {},
+              "attachments": {"data.bin": {"application/octet-stream": data}}}
+    _src, _built, gates = _run(tmp_path, [_code([_stream("ok\n")])],
+                               [_md("port"), joined, _code([_stream("ok\n")]), _code([_stream("fait\n")])])
+    g = _gate(gates, "notebook-size")
+    assert g["ok"] is False and g["detail"]["cells"] == [1]
+    text = g["detail"]["findings"][0]["text"]
+    assert text.startswith("cellule 1 (raw) : ") and " Ko dans la cellule : " in text
+    assert "le poids est dans la source de la cellule ou dans une pièce jointe, pas dans les sorties" in text
+    assert "de sorties," not in text and "<rect>" not in text and "note" not in g["detail"]
+    # the same weight written in the source of a code cell
+    written = _code([_stream("2049\n")], source='var data = "' + data + '";')
+    _src, _built, gates = _run(tmp_path, [_code([_stream("2049\n")])],
+                               [_md("port"), _code([_stream("ok\n")]), written])
+    g = _gate(gates, "notebook-size")
+    assert g["ok"] is False and g["detail"]["cells"] == [2]
+    assert g["detail"]["findings"][0]["text"].startswith("cellule 2 (code) : ")
+    assert ", dont 0 Ko de sorties : le poids est dans la source" in g["detail"]["findings"][0]["text"]
+    # a cell that weighs there is named beside the outputs that weigh too
+    _src, _built, gates = _run(tmp_path, [_code([_stream("a\n")])],
+                               [_code([_svg(40_000)]), joined])
+    g = _gate(gates, "notebook-size")
+    assert g["ok"] is False and g["detail"]["cells"] == [0, 1]
+    texts = [f["text"] for f in g["detail"]["findings"]]
+    assert texts[0].startswith("cellule 0 : ") and " Ko de sorties" in texts[0]
+    assert texts[1].startswith("cellule 1 (raw) : ")
+    # a cell whose outputs carry its own weight is told of its outputs, its source long or not;
+    # and a long source beside a heavy figure is not named: it is not where the weight is
+    long_source = _code([_svg(40_000)], source="var x = 1;\n" * 2000)          # 20 Ko of source
+    _src, _built, gates = _run(tmp_path, [_code([_stream("a\n")])], [long_source])
+    g = _gate(gates, "notebook-size")
+    assert g["ok"] is False and g["detail"]["cells"] == [0]
+    assert g["detail"]["findings"][0]["text"].startswith("cellule 0 : ")
+    _src, _built, gates = _run(tmp_path, [_code([_stream("a\n")])],
+                               [_code([_svg(40_000)]), _code([_stream("ok\n")], source="var y = 2;\n" * 2000)])
+    g = _gate(gates, "notebook-size")
+    assert g["ok"] is False and g["detail"]["cells"] == [0]
+
+
 def test_a_failed_size_gate_is_repairable_with_the_idiom():
     rec = {"gates": [{"gate": "notebook-size", "ok": False,
                       "detail": {"measured": True, "bytes": 12_157_085, "limit": 2 * MB,
