@@ -2027,5 +2027,33 @@ describe('list-conversations', () => {
       expect(unseated).toHaveLength(1);
       expect(unseated[0].firstUserMessage).toBe(ARCHIVE_FIRST_MESSAGE);
     });
+
+    // Review P1 (ai-01, 27/12) — witness asked: cache copy with X in the middle
+    // at 10:00, scan at 10:30 without X, contentPattern: "X" → one row, dated 10:30.
+    it('contentPattern reads the sequence of the row the date unseated; the row served stays the most recent', async () => {
+      const X = 'MIDDLE-NEEDLE-5856';
+      const cleanup = await writeScannedSession(AT_1030); // the scan sees only the first/last messages
+      try {
+        const cache = claudeCache(CLAUDE_ID, { lastActivity: AT_1000 });
+        // The cache copy carries the whole sequence — X sits in the middle only.
+        (cache.get(CLAUDE_ID) as any).sequence = [
+          { role: 'user', content: 'opening question' },
+          { role: 'assistant', content: `the ${X} sits here` },
+          { role: 'assistant', content: 'closing answer' },
+        ];
+        const response = await listWithScan(cache, { contentPattern: X });
+        const rows = rowsOf(response);
+        expect(rows).toHaveLength(1);
+        expect(response.pagination.total_count).toBe(1);
+        // The served row is the one the date chose: the scan's, dated 10:30, with its own preview.
+        expect(rows[0].metadata.lastActivity).toBe(AT_1030);
+        expect(rows[0].firstUserMessage).toBe(SCAN_FIRST_MESSAGE);
+        // The match context comes from the unseated row's sequence.
+        expect(rows[0].contentMatch?.field).toBe('sequence');
+        expect(rows[0].contentMatch?.snippet).toContain(X);
+      } finally {
+        await cleanup();
+      }
+    });
   });
 });

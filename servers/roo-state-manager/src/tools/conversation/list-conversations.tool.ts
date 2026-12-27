@@ -772,8 +772,11 @@ export const listConversationsTool = {
         // decided (the cache's copy over a fresher scan or stub, a stub over a
         // fresher scan), so a session that had moved on since the cache loaded
         // it was served, and sorted, at its old rank. It runs before the
-        // filters and the counts below, which therefore see distinct ids.
-        allSkeletons = keepMostRecentPerTaskId(allSkeletons);
+        // filters and the counts below, which therefore see distinct ids. The
+        // unseated rows are kept for the content filter alone (review P1).
+        const deduped = keepMostRecentPerTaskId(allSkeletons);
+        allSkeletons = deduped.kept;
+        const displacedByTaskId = deduped.displacedByTaskId;
 
         // Tier PG (unified store) — opt-in behind UNIFIED_STORE_CONVERSATION_READ_PG.
         //
@@ -948,7 +951,19 @@ export const listConversationsTool = {
             const matchingTasks: StoredConversation[] = [];
             for (const skeleton of allSkeletons) {
                 try {
-                    const match = await matchesContentPattern(skeleton, args.contentPattern);
+                    let match = await matchesContentPattern(skeleton, args.contentPattern);
+                    if (!match) {
+                        // roo-extensions#5856 review P1 — the row kept for its date
+                        // can carry fewer messages than the row it unseated (the
+                        // Claude disk scan injects only the first and last
+                        // messages). The content filter still reads the unseated
+                        // rows of that id; the kept row is what is served (its
+                        // date, its preview and its rank stay its own).
+                        for (const displaced of displacedByTaskId.get(skeleton.taskId) ?? []) {
+                            match = await matchesContentPattern(displaced, args.contentPattern);
+                            if (match) break;
+                        }
+                    }
                     if (match) {
                         // #4104 — le contexte du match voyage avec le skeleton
                         // jusqu'au nœud : la réponse devient auto-évidente.
@@ -2004,9 +2019,27 @@ function isClaudeTaskId(taskId: string): boolean {
  * additive (#4151 S1: a local skeleton carries the sequence, a PG row does
  * not); its loader drops an id the earlier tiers produced before this tool
  * sees the row.
+ *
+ * The unseated rows are kept apart per taskId (`displacedByTaskId`, in the
+ * order they were read): the winner may carry fewer messages than the row it
+ * unseated — the Claude disk scan injects only the first and last messages
+ * into `sequence` — and the content filter must still read the longest
+ * sequence known for that id (review P1). They stay out of the list itself and
+ * are never copied into the winner: its preview is read from its own sequence.
  */
-function keepMostRecentPerTaskId(skeletons: StoredConversation[]): StoredConversation[] {
+interface MostRecentPerTaskId {
+    kept: StoredConversation[];
+    displacedByTaskId: Map<string, StoredConversation[]>;
+}
+
+function keepMostRecentPerTaskId(skeletons: StoredConversation[]): MostRecentPerTaskId {
     const latest = new Map<string, { skeleton: StoredConversation; ts: number }>();
+    const displacedByTaskId = new Map<string, StoredConversation[]>();
+    const displace = (taskId: string, row: StoredConversation) => {
+        const rows = displacedByTaskId.get(taskId);
+        if (rows) rows.push(row);
+        else displacedByTaskId.set(taskId, [row]);
+    };
     for (const skeleton of skeletons) {
         const raw = skeleton?.metadata?.lastActivity;
         const ts = typeof raw === 'string' ? Date.parse(raw) : NaN;
@@ -2014,10 +2047,16 @@ function keepMostRecentPerTaskId(skeletons: StoredConversation[]): StoredConvers
         if (incumbent === undefined) {
             latest.set(skeleton.taskId, { skeleton, ts });
         } else if (!Number.isNaN(ts) && (Number.isNaN(incumbent.ts) || ts > incumbent.ts)) {
+            displace(skeleton.taskId, incumbent.skeleton);
             latest.set(skeleton.taskId, { skeleton, ts });
+        } else {
+            displace(skeleton.taskId, skeleton);
         }
     }
-    return Array.from(latest.values(), entry => entry.skeleton);
+    return {
+        kept: Array.from(latest.values(), entry => entry.skeleton),
+        displacedByTaskId,
+    };
 }
 
 // --- Claude session scan cache ---
