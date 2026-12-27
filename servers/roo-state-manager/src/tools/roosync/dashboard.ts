@@ -121,6 +121,9 @@ import {
   MIRROR_SKIP_REASON_APPEND_MIRROR_OFF,
 } from '../../services/unified-store/dashboard-mirror-writer.js';
 import { isDashboardReadPgEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
+// #5859 — a host that started before PostgreSQL serves the file copy for a
+// window while the marker lookup has FAILED: say it in the read answer.
+import { formatBackfillFileCopyNotice } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 // #4608 — état de condensation durable par clé (roosync_store_meta) : passe
 // morte, issue de passe, horloge de station au-dessus du seuil et contrôle
 // d'atterrissage (verdict ok vs moitié fichier qui n'a pas suivi).
@@ -10851,6 +10854,13 @@ export interface DashboardResult {
   /** Advisory warning (#2306). Non-blocking hint for agents about suboptimal usage patterns. */
   warning?: string;
   /**
+   * #5859 — one-line warning present when this seat has a PostgreSQL URL but
+   * the backfill-marker lookup FAILED, so the read was served from the file
+   * copy: names the newest item served so the reader does not have to compare
+   * dates. Absent once PG serves.
+   */
+  fileCopyNotice?: string;
+  /**
    * #5295 (tranche 3) — contrôle des champs du mandat user (format du 25/09)
    * sur un append ASK-USER. Présent seulement quand l'append est une
    * déclaration ASK-USER (une fermeture, une sonnerie ou un cross-post ne pose
@@ -11504,7 +11514,8 @@ function buildMarkdownOutput(
   filteredMessages?: IntercomMessage[],
   pinnedView?: PinnedView | null,
   pinnedRender?: { index: boolean; machine: string; workspace: string },
-  intercomNotice?: string
+  intercomNotice?: string,
+  fileCopyNotice?: string | null
 ): string {
   const parts: string[] = [];
 
@@ -11567,6 +11578,13 @@ function buildMarkdownOutput(
         );
       }
     }
+  }
+
+  // #5859 — the read came from the file copy while PG is configured but its
+  // marker lookup failed: say it in one line, after the pinned blocks.
+  if (fileCopyNotice) {
+    parts.push(fileCopyNotice);
+    parts.push('');
   }
 
   if (section === 'status' || section === 'all') {
@@ -11817,6 +11835,20 @@ async function handleRead(
     };
   }
 
+  // #5859 — a seat with a PG URL whose marker lookup FAILED serves the file
+  // copy: say so in one line, with the newest item served. null once PG serves
+  // (the marker is proven complete, or a lookup answered "no marker").
+  const newestServedAt = (() => {
+    if (readSection === 'pinned') return null;
+    const servedMessages = data.intercom?.messages ?? [];
+    const newest = servedMessages.reduce(
+      (max, m) => (m.timestamp > max ? m.timestamp : max),
+      ''
+    );
+    return newest || dashboard.lastModified;
+  })();
+  const fileCopyNotice = formatBackfillFileCopyNotice('dashboard', newestServedAt);
+
   const jsonResult: DashboardResult = {
     success: true,
     action: 'read',
@@ -11825,6 +11857,7 @@ async function handleRead(
     request: requestEcho,
     sizes: buildSizes(dashboard),
     ...(truncation ? { truncation } : {}),
+    ...(fileCopyNotice ? { fileCopyNotice } : {}),
     data,
     messageCount: dashboard.intercom.messages.length
   };
@@ -11892,7 +11925,8 @@ async function handleRead(
       data.intercom?.messages,
       pinnedView,
       pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined,
-      intercomNotice
+      intercomNotice,
+      fileCopyNotice
     );
   }
 

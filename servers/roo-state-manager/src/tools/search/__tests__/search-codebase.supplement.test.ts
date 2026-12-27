@@ -113,6 +113,11 @@ describe('codebase_search merges the supplement corpus (#4352 a3)', () => {
 		state.requestedTimeouts = [];
 		state.alignedQueries = [];
 		delete process.env.QDRANT_SEARCH_TIMEOUT_ALIGN;
+		// #2485 — tests/setup-env.ts loads the seat's .env. A seat that pins
+		// QDRANT_SEARCH_TIMEOUT_MS (120 000 ms on po-2024) moves the aligned client abort to
+		// 125 000 ms and the server budget to 120 s, so the 35 000 ms / 30 s assertions below
+		// read the seat's values. Cleared here; the last case pins the seat's shape.
+		delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
 		mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: [0.1, 0.2, 0.3] }] });
 		mockQdrant.getCollection.mockImplementation(async (name: string) => {
 			if (name === MAIN) return { status: 'green', points_count: 500 };
@@ -185,6 +190,24 @@ describe('codebase_search merges the supplement corpus (#4352 a3)', () => {
 			expect(state.requestedTimeouts.every(t => t === null)).toBe(true);
 		} finally {
 			delete process.env.QDRANT_SEARCH_TIMEOUT_ALIGN;
+		}
+	});
+
+	test('a seat QDRANT_SEARCH_TIMEOUT_MS moves the client abort and the server budget together (#2485)', async () => {
+		// po-2024's .env pins 120 000 ms: the aligned client aborts at 125 000 ms and the
+		// server receives 120 s — the budget follows the same variable, nothing stays at 30 s.
+		process.env.QDRANT_SEARCH_TIMEOUT_MS = '120000';
+		try {
+			mockQdrant.query.mockImplementation(async (collection: string) => ({
+				points: collection === MAIN ? [point('src/a.ts', 0.9)] : [],
+			}));
+			await handleCodebaseSearch({ query: 'x', workspace: WORKSPACE } as any, [] as any, undefined);
+
+			expect(state.requestedTimeouts).toContain(125000);
+			expect(state.alignedQueries).toEqual([MAIN, SUPPLEMENT]);
+			expect(mockQdrant.query.mock.calls[0][1].timeout).toBe(120);
+		} finally {
+			delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
 		}
 	});
 

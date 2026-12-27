@@ -3526,7 +3526,14 @@ describe('#3344 transport resilience + hash convergence', () => {
 	// #5824 — directory_prefix on a bounded pool: enlarged retry, thin-match warning
 	// ============================================================
 	describe('handleCodebaseSearch - directory_prefix on a bounded pool (#5824)', () => {
+		let prevSeatSearchTimeout: string | undefined;
 		beforeEach(() => {
+			// #2485 — tests/setup-env.ts loads the seat's .env. A seat that pins
+			// QDRANT_SEARCH_TIMEOUT_MS (120 000 ms on po-2024) makes the widened retry's own
+			// delay exceed the 50 s default deadline, so the retry is skipped and the tests
+			// that expect it read one query. Cleared here; the seat shape is pinned below.
+			prevSeatSearchTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
 			process.env.EMBEDDING_API_KEY = 'test-key';
 			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 1000 });
 			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
@@ -3536,6 +3543,8 @@ describe('#3344 transport resilience + hash convergence', () => {
 
 		afterEach(() => {
 			delete process.env.EMBEDDING_API_KEY;
+			if (prevSeatSearchTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevSeatSearchTimeout;
 			resetCodebaseEmbeddingBreaker();
 		});
 
@@ -3624,6 +3633,118 @@ describe('#3344 transport resilience + hash convergence', () => {
 				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) failed \(qdrant_unreachable\), result kept from the first pool/);
 			} finally {
 				vi.unstubAllGlobals();
+			}
+		});
+		test('a widened retry is not started when the time left before the deadline is under its own delay (review P3-2)', async () => {
+			// The retry's own delay is QDRANT_SEARCH_TIMEOUT_MS (30 s by default); with a
+			// 20 s deadline, ~20 s are left at the gate - under 30 s. The widened query
+			// could not finish before the deadline response, which would replace the
+			// first pool: not started, the first pool stays the answer.
+			const prevTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			const prevDeadline = process.env.CODEBASE_SEARCH_DEADLINE_MS;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '30000';
+			process.env.CODEBASE_SEARCH_DEADLINE_MS = '20000';
+			try {
+				mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] });
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				expect(result.isError).not.toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				expect(parsed.results_count).toBe(0);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+				expect(parsed.directory_prefix_filter).toMatchObject({
+					query_limit: 300,
+					candidates_matched: 0,
+					candidates_filtered_out: 2,
+					retry_skipped: { limit: 500, own_delay_ms: 30000 },
+				});
+				const skipped = parsed.directory_prefix_filter.retry_skipped;
+				expect(skipped.remaining_ms).toBeGreaterThan(0);
+				expect(skipped.remaining_ms).toBeLessThanOrEqual(20000);
+				expect(parsed.directory_prefix_filter.retried_from_query_limit).toBeUndefined();
+				expect(parsed.directory_prefix_filter.retry_failed).toBeUndefined();
+				expect(parsed.directory_prefix_warning).toMatch(/excluded all 2 candidate/);
+				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) was not started/);
+				expect(parsed.directory_prefix_warning).toMatch(/result kept from the first pool/);
+			} finally {
+				if (prevTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS; else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevTimeout;
+				if (prevDeadline === undefined) delete process.env.CODEBASE_SEARCH_DEADLINE_MS; else process.env.CODEBASE_SEARCH_DEADLINE_MS = prevDeadline;
+			}
+		});
+
+		test('a seat QDRANT_SEARCH_TIMEOUT_MS above the default deadline skips the widened retry (#2485)', async () => {
+			// po-2024's .env pins 120 000 ms: the widened retry's own delay (120 s) exceeds the
+			// 50 s default deadline, so it is not started and the first pool stays the answer.
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '120000';
+			mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] });
+
+			const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+			expect(parsed.directory_prefix_filter.retry_skipped).toMatchObject({ limit: 500, own_delay_ms: 120000 });
+			expect(parsed.directory_prefix_filter.retry_skipped.remaining_ms).toBeLessThanOrEqual(50000);
+		});
+
+		test('a failing widened retry whose failure probe hangs is capped at 2 s and keeps the first pool (review P3-2)', async () => {
+			// The probe never answers: uncapped, the classifier's /healthz (5 s timeout)
+			// held the answer past a short deadline and the deadline response replaced
+			// the first pool. The race resolves `unknown` at 2 s instead.
+			const prevTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '30000';
+			vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+			const started = Date.now();
+			try {
+				mockQdrant.query
+					.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
+					.mockRejectedValue(Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' }));
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				const elapsed = Date.now() - started;
+				expect(result.isError).not.toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				expect(parsed.results_count).toBe(0);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(3);
+				expect(parsed.directory_prefix_filter).toMatchObject({
+					query_limit: 300,
+					retry_failed: { limit: 500, mode: 'unknown' },
+				});
+				expect(parsed.directory_prefix_filter.retried_from_query_limit).toBeUndefined();
+				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) failed \(unknown\), result kept from the first pool/);
+				// 400 ms transport backoff + 2 s probe cap; the uncapped /healthz probe
+				// would have held the answer ~5.4 s.
+				expect(elapsed).toBeGreaterThanOrEqual(2400);
+				expect(elapsed).toBeLessThan(4000);
+			} finally {
+				vi.unstubAllGlobals();
+				if (prevTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS; else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevTimeout;
+			}
+		});
+
+		test('a deadline that falls during the widened retry names the qdrant_query phase (review P3-1)', async () => {
+			// Own delay 1 s, deadline 2 s: the gate lets the retry start; the retry query
+			// never answers, so the deadline fires while it runs. Before the fix the phase
+			// still read post_processing and the caller got status `unknown`.
+			const prevTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			const prevDeadline = process.env.CODEBASE_SEARCH_DEADLINE_MS;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '1000';
+			process.env.CODEBASE_SEARCH_DEADLINE_MS = '2000';
+			try {
+				mockQdrant.query
+					.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
+					.mockImplementation(() => new Promise(() => {}));
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				expect(result.isError).toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('qdrant_backend_slow');
+				expect(parsed.phase).toBe('qdrant_query');
+				expect(parsed.deadline_ms).toBe(2000);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(2);
+			} finally {
+				if (prevTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS; else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevTimeout;
+				if (prevDeadline === undefined) delete process.env.CODEBASE_SEARCH_DEADLINE_MS; else process.env.CODEBASE_SEARCH_DEADLINE_MS = prevDeadline;
 			}
 		});
 
