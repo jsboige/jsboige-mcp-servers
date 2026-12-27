@@ -50,6 +50,9 @@
  * answers (`roosync_dashboard read`, `roosync_messages inbox`) while the seat
  * has a PG URL and the scope is unproven after a FAILURE (#5859): the reader
  * no longer has to compare dates to discover it was served the file copy.
+ * No line while the READ gate of the scope is open: the read then goes to
+ * PostgreSQL, the marker routes nothing (`formatBackfillFileCopyNoticeForRead`,
+ * pg-read-gates.ts).
  *
  * SCOPE — the GDrive tree is SHARED (`.shared-state/messages`; `inbox/` has
  * no recipient index, which is why the historical sweep was fleet-wide), so
@@ -352,6 +355,12 @@ export function isBackfillMarkerUnprovenAfterFailure(scope: BackfillScope): bool
  * null when the seat has no PG URL, the scope is proven complete, or the last
  * lookup ANSWERED ("no marker" is an answer, not a failure) — so the line
  * disappears as soon as PG serves.
+ *
+ * GATE-BLIND, by design: this module does not read the gates (they read it).
+ * "Served from the file copy" is the caller's fact, and it does not hold while
+ * the READ gate of the scope is open — the read then goes to PostgreSQL. A
+ * tool that serves a read calls `formatBackfillFileCopyNoticeForRead`
+ * (pg-read-gates.ts), which returns null there.
  *
  * @param scope - which marker gates the surface served.
  * @param newestItemAt - timestamp of the newest item served (ISO string or

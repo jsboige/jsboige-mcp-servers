@@ -57,6 +57,7 @@ import {
   resetBackfillMarkerCache,
   setBackfillMarkerState,
 } from '../src/services/unified-store/pg-backfill-marker.js';
+import { formatBackfillFileCopyNoticeForRead } from '../src/services/unified-store/pg-read-gates.js';
 
 const PG_URL = 'postgres://t:t@localhost:5432/x';
 
@@ -463,6 +464,55 @@ describe('backfill completeness marker (#4131)', () => {
       mocks.query.mockReset().mockResolvedValue({ rows: [] });
       await refreshBackfillMarkers(true);
       expect(formatBackfillFileCopyNotice('channel', '2026-12-27T08:25:00.000Z')).toBeNull();
+    });
+
+    test('the READ-serving wrapper is silent while the read gate of the scope is open (#5859, last case)', async () => {
+      const GATE_FLAGS = [
+        'UNIFIED_STORE_DUAL_WRITE',
+        'UNIFIED_STORE_CHANNEL_READ_PG',
+        'UNIFIED_STORE_CHANNEL_PG_PRIMARY',
+        'UNIFIED_STORE_DASHBOARD_READ_PG',
+        'UNIFIED_STORE_DASHBOARD_PG_PRIMARY',
+      ];
+      const saved = Object.fromEntries(GATE_FLAGS.map((k) => [k, process.env[k]]));
+      const newest = '2026-12-27T08:25:00.000Z';
+      try {
+        process.env.UNIFIED_STORE_PG_URL = PG_URL;
+        mocks.query.mockRejectedValue(new Error('connect ECONNREFUSED'));
+        await refreshBackfillMarkers(true);
+
+        // Flags unset, marker unproven: the read goes to the file copy — the line is served.
+        expect(formatBackfillFileCopyNoticeForRead('channel', newest)).toContain('Copie fichier');
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toContain('Copie fichier');
+
+        // Explicit READ_PG: the read goes to PostgreSQL — no line, for that scope only.
+        process.env.UNIFIED_STORE_CHANNEL_READ_PG = '1';
+        expect(formatBackfillFileCopyNoticeForRead('channel', newest)).toBeNull();
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toContain('Copie fichier');
+        delete process.env.UNIFIED_STORE_CHANNEL_READ_PG;
+
+        // An explicit PG_PRIMARY implies the read gate.
+        process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY = '1';
+        expect(formatBackfillFileCopyNoticeForRead('channel', newest)).toBeNull();
+        delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+
+        // Same two flags for the dashboard scope.
+        process.env.UNIFIED_STORE_DASHBOARD_READ_PG = '1';
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toBeNull();
+        delete process.env.UNIFIED_STORE_DASHBOARD_READ_PG;
+        process.env.UNIFIED_STORE_DASHBOARD_PG_PRIMARY = '1';
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toBeNull();
+        delete process.env.UNIFIED_STORE_DASHBOARD_PG_PRIMARY;
+
+        // The gate closed again (explicit '0'): the file copy serves, the line is back.
+        process.env.UNIFIED_STORE_DASHBOARD_READ_PG = '0';
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toContain('Copie fichier');
+      } finally {
+        for (const k of GATE_FLAGS) {
+          if (saved[k] === undefined) delete process.env[k];
+          else process.env[k] = saved[k];
+        }
+      }
     });
   });
 });

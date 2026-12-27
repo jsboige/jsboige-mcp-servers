@@ -120,10 +120,10 @@ import {
   MIRROR_SKIP_REASON_NOT_DESIGNATED,
   MIRROR_SKIP_REASON_APPEND_MIRROR_OFF,
 } from '../../services/unified-store/dashboard-mirror-writer.js';
-import { isDashboardReadPgEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
-// #5859 — a host that started before PostgreSQL serves the file copy for a
-// window while the marker lookup has FAILED: say it in the read answer.
-import { formatBackfillFileCopyNotice } from '@vibesync/core/services/unified-store/pg-backfill-marker';
+import {
+  formatBackfillFileCopyNoticeForRead,
+  isDashboardReadPgEnabled,
+} from '@vibesync/core/services/unified-store/pg-read-gates';
 // #4608 — état de condensation durable par clé (roosync_store_meta) : passe
 // morte, issue de passe, horloge de station au-dessus du seuil et contrôle
 // d'atterrissage (verdict ok vs moitié fichier qui n'a pas suivi).
@@ -11837,7 +11837,8 @@ async function handleRead(
 
   // #5859 — a seat with a PG URL whose marker lookup FAILED serves the file
   // copy: say so in one line, with the newest item served. null once PG serves
-  // (the marker is proven complete, or a lookup answered "no marker").
+  // (the marker is proven complete, or a lookup answered "no marker"), and
+  // while the dashboard read gate is open: the read then goes to PostgreSQL.
   const newestServedAt = (() => {
     if (readSection === 'pinned') return null;
     const servedMessages = data.intercom?.messages ?? [];
@@ -11847,7 +11848,7 @@ async function handleRead(
     );
     return newest || dashboard.lastModified;
   })();
-  const fileCopyNotice = formatBackfillFileCopyNotice('dashboard', newestServedAt);
+  const fileCopyNotice = formatBackfillFileCopyNoticeForRead('dashboard', newestServedAt);
 
   const jsonResult: DashboardResult = {
     success: true,
