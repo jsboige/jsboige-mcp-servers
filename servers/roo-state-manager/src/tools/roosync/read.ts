@@ -25,6 +25,10 @@ import { getRooSyncService } from '../../services/lazy-roosync.js';
 import { AttachmentManager, type AttachmentListStats } from '../../services/roosync/AttachmentManager.js';
 import { getChannelPgReader } from '../../services/unified-store/roosync-channel-read.js';
 import { getAttachmentPgReader, scanAttachmentMetadataFromPg } from '../../services/unified-store/roosync-attachment-pg.js';
+// #5859 — a seat with a PG URL whose backfill-marker lookup FAILED serves the
+// file copy: say it in one line, with the newest item served. Not while the
+// channel read gate is open: the read then goes to PostgreSQL.
+import { formatBackfillFileCopyNoticeForRead } from '@vibesync/core/services/unified-store/pg-read-gates';
 
 // Logger instance for read tool
 const logger: Logger = createLogger('RooSyncReadTool');
@@ -369,6 +373,7 @@ async function readInboxMode(
   // filter question explicitly, never "votre inbox est vide" (the false
   // negative that made agents conclude a message did not exist).
   if (hasFilters && counts.total === 0) {
+    const fileCopyNotice = formatBackfillFileCopyNoticeForRead('channel', null);
     if (args.format === 'json') {
       return JSON.stringify({
         machine_id: effectiveMachineId,
@@ -377,11 +382,13 @@ async function readInboxMode(
         unread: 0,
         read: 0,
         filters_applied: { from: fromFilter ?? null, subject_contains: subjectFilter ?? null, priority: priorityFilter ?? null },
+        ...(fileCopyNotice ? { file_copy_notice: fileCopyNotice } : {}),
         ...(partialView ? { partial: true, note: 'Cold start: recent slice only — zero here is not evidence the message does not exist. Pass deep:true for the complete scan.' } : {}),
         messages: []
       }, null, 2);
     }
     let noMatch = `📭 **Aucun message ne correspond au filtre**\n\n`;
+    if (fileCopyNotice) noMatch += `${fileCopyNotice}\n\n`;
     noMatch += `**Machine :** ${effectiveMachineId}:${effectiveWorkspaceId}\n`;
     noMatch += `**Filtre :** from: ${fromFilter ?? '—'} | subject_contains: ${subjectFilter ?? '—'} | priority: ${priorityFilter ?? '—'} | statut: ${status}\n`;
     if (partialView) {
@@ -397,6 +404,7 @@ async function readInboxMode(
   // on the one call agents use to learn they were sent something — say the scan
   // was partial and point at deep:true instead.
   if (messages.length === 0 && counts.total === 0 && !partialView) {
+    const fileCopyNotice = formatBackfillFileCopyNoticeForRead('channel', null);
     if (args.format === 'json') {
       return JSON.stringify({
         machine_id: effectiveMachineId,
@@ -404,10 +412,12 @@ async function readInboxMode(
         total: 0,
         unread: 0,
         read: 0,
+        ...(fileCopyNotice ? { file_copy_notice: fileCopyNotice } : {}),
         messages: []
       }, null, 2);
     }
     return `📭 **Aucun message dans votre boîte de réception (${status})**
+${fileCopyNotice ? `\n${fileCopyNotice}` : ''}
 
 Votre inbox est vide pour le moment.
 
@@ -435,6 +445,12 @@ Votre inbox est vide pour le moment.
     }
   }
   const served = messages.slice(0, servedCount);
+  // #5859 — newest item actually served, for the file-copy warning line.
+  const newestServedAt = served.reduce(
+    (max, msg) => (msg.timestamp > max ? msg.timestamp : max),
+    ''
+  ) || null;
+  const fileCopyNotice = formatBackfillFileCopyNoticeForRead('channel', newestServedAt);
   const servedChars = rowCosts.slice(0, servedCount).reduce((a, b) => a + b, 0);
   let truncation: InboxReadTruncation | undefined;
   if (messages.length === 0) {
@@ -488,6 +504,7 @@ Votre inbox est vide pour le moment.
       page: page ?? null,
       per_page: perPage ?? null,
       ...(hasFilters ? { filters_applied: { from: fromFilter ?? null, subject_contains: subjectFilter ?? null, priority: priorityFilter ?? null } } : {}),
+      ...(fileCopyNotice ? { file_copy_notice: fileCopyNotice } : {}),
       ...(partialView ? { partial: true, note: 'Cold start: recent slice only — full pool hydrating in background. Pass deep:true for the complete scan.' } : {}),
       ...(truncation ? { truncation } : {}),
       messages: served.map(msg => inboxJsonItem(msg))
@@ -496,6 +513,8 @@ Votre inbox est vide pour le moment.
 
   // Formater la liste
   let result = `📬 **Boîte de Réception** - ${effectiveMachineId}:${effectiveWorkspaceId}\n\n`;
+  // #5859 — say the file copy is being served, with the newest item served.
+  if (fileCopyNotice) result += `${fileCopyNotice}\n\n`;
   // #3488: the numbers themselves carry their scope. A bare "Total: N" on a
   // partial cache reads as the whole mailbox — the incident measured a 0/0
   // output sitting next to 421 real unreads, with nothing in the line to say

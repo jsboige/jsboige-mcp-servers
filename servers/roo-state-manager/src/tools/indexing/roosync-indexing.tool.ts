@@ -2019,7 +2019,7 @@ export async function handleRooSyncIndexing(
             const { isWsRefreshLoopRunning, readWsRefreshState, defaultWsRefreshStatePath, WS_REFRESH_DEGRADED_AFTER_FAILURES } = await import(
                 '../../services/code-index/ws-refresh-loop.js'
             );
-            const { parseWsRefreshTargets, wsRefreshStatePathFor } = await import(
+            const { parseWsRefreshTargets, wsRefreshStatePathFor, parseSupplementRefreshMode, supplementRefreshStatePathFor } = await import(
                 '../../services/code-index/ws-refresh-targets.js'
             );
             const { targets, error: configError } = parseWsRefreshTargets(process.env);
@@ -2050,6 +2050,24 @@ export async function handleRooSyncIndexing(
                 ),
             };
             const loopRunning = isWsRefreshLoopRunning();
+            // #5821 — the supplement collection has its own check, state file
+            // and escalation ids when armed (WS_INDEX_REFRESH_SUPPLEMENT).
+            const supplementMode = parseSupplementRefreshMode(process.env);
+            const supplementStates = targets.map(({ workspaceRoot }) => ({
+                workspace: workspaceRoot,
+                state: readWsRefreshState(supplementRefreshStatePathFor(workspaceRoot, targets.length)),
+            }));
+            const supplementRefresh = {
+                mode: supplementMode,
+                meaning:
+                    'mode own/takeover: the same loop also refreshes the sup- collection (Zoo blind spots: .ps1, .mjs, .sql, ' +
+                    'hidden dirs…) of this workspace, with its own state file and its own sup-refresh-* escalation ids. ' +
+                    'off: nothing refreshes it. takeover names the ownership decision (moves the sup- sentinel to this seat); ' +
+                    'own only refreshes a sup- this seat already writes.',
+                ...(several
+                    ? { workspaces: supplementStates }
+                    : { state: supplementStates[0]?.state ?? null }),
+            };
             return {
                 isError: false,
                 content: [{
@@ -2057,6 +2075,7 @@ export async function handleRooSyncIndexing(
                     text: JSON.stringify({
                         loop_running: loopRunning,
                         host_config: envConfig,
+                        supplement_refresh: supplementRefresh,
                         announced_delay_s: state?.announced_delay_s ?? null,
                         announced_delay_meaning:
                             'a commit is served at worst one poll after it lands plus one incremental ' +

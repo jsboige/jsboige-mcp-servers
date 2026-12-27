@@ -83,6 +83,67 @@ export function adoptWsRefreshState(
 	if (freshest && freshest.path !== statePath) writeWsRefreshState(statePath, freshest.state);
 }
 
+/**
+ * roo-extensions#5821 — the `sup-` collection (Zoo blind spots: `.ps1`, `.mjs`,
+ * `.sql`, hidden dirs…) was a write-once snapshot: nothing refreshed it after
+ * the first manual `index_code_supplement`. When armed, the refresh loop runs
+ * one more check per workspace for it.
+ *
+ * `off` (default) | `own` | `true` (= `own`) | `takeover`.
+ */
+export type SupplementRefreshMode = 'off' | 'own' | 'takeover';
+
+export function parseSupplementRefreshMode(env: NodeJS.ProcessEnv): SupplementRefreshMode {
+	const raw = (env.WS_INDEX_REFRESH_SUPPLEMENT ?? '').trim().toLowerCase();
+	if (raw === 'true' || raw === 'own') return 'own';
+	if (raw === 'takeover') return 'takeover';
+	return 'off';
+}
+
+/** Same naming rule as `wsRefreshStatePathFor`, under the supplement file name. */
+export function supplementRefreshStatePathFor(
+	workspaceRoot: string,
+	watched: number,
+	legacyPath: string = defaultWsRefreshStatePath(),
+): string {
+	const dir = dirname(legacyPath);
+	if (watched <= 1) return join(dir, 'supplement-refresh-state.json');
+	const key = workspaceKey(workspaceRoot);
+	const digest = createHash('sha1').update(key).digest('hex').slice(0, 8);
+	return join(dir, `supplement-refresh-state.${basename(key)}-${digest}.json`);
+}
+
+export interface SupplementRefreshDecision {
+	arm: boolean;
+	takeover: boolean;
+	reason?: string;
+}
+
+/**
+ * ONE writer per collection (#4352, enforced by the sentinel record):
+ * - `own` refreshes only a `sup-` this seat already writes (or an absent one, which it then claims);
+ * - `takeover` is the named ownership decision that moves the sentinel to this seat;
+ * - a `sup-` written by another lane is never touched on `own`.
+ */
+export function decideSupplementRefresh(input: {
+	mode: SupplementRefreshMode;
+	seatWriter: string;
+	sentinelWriter: string | null;
+}): SupplementRefreshDecision {
+	if (input.mode === 'off') return { arm: false, takeover: false, reason: 'WS_INDEX_REFRESH_SUPPLEMENT désactivé' };
+	if (input.mode === 'takeover') return { arm: true, takeover: true };
+	if (input.sentinelWriter === null || input.sentinelWriter === input.seatWriter) {
+		return { arm: true, takeover: false };
+	}
+	return {
+		arm: false,
+		takeover: false,
+		reason:
+			`le supplément est écrit par ${input.sentinelWriter}, pas par ${input.seatWriter} — ` +
+			'`WS_INDEX_REFRESH_SUPPLEMENT=takeover` pour en reprendre l\'écriture sur ce siège',
+	};
+}
+
 export interface WsRefreshWiring {
 	pollSeconds: number;
 	writerIdentity: (workspaceRoot: string) => string;

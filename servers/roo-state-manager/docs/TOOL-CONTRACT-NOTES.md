@@ -51,7 +51,16 @@ Paths are relative to `servers/roo-state-manager/`.
   - `list` lets a caller pick a session from its output alone — `ago`, `sizeHuman`,
     `workspaceShort`, `machineId`, pagination;
   - `summarize` reports exact numbers without render noise (no `<style>` block).
+- `source` (#5844): `list` defaults to `all` — Roo/Zoo tasks and Claude sessions
+  together. `source: "roo"` keeps the Roo/Zoo-only listing (#5830), `"claude"` the
+  Claude-only one. A `machineId` naming another seat skips the local Claude scan
+  (its rows are only ever stamped with this seat's hostname); the shared cache,
+  Tier 3 archives and the PG tier still serve that seat's rows.
+- `pg_tier.contributed` counts the rows the PG tier added BEFORE the filters run
+  (`rows_read` is what its query returned); a row counted there may be absent from
+  the response — `pg_tier` is a diagnostic of the tier, not a count of results.
 - `per_page` (#1245): integers 1-9 are floored to 10 at runtime; the schema accepts 1-100.
+  `per_page: 1` therefore returns 10 rows — the floor is the documented behaviour, not a clamp to hide.
 - `per_page`, `messageStart`, `messageEnd` (#4002): bounded — NaN, 0 or floats are
   rejected loudly at runtime, and NaN can no longer bypass the `start > end` guard.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
@@ -305,6 +314,14 @@ Paths are relative to `servers/roo-state-manager/`.
   workspace when the list changes shape on a best-effort basis: a record that
   cannot be read or moved stays in its old file, and an open `[DEGRADED]` it
   holds must then be closed by hand.
+- Refresh loop, supplement (`WS_INDEX_REFRESH_SUPPLEMENT`, #5821): `off` (default) |
+  `own` (also `true`) | `takeover`. Armed, the same loop runs one more check per
+  workspace for the `sup-` collection (Zoo blind spots), each with its own state file
+  (`supplement-refresh-state*.json`), log label `[SupRefresh]` and escalation ids
+  `sup-refresh-degraded-…`/`sup-refresh-repaired-…`. `own` refreshes only a `sup-`
+  this seat already writes (or an absent one); a foreign sentinel is logged and left
+  alone — `takeover` is the named ownership decision that moves it. `ws_refresh_status`
+  reports `supplement_refresh: { mode, state }` (or `workspaces` with several).
 - `index_code_supplement` and `index_code_ws` have an INVERTED `dry_run`: omitting it
   means `dry_run=TRUE`; those actions write to Qdrant only when `dry_run` is explicitly
   false. The schema value stays `false` so the other actions keep their meaning
@@ -395,9 +412,14 @@ Paths are relative to `servers/roo-state-manager/`.
   `status:"unread"`, marking messages read shrinks the selection and shifts the list: a
   `resume` pointer followed after that skips rows or lands on an empty page — in that case
   make the same call again instead of following it. The JSON block carries that warning as a
-  field: `resume_stable` is `false` on an `unread` selection, `true` otherwise. An empty page
+  field: `resume_stable` is `false` on an `unread` selection, `true` otherwise. It is only
+  relative: on `status:"all"` too, a message that arrives or is archived between two calls
+  shifts the rows, so a pointer is exact only on a stable selection. An empty page
   over a non-empty selection is itself a cut read and carries the block (`served_rows: 0`, the
   unread rows not shown, `resume` back to `page: 1`); it never reads as an empty inbox.
+  The JSON budget is counted on the compact size of each row while the output is indented:
+  the rendered reply can therefore exceed `maxChars` — the budget bounds the rows served,
+  not the bytes on the wire.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
@@ -682,9 +704,18 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   pointing at the source, not a data/config copy.
 - Source ranks above the copies that quote the query vocabulary verbatim: data/config
   files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under
-  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95). `score` reports the
-  demoted score and `min_score` filters on it, so a demoted hit can fall under the
-  threshold.
+  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95;
+  the pattern also covers the Python test names `test_*.py` and `*_test.py`). `score`
+  reports the demoted score and `min_score` filters on it, so a demoted hit can fall
+  under the threshold.
+- The candidate lot is a fixed size, whatever the page asked (#5820): the vector query
+  retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix`
+  (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the
+  one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493). Before,
+  the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a
+  target whose raw rank sat below the quoting tests, docs or copies never reached the
+  re-ranking at all. The lot only feeds the re-ranking above — maluses, block-overlap
+  merge, per-file cap — and only the requested page is returned.
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).

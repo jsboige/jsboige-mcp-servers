@@ -522,7 +522,28 @@ export type HarnessTurnKind =
     // messages…). The extractor stamps the kind on the message; every part of
     // its split carries it in the point payload.
     | 'command_expansion'
-    | 'meta_turn';
+    | 'meta_turn'
+    // #5822: the deterministic envelopes the authorship bin already knew
+    // (`HUMAN_PASSAGE_EXCLUSIONS` below) were invisible to the RANKING class.
+    // Measured 26/12 on the real #5822 query (role=user, cross-workspace): a
+    // <task-notification> held the top slot of two returned groups (0.676,
+    // 0.674) and an <ide_opened_file> + skill body opened a third. Same
+    // contract as every harness turn here: de-ranked ×0.85, never dropped,
+    // anchored at the OPENING (RX133). The bin list keeps its anywhere-position
+    // rules for delivered bodies; here only the opening is the envelope.
+    | 'task_notification'
+    | 'cross_session'
+    | 'local_command'
+    | 'interrupted'
+    | 'caveat'
+    | 'system_reminder'
+    | 'tool_use_envelope'
+    // #5822 (measured 26/12, same page): the retry line a proxy writes into the
+    // user role when a response carried no tool call (90 chars, no kind, raw
+    // score, counted human_passages) and the IDE context block Claude Code
+    // prepends to an injected turn.
+    | 'retry_prompt'
+    | 'ide_context';
 
 /**
  * The exact openings, taken from the WRITERS rather than from memory:
@@ -568,7 +589,75 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     // as a decision passage). A line that only NAMES the tag does not open with
     // the envelope and stays prose.
     { kind: 'scheduled_prompt', pattern: /^Tu es invoqué par le dashboard-listener car un message \[WAKE-CLAUDE\] a été posté sur workspace / },
+    // #5822: the deterministic envelopes of the bin list
+    // (`HUMAN_PASSAGE_EXCLUSIONS`, measured 13/12), read at the OPENING here —
+    // the same forms, anchored (RX133).
+    { kind: 'task_notification', pattern: /^<task-notification>/ },
+    { kind: 'cross_session', pattern: /^<\/?cross-session-message/ },
+    { kind: 'local_command', pattern: /^<local-command-stdout>|^<command-name>|^<command-message>/ },
+    { kind: 'interrupted', pattern: /^\[Request interrupted/ },
+    { kind: 'caveat', pattern: /^Caveat: The messages below/ },
+    { kind: 'system_reminder', pattern: /^<system-reminder>/ },
+    { kind: 'tool_use_envelope', pattern: /^<tool-use-id>/ },
+    // #5822: the retry line, measured verbatim in the index on 26/12:
+    // « The previous response failed to produce a valid tool call. Please retry
+    // the tool call now. »
+    { kind: 'retry_prompt', pattern: /^The previous response failed to produce a valid tool call/ },
+    // #5822 (P1 of the ai-01 review): `ide_context` is NOT a plain opening — see
+    // `classifyHarnessTurn` below. Measured on ai-01 (3 098 messages of the
+    // user-words journal), 43 messages open with an `<ide_…>` tag and ALL 43
+    // carry text the user typed after it: the tag alone proves nothing.
 ];
+
+/**
+ * #5822 (P1 of the ai-01 review): strips the `<ide_…>` blocks Claude Code
+ * prepends to a delivered turn (`<ide_opened_file>…</ide_opened_file>`,
+ * `<ide_selection>…</ide_selection>`) and returns what follows. A leading tag
+ * left unclosed (a chunk cut inside the block) returns the empty string: no
+ * typed text can be read after it.
+ */
+function stripLeadingIdeBlocks(head: string): string {
+    let rest = head;
+    for (;;) {
+        const block = /^<ide_[a-z_]+(?:\s[^>]*)?>[\s\S]*?<\/ide_[a-z_]+>/.exec(rest);
+        if (block) {
+            rest = rest.slice(block[0].length).trimStart();
+            continue;
+        }
+        return /^<ide_[a-z_]+(?:\s[^>]*)?>/.test(rest) ? '' : rest;
+    }
+}
+
+/**
+ * #5822 (P2 of the ai-01 review): the words the USER typed after a slash
+ * command, or null. A command typed with arguments
+ * (`/reprise vérifie d'abord la PR 5831`) is delivered as an invocation
+ * record — `<command-message>…</command-message>`, `<command-name>…</command-name>`,
+ * `<command-args>…</command-args>` — and the `<command-args>` text is the
+ * user's own speech. Two limits keep #5367 whole:
+ *  - the message must be the RECORD (its tags and nothing else): a shape that
+ *    carries a command body after the tags is a command expansion, written by
+ *    the harness with the words substituted into it — it stays a harness turn;
+ *  - a bare command (no `<command-args>`, or an empty one) stays `local_command`.
+ * Measured on web1 (33 transcripts, 27/12): 273 invocation records, none
+ * carrying `<command-args>` — the typed form could not be observed there.
+ */
+function typedCommandArgsOf(content: string): string | null {
+    let head = content.trimStart();
+    if (/^<ide_[a-z_]+(?:\s[^>]*)?>/.test(head)) head = stripLeadingIdeBlocks(head);
+    if (!head || !/^<command-(?:message|name)>/.test(head)) return null;
+    const args = /<command-args>([\s\S]*?)(?:<\/command-args>|$)/.exec(head);
+    const text = args?.[1].trim() ?? '';
+    if (!args || !text) return null;
+    const rest = (head.slice(0, args.index) + head.slice(args.index + args[0].length))
+        .replace(/<command-(?:message|name)>[\s\S]*?<\/command-(?:message|name)>/g, '').trim();
+    return rest ? null : text;
+}
+
+/** #5822 (P2 of the ai-01 review): whether the message is a slash command the user typed with arguments. */
+function hasTypedCommandArgs(content: string): boolean {
+    return typedCommandArgsOf(content) !== null;
+}
 
 export function isHarnessTurnMalusEnabled(): boolean {
     return process.env.SEMANTIC_HARNESS_TURN_MALUS !== '0';
@@ -584,8 +673,23 @@ export function isHarnessTurnMalusEnabled(): boolean {
 export function classifyHarnessTurn(content: string): HarnessTurnKind | null {
     const head = content.trimStart();
     if (!head) return null;
+    // #5822 (P1 of the ai-01 review): an `<ide_…>` block is context, not a
+    // harness turn on its own. `ide_context` only when nothing typed follows it,
+    // or what follows opens with a harness form itself (the skill body, a
+    // listed envelope). An IDE block ahead of typed prose (`Bonjour, peux-tu
+    // relire la PR ?`) leaves the message human.
+    if (/^<ide_[a-z_]+(?:\s[^>]*)?>/.test(head)) {
+        const rest = stripLeadingIdeBlocks(head);
+        if (!rest) return 'ide_context';
+        if (/^Base directory for this skill\b/.test(rest)) return 'ide_context';
+        return classifyHarnessTurn(rest) !== null ? 'ide_context' : null;
+    }
     for (const opening of HARNESS_TURN_OPENINGS) {
-        if (opening.pattern.test(head)) return opening.kind;
+        if (!opening.pattern.test(head)) continue;
+        // #5822 (P2 of the ai-01 review): a slash command typed with arguments
+        // is the user's words, not a harness turn.
+        if (opening.kind === 'local_command' && hasTypedCommandArgs(head)) return null;
+        return opening.kind;
     }
     return null;
 }
@@ -618,6 +722,11 @@ export function effectiveHarnessTurnKind(content: string): HarnessTurnKind | nul
  */
 export function effectiveHarnessTurnKindOf(carried: string | null | undefined, content: string): HarnessTurnKind | null {
     if (!isHarnessTurnMalusEnabled()) return null;
+    // #5822 (P2 of the ai-01 review): the invocation record of a command TYPED
+    // with arguments is stamped `command_expansion` at extraction like any
+    // invocation (#5367), but its `<command-args>` text is the user's own
+    // speech — the stamp says "a command was invoked", not "nothing was typed".
+    if (carried === 'command_expansion' && hasTypedCommandArgs(content)) return null;
     return (carried as HarnessTurnKind | null | undefined) ?? classifyHarnessTurn(content);
 }
 
@@ -935,6 +1044,10 @@ export function classifyHumanPassageExclusion(content: string): HumanPassageExcl
     const head = String(content ?? '').trimStart();
     if (!head) return null;
     for (const exclusion of HUMAN_PASSAGE_EXCLUSIONS) {
+        // #5822 (P2 of the ai-01 review): a slash command typed with arguments
+        // is the user's own words — the `<command-name>` wrapper does not make
+        // it a harness envelope (a `<local-command-stdout>` block still does).
+        if (exclusion.kind === 'local_command' && hasTypedCommandArgs(head)) continue;
         if (exclusion.pattern.test(head)) return exclusion.kind;
     }
     return null;
@@ -957,7 +1070,16 @@ export function classifyAuthorshipBin(
     source: string | null | undefined,
     role: string | null | undefined,
     content: string,
+    nonHumanForm = false,
 ): AuthorshipBin | null {
+    // #5822: a chunk a stronger FORM class recognised (machine output or
+    // harness turn) is not a human passage, whatever its opening or its source.
+    // The exclusion list below only knows a handful of envelopes; a compaction
+    // summary, a retry line or an IDE-injected skill body opens with none of
+    // them and was counted `human_passages` — measured 26/12 on the real #5822
+    // page: 36 chunks in the human bin, none of them typed by the user. Tested
+    // before the source on purpose: a form class proves the origin on its own.
+    if (nonHumanForm) return null;
     if (source !== 'claude-code') return 'indeterminate';
     const author = String(role ?? '');
     if (author === 'assistant') return 'agent_syntheses';
@@ -970,9 +1092,10 @@ export function effectiveAuthorshipBin(
     source: string | null | undefined,
     role: string | null | undefined,
     content: string,
+    nonHumanForm = false,
 ): AuthorshipBin | null {
     if (!isAuthorshipBinsEnabled()) return null;
-    return classifyAuthorshipBin(source, role, content);
+    return classifyAuthorshipBin(source, role, content, nonHumanForm);
 }
 
 function getCachedQueryEmbedding(query: string): number[] | null {
@@ -1467,6 +1590,23 @@ interface ToolContinuationDiagnostics {
 }
 
 /**
+ * #5822: a candidate the machine-output filter dropped, kept as a lead. Only the
+ * strongest few reach the report, and only on a page with no certified human
+ * passage — enough to say "what you asked for was read and was machine output",
+ * never a passage body.
+ */
+interface DroppedLead {
+    task_id: string;
+    message_index?: number;
+    workspace?: string;
+    kind: MachineOutputKind;
+    score: number;
+}
+
+/** #5822: how many dropped leads the no-human-passage advisory surfaces. */
+const DROPPED_LEAD_LIMIT = 3;
+
+/**
  * Part 1 of each split message read so far, by point id; `null` = looked up and
  * not readable. Shared by the refill pre-pass and `classifyToolContinuations`,
  * so a parent is read from Qdrant once per search (#5791).
@@ -1631,7 +1771,20 @@ async function classifyToolContinuations(
             // message-level `source` and `role` into every part — but the
             // parent is the reference, and a parent whose source was not
             // retrieved stays `indeterminate` (fail-closed).
-            result.authorshipBin = effectiveAuthorshipBin(payload.source, payload.role, original);
+            // #5822: a parent the FORM classes recognised (machine output, harness
+            // turn, agent report) does not become a human passage by being quoted
+            // whole in a continuation's payload — the same honesty rule as at the
+            // mapping (D1). Only the parent's own kinds count: the continuation's
+            // class was earned at the mapping from its own opening.
+            const parentNonHuman = parentKind !== null || parentHarnessKind !== null
+                || parentAgentReportKind !== null
+                // the chunk's OWN opening may also have earned a non-human class
+                // at the mapping: one chunk, one non-human origin, counted once.
+                || result.machineOutputKind !== null || result.harnessTurnKind !== null
+                || result.agentReportKind !== null;
+            result.authorshipBin = effectiveAuthorshipBin(
+                payload.source, payload.role, original, parentNonHuman,
+            );
             diagnostics.classified++;
         }
     }
@@ -2973,6 +3126,10 @@ export const searchTasksByContentTool = {
             let rawPointsAll = rawPoints;
             let candidatesFetched = rawPoints.length;
             let refillWindows = 0;
+            const firstWindowCount = rawPoints.length;
+            // #5853: a refill window that came back empty left the reading short of the
+            // ranks it asked for (the offset outran hnsw_ef) — `recall_budget.message` says so.
+            let refillCameBackEmpty = false;
             for (let round = 0; round < ANN_REFILL_MAX_ROUNDS; round++) {
                 const surviving = await keepSurvivingCandidates(rawPointsAll);
                 const distinctTasks = new Set(surviving.map(p => String(p.payload?.task_id ?? 'unknown'))).size;
@@ -3020,7 +3177,7 @@ export const searchTasksByContentTool = {
                 const refillPoints = Array.isArray(refillRaw)
                     ? refillRaw
                     : (refillRaw as any).result || (refillRaw as any).points || [];
-                if (refillPoints.length === 0) break;
+                if (refillPoints.length === 0) { refillCameBackEmpty = true; break; }
                 refillWindows++;
                 candidatesFetched += refillPoints.length;
                 rawPointsAll = rawPointsAll.concat(refillPoints);
@@ -3037,6 +3194,10 @@ export const searchTasksByContentTool = {
             let harnessTurnApplied = 0;
             const agentReportByKind: Partial<Record<AgentReportKind, number>> = {};
             let agentReportApplied = 0;
+            // #5822: the strongest candidates dropped as machine output, kept so a
+            // page with no certified human passage can say what it read instead of
+            // only what it returned (top DROPPED_LEAD_LIMIT by score at report time).
+            const droppedLeads: DroppedLead[] = [];
             const results: RawSearchResult[] = rawPointsAll.map((result: any): RawSearchResult | null => {
                 // #982 FIX: Prefer full content for snippet extraction (content_summary is only 200 chars)
                 const fullContent = String(result.payload?.content || result.payload?.content_summary || '');
@@ -3086,7 +3247,17 @@ export const searchTasksByContentTool = {
                 if (request.applied) requestMalusApplied++;
                 // #4352: machine-output de-rank, same single-helper contract.
                 const machine = applyMachineOutputMalus(malus.score * request.factor, result.payload?.chunk_type, fullContent);
-                if (exclude_tool_results && chunk_type !== 'tool_interaction' && machineKind) return null;
+                if (exclude_tool_results && chunk_type !== 'tool_interaction' && machineKind) {
+                    // #5822: record the lead before dropping it (kind + raw score).
+                    droppedLeads.push({
+                        task_id: String(result.payload?.task_id ?? 'unknown'),
+                        ...(typeof result.payload?.message_index === 'number' ? { message_index: result.payload.message_index } : {}),
+                        ...(typeof result.payload?.workspace === 'string' ? { workspace: result.payload.workspace } : {}),
+                        kind: machineKind,
+                        score: result.score || 0,
+                    });
+                    return null;
+                }
                 if (machine.kind) {
                     machineOutputApplied++;
                     machineOutputByKind[machine.kind] = (machineOutputByKind[machine.kind] || 0) + 1;
@@ -3121,11 +3292,20 @@ export const searchTasksByContentTool = {
                     : effectiveAssistantTurnKind(result.payload?.role);
                 // #4992 (iv): the AUTHORSHIP BIN — structural author (payload
                 // source + role) and the deterministic envelopes, never a
-                // text-shape heuristic. Deliberately independent of the form
-                // classes above: an agent report or a harness envelope is
-                // judged by its AUTHOR here, which is the point — a bin is not
-                // another form class.
-                const authorshipBin = effectiveAuthorshipBin(result.payload?.source, result.payload?.role, fullContent);
+                // text-shape heuristic.
+                // #5822: the bin also yields to a stronger FORM class. A chunk
+                // the machine/harness classifier recognised is not a human
+                // passage whatever its opening: the exclusion list only knows a
+                // handful of envelopes, and measured 26/12 on the real #5822 page
+                // `human_passages` counted 36 chunks of which NONE was typed by
+                // the user (compaction summaries, a retry line, an IDE-injected
+                // skill body). The bin stays a bin (author + deterministic
+                // envelopes), it no longer contradicts a class that already
+                // proved the origin.
+                const authorshipBin = effectiveAuthorshipBin(
+                    result.payload?.source, result.payload?.role, fullContent,
+                    machineKind !== null || harnessKind !== null,
+                );
                 const score = agentReport.score;
                 // #2609 V3: raw ints for the handle — message_position is a display
                 // string and cannot drive a conversation_browser re-expansion.
@@ -3244,6 +3424,19 @@ export const searchTasksByContentTool = {
                 }
                 return !(exclude_tool_results && chunk_type !== 'tool_interaction' && result.machineOutputKind);
             });
+            // #5822: the provenance-level drops are leads too (a continuation whose
+            // parent proved machine output) — recorded with the same shape.
+            if (exclude_tool_results && chunk_type !== 'tool_interaction') {
+                const kept = new Set(adjustedResults);
+                for (const result of results) {
+                    if (kept.has(result) || !result.machineOutputKind) continue;
+                    droppedLeads.push({
+                        task_id: result.taskId,
+                        kind: result.machineOutputKind,
+                        score: result.score,
+                    });
+                }
+            }
             // #2609 review (MAJOR 2): the residual the filter leaves behind, measured on
             // both exclusion stages (mapping-level machine output, provenance-level
             // continuation output).
@@ -3451,6 +3644,114 @@ export const searchTasksByContentTool = {
                 resultsByMachine[host] = (resultsByMachine[host] || 0) + 1;
             }
 
+            // #5822: HONEST ABSENCE. A page with no certified human passage used to
+            // be returned silently — the caller saw 6 "human" groups that were all
+            // harness envelopes or agent prose, and concluded the answer was not
+            // indexed. Measured 26/12 on the real #5822 query: 43 results, 6 groups,
+            // human_passages 36 by the bin, none of them typed by the user. The
+            // advisory says what the page holds and what was read, and points at
+            // the rerun / the other corpus; it never invents a passage. Quiet when
+            // the page carries a certified human passage or the bins are rolled back.
+            let humanPassageAdvisory: {
+                reason: 'no_certified_human_passage';
+                message: string;
+                candidates_read: number;
+                excluded_as_machine_output: number;
+                returned_groups: number;
+                harness_turns_on_page: Partial<Record<HarnessTurnKind, number>>;
+                agent_syntheses_on_page: number;
+                indeterminate_on_page: number;
+                dropped_leads?: Array<{ task_id: string; message_index?: number; workspace?: string; kind: MachineOutputKind; score: number }>;
+            } | null = null;
+            if (isAuthorshipBinsEnabled() && groupedResults.length > 0) {
+                let pageHumanPassages = 0;
+                let pageAgentSyntheses = 0;
+                let pageIndeterminate = 0;
+                const pageHarnessByKind: Partial<Record<HarnessTurnKind, number>> = {};
+                for (const group of groupedResults) {
+                    for (const chunk of group.chunks ?? []) {
+                        const kindless = !chunk.machine_output_kind && !chunk.harness_turn_kind && !chunk.agent_report_kind;
+                        let bin = chunk.authorship_bin;
+                        // The DERIVED adjacent chunk carries no bin (its scroll read
+                        // omits `source`): it is counted on its form alone, the same
+                        // rule the passage slot applied when it promoted it. A
+                        // kindless chunk with a bin is taken at its bin.
+                        if (bin === undefined && kindless) {
+                            bin = chunk.role === 'assistant'
+                                ? 'agent_syntheses'
+                                : chunk.role === 'user' && chunk.tool_continuation_status !== 'unknown'
+                                    && classifyHumanPassageExclusion(chunk.snippet ?? '') === null
+                                    ? 'human_passages'
+                                    : 'indeterminate';
+                        }
+                        if (bin === 'human_passages') pageHumanPassages++;
+                        else if (bin === 'agent_syntheses') pageAgentSyntheses++;
+                        else if (bin === 'indeterminate') pageIndeterminate++;
+                        if (chunk.harness_turn_kind) {
+                            pageHarnessByKind[chunk.harness_turn_kind] = (pageHarnessByKind[chunk.harness_turn_kind] ?? 0) + 1;
+                        }
+                    }
+                }
+                if (pageHumanPassages === 0) {
+                    const excludedTotal = excludedByMachineOutput + excludedByProvenance;
+                    const harnessTotal = Object.values(pageHarnessByKind).reduce((a, b) => a + (b ?? 0), 0);
+                    const kindsSummary = [
+                        harnessTotal > 0 ? `${harnessTotal} harness turn(s)` : null,
+                        pageAgentSyntheses > 0 ? `${pageAgentSyntheses} agent prose chunk(s)` : null,
+                        pageIndeterminate > 0 ? `${pageIndeterminate} chunk(s) of indeterminate provenance` : null,
+                    ].filter(Boolean).join(', ');
+                    const sentences = [
+                        `No certified human passage on this page: ${groupedResults.length} group(s) returned, none certified human-authored${kindsSummary ? ` (${kindsSummary})` : ''}.`,
+                        `${candidatesFetched} candidate(s) read; ${excludedTotal} excluded as machine output.`,
+                        ...(exclude_tool_results && excludedTotal > 0
+                            ? ['A human answer that exists only inside a tool result (an inbox read, a relayed quote) is dropped by exclude_tool_results=true: rerun with exclude_tool_results=false to see it.']
+                            : []),
+                        'What was read certifies no human passage for this query; a fact that is a notion of code is read by codebase_search, not by the conversation index.',
+                    ];
+                    const topDropped = [...droppedLeads]
+                        .sort((a, b) => b.score - a.score)
+                        .slice(0, DROPPED_LEAD_LIMIT);
+                    humanPassageAdvisory = {
+                        reason: 'no_certified_human_passage',
+                        message: sentences.join(' '),
+                        candidates_read: candidatesFetched,
+                        excluded_as_machine_output: excludedTotal,
+                        returned_groups: groupedResults.length,
+                        harness_turns_on_page: pageHarnessByKind,
+                        agent_syntheses_on_page: pageAgentSyntheses,
+                        indeterminate_on_page: pageIndeterminate,
+                        ...(topDropped.length > 0 ? { dropped_leads: topDropped } : {}),
+                    };
+                }
+            }
+
+            // #5853: a call that spent refill window(s) says what it read and where the
+            // reading stopped, with or without a human passage on the page (the #5822
+            // advisory above speaks only when the page holds none). Measured live 27/12
+            // on a `role: user` call: 1,800 candidates read, 1,734 of them tool output
+            // dropped on the way, 9 of 10 groups returned — and not one word about it.
+            // A page that holds fewer groups than asked for while lower ranks were never
+            // read is the case p34 of #5822: the answer must say the budget was spent.
+            // A filled page says where reading stopped too: the passage the caller looks
+            // for may sit below that rank.
+            const readingMessage = refillWindows === 0 && !refillCameBackEmpty ? null : (() => {
+                const excludedTotal = excludedByMachineOutput + excludedByProvenance;
+                const read = refillWindows > 0
+                    ? `${candidatesFetched} candidate(s) in ${refillWindows + 1} window(s) (first window ${firstWindowCount}, then ${refillWindows} refill window(s))`
+                    : `${candidatesFetched} candidate(s) in the first window`;
+                const dropped = excludedTotal > 0
+                    ? `; ${excludedTotal} dropped as tool output (${excludedByMachineOutput} by their opening, ${excludedByProvenance} as continuations of a split tool output)`
+                    : '';
+                const filled = `${groupedResults.length} of ${effectiveMaxResults} group(s) filled`;
+                // An empty refill window leaves nothing to say about lower ranks: the
+                // engine asked for them and got none.
+                const stopped = refillCameBackEmpty
+                    ? `the refill window came back empty.`
+                    : `a passage ranked lower was never read.`;
+                const lead = groupedResults.length >= effectiveMaxResults ? 'Reading:' : 'Reading budget spent:';
+                return `${lead} ${read}${dropped}; ${filled}. Reading stopped at rank ${effectiveOffset + candidatesFetched}: ${stopped}`;
+            })();
+
             // Build enriched report
             const searchReport = {
                 // #1496: Observability — semantic succeeded, no fallback
@@ -3596,6 +3897,9 @@ export const searchTasksByContentTool = {
                             enabled: isAuthorshipBinsEnabled(),
                         }
                     } : {}),
+                    // #5822: the page carries no certified human passage — say so
+                    // instead of returning a silent page of harness turns.
+                    ...(humanPassageAdvisory ? { human_passage_advisory: humanPassageAdvisory } : {}),
                     // #2609 review (MAJOR 2): the residual between the requested budget and what
                     // the filter left is measured, not assumed. Emitted only when the filter
                     // consumed candidates or a refill window was spent - quiet for the common
@@ -3610,6 +3914,11 @@ export const searchTasksByContentTool = {
                             excluded_by_provenance: excludedByProvenance,
                             refill_windows: refillWindows,
                             budget_filled: groupedResults.length >= effectiveMaxResults,
+                            // #5853: present once a refill window was spent or came back empty.
+                            ...(readingMessage ? {
+                                first_unread_rank: effectiveOffset + candidatesFetched,
+                                message: readingMessage,
+                            } : {}),
                         }
                     } : {}),
                     // #2609 V3 (rubric (c)): context-expansion observability. Emitted

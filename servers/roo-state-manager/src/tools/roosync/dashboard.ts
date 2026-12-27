@@ -44,13 +44,15 @@ import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isS
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
 import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
 import { knownFleetMachines } from '../../utils/fleet-machines.js';
+import { resolveMainCloneOf, type GitAncestorRelation } from '../../utils/git-ancestry.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
 import { refreshChatKeyEnvIfChanged } from '../../services/chat-key-refresh.js';
 import {
   sendMentionNotificationsAsync,
   sendStructuredMentionNotificationsAsync,
-  resolveMentionTarget
+  resolveMentionTarget,
+  collectMentionSourceTags
 } from '../../utils/dashboard-helpers.js';
 import type OpenAI from 'openai';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
@@ -119,7 +121,10 @@ import {
   MIRROR_SKIP_REASON_NOT_DESIGNATED,
   MIRROR_SKIP_REASON_APPEND_MIRROR_OFF,
 } from '../../services/unified-store/dashboard-mirror-writer.js';
-import { isDashboardReadPgEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
+import {
+  formatBackfillFileCopyNoticeForRead,
+  isDashboardReadPgEnabled,
+} from '@vibesync/core/services/unified-store/pg-read-gates';
 // #4608 — état de condensation durable par clé (roosync_store_meta) : passe
 // morte, issue de passe, horloge de station au-dessus du seuil et contrôle
 // d'atterrissage (verdict ok vs moitié fichier qui n'a pas suivi).
@@ -2188,6 +2193,58 @@ export function normalizeAuthorMachineId(raw: string, extraKnown: Iterable<strin
     };
   }
   return { ok: true, value, corrected: value !== raw };
+}
+
+/** #5232 — un espace d'auteur est un CHEMIN dès qu'il porte un séparateur ou une lettre de lecteur. */
+export function authorWorkspaceIsPath(workspace: string): boolean {
+  const value = workspace.trim();
+  if (!value) return false;
+  return /[/\\]/.test(value) || /^[A-Za-z]:/.test(value);
+}
+
+/** #5232 — ce que la résolution d'un espace d'auteur chemin a changé, tel que l'ack le rend. */
+export interface AuthorWorkspaceResolution {
+  /** L'espace tel que le demandeur l'a donné (chemin de poste). */
+  from: string;
+  /** L'espace écrit : le nom du clone principal. */
+  to: string;
+  /** Racine absolue du clone principal (forward slashes). */
+  root: string;
+  /** `worktree` / `submodule` : le checkout remonte à cet ancêtre ; `main-clone` : le checkout en est un. */
+  relation: GitAncestorRelation | 'main-clone';
+  /** La chaîne du checkout demandé jusqu'à `root` (vide pour un clone principal). */
+  via: string[];
+}
+
+export type AuthorWorkspaceCheck =
+  | { workspace: string; resolved?: undefined }
+  | { workspace: string; resolved: AuthorWorkspaceResolution };
+
+/** Au-delà, la résolution d'un chemin d'auteur rend la main : l'append garde le chemin tel quel. */
+const AUTHOR_WORKSPACE_RESOLUTION_BUDGET_MS = 5000;
+
+/**
+ * #5232 (décision ai-01 27/12, volet lane-path-author) — un espace d'auteur qui
+ * est un CHEMIN de poste est résolu vers l'espace de son clone principal, avec
+ * l'ascendance git de #5825 (ms#2461) :
+ *   - worktree lié → racine du clone principal (`D:/Dev/CoursIA-2/.tmp/33348-review-20261222` → `CoursIA-2`) ;
+ *   - sous-module → superprojet (`…/roo-extensions/mcps/internal` → `roo-extensions`) ;
+ *   - racine d'un clone principal → son propre nom (`d:/dev/roo-extensions` → `roo-extensions`) ;
+ *   - sous-répertoire d'un dépôt → le clone principal qui le contient ;
+ *   - chemin hors de tout dépôt → GARDÉ tel quel (rien n'écrit ces anciennes lignes).
+ * L'espace écrit est le basename du clone principal ; l'ack porte le geste
+ * (`authorWorkspaceResolution`). Fail-open : une résolution impossible laisse le
+ * chemin tel quel, jamais un rejet. Seuls les posts NEUFS passent ici : aucun
+ * message déjà stocké n'est réécrit.
+ */
+export async function resolveAuthorWorkspacePath(rawWorkspace: string): Promise<AuthorWorkspaceCheck> {
+  if (!authorWorkspaceIsPath(rawWorkspace)) return { workspace: rawWorkspace };
+  const from = rawWorkspace.trim();
+  const main = await resolveMainCloneOf(from, { deadlineAt: Date.now() + AUTHOR_WORKSPACE_RESOLUTION_BUDGET_MS });
+  if (main === null) return { workspace: rawWorkspace };
+  const to = path.basename(main.root.replace(/\\/g, '/'));
+  if (!to || to === '.' || to === '..' || to === from) return { workspace: rawWorkspace };
+  return { workspace: to, resolved: { from, to, root: main.root, relation: main.relation, via: main.via } };
 }
 
 /**
@@ -10594,6 +10651,16 @@ export interface DashboardResult {
    */
   authorResolution?: string;
   /**
+   * #5232 (décision ai-01 27/12, volet lane-path-author) — présent quand le
+   * workspace de l'auteur était un CHEMIN de poste et qu'il a été résolu vers
+   * le nom d'espace de son clone principal (ascendance git #5825) AVANT
+   * d'être écrit : `from` → `to`, `root`, `relation` et `via`. Absent quand
+   * l'espace était déjà un nom, ou quand le chemin n'est dans aucun dépôt
+   * (gardé tel quel). Le message écrit porte l'espace résolu ; aucun message
+   * déjà écrit n'est réécrit.
+   */
+  authorWorkspaceResolution?: AuthorWorkspaceResolution;
+  /**
    * #4003 — append-only : la forme NORMALISÉE des tags effectivement persistée
    * (variants casse/crochets pliés, tags vides/unsafe écartés). Absent quand
    * l'appel n'a pas passé de tags, pour garder la forme historique du payload.
@@ -10787,6 +10854,13 @@ export interface DashboardResult {
   };
   /** Advisory warning (#2306). Non-blocking hint for agents about suboptimal usage patterns. */
   warning?: string;
+  /**
+   * #5859 — one-line warning present when this seat has a PostgreSQL URL but
+   * the backfill-marker lookup FAILED, so the read was served from the file
+   * copy: names the newest item served so the reader does not have to compare
+   * dates. Absent once PG serves.
+   */
+  fileCopyNotice?: string;
   /**
    * #5295 (tranche 3) — contrôle des champs du mandat user (format du 25/09)
    * sur un append ASK-USER. Présent seulement quand l'append est une
@@ -11441,7 +11515,8 @@ function buildMarkdownOutput(
   filteredMessages?: IntercomMessage[],
   pinnedView?: PinnedView | null,
   pinnedRender?: { index: boolean; machine: string; workspace: string },
-  intercomNotice?: string
+  intercomNotice?: string,
+  fileCopyNotice?: string | null
 ): string {
   const parts: string[] = [];
 
@@ -11504,6 +11579,13 @@ function buildMarkdownOutput(
         );
       }
     }
+  }
+
+  // #5859 — the read came from the file copy while PG is configured but its
+  // marker lookup failed: say it in one line, after the pinned blocks.
+  if (fileCopyNotice) {
+    parts.push(fileCopyNotice);
+    parts.push('');
   }
 
   if (section === 'status' || section === 'all') {
@@ -11754,6 +11836,21 @@ async function handleRead(
     };
   }
 
+  // #5859 — a seat with a PG URL whose marker lookup FAILED serves the file
+  // copy: say so in one line, with the newest item served. null once PG serves
+  // (the marker is proven complete, or a lookup answered "no marker"), and
+  // while the dashboard read gate is open: the read then goes to PostgreSQL.
+  const newestServedAt = (() => {
+    if (readSection === 'pinned') return null;
+    const servedMessages = data.intercom?.messages ?? [];
+    const newest = servedMessages.reduce(
+      (max, m) => (m.timestamp > max ? m.timestamp : max),
+      ''
+    );
+    return newest || dashboard.lastModified;
+  })();
+  const fileCopyNotice = formatBackfillFileCopyNoticeForRead('dashboard', newestServedAt);
+
   const jsonResult: DashboardResult = {
     success: true,
     action: 'read',
@@ -11762,6 +11859,7 @@ async function handleRead(
     request: requestEcho,
     sizes: buildSizes(dashboard),
     ...(truncation ? { truncation } : {}),
+    ...(fileCopyNotice ? { fileCopyNotice } : {}),
     data,
     messageCount: dashboard.intercom.messages.length
   };
@@ -11829,7 +11927,8 @@ async function handleRead(
       data.intercom?.messages,
       pinnedView,
       pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined,
-      intercomNotice
+      intercomNotice,
+      fileCopyNotice
     );
   }
 
@@ -12136,10 +12235,20 @@ async function handleAppend(
   // #5236 — without `author`, the stamp is the seat that CALLS (machine and
   // workspace of this process), never the dashboard being written to: a lane
   // posting on another lane's dashboard must not sign as that lane.
-  const author: Author = args.author ?? {
+  const rawAuthor: Author = args.author ?? {
     machineId: getLocalMachineId(),
     workspace: getLocalWorkspaceId()
   };
+  // #5232 (décision ai-01 27/12, volet lane-path-author) — un espace d'auteur
+  // qui est un CHEMIN de poste est résolu vers l'espace du clone principal
+  // (ascendance git #5825) avant d'être écrit : un worktree signe le clone
+  // principal (`D:/Dev/CoursIA-2/.tmp/33348-review-20261222` → `CoursIA-2`),
+  // un sous-module son superprojet, un chemin hors de tout dépôt reste tel
+  // quel. Nouveaux posts seulement : aucun message stocké n'est réécrit.
+  const authorWorkspace = await resolveAuthorWorkspacePath(rawAuthor.workspace);
+  const author: Author = authorWorkspace.resolved
+    ? { ...rawAuthor, workspace: authorWorkspace.workspace }
+    : rawAuthor;
   // ms#1339 — l'attribution dérivée du process hôte n'est plus silencieuse :
   // l'ack la porte, l'émetteur la voit au moment du geste.
   const authorResolution = args.author
@@ -12299,6 +12408,7 @@ async function handleAppend(
       // sur le chemin qui écrit. Le champ suit la même règle que l'append réel
       // (absent quand `author` est fourni).
       authorResolution,
+      ...(authorWorkspace.resolved ? { authorWorkspaceResolution: authorWorkspace.resolved } : {}),
       messageCount: dashboard.intercom.messages.length,
       sizes: buildSizes(dashboard),
       warning,
@@ -12730,13 +12840,22 @@ async function handleAppend(
     } // else (hash mismatch → condensation attempted)
   } // if (needsCondense)
 
+  // #5411 — the mention-notification priority derives from the source message
+  // tags: the structured array and the [TAG] markers opening the content.
+  const mentionSourceTags = collectMentionSourceTags(message.tags, args.content);
+
   // Fire-and-forget: Send mention notifications if mentions were detected
   if (mentions.length > 0) {
     sendMentionNotificationsAsync(
       message.id,
       mentions,
       key,
-      args.content
+      args.content,
+      {
+        sourceTags: mentionSourceTags,
+        authorMachineId: author.machineId,
+        authorWorkspaceId: author.workspace
+      }
     ).catch((err: Error) => {
       logger.debug('Mention notification failed (non-critical)', {
         error: String(err),
@@ -12780,7 +12899,8 @@ async function handleAppend(
         message.id,
         targets,
         key,
-        args.content
+        args.content,
+        { sourceTags: mentionSourceTags }
       ).catch((err: Error) => {
         logger.debug('Structured mention notification failed (non-critical)', {
           error: String(err),
@@ -13008,6 +13128,8 @@ async function handleAppend(
     request: requestEcho,
     // ms#1339 — dérivation d'auteur visible dans l'ack (undefined si `author` fourni).
     authorResolution,
+    // #5232 — le geste de résolution d'un espace d'auteur chemin (absent sinon).
+    ...(authorWorkspace.resolved ? { authorWorkspaceResolution: authorWorkspace.resolved } : {}),
     sizes: buildSizes(finalDashboard),
     messageCount: finalDashboard.intercom.messages.length,
     condensed,

@@ -458,7 +458,24 @@ export interface QdrantLike {
 	collectionExists?: (collection: string) => Promise<any>;
 }
 
-/** Reads the writer sentinel; null when the collection is absent or holds no sentinel. */export async function readWriterRecord(
+/**
+ * True only when the error PROVES absence (HTTP 404 — "not found"). That is the one
+ * answer a reader may turn into "nothing there". Any other failure (timeout, reset,
+ * auth) is a read error, never an absence (#5821 review, P2): read as "no writer", it
+ * let `own` arm on a collection another lane owns — failing every tick and posting
+ * [DEGRADED] for a collection that was not its own.
+ */
+function isProvenAbsentError(error: unknown): boolean {
+	const status = (error as { status?: unknown })?.status ?? (error as { code?: unknown })?.code;
+	const message = error instanceof Error ? error.message : String(error);
+	return status === 404 || /not found/i.test(message);
+}
+
+/**
+ * Reads the writer sentinel; null when the collection is absent or holds no sentinel.
+ * THROWS when the read itself failed — see isProvenAbsentError.
+ */
+export async function readWriterRecord(
 	client: QdrantLike,
 	collection: string,
 ): Promise<SupplementWriterRecord | null> {
@@ -510,8 +527,10 @@ export interface QdrantLike {
 			}
 		}
 		return null;
-	} catch {
-		return null; // collection absent — no writer yet
+	} catch (error) {
+		// Only a proven absence is "no writer yet"; a read failure propagates (#5821 P2).
+		if (isProvenAbsentError(error)) return null;
+		throw error;
 	}
 }
 
@@ -791,6 +810,11 @@ async function readIndexedFiles(
  * old points deleted before the new ones are written (a shrinking file must not
  * keep orphan chunks), and files that disappeared from disk have their points
  * removed — Zoo's rename/delete GC gap (#2609/#2554), not repeated here.
+ *
+ * `maxChunks` is a WHOLE-FILE budget (#5821 review, P1): a file is taken whole or left
+ * out whole, `truncated` is set when one is left out, only the files kept lose their
+ * old points, and a file that lost a batch is rolled back so no point carries its full
+ * `fileHash` over a hole.
  */
 export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<SupplementIndexReport> {
 	const startedAt = Date.now();
@@ -949,10 +973,33 @@ export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<Sup
 	});
 	if (claim.claimed) report.writer_guard.ok = true;
 
-	// 5. Delete points of removed files, and of changed files (stale chunks).
+	// 5. Plan WHOLE files for this pass, before any delete (#5821 review, P1). A file is
+	// taken whole or left out whole: cutting one at the cap used to write a few of its
+	// chunks, each carrying the FULL fileHash, so the next pass saw the hash, skipped
+	// the file and its missing chunks never came. The first file is always taken, even
+	// alone above the cap, or a run could never move. `truncated` is set whenever a
+	// file of `toIndex` stays out — including when the cap lands exactly on a file's
+	// last chunk, which used to leave the flag unset and the HEAD recorded as served.
+	const planned: { item: (typeof toIndex)[number]; chunks: SupplementChunk[] }[] = [];
+	let chunkBudget = maxChunks;
+	for (const item of toIndex) {
+		const chunks = chunkTextByLines(item.content, item.relPath);
+		if (chunks.length > chunkBudget && planned.length > 0) {
+			report.truncated = true;
+			break;
+		}
+		chunkBudget -= chunks.length;
+		if (chunks.length === 0) {
+			warnings.push(`${item.relPath}: no chunk above MIN_BLOCK_CHARS (${MIN_BLOCK_CHARS}) — nothing to embed`);
+		}
+		planned.push({ item, chunks });
+	}
+
+	// 6. Delete points of removed files, and of the files KEPT in this pass only: a
+	// file the cap left out keeps its previous generation untouched (#5821 review, P1).
 	const idsToDelete: string[] = [];
 	for (const fp of removed) idsToDelete.push(...(indexed.get(fp)?.ids ?? []));
-	for (const item of toIndex) idsToDelete.push(...(indexed.get(item.relPath)?.ids ?? []));
+	for (const { item } of planned) idsToDelete.push(...(indexed.get(item.relPath)?.ids ?? []));
 	if (idsToDelete.length > 0 && deps.client.delete) {
 		for (let i = 0; i < idsToDelete.length; i += 500) {
 			await deps.client.delete(collection, { points: idsToDelete.slice(i, i + 500) });
@@ -960,15 +1007,12 @@ export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<Sup
 		report.points_deleted = idsToDelete.length;
 	}
 
-	// 6. Chunk, then embed in throttled batches.
+	// 7. Embed in throttled batches — every chunk of `planned` fits by construction.
 	const pending: { id: string; relPath: string; chunk: SupplementChunk; fileHash: string }[] = [];
-	for (const item of toIndex) {
-		const chunks = chunkTextByLines(item.content, item.relPath);
-		if (chunks.length === 0) {
-			warnings.push(`${item.relPath}: no chunk above MIN_BLOCK_CHARS (${MIN_BLOCK_CHARS}) — nothing to embed`);
-		}
+	const plannedChunks = new Map<string, number>();
+	for (const { item, chunks } of planned) {
+		plannedChunks.set(item.relPath, chunks.length);
 		for (const chunk of chunks) {
-			if (pending.length >= maxChunks) { report.truncated = true; break; }
 			pending.push({
 				id: supplementPointId(item.relPath, chunk.segmentHash),
 				relPath: item.relPath,
@@ -976,11 +1020,11 @@ export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<Sup
 				fileHash: item.fileHash,
 			});
 		}
-		if (pending.length >= maxChunks) break;
 	}
 
 	let written = 0;
-	const filesWritten = new Set<string>();
+	const landedChunks = new Map<string, number>();
+	const landedIds = new Map<string, string[]>();
 	const batchTotal = Math.ceil(pending.length / batchSize);
 	for (let i = 0; i < pending.length; i += batchSize) {
 		const batch = pending.slice(i, i + batchSize);
@@ -1022,7 +1066,12 @@ export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<Sup
 			report.batches++;
 			report.chunks_embedded += batch.length;
 			written += batch.length;
-			for (const b of batch) filesWritten.add(b.relPath);
+			for (const b of batch) {
+				landedChunks.set(b.relPath, (landedChunks.get(b.relPath) ?? 0) + 1);
+				const ids = landedIds.get(b.relPath);
+				if (ids) ids.push(b.id);
+				else landedIds.set(b.relPath, [b.id]);
+			}
 		} catch (error) {
 			// Recorded, not swallowed: the batch is numbered, the files are named, and the
 			// remaining batches still run. `batches_failed` makes a partial run legible to a
@@ -1040,7 +1089,49 @@ export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<Sup
 		if (throttleMs > 0 && i + batchSize < pending.length) await sleep(throttleMs);
 	}
 	report.points_written = written;
-	report.files_indexed = filesWritten.size;
+
+	// 8. Roll back any file touched by a failed batch (#5821 review, P1). Its landed
+	// points carry the FULL fileHash, so the next pass would see the hash, skip the
+	// file and never look for the chunks that batch lost. Its old generation went in
+	// step 6; deleting what this run wrote leaves the file empty, and the next pass
+	// re-indexes it whole.
+	const incomplete: { relPath: string; landed: number; total: number }[] = [];
+	const rollbackIds: string[] = [];
+	for (const [relPath, total] of plannedChunks) {
+		if (total === 0) continue;
+		const landed = landedChunks.get(relPath) ?? 0;
+		if (landed === total) continue;
+		incomplete.push({ relPath, landed, total });
+		rollbackIds.push(...(landedIds.get(relPath) ?? []));
+	}
+	let rolledBack = true;
+	if (rollbackIds.length > 0) {
+		try {
+			if (!deps.client.delete) throw new Error('qdrant client has no delete');
+			for (let i = 0; i < rollbackIds.length; i += 500) {
+				await deps.client.delete(collection, { points: rollbackIds.slice(i, i + 500) });
+			}
+			report.points_deleted += rollbackIds.length;
+		} catch (error) {
+			rolledBack = false;
+			warnings.push(
+				`rollback failed (${error instanceof Error ? error.message : String(error)}) — the points of ` +
+					`${incomplete.length} incomplete file(s) still carry their full fileHash and would hide the gap`
+			);
+		}
+	}
+	if (rolledBack) {
+		for (const f of incomplete) {
+			warnings.push(
+				f.landed > 0
+					? `${f.relPath}: incomplete (${f.landed}/${f.total} chunk(s) written) — the points this run wrote were deleted so the next pass re-indexes the file`
+					: `${f.relPath}: no chunk written (0/${f.total}) — the next pass re-indexes the file`
+			);
+		}
+	}
+	report.files_indexed = [...plannedChunks].filter(
+		([relPath, total]) => total > 0 && (landedChunks.get(relPath) ?? 0) === total,
+	).length;
 	// Review ms#1545 CHANGES: a run whose batches ALL failed used to report
 	// status:'success' with zero points — a total failure read as a healthy run.
 	// 'failed' requires batches to have run and failed; a run with nothing to
@@ -1096,10 +1187,7 @@ export async function supplementCollectionPresent(
 		try {
 			await client.getCollection(collection);
 		} catch (error) {
-			const status = (error as { status?: unknown })?.status ?? (error as { code?: unknown })?.code;
-			const message = error instanceof Error ? error.message : String(error);
-			const provenAbsent = status === 404 || /not found/i.test(message);
-			if (!provenAbsent) return true; // transport failure — present, and NOT cached
+			if (!isProvenAbsentError(error)) return true; // transport failure — present, and NOT cached
 			collectionPresenceCache.set(workspaceRoot, { name: collection, present: false, expiresAt: Date.now() + COLLECTION_CACHE_TTL_MS });
 			return false;
 		}

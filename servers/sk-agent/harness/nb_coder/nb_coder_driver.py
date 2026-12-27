@@ -3251,7 +3251,50 @@ PORT_CONTENT_RULES = (
     "d'affichage vide, `new PlotSvg(...);` posé en instruction (le point-virgule n'affiche "
     "rien : `display(...)`), un formateur sans `SetPreferredMimeTypesFor`, ou la seule "
     "longueur du SVG imprimée avec l'excuse « formateur non disponible ». Le formateur est "
-    "disponible dans tout noyau C# du dépôt.\n")
+    "disponible dans tout noyau C# du dépôt.\n"
+    # 27/12, CoursIA lot 29 (#34983, #34985): two C# ports wrote one `<rect>` per mesh of a
+    # decision-boundary grid -- 11.6 Mo executed each, 10.2 Mo and 10.1 Mo of it SVG, 115 221
+    # and 120 032 `<rect>` -- for figures their Python twin draws in notebooks of 0.9 Mo and
+    # 0.6 Mo. Merged, one class is one `<path>`: MLC-07 re-executed the same day with its runs
+    # merged and the grid of the source (300 x 300) weighs 688 495 bytes instead of 12 157 197,
+    # text outputs identical. That first merge closed each run after one H and one V
+    # (`M x0 y H x1 V y' Z`): a triangle, half of every run painted, the background hatched with
+    # white. The repo's coordinator read it on the rendered figure; the size gate and a structure
+    # measure that took each run's bounding box for its area had passed it. The same review found
+    # the three-panel figures drawing 470-wide panels at a 450 step in a 1 350 image, the third
+    # cut by 70 px. Comparing the rendered figures with the source's own then found no axis
+    # graduated at all. Final MLC-07 (#35034): 777 955 bytes, 16 `<path>` of 9 469 runs closed
+    # on four sides, 8 panels painted whole, every axis graduated as matplotlib's AutoLocator
+    # graduates it. `figure-geometry` (C#) and `rust-figures` (Rust) read subpaths as polygons
+    # and shapes against the image now; `notebook-size` stops a build that weighs too much.
+    "- GRILLE : une figure à fond de grille (frontière de décision, carte de prédictions, "
+    "carte de chaleur) se dessine en FONDANT les mailles : sur chaque ligne, les mailles "
+    "voisines de même classe (même couleur) forment UN rectangle, et tous les rectangles "
+    "d'une classe sont écrits dans UN seul `<path fill=\"…\" fill-opacity=\"…\" "
+    "shape-rendering=\"crispEdges\" d=\"M{x0} {y}H{x1}V{y'}H{x0}Z M…\"/>` (un seul élément par "
+    "classe, son `d` est la concaténation des rectangles de la classe). Chaque rectangle est "
+    "fermé par ses QUATRE côtés, `M x0 y H x1 V y' H x0 Z` : refermé après un seul H et un "
+    "seul V (`M x0 y H x1 V y' Z`), le sous-tracé se referme en diagonale, c'est un triangle "
+    "-- le fond est peint à moitié, hachuré de blanc (mesuré 27/12 : chaque panneau peint "
+    "89 300 px² sur 178 600). Les panneaux tiennent dans l'image : marge + n × largeur + "
+    "(n − 1) × écart + marge = largeur de l'image (mesuré 27/12 : trois panneaux de 470 au "
+    "pas de 450 dans 1 350, le troisième coupé de 70 px). Les axes se lisent comme ceux de "
+    "la source : chaque axe porte ses graduations chiffrées (le même pas qu'elle, sinon le "
+    "plus petit pas de 1, 2, 2,5 ou 5 fois une puissance de 10 qui laisse au plus 9 "
+    "intervalles) et son nom ; une figure aux axes nus n'est pas la jumelle de la sienne "
+    "(mesuré 27/12 : les sept figures d'un portage avaient des axes sans graduation, la "
+    "source graduait les siennes). Le nom de l'axe vertical, tourné, reste à 15 px au moins "
+    "du bord gauche de l'image (mesuré 27/12 : « x2 » posé à 8 px du bord le touche au "
+    "rendu). JAMAIS un `<rect>` "
+    "par maille (mesuré 27/12, lot C# 29 : deux carnets de 11,6 Mo, dont plus de 10 Mo de "
+    "SVG et 115 000 à 120 000 éléments `<rect>`, pour quatre et deux figures ; le premier "
+    "réécrit avec cette fusion, grille de la source, pèse 0,66 Mo, sorties texte "
+    "identiques). La grille "
+    "garde la résolution de la source (`np.linspace(…, 300)`, `np.meshgrid(…)`) : baisser "
+    "la résolution pour gagner de la place change la figure. La porte `notebook-size` "
+    "arrête un carnet exécuté plus lourd que 2 Mo (ou que le double de son jumeau "
+    "Python) ; la porte `figure-geometry` un fond peint à moitié ou une forme qui dépasse "
+    "l'image.\n")
 
 
 # The shared port doctrine stays, minus its copied-output comparison instructions and
@@ -8902,6 +8945,216 @@ def unmeasured_output_hits(built_cells: list, src_cells: list) -> list[tuple[int
             and not (i < len(src_cells) and _unmeasured_line(src_cells[i]))]
 
 
+# 27/12, CoursIA lot 29 (#34983, #34985): two C# ports wrote one `<rect>` per mesh of a
+# decision-boundary grid -- 11.6 Mo executed each (12 157 197 and 12 120 637 bytes), 10.2 Mo
+# and 10.1 Mo of it SVG, 115 221 and 120 032 `<rect>` -- for figures their Python twin
+# draws in notebooks of 0.9 Mo and 0.6 Mo. Measured the same day on CoursIA main
+# (dd42ca5e42c5, 3 066 notebooks): no Rust notebook exceeds 0.77 Mo (426), and 7 of 731 C#
+# notebooks exceed 2 Mo (2.7 to 5.9 Mo) beside Python twins of 0.14 to 0.65 Mo. The ceiling
+# is 2 Mo; it follows a twin that is itself heavier (raster images in its outputs), so a
+# faithful port of a heavy twin is not refused. MLC-07 re-executed the same day with its grid
+# runs merged (one `<path>` per class, grid of the source): 12 157 197 -> 688 495 bytes.
+NOTEBOOK_SIZE_MAX_BYTES = 2 * 1024 * 1024
+NOTEBOOK_SIZE_TWIN_FACTOR = 2
+# From this many `<rect>` in one cell a grid background is what weighs: the finding then
+# says so. Measured on lot 29: the grids hold 7 203 to 80 002 per cell; the axes and frames
+# of the same notebooks 2 to 17.
+_GRID_RECT_MIN = 500
+# A code cell is named in the finding from this weight of outputs on (measured on lot 29:
+# the grids 1294 Ko to 6838 Ko of SVG, a stream line a few bytes).
+_SIZE_CELL_MIN_BYTES = 16 * 1024
+
+
+def _svg_text(out: dict) -> str:
+    data = out.get("data") if isinstance(out, dict) else None
+    if not isinstance(data, dict):
+        return ""
+    svg = data.get("image/svg+xml")
+    return _text(svg) if isinstance(svg, (str, list)) else ""
+
+
+def notebook_size_gate(src_nb: Path, built_nb: Path) -> dict:
+    """`notebook-size`: an executed port does not weigh more than max(2 Mo, 2 x its Python
+    twin). Judged on the file the kernel wrote. When it fails, one finding per heaviest CODE
+    cell, saying how much of it is SVG and how many `<rect>` it holds: the idiom measured on
+    lot 29 is named in the remedy (`_GATE_FIX_TEXT`), never guessed from the count alone.
+
+    Never an empty finding list while cells can be named. When the cells hold a quarter of
+    the file at least beside the outputs of their code (a huge source, a piece of data
+    written into a cell, an attachment), the cells that weigh there are named whatever
+    their type, and the finding says that the weight is not in the outputs -- the remedy
+    of the outputs does not reach it. A file whose cells do not carry its weight says so
+    (`note`)."""
+    size = built_nb.stat().st_size
+    twin = src_nb.stat().st_size if src_nb.is_file() else 0
+    limit = max(NOTEBOOK_SIZE_MAX_BYTES, NOTEBOOK_SIZE_TWIN_FACTOR * twin)
+    detail = {"measured": True, "bytes": size, "limit": limit, "twin_bytes": twin,
+              "cells": [], "findings": []}
+    if size > limit:
+        try:
+            nb = json.loads(built_nb.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            nb = {}
+        heavy = []
+        for i, c in enumerate((nb or {}).get("cells") or []):
+            if not isinstance(c, dict):
+                continue
+            whole = len(json.dumps(c, ensure_ascii=False).encode("utf-8"))
+            if c.get("cell_type") != "code":
+                heavy.append({"cell": i, "type": str(c.get("cell_type")), "bytes": 0, "whole": whole,
+                              "svg_bytes": 0, "rects": 0})
+                continue
+            outs = c.get("outputs") or []
+            svg = "".join(_svg_text(o) for o in outs if isinstance(o, dict))
+            heavy.append({"cell": i, "type": "code",
+                          "bytes": len(json.dumps(outs, ensure_ascii=False).encode("utf-8")),
+                          "whole": whole, "svg_bytes": len(svg.encode("utf-8")),
+                          "rects": svg.count("<rect")})
+        weighed = sorted((h for h in heavy if h["bytes"]), key=lambda h: (-h["bytes"], h["cell"]))
+        # A cell of a few bytes of output is not where the weight is acted on: named from
+        # _SIZE_CELL_MIN_BYTES on, the heaviest first; never an empty finding list.
+        named = ([h for h in weighed if h["bytes"] >= _SIZE_CELL_MIN_BYTES][:REPO_GUARD_FINDINGS_MAX]
+                 or weighed[:1])
+        for h in heavy:
+            h["beside"] = h["whole"] - h["bytes"]
+        # what the cells hold beside the outputs of their code: their source, a piece of
+        # data written into them, attachments. Named when they hold a quarter of the file
+        # at least (a long source beside a heavy figure is not where the weight is), each
+        # cell when that is where its own weight is; the least output of a code cell is
+        # then not named for it (it says nothing of the weight).
+        beside = [h for h in heavy if h["beside"] >= _SIZE_CELL_MIN_BYTES and h["beside"] > h["bytes"]]
+        if 4 * sum(h["beside"] for h in beside) < size:
+            beside = []
+        beside.sort(key=lambda h: (-h["beside"], h["cell"]))
+        if beside and (not named or beside[0]["beside"] > named[0]["bytes"]):
+            named = [h for h in named if h["bytes"] >= _SIZE_CELL_MIN_BYTES]
+        named = (named + [h for h in beside if h not in named])[:REPO_GUARD_FINDINGS_MAX]
+        detail["cells"] = [h["cell"] for h in named]
+        detail["findings"] = [{"cell": h["cell"], "text": _size_cell_text_elsewhere(h) if h in beside
+                               else _size_cell_text(h)} for h in named]
+        if not named or 2 * sum(h["whole"] for h in heavy) < size:
+            detail["note"] = (f"les cellules du carnet exécuté pèsent "
+                              f"{sum(h['whole'] for h in heavy) // 1024} Ko ensemble pour un "
+                              f"fichier de {size // 1024} Ko : le poids est hors des cellules "
+                              f"(métadonnées du carnet)")
+    return {"gate": "notebook-size", "ok": size <= limit, "detail": detail}
+
+
+def _size_cell_text_elsewhere(h: dict) -> str:
+    text = f"cellule {h['cell']} ({h['type']}) : {h['whole'] // 1024} Ko dans la cellule"
+    if h["type"] == "code":
+        text += f", dont {h['bytes'] // 1024} Ko de sorties"
+    return text + (" : le poids est dans la source de la cellule ou dans une pièce jointe, "
+                   "pas dans les sorties")
+
+
+def _size_cell_text(h: dict) -> str:
+    text = f"cellule {h['cell']} : {h['bytes'] // 1024} Ko de sorties"
+    if h["svg_bytes"] >= 1024:
+        text += f", dont {h['svg_bytes'] // 1024} Ko de SVG"
+    if h["rects"]:
+        text += f", {h['rects']} éléments `<rect>`"
+    if h["rects"] >= _GRID_RECT_MIN:
+        text += " : un fond de grille écrit maille par maille pèse ce poids là"
+    return text
+
+
+# 27/12, CoursIA lot 29 (#34984, MLC-04b): the port pinned the culture in its first cell
+# with `CultureInfo.CurrentCulture` / `CurrentUICulture` and printed its computed values with
+# a decimal comma where its Python twin prints them with a point -- the independent verifier
+# rejected it. Replayed with this gate on the refused build (27/12): 46 values at the comma,
+# 38 of them printed by the twin at the point, in 6 cells out of 15 compared. The two other
+# builds of the lot pin `CultureInfo.DefaultThreadCurrentCulture` / `DefaultThreadCurrentUICulture`
+# and print their computed values at the point (60 and 11, read the same day on the executed
+# files); one notebook against two, the cause is not measured apart.
+# A number of the port at the comma whose digits the twin prints at the point, in the SAME
+# cell, is the culture of the thread; anything else at a comma is prose and is not judged.
+# A number is judged wherever it stands, before a point of prose as before a space (« La
+# moyenne vaut 3,14. »). A number grouped by thousands is compared digit to digit without
+# its separator: `1 234,56` (the space narrow or not) and `1.234,56` on the port's side,
+# `1 234.56` and `1,234.56` on the twin's. A comma that separates thousands (`1,234.56`,
+# `1,000 000`) is not a decimal comma. Review of 27/12 on ms#2484: the first pattern,
+# closed by `(?![\d.,])`, let a number followed by a point escape.
+_GROUP_SEP = " \u00a0\u202f"      # space, no-break space, narrow no-break space
+_COMMA_NUMBER_RE = re.compile(
+    rf"(?<![\d.,])(?:\d{{1,3}}(?:[{_GROUP_SEP}.]\d{{3}})+|\d+),\d+(?!\d|[.,]\d)")
+_POINT_NUMBER_RE = re.compile(
+    rf"(?<![\d.,])(?:\d{{1,3}}(?:[{_GROUP_SEP},]\d{{3}})+\.\d+|\d+\.\d+)(?!\d|[.,]\d)")
+_CULTURE_MAX_SHOWN = 3
+
+
+def _at_point(token: str, decimal: str, groups: str) -> str:
+    """A number read on either side, without its thousands separators: the same digits and
+    the same decimal part, to be compared."""
+    head, dec = token.rsplit(decimal, 1)
+    return re.sub(rf"[{groups}]", "", head) + "." + dec
+
+
+def _printed_text(c: dict) -> str:
+    """What a code cell PRINTS (stdout and results); stderr is left out -- it carries the
+    compiler warnings, whose coordinates are not numbers of the notebook."""
+    parts = []
+    for o in c.get("outputs") or []:
+        if not isinstance(o, dict):
+            continue
+        if o.get("output_type") == "stream" and o.get("name") != "stderr":
+            parts.append(_text(o.get("text")))
+        elif o.get("output_type") == "execute_result":
+            parts.append(_text((o.get("data") or {}).get("text/plain")))
+    return "\n".join(parts)
+
+
+def culture_decimal_gate(src_nb: Path, built_nb: Path) -> dict:
+    """`culture-decimal`: a number the port prints with a decimal comma where its Python
+    twin prints the same digits with a point, in the same cell. Judged on the file the
+    kernel wrote. A cell of the port is paired with the cell of the SAME INDEX of its twin:
+    true of every port that passes before the verifier, which compares cells one by one.
+    A cell is compared when the twin's is a code cell that prints text; a port whose cells
+    are not aligned with its twin's, or whose twin was never executed, compares nothing --
+    `measured` is then False: nothing compared is not an agreement (never a finding
+    either)."""
+    src_cells, built_cells = _cells(src_nb), _cells(built_nb)
+    hits = []
+    compared = 0
+    for i, c in enumerate(built_cells):
+        if not isinstance(c, dict) or c.get("cell_type") != "code" or i >= len(src_cells):
+            continue
+        twin_cell = src_cells[i]
+        twin_text = (_printed_text(twin_cell)
+                     if isinstance(twin_cell, dict) and twin_cell.get("cell_type") == "code" else "")
+        if not twin_text:
+            continue
+        compared += 1
+        printed = _printed_text(c)
+        commas = list(dict.fromkeys(m.group(0) for m in _COMMA_NUMBER_RE.finditer(printed)))
+        if not commas:
+            continue
+        twin = {_at_point(m.group(0), ".", f"{_GROUP_SEP},")
+                for m in _POINT_NUMBER_RE.finditer(twin_text)}
+        bad = [(x, _at_point(x, ",", f"{_GROUP_SEP}.")) for x in commas]
+        bad = [(x, y) for x, y in bad if y in twin]
+        if bad:
+            hits.append({"cell": i, "count": len(bad), "shown": bad[:_CULTURE_MAX_SHOWN]})
+    detail = {"measured": compared > 0,      # nothing compared is not an agreement
+              "compared": compared,
+              "cells": [h["cell"] for h in hits][:10],
+              "findings": [{"cell": h["cell"], "text": _culture_cell_text(h)}
+                           for h in hits][:REPO_GUARD_FINDINGS_MAX]}
+    if not compared:
+        detail["note"] = ("aucune cellule comparée : aucune cellule de code du port ne "
+                          "répond à une cellule de code du jumeau Python qui imprime du texte")
+    return {"gate": "culture-decimal", "ok": not hits, "detail": detail}
+
+
+def _culture_cell_text(h: dict) -> str:
+    at_comma = ", ".join(f"« {a} »" for a, _ in h["shown"])
+    at_point = ", ".join(f"« {b} »" for _, b in h["shown"])
+    more = f" ({h['count']} au total)" if h["count"] > len(h["shown"]) else ""
+    return (f"cellule {h['cell']} : {at_comma}{more} à virgule décimale, que le jumeau "
+            f"imprime au point : {at_point} — la culture du fil d'exécution est celle de la "
+            f"machine, pas la culture invariante")
+
+
 def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
               canon_version: str | None = None, repo: Path | None = None,
               rel: str | None = None, scratch: Path | None = None,
@@ -9013,6 +9266,10 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                            "text": f"cellule {i} : la sortie déclare une "
                                                    f"mesure non faite — « {line} »"}
                                           for i, line in um_hits][:REPO_GUARD_FINDINGS_MAX]}})
+    if create_mode and (_kernel_language(src_nb) or "").lower() == "python":
+        # 27/12 (lot 29): an executed port heavier than its ceiling never reaches the
+        # verifier with it -- the finding names the cells that weigh, the remedy the idiom.
+        gates.append(notebook_size_gate(src_nb, built_nb))
     if create_mode and repo is not None and rel and scratch is not None \
             and (repo / "scripts").is_dir():
         gates += repo_guard_gates(repo, rel, built_nb, scratch)
@@ -9036,6 +9293,11 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
             gates.extend(rust_figures_gates(src_nb, built_nb))
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb"):
+        # 27/12 (CoursIA lot 29, #35034): the 14 gates and the CI had passed a merged
+        # background closed on the diagonal (half of every panel painted) and three-panel
+        # figures wider than their image; the repo's coordinator read both on the render.
+        gates.append(csharp_figure_gate(built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -9051,6 +9313,12 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                                        f"une figure ({mime}), ce carnet "
                                                        f"n'en affiche aucune"}
                                               for i, mime in fl_hits][:REPO_GUARD_FINDINGS_MAX]}})
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (_kernel_language(src_nb) or "").lower() == "python":
+        # 27/12 (CoursIA lot 29, #34984): a C# port that prints computed values at the
+        # decimal comma is rejected by the verifier on every float. Rust prints a float
+        # with a point whatever the culture: charged on C# ports only.
+        gates.append(culture_decimal_gate(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (_kernel_language(src_nb) or "").lower() == "python":
         # The parity talk, C# direction (CoursIA#30919, PyDS-02): a C# port that names
@@ -9163,14 +9431,51 @@ def csharp_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
+def _figures_module():
+    """`nb_coder_figures.py`, beside this file: renderer-free checks on executed figures."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# 27/12, CoursIA lot 29 (#35034): the two figure rules charged on a C# port. Measured the
+# same day on every executed C# and Rust notebook of CoursIA (732 and 426 notebooks, 467 and
+# 301 SVG outputs): a background closed on the diagonal in 1 notebook -- MLC-07's first merge,
+# none once corrected -- and a shape past the image in 10 (14 cells; 9 and 12 cells once MLC-07
+# is corrected) and in 2 Rust notebooks (2 cells).
+# `axes-sans-graduations` is charged on C# since 27/12 (the CoursIA coordinator's call on
+# #34983/#34984: a named vertical axis with no number is blocking; tick steps unlike the
+# source's are not). On the same corpus it reads on 6 C# notebooks (10 cells) with a curve,
+# and the scatter and grid backgrounds it now also reads add none of them.
+# The other rules of `nb_coder_figures` -- a text past the image or overlapping, read from an
+# ESTIMATED text width -- would read on 33 and 33 notebooks: not charged here.
+CSHARP_FIGURE_RULES = ("fond-peint-a-moitie", "forme-hors-cadre", "axes-sans-graduations")
+
+
+def csharp_figure_gate(built_nb: Path) -> dict:
+    """`figure-geometry` (C#): a grid background whose runs close on the diagonal (a triangle
+    each, half the panel painted), a shape past the image (the browser cuts it), a named
+    vertical axis with no numeric graduation. Judged on the file the kernel wrote, on the SVG
+    it holds; a checker crash is explicitly unmeasured."""
+    try:
+        mod = _figures_module()
+        built = json.loads(built_nb.read_text(encoding="utf-8"))
+        found = [f for f in mod.figure_findings(built) if f.get("rule") in CSHARP_FIGURE_RULES]
+    except Exception as e:
+        return {"gate": "figure-geometry", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "figure-geometry", "ok": not found,
+            "detail": {"measured": True, "cells": sorted({f["cell"] for f in found})[:10],
+                       "findings": found[:REPO_GUARD_FINDINGS_MAX]}}
+
+
 def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
     """Measure figures and lesson defects; a checker crash is explicitly unmeasured."""
-    import importlib.util
     try:
-        spec = importlib.util.spec_from_file_location(
-            "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _figures_module()
         source = json.loads(src_nb.read_text(encoding="utf-8"))
         built = json.loads(built_nb.read_text(encoding="utf-8"))
         groups = [mod.figure_findings(built), mod.lesson_findings(source, built)]
@@ -12035,6 +12340,51 @@ _GATE_FIX_TEXT = {
                    "`display(new PlotSvg(svg.ToString()));`. Jamais une méthode d'affichage "
                    "vide, jamais la seule longueur du SVG, jamais `new PlotSvg(...);` posé en "
                    "instruction, jamais d'excuse « formateur non disponible »",
+    # 27/12, CoursIA lot 29 (#34983, #34985): one `<rect>` per mesh of a decision-boundary
+    # grid, 11.6 Mo executed each. The remedy is the idiom, not a lighter grid.
+    "notebook-size": "le carnet exécuté dépasse son plafond de taille (2 Mo ; le double du "
+                     "jumeau Python quand celui-ci pèse plus) : allège les sorties des "
+                     "cellules nommées sans retirer aucune figure ni aucun résultat. Quand "
+                     "une cellule nommée est dite « dans la cellule », le poids est dans sa "
+                     "source ou dans une pièce jointe, pas dans ses sorties : fais comme le "
+                     "jumeau Python, qui tient sous le plafond (une donnée lue où il la lit, "
+                     "jamais recopiée dans une cellule). Pour "
+                     "une figure à fond de grille (frontière de décision, carte de "
+                     "prédictions), jamais un `<rect>` par maille : sur chaque ligne, "
+                     "fusionne les mailles voisines de même classe en UN rectangle, et "
+                     "écris tous les rectangles d'une classe dans UN seul `<path fill=\"#D73027\" "
+                     "shape-rendering=\"crispEdges\" d=\"M…H…V…H…Z…\"/>` (un `d` = la "
+                     "concaténation des rectangles de la classe, chacun fermé par ses quatre "
+                     "côtés `M x0 y H x1 V y' H x0 Z`) ; la grille garde la "
+                     "résolution de la source (règle GRILLE)",
+    # 27/12, CoursIA lot 29 (#35034), read on the rendered figures by the repo's coordinator:
+    # a merged background closed after one H and one V (a triangle per run, half the panel
+    # painted), and three-panel figures wider than their image. Neither the 14 gates nor
+    # the CI had seen either.
+    "figure-geometry": "corrige la géométrie des figures SVG. Un fond de grille ferme chacun "
+                       "de ses rectangles par ses quatre côtés : `M x0 y H x1 V y' H x0 Z` ; "
+                       "`M x0 y H x1 V y' Z` referme en diagonale, c'est un triangle, la "
+                       "moitié du rectangle est peinte. Aucune forme ne dépasse l'image, le "
+                       "navigateur la coupe : accorde la largeur des panneaux, leur pas et "
+                       "celle de l'image (marge + n × largeur + (n − 1) × écart + marge = "
+                       "largeur de l'image). Chaque axe porte ses graduations chiffrées : une "
+                       "figure dont l'axe vertical est nommé sans aucun nombre ne se lit pas "
+                       "(règle `axes-sans-graduations`). Les sorties ne se retouchent jamais à "
+                       "la main : une figure ne revient juste que par la ré-exécution",
+    # 27/12, CoursIA lot 29 (#34984): 42 computed values printed at the decimal comma by a
+    # port that pinned `CultureInfo.CurrentCulture` alone. The two ports of the lot that
+    # pin `DefaultThreadCurrentCulture` print at the point.
+    "culture-decimal": "des valeurs calculées sont imprimées avec une virgule décimale là où "
+                       "le jumeau Python imprime un point : la culture du fil d'exécution "
+                       "est celle de la machine. Dans la PREMIÈRE cellule de code, pose "
+                       "`CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;` "
+                       "et `CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;` "
+                       "— ne les remplace pas par `CultureInfo.CurrentCulture = …` et "
+                       "`CurrentUICulture = …` seuls : le carnet du lot 29 qui les posait seuls a "
+                       "imprimé ses valeurs à virgule — et "
+                       "chaque cellule qui utilise `CultureInfo` porte `using System.Globalization;`. "
+                       "Les sorties ne se retouchent jamais à la main : les valeurs ne "
+                       "reviennent au point que par la ré-exécution",
 }
 
 

@@ -32,6 +32,7 @@ import {
 	normalizeGitRoot,
 	resolveGitAncestryCacheTtlMs,
 	resolveGitAncestryTimeoutMs,
+	resolveMainCloneOf,
 } from '../git-ancestry.js';
 
 const git = (cwd: string, args: string[]): string =>
@@ -146,5 +147,54 @@ describe('#5825 — env bounds', () => {
 		expect(resolveGitAncestryCacheTtlMs('-1')).toBe(300000);
 		expect(resolveGitAncestryCacheTtlMs('0')).toBe(0);
 		expect(resolveGitAncestryCacheTtlMs('60000')).toBe(60000);
+	});
+});
+
+describe('#5232 — resolveMainCloneOf', () => {
+	test('a main clone is its own main clone', async () => {
+		await expect(resolveMainCloneOf(superRepo)).resolves.toEqual({
+			root: normalizeGitRoot(superRepo),
+			relation: 'main-clone',
+			via: [],
+		});
+	});
+
+	test('a linked worktree resolves to the main worktree', async () => {
+		await expect(resolveMainCloneOf(join(tmp, 'wt-super'))).resolves.toEqual({
+			root: normalizeGitRoot(superRepo),
+			relation: 'worktree',
+			via: [`worktree of ${normalizeGitRoot(superRepo)}`],
+		});
+	});
+
+	test('a submodule resolves to its superproject', async () => {
+		await expect(resolveMainCloneOf(sub)).resolves.toEqual({
+			root: normalizeGitRoot(superRepo),
+			relation: 'submodule',
+			via: [`submodule of ${normalizeGitRoot(superRepo)}`],
+		});
+	});
+
+	test('a worktree of a submodule resolves to the topmost ancestor, with the whole chain in via', async () => {
+		await expect(resolveMainCloneOf(join(tmp, 'wt-sub'))).resolves.toEqual({
+			root: normalizeGitRoot(superRepo),
+			relation: 'submodule',
+			via: [
+				`worktree of ${normalizeGitRoot(sub)}`,
+				`submodule of ${normalizeGitRoot(superRepo)}`,
+			],
+		});
+	});
+
+	test('a subdirectory resolves to the main clone above its checkout (unlike listGitAncestors)', async () => {
+		await expect(resolveMainCloneOf(join(superRepo, 'docs'))).resolves.toMatchObject({ root: normalizeGitRoot(superRepo), relation: 'main-clone' });
+		await expect(resolveMainCloneOf(join(tmp, 'wt-super', 'docs'))).resolves.toMatchObject({ root: normalizeGitRoot(superRepo), relation: 'worktree' });
+		await expect(resolveMainCloneOf(join(sub, 'src'))).resolves.toMatchObject({ root: normalizeGitRoot(superRepo), relation: 'submodule' });
+	});
+
+	test('a path outside any repository, a missing path or a spent budget yields null, never a throw', async () => {
+		await expect(resolveMainCloneOf(plain)).resolves.toBeNull();
+		await expect(resolveMainCloneOf(join(tmp, 'does-not-exist'))).resolves.toBeNull();
+		await expect(resolveMainCloneOf(superRepo, { deadlineAt: Date.now() - 1 })).resolves.toBeNull();
 	});
 });

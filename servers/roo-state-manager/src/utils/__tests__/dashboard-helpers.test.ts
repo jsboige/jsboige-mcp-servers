@@ -380,7 +380,13 @@ describe('sendStructuredMentionNotificationsAsync', () => {
 			return { exec };
 		});
 		vi.doMock('../server-helpers.js', () => ({ getSharedStatePath: () => '/shared-state' }));
-		vi.doMock('../message-helpers.js', () => ({ getLocalMachineId: () => 'myia-po-2025' }));
+		// #5411 — the structured sender now parses from/to with the REAL
+		// parseMachineWorkspace (self-mention guard): keep the actual module and
+		// override only getLocalMachineId.
+		vi.doMock('../message-helpers.js', async (importOriginal) => {
+			const actual = await importOriginal<typeof import('../message-helpers.js')>();
+			return { ...actual, getLocalMachineId: () => 'myia-po-2025' };
+		});
 		vi.doMock('@vibesync/core/utils/logger', () => ({
 			createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() })
 		}));

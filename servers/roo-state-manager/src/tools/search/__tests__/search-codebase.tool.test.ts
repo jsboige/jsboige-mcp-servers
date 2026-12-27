@@ -774,14 +774,14 @@ describe('search-codebase.tool', () => {
 		// tests-rank-reranking (po-2024 c.194, GO ai-01 c.197) — test-files-rank-above-source re-ranking (malus B + diversification A)
 		// text-embedding-3-small scores descriptive test titles higher than the source they
 		// test (natural-language intent vs syntactic noise). Two post-retrieval correctives:
-		// B = test-file malus (×0.95), A = per-file diversification cap (2 chunks/file) +
+		// B = test-file malus (×0.85 — #5820 PR 1; ×0.95 until 2026-12-27), A = per-file diversification cap (2 chunks/file) +
 		// over-fetch so backfill has cross-file candidates to draw from.
 		// ============================================================
 
 		describe('handleCodebaseSearch - test-file re-ranking (tests-rank-reranking)', () => {
-			test('B — source outranks a higher-scoring test file after the ×0.95 malus', async () => {
+			test('B — source outranks a higher-scoring test file after the ×0.85 malus', async () => {
 				// Raw cosine: test 0.72 > source 0.70 (the measured asymmetry). After malus the
-				// test drops to 0.684 < 0.70 → the source must take rank 1, the test rank 2,
+				// test drops to 0.612 < 0.70 → the source must take rank 1, the test rank 2,
 				// and the test's exposed score must be the adjusted value (not the raw 0.72).
 				mockQdrant.query.mockResolvedValue({
 					points: [
@@ -795,7 +795,7 @@ describe('search-codebase.tool', () => {
 				expect(parsed.status).toBe('success');
 				expect(parsed.results[0].file_path).toBe('src/services/foo.ts');
 				expect(parsed.results[1].file_path).toBe('src/__tests__/foo.test.ts');
-				expect(parsed.results[1].score).toBeCloseTo(0.684, 5);
+				expect(parsed.results[1].score).toBeCloseTo(0.612, 5);
 				expect(parsed.test_file_malus_applied).toBe(1);
 			});
 
@@ -852,7 +852,7 @@ describe('search-codebase.tool', () => {
 
 				const result = await handleCodebaseSearch({ query: 'widget', workspace: '/ws' });
 				const parsed = JSON.parse(result.content[0].text);
-				// spec at 0.80 → malused to 0.76 < source 0.78 → source ranks first.
+				// spec at 0.80 → malused to 0.68 < source 0.78 → source ranks first.
 				expect(parsed.results[0].file_path).toBe('src/widget.ts');
 				expect(parsed.test_file_malus_applied).toBe(1);
 			});
@@ -871,23 +871,55 @@ describe('search-codebase.tool', () => {
 
 				const result = await handleCodebaseSearch({ query: 'widget probe', workspace: '/ws' });
 				const parsed = JSON.parse(result.content[0].text);
-				// manual script at 0.80 → malused to 0.76 < source 0.78 → source ranks first.
+				// manual script at 0.80 → malused to 0.68 < source 0.78 → source ranks first.
 				expect(parsed.results[0].file_path).toBe('src/widget.ts');
 				expect(parsed.test_file_malus_applied).toBe(1);
 			});
 
+			test('test-file detection covers Python test files — test_*.py and *_test.py (#5820)', async () => {
+				// pytest names its files test_*.py / *_test.py: no `.test.`/`.spec.` suffix,
+				// no `__tests__` dir — they ranked as source (measured 26/12 on p4 of #5820:
+				// three scripts/testing/python/test_*.py at full score filled the page of 3
+				// above the organ the query asked for). Same anchoring as tests/manual/.
+				mockQdrant.query.mockResolvedValue({
+					points: [
+						{ score: 0.80, payload: { filePath: 'scripts\\testing\\python\\test_organ.py', codeChunk: 'def test_organ_exits_two():', startLine: 1, endLine: 1 } },
+						{ score: 0.79, payload: { filePath: 'tests\\unit\\test_foo.py', codeChunk: 'def test_foo():', startLine: 1, endLine: 1 } },
+						{ score: 0.78, payload: { filePath: 'tests\\unit\\organ_test.py', codeChunk: 'def test_organ():', startLine: 1, endLine: 1 } },
+						{ score: 0.70, payload: { filePath: 'scripts\\diagnostic\\check-organ.py', codeChunk: 'def main():', startLine: 1, endLine: 5 } },
+						// Not test files by name: a module that merely starts with "test" or holds it inside its name.
+						{ score: 0.69, payload: { filePath: 'scripts\\diagnostic\\testbed.py', codeChunk: 'BED = 1', startLine: 1, endLine: 1 } },
+						{ score: 0.68, payload: { filePath: 'scripts\\diagnostic\\latest_run.py', codeChunk: 'RUN = 1', startLine: 1, endLine: 1 } }
+					]
+				});
+
+				const result = await handleCodebaseSearch({ query: 'organ exit code', workspace: '/ws', limit: 6 });
+				const parsed = JSON.parse(result.content[0].text);
+				const byPath = Object.fromEntries(parsed.results.map((r: any) => [r.file_path, r.score]));
+				// The three Python test files take the malus (0.80 → 0.68) and sit BELOW the
+				// organ script at 0.70; the two non-test modules keep their raw score.
+				expect(parsed.results[0].file_path).toBe('scripts\\diagnostic\\check-organ.py');
+				expect(parsed.results[0].score).toBe(0.70);
+				expect(byPath['scripts\\testing\\python\\test_organ.py']).toBeCloseTo(0.68, 5);
+				expect(byPath['tests\\unit\\test_foo.py']).toBeCloseTo(0.6715, 5);
+				expect(byPath['tests\\unit\\organ_test.py']).toBeCloseTo(0.663, 5);
+				expect(byPath['scripts\\diagnostic\\testbed.py']).toBe(0.69);
+				expect(byPath['scripts\\diagnostic\\latest_run.py']).toBe(0.68);
+				expect(parsed.test_file_malus_applied).toBe(3);
+			});
+
 			test('min_score is re-applied on the post-malus score — a borderline test hit is dropped', async () => {
 				// Qdrant filters on the RAW score (score_threshold). A test file at raw 0.71
-				// passes a 0.70 raw threshold, but the ×0.95 malus drops it to 0.6745 < 0.70.
+				// passes a 0.70 raw threshold, but the ×0.85 malus drops it to 0.6035 < 0.70.
 				// Without re-applying min_score on the adjusted score, this hit would be returned
-				// with score 0.6745 while the response announces min_score_used: 0.70 — a
+				// with score 0.6035 while the response announces min_score_used: 0.70 — a
 				// self-contradiction (CHANGES_REQUESTED ai-01 on PR #972). The borderline test
-				// must be ABSENT; a clear test (raw 0.80 → 0.76) and a source must remain, proving
+				// must be ABSENT; a clear test (raw 0.90 → 0.765) and a source must remain, proving
 				// the filter is surgical, not a blanket removal of test files.
 				mockQdrant.query.mockResolvedValue({
 					points: [
 						{ score: 0.71, payload: { filePath: 'src/__tests__/borderline.test.ts', codeChunk: "test('borderline', () => {})", startLine: 1, endLine: 3 } },
-						{ score: 0.80, payload: { filePath: 'src/__tests__/clear.test.ts', codeChunk: "test('clear', () => {})", startLine: 1, endLine: 3 } },
+						{ score: 0.90, payload: { filePath: 'src/__tests__/clear.test.ts', codeChunk: "test('clear', () => {})", startLine: 1, endLine: 3 } },
 						{ score: 0.72, payload: { filePath: 'src/services/foo.ts', codeChunk: 'export function foo() {}', startLine: 10, endLine: 12 } }
 					]
 				});
@@ -897,9 +929,9 @@ describe('search-codebase.tool', () => {
 				expect(parsed.status).toBe('success');
 				expect(parsed.min_score_used).toBe(0.70);
 				const paths = parsed.results.map((r: any) => r.file_path);
-				// The borderline test (raw 0.71 → 0.6745) falls below the announced threshold → absent.
+				// The borderline test (raw 0.71 → 0.6035) falls below the announced threshold → absent.
 				expect(paths).not.toContain('src/__tests__/borderline.test.ts');
-				// The clear test (raw 0.80 → 0.76) and the source survive the threshold.
+				// The clear test (raw 0.90 → 0.765) and the source survive the threshold.
 				expect(paths).toContain('src/__tests__/clear.test.ts');
 				expect(paths).toContain('src/services/foo.ts');
 				// Invariant: no returned result contradicts its own announced min_score_used.
@@ -914,7 +946,7 @@ describe('search-codebase.tool', () => {
 		// tests/fixtures/** captures embed source code as JSON strings, so they match
 		// code queries as well as the code itself and outrank the original (measured
 		// ai-01 2026-08-19: fixture 0.702 / test 0.696 / fixture 0.696 all above the
-		// real source). Fixture malus ×0.8 (stronger than test ×0.95 — a fixture is
+		// real source). Fixture malus ×0.8 (stronger than test ×0.95 at the time — a fixture is
 		// never the actionable answer), multiplicative when both classifications hit,
 		// and the JSON-container line fields ("1-1") are omitted as non-navigable.
 		// ============================================================
@@ -922,8 +954,9 @@ describe('search-codebase.tool', () => {
 		describe('handleCodebaseSearch - fixture-file re-ranking (#3172)', () => {
 			test('repro — two fixtures + a test outranking the source all sink below it after the malus', async () => {
 				// Exact shape of the ai-01 repro (limit 3): fixture 0.702 and 0.696 embed the
-				// source as JSON, test 0.6961 describes it, source sits at 0.65. Adjusted:
-				// test 0.6613 > source 0.65 > fixture 0.5616 — the source must rank ABOVE
+				// source as JSON, test 0.6961 describes it, source sits at 0.65. Adjusted at
+				// the ×0.95 of the day: test 0.6613 > source 0.65 > fixture 0.5616 — the source
+				// must rank ABOVE
 				// both fixtures, which the raw cosine ordering denied.
 				mockQdrant.query.mockResolvedValue({
 					points: [
@@ -938,13 +971,16 @@ describe('search-codebase.tool', () => {
 				const parsed = JSON.parse(result.content[0].text);
 				expect(parsed.status).toBe('success');
 				const paths = parsed.results.map((r: any) => r.file_path);
-				// Source ranks above both fixtures (rank 2 here, behind the malused test).
+				// Source ranks above both fixtures (rank 1 since #5820 PR 1: the malused test,
+				// 0.6961 × 0.85 = 0.5917, sinks below the 0.65 source too; it was rank 2 at ×0.95).
 				const sourceIdx = paths.indexOf('mcps\\internal\\servers\\roo-state-manager\\src\\tools\\view-conversation-tree.ts');
-				expect(sourceIdx).toBe(1);
+				expect(sourceIdx).toBe(0);
+				expect(paths[1]).toBe('mcps\\internal\\servers\\roo-state-manager\\src\\tools\\smart-truncation\\__tests__\\content-truncator.test.ts');
 				expect(paths.indexOf('mcps\\internal\\servers\\roo-state-manager\\tests\\fixtures\\real-tasks\\ac8aa7b4\\api_conversation_history.json')).toBe(2);
 				// The second fixture (0.696 × 0.8 = 0.5568) falls off the limit-3 slice.
 				expect(paths).not.toContain('mcps\\internal\\servers\\roo-state-manager\\tests\\fixtures\\real-tasks\\ac8aa7b4\\ui_messages.json');
-				// Adjusted scores surface: fixture 0.702 × 0.8 = 0.5616.
+				// Adjusted scores surface: test 0.6961 × 0.85, fixture 0.702 × 0.8 = 0.5616.
+				expect(parsed.results[1].score).toBeCloseTo(0.591685, 5);
 				expect(parsed.results[2].score).toBeCloseTo(0.5616, 5);
 				expect(parsed.fixture_malus_applied).toBe(1);
 				expect(parsed.test_file_malus_applied).toBe(1);
@@ -1030,7 +1066,7 @@ describe('search-codebase.tool', () => {
 				const paths = parsed.results.map((r: any) => r.file_path);
 
 				// The code hit the query was actually about now leads. Since #2609 step 5(a)
-				// the manual .js is a test file (×0.95 → 0.80316), so the defining .ts source
+				// the manual .js is a test file (×0.85 → 0.71862), so the defining .ts source
 				// (0.82117, unmalused) takes rank 0 and the manual script follows at rank 1.
 				expect(paths[0]).toBe('mcps\\internal\\servers\\roo-state-manager\\src\\tools\\tool-definitions.ts');
 				expect(paths[1]).toBe('mcps\\internal\\servers\\roo-state-manager\\tests\\manual\\validate-batch-handlers.js');
@@ -1534,7 +1570,8 @@ describe('search-codebase.tool', () => {
 
 			test('live shape — the defining source leads; the tools-list script stays below; data/build sinks after their malus', async () => {
 				// Raw scores = measured response ÷ the malus where one applied, so the
-				// ADJUSTED values reproduce the live run (0.7607 / 0.7587 / 0.7484 /
+				// ADJUSTED values reproduce the live run (0.7607 / 0.7587 / 0.7484 / — the test
+				// file at the malus of the day, ×0.95; 0.6408 since #5820 PR 1, order unchanged —
 				// 0.7162 / 0.5914 / 0.5781 / 0.5204 / 0.5185).
 				mockQdrant.query.mockResolvedValue({
 					points: [
@@ -1574,7 +1611,7 @@ describe('search-codebase.tool', () => {
 				expect(paths.filter((p: string) => p.endsWith('audit-table-2026-07-21.json'))).toHaveLength(1);
 				expect(parsed.overlapping_chunks_merged).toBe(1);
 				// Malus arithmetic agrees with the rendering (single source of truth).
-				expect(parsed.results[3].score).toBeCloseTo(0.7162, 4);   // test ×0.95
+				expect(parsed.results[3].score).toBeCloseTo(0.6408, 4);   // test ×0.85 (#5820 PR 1)
 				expect(parsed.results[4].score).toBeCloseTo(0.5914, 4);   // data ×0.75 (single copy)
 				expect(parsed.results[5].score).toBeCloseTo(0.5204, 4);   // build ×0.7
 				expect(parsed.results[6].score).toBeCloseTo(0.5185, 4);   // build ×0.7
@@ -3489,7 +3526,14 @@ describe('#3344 transport resilience + hash convergence', () => {
 	// #5824 — directory_prefix on a bounded pool: enlarged retry, thin-match warning
 	// ============================================================
 	describe('handleCodebaseSearch - directory_prefix on a bounded pool (#5824)', () => {
+		let prevSeatSearchTimeout: string | undefined;
 		beforeEach(() => {
+			// #2485 — tests/setup-env.ts loads the seat's .env. A seat that pins
+			// QDRANT_SEARCH_TIMEOUT_MS (120 000 ms on po-2024) makes the widened retry's own
+			// delay exceed the 50 s default deadline, so the retry is skipped and the tests
+			// that expect it read one query. Cleared here; the seat shape is pinned below.
+			prevSeatSearchTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
 			process.env.EMBEDDING_API_KEY = 'test-key';
 			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 1000 });
 			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
@@ -3499,6 +3543,8 @@ describe('#3344 transport resilience + hash convergence', () => {
 
 		afterEach(() => {
 			delete process.env.EMBEDDING_API_KEY;
+			if (prevSeatSearchTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevSeatSearchTimeout;
 			resetCodebaseEmbeddingBreaker();
 		});
 
@@ -3508,8 +3554,8 @@ describe('#3344 transport resilience + hash convergence', () => {
 		});
 
 		test('a prefix that empties the first pool retries once over the over-fetch cap and returns the hits found there', async () => {
-			// limit 6 -> first pool queryLimit = min(max(18, 60), 500) = 60; the retry
-			// goes to PREFIX_OVERFETCH_CAP = 500.
+			// limit 6 -> first pool queryLimit = min(max(300, 60), 500) = 300, the lot of a call
+			// that carries a directory_prefix (#5820 PR 1); the retry goes to PREFIX_OVERFETCH_CAP = 500.
 			mockQdrant.query
 				.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
 				.mockResolvedValueOnce({
@@ -3530,7 +3576,7 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(parsed.directory_prefix_filter).toMatchObject({
 				prefix: 'docs',
 				query_limit: 500,
-				retried_from_query_limit: 60,
+				retried_from_query_limit: 300,
 				candidates_matched: 2,
 				candidates_filtered_out: 1,
 			});
@@ -3548,12 +3594,12 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(mockQdrant.query).toHaveBeenCalledTimes(2);
 			expect(parsed.directory_prefix_filter).toMatchObject({
 				query_limit: 500,
-				retried_from_query_limit: 60,
+				retried_from_query_limit: 300,
 				candidates_matched: 0,
 				candidates_filtered_out: 2,
 			});
 			expect(parsed.directory_prefix_warning).toMatch(/excluded all 2 candidate/);
-			expect(parsed.directory_prefix_warning).toMatch(/retried from 60/);
+			expect(parsed.directory_prefix_warning).toMatch(/retried from 300/);
 		});
 
 		test('a widened retry that throws keeps the first bounded pool as the answer instead of returning the error', async () => {
@@ -3576,7 +3622,7 @@ describe('#3344 transport resilience + hash convergence', () => {
 				expect(mockQdrant.query.mock.calls[2][1].limit).toBe(500);
 				// The report is the one of the FIRST pool: no widened pool was served.
 				expect(parsed.directory_prefix_filter).toMatchObject({
-					query_limit: 60,
+					query_limit: 300,
 					candidates_matched: 0,
 					candidates_filtered_out: 2,
 					retry_failed: { limit: 500, mode: 'qdrant_unreachable' },
@@ -3587,6 +3633,118 @@ describe('#3344 transport resilience + hash convergence', () => {
 				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) failed \(qdrant_unreachable\), result kept from the first pool/);
 			} finally {
 				vi.unstubAllGlobals();
+			}
+		});
+		test('a widened retry is not started when the time left before the deadline is under its own delay (review P3-2)', async () => {
+			// The retry's own delay is QDRANT_SEARCH_TIMEOUT_MS (30 s by default); with a
+			// 20 s deadline, ~20 s are left at the gate - under 30 s. The widened query
+			// could not finish before the deadline response, which would replace the
+			// first pool: not started, the first pool stays the answer.
+			const prevTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			const prevDeadline = process.env.CODEBASE_SEARCH_DEADLINE_MS;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '30000';
+			process.env.CODEBASE_SEARCH_DEADLINE_MS = '20000';
+			try {
+				mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] });
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				expect(result.isError).not.toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				expect(parsed.results_count).toBe(0);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+				expect(parsed.directory_prefix_filter).toMatchObject({
+					query_limit: 300,
+					candidates_matched: 0,
+					candidates_filtered_out: 2,
+					retry_skipped: { limit: 500, own_delay_ms: 30000 },
+				});
+				const skipped = parsed.directory_prefix_filter.retry_skipped;
+				expect(skipped.remaining_ms).toBeGreaterThan(0);
+				expect(skipped.remaining_ms).toBeLessThanOrEqual(20000);
+				expect(parsed.directory_prefix_filter.retried_from_query_limit).toBeUndefined();
+				expect(parsed.directory_prefix_filter.retry_failed).toBeUndefined();
+				expect(parsed.directory_prefix_warning).toMatch(/excluded all 2 candidate/);
+				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) was not started/);
+				expect(parsed.directory_prefix_warning).toMatch(/result kept from the first pool/);
+			} finally {
+				if (prevTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS; else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevTimeout;
+				if (prevDeadline === undefined) delete process.env.CODEBASE_SEARCH_DEADLINE_MS; else process.env.CODEBASE_SEARCH_DEADLINE_MS = prevDeadline;
+			}
+		});
+
+		test('a seat QDRANT_SEARCH_TIMEOUT_MS above the default deadline skips the widened retry (#2485)', async () => {
+			// po-2024's .env pins 120 000 ms: the widened retry's own delay (120 s) exceeds the
+			// 50 s default deadline, so it is not started and the first pool stays the answer.
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '120000';
+			mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] });
+
+			const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+			expect(parsed.directory_prefix_filter.retry_skipped).toMatchObject({ limit: 500, own_delay_ms: 120000 });
+			expect(parsed.directory_prefix_filter.retry_skipped.remaining_ms).toBeLessThanOrEqual(50000);
+		});
+
+		test('a failing widened retry whose failure probe hangs is capped at 2 s and keeps the first pool (review P3-2)', async () => {
+			// The probe never answers: uncapped, the classifier's /healthz (5 s timeout)
+			// held the answer past a short deadline and the deadline response replaced
+			// the first pool. The race resolves `unknown` at 2 s instead.
+			const prevTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '30000';
+			vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+			const started = Date.now();
+			try {
+				mockQdrant.query
+					.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
+					.mockRejectedValue(Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' }));
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				const elapsed = Date.now() - started;
+				expect(result.isError).not.toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('success');
+				expect(parsed.results_count).toBe(0);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(3);
+				expect(parsed.directory_prefix_filter).toMatchObject({
+					query_limit: 300,
+					retry_failed: { limit: 500, mode: 'unknown' },
+				});
+				expect(parsed.directory_prefix_filter.retried_from_query_limit).toBeUndefined();
+				expect(parsed.directory_prefix_warning).toMatch(/widened retry over 500 candidate\(s\) failed \(unknown\), result kept from the first pool/);
+				// 400 ms transport backoff + 2 s probe cap; the uncapped /healthz probe
+				// would have held the answer ~5.4 s.
+				expect(elapsed).toBeGreaterThanOrEqual(2400);
+				expect(elapsed).toBeLessThan(4000);
+			} finally {
+				vi.unstubAllGlobals();
+				if (prevTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS; else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevTimeout;
+			}
+		});
+
+		test('a deadline that falls during the widened retry names the qdrant_query phase (review P3-1)', async () => {
+			// Own delay 1 s, deadline 2 s: the gate lets the retry start; the retry query
+			// never answers, so the deadline fires while it runs. Before the fix the phase
+			// still read post_processing and the caller got status `unknown`.
+			const prevTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			const prevDeadline = process.env.CODEBASE_SEARCH_DEADLINE_MS;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '1000';
+			process.env.CODEBASE_SEARCH_DEADLINE_MS = '2000';
+			try {
+				mockQdrant.query
+					.mockResolvedValueOnce({ points: [wsPoint('src/a.ts', 0.9), wsPoint('src/b.ts', 0.89)] })
+					.mockImplementation(() => new Promise(() => {}));
+
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs', limit: 6 });
+				expect(result.isError).toBe(true);
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.status).toBe('qdrant_backend_slow');
+				expect(parsed.phase).toBe('qdrant_query');
+				expect(parsed.deadline_ms).toBe(2000);
+				expect(mockQdrant.query).toHaveBeenCalledTimes(2);
+			} finally {
+				if (prevTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS; else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevTimeout;
+				if (prevDeadline === undefined) delete process.env.CODEBASE_SEARCH_DEADLINE_MS; else process.env.CODEBASE_SEARCH_DEADLINE_MS = prevDeadline;
 			}
 		});
 
@@ -3629,6 +3787,80 @@ describe('#3344 transport resilience + hash convergence', () => {
 			const parsed = JSON.parse(result.content[0].text);
 			expect(parsed.directory_prefix_filter).toMatchObject({ candidates_matched: 5, candidates_filtered_out: 19 });
 			expect(parsed.directory_prefix_warning).toBeUndefined();
+		});
+	});
+
+	// ============================================================
+	// #5820 PR 1 — the candidate lot no longer follows the page
+	// Census of 20/12 on the served collection: 27 of 66 recorded calls missed their target;
+	// for the 10 replayed, the target WAS indexed and tests, docs or a file quoting it sat
+	// above it in a lot of `min(3 × limit, 50)` (9 to 45 candidates). The re-ranking only
+	// orders what the lot holds.
+	// ============================================================
+	describe('handleCodebaseSearch - candidate lot (#5820 PR 1)', () => {
+		beforeEach(() => {
+			process.env.EMBEDDING_API_KEY = 'test-key';
+			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 1000 });
+			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
+			resetCodebaseEmbeddingBreaker();
+			resetCodebaseEmbeddingClient();
+		});
+
+		afterEach(() => {
+			delete process.env.EMBEDDING_API_KEY;
+			resetCodebaseEmbeddingBreaker();
+		});
+
+		const wsPoint = (filePath: string, score = 0.8) => ({
+			score,
+			payload: { filePath, codeChunk: `chunk of ${filePath}`, startLine: 1, endLine: 2 }
+		});
+
+		test('the lot is 150 whatever the page asked — 3, 15 or 50', async () => {
+			for (const limit of [3, 15, 50]) {
+				mockQdrant.query.mockClear();
+				mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.9)] });
+				const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', limit });
+				expect(JSON.parse(result.content[0].text).status).toBe('success');
+				// Every vector query of the call (main corpus, supplement) is bounded by the lot.
+				expect(mockQdrant.query.mock.calls.length).toBeGreaterThan(0);
+				for (const [, opts] of mockQdrant.query.mock.calls) {
+					expect(opts.limit).toBe(150);
+				}
+			}
+		});
+
+		test('a call that carries a directory_prefix gets 300', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [wsPoint('scripts/git/a.py', 0.9), ...Array.from({ length: 6 }, (_, i) => wsPoint(`src/f${i}.ts`))]
+			});
+			const result = await handleCodebaseSearch({ query: 'scripts git', workspace: '/ws', directory_prefix: 'scripts/git', limit: 8 });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual(['scripts/git/a.py']);
+			expect(mockQdrant.query.mock.calls[0][1].limit).toBe(300);
+			expect(parsed.directory_prefix_filter).toMatchObject({ query_limit: 300, candidates_matched: 1, candidates_filtered_out: 6 });
+		});
+
+		test('a target beyond the old lot of its page is a candidate, and the malus does the rest (p39 of #5820)', async () => {
+			// 60 test files, 2 chunks each, at 0.80 — then the organ script at 0.70: raw rank
+			// 121. Before #5820 a page of 15 drew 45 candidates: the script was never one.
+			// In a lot of 150 it is, and 0.80 × 0.85 = 0.68 leaves it first of the page.
+			mockQdrant.query.mockResolvedValue({
+				points: [
+					...Array.from({ length: 60 }, (_, i) => wsPoint(`src/__tests__/t${i}.test.ts`, 0.80)),
+					...Array.from({ length: 60 }, (_, i) => wsPoint(`src/__tests__/t${i}.test.ts`, 0.79)),
+					wsPoint('scripts/hooks/guard-credential-read.js', 0.70)
+				]
+			});
+
+			const result = await handleCodebaseSearch({ query: 'PowerShell envelope recognition guard-credential-read hook', workspace: '/ws' });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results_count).toBe(15);
+			expect(parsed.results[0].file_path).toBe('scripts/hooks/guard-credential-read.js');
+			expect(parsed.results[0].score).toBe(0.70);
+			expect(parsed.test_file_malus_applied).toBe(14);
 		});
 	});
 

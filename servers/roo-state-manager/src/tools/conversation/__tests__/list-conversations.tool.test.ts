@@ -1372,12 +1372,14 @@ describe('list-conversations', () => {
       expect(conversations.map((c: any) => c.source).sort()).toEqual(['claude', 'roo', 'zoo']);
     });
 
-    it('the default source (no argument) is roo — the allow-list is roo+zoo', async () => {
-      await listConversationsTool.handler({}, new Map());
-      expect(mockLoadPgConversationTier).toHaveBeenCalledWith(
-        expect.objectContaining({ harness: ['roo', 'zoo'] }),
-        expect.anything(),
-      );
+    it('the default source (no argument) is all (#5844) — NO allow-list rides the query', async () => {
+      const result = await listConversationsTool.handler({}, new Map());
+      const [filters] = mockLoadPgConversationTier.mock.calls[0] as [{ harness?: string[] }];
+      expect(filters).not.toHaveProperty('harness');
+
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+      expect(conversations.map((c: any) => c.source).sort()).toEqual(['claude', 'roo', 'zoo']);
     });
   });
 
@@ -2054,6 +2056,139 @@ describe('list-conversations', () => {
       } finally {
         await cleanup();
       }
+    });
+  });
+
+  // ============================================================
+  // roo-extensions#5844 — `list` used to default `source` to 'roo', so a seat
+  // whose conversations are Claude sessions (nothing in the Roo/Zoo task dirs)
+  // rendered 0 rows when the caller named no source — the `/reprise` recipe.
+  // The default is now 'all'; an explicit `source: 'roo'` keeps #5830's meaning.
+  // And a request scoped to ANOTHER seat's machineId no longer runs the local
+  // Claude scan: its rows are only ever stamped with this seat's hostname, so
+  // the scan could only spend its 5 s timeout (measured: 5.1 s on web1).
+  // ============================================================
+  describe('handler - default source is all; another seat skips the local Claude scan (roo-extensions#5844)', () => {
+    const CLAUDE_ID = 'claude-proj5844--sessabc';
+    const ROO_ID = '20261227-100000-roo-task';
+
+    const cacheEntry = (taskId: string, over: Record<string, unknown> = {}) => ({
+      taskId,
+      metadata: {
+        lastActivity: '2026-12-27T09:00:00.000Z',
+        createdAt: '2026-12-27T08:00:00.000Z',
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        workspace: '/dev/roo-extensions',
+        ...over,
+      },
+    });
+
+    beforeEach(() => {
+      // No PG seat in these witnesses: the local cache / Claude scan is the tier under test.
+      mockGetConversationListPgReader.mockReturnValue(null);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      mockedFs.readdir.mockReset();
+    });
+
+    it('the recipe without `source` returns the Claude session it used to hide (default all)', async () => {
+      const actualFs = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      const tmpDir = await actualFs.mkdtemp(path.join(actualOs.tmpdir(), 'rsm-5844-'));
+      try {
+        const jsonlPath = path.join(tmpDir, 'sessabc.jsonl');
+        await actualFs.writeFile(
+          jsonlPath,
+          JSON.stringify({
+            type: 'user',
+            cwd: '/dev/roo-extensions',
+            message: { role: 'user', content: 'scan first message' },
+          }) + '\n',
+          'utf8'
+        );
+        await actualFs.utimes(
+          jsonlPath,
+          new Date('2026-12-27T08:30:00.000Z'),
+          new Date('2026-12-27T09:30:00.000Z')
+        );
+        vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([
+          { projectPath: tmpDir, projectName: 'proj5844' } as any,
+        ]);
+        mockedFs.readdir.mockResolvedValue(['sessabc.jsonl'] as any);
+
+        // Past the 5-minute scan-result TTL: earlier tests in this file primed
+        // it (the #5830 witness included), so this call really scans the temp file.
+        const base = Date.now();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        // The #5856 tests above also advance the scan cache clock; move past them.
+        vi.setSystemTime(new Date(base + 120 * 60_000));
+        // The `/reprise` recipe: machineId + workspace, NO `source`.
+        const result = await listConversationsTool.handler(
+          { machineId: actualOs.hostname(), workspace: '/dev/roo-extensions', workspacePathMatch: 'normalized' },
+          new Map()
+        );
+        vi.useRealTimers();
+        const _response = JSON.parse(result.content[0].text as string);
+        const rows = (_response.conversations ?? _response) as any[];
+
+        expect(rows).toHaveLength(1);
+        expect(rows[0].taskId).toBe(CLAUDE_ID);
+        expect(rows[0].source).toBe('claude');
+      } finally {
+        vi.useRealTimers();
+        await actualFs.rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('the default lists Roo tasks AND cached Claude sessions; explicit `source: roo` keeps #5830', async () => {
+      const cache = () => new Map<string, any>([
+        [CLAUDE_ID, cacheEntry(CLAUDE_ID, { title: 'cached claude title', source: 'claude-code', dataSource: 'claude' })],
+        [ROO_ID, cacheEntry(ROO_ID, { title: 'roo task title', source: 'roo' })],
+      ]);
+      const ids = (result: Awaited<ReturnType<typeof listConversationsTool.handler>>) => {
+        const _response = JSON.parse(result.content[0].text as string);
+        return ((_response.conversations ?? _response) as any[]).map(r => r.taskId).sort();
+      };
+
+      expect(ids(await listConversationsTool.handler({}, cache()))).toEqual([ROO_ID, CLAUDE_ID].sort());
+      expect(ids(await listConversationsTool.handler({ source: 'roo' }, cache()))).toEqual([ROO_ID]);
+    });
+
+    it('a machineId naming another seat does not run the local Claude scan', async () => {
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      const base = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(base + 130 * 60_000));
+      const result = await listConversationsTool.handler(
+        { machineId: `${actualOs.hostname()}-other-seat`, source: 'all' },
+        new Map()
+      );
+      vi.useRealTimers();
+      const _response = JSON.parse(result.content[0].text as string);
+
+      expect(_response.conversations ?? _response).toEqual([]);
+      expect(ClaudeStorageDetector.detectStorageLocations).not.toHaveBeenCalled();
+    });
+
+    it('the same call scoped to THIS seat does run the scan — the skip is the machineId comparison', async () => {
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      const base = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(base + 140 * 60_000));
+      await listConversationsTool.handler(
+        { machineId: actualOs.hostname(), source: 'all' },
+        new Map()
+      );
+      vi.useRealTimers();
+
+      expect(ClaudeStorageDetector.detectStorageLocations).toHaveBeenCalled();
     });
   });
 });

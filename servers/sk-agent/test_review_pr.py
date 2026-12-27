@@ -1095,6 +1095,8 @@ class TestTier1InjectedDiff:
         instructions = prompt.split("<pr_diff>\n")[0]
         assert "ref=refs/pull/5335/head" in instructions
         assert "not commits" in instructions
+        assert "including files unchanged by the PR" in instructions
+        assert "repository, use its default branch" in instructions
 
     def test_tier1_prompt_names_no_ref(self, _tier1_diff):
         """Tier 1 has no tool round: a ref to read would only invite one."""
