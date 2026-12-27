@@ -15,7 +15,9 @@
  *     `roosync_dashboard read` and `roosync_messages inbox`, naming the newest
  *     item served;
  *   - once PostgreSQL answers (the marker is proven), the line is absent from
- *     both.
+ *     both;
+ *   - while the READ gate is explicitly on, the line is absent from both:
+ *     the read goes to PostgreSQL, the marker routes nothing.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -281,5 +283,45 @@ describe('#5859 — file-copy warning line in the tool answers', () => {
     expect(inbox).not.toContain('Copie fichier');
     const dash: any = await roosyncDashboard({ action: 'read', ...WS, section: 'intercom' });
     expect(dash.markdownContent).not.toContain('Copie fichier');
+  });
+
+  // #5859, last case (follow-up of ms#2492, proposed by ai-01 on 27/12): the
+  // marker only routes the DEFAULT read. While the READ gate is explicitly on
+  // (`*_READ_PG`; `*_PG_PRIMARY` opens it too, pg-read-gates.ts), the read goes
+  // to PostgreSQL whatever the lookup said and the line would be false. Same
+  // failed lookup as above; the gate closed is the control (line present).
+  it('roosync_messages inbox: no line while the channel read gate is explicitly on', async () => {
+    process.env.UNIFIED_STORE_PG_URL = PG_URL;
+    process.env.UNIFIED_STORE_CHANNEL_READ_PG = '1';
+    await failMarkerLookup();
+
+    // Still served (here by the file copy: the pool is a failing mock) — with no line.
+    const open = await readInboxText();
+    expect(open).toContain('msg-20261227T082500-5859b');
+    expect(open).not.toContain('Copie fichier');
+    const openJson = JSON.parse(await readInboxText({ format: 'json' }));
+    expect(openJson.total).toBe(2);
+    expect(openJson).not.toHaveProperty('file_copy_notice');
+
+    process.env.UNIFIED_STORE_CHANNEL_READ_PG = '0';
+    const closed = await readInboxText();
+    expect(closed).toContain('Copie fichier');
+  });
+
+  it('roosync_dashboard read: no line while the dashboard read gate is explicitly on', async () => {
+    const newest = await seedDashboard();
+    process.env.UNIFIED_STORE_PG_URL = PG_URL;
+    process.env.UNIFIED_STORE_DASHBOARD_READ_PG = '1';
+    await failMarkerLookup();
+
+    const open: any = await roosyncDashboard({ action: 'read', ...WS, section: 'intercom' });
+    expect(open.success).toBe(true);
+    expect(open.markdownContent).toContain(newest);
+    expect(open.markdownContent).not.toContain('Copie fichier');
+    expect(open).not.toHaveProperty('fileCopyNotice');
+
+    process.env.UNIFIED_STORE_DASHBOARD_READ_PG = '0';
+    const closed: any = await roosyncDashboard({ action: 'read', ...WS, section: 'intercom' });
+    expect(closed.markdownContent).toContain('Copie fichier');
   });
 });

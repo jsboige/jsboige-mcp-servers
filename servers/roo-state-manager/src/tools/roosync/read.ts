@@ -26,8 +26,9 @@ import { AttachmentManager, type AttachmentListStats } from '../../services/roos
 import { getChannelPgReader } from '../../services/unified-store/roosync-channel-read.js';
 import { getAttachmentPgReader, scanAttachmentMetadataFromPg } from '../../services/unified-store/roosync-attachment-pg.js';
 // #5859 — a seat with a PG URL whose backfill-marker lookup FAILED serves the
-// file copy: say it in one line, with the newest item served.
-import { formatBackfillFileCopyNotice } from '@vibesync/core/services/unified-store/pg-backfill-marker';
+// file copy: say it in one line, with the newest item served. Not while the
+// channel read gate is open: the read then goes to PostgreSQL.
+import { formatBackfillFileCopyNoticeForRead } from '@vibesync/core/services/unified-store/pg-read-gates';
 
 // Logger instance for read tool
 const logger: Logger = createLogger('RooSyncReadTool');
@@ -372,7 +373,7 @@ async function readInboxMode(
   // filter question explicitly, never "votre inbox est vide" (the false
   // negative that made agents conclude a message did not exist).
   if (hasFilters && counts.total === 0) {
-    const fileCopyNotice = formatBackfillFileCopyNotice('channel', null);
+    const fileCopyNotice = formatBackfillFileCopyNoticeForRead('channel', null);
     if (args.format === 'json') {
       return JSON.stringify({
         machine_id: effectiveMachineId,
@@ -403,7 +404,7 @@ async function readInboxMode(
   // on the one call agents use to learn they were sent something — say the scan
   // was partial and point at deep:true instead.
   if (messages.length === 0 && counts.total === 0 && !partialView) {
-    const fileCopyNotice = formatBackfillFileCopyNotice('channel', null);
+    const fileCopyNotice = formatBackfillFileCopyNoticeForRead('channel', null);
     if (args.format === 'json') {
       return JSON.stringify({
         machine_id: effectiveMachineId,
@@ -449,7 +450,7 @@ Votre inbox est vide pour le moment.
     (max, msg) => (msg.timestamp > max ? msg.timestamp : max),
     ''
   ) || null;
-  const fileCopyNotice = formatBackfillFileCopyNotice('channel', newestServedAt);
+  const fileCopyNotice = formatBackfillFileCopyNoticeForRead('channel', newestServedAt);
   const servedChars = rowCosts.slice(0, servedCount).reduce((a, b) => a + b, 0);
   let truncation: InboxReadTruncation | undefined;
   if (messages.length === 0) {
