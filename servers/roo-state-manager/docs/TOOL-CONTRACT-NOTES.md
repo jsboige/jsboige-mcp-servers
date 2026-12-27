@@ -395,9 +395,14 @@ Paths are relative to `servers/roo-state-manager/`.
   `status:"unread"`, marking messages read shrinks the selection and shifts the list: a
   `resume` pointer followed after that skips rows or lands on an empty page — in that case
   make the same call again instead of following it. The JSON block carries that warning as a
-  field: `resume_stable` is `false` on an `unread` selection, `true` otherwise. An empty page
+  field: `resume_stable` is `false` on an `unread` selection, `true` otherwise. It is only
+  relative: on `status:"all"` too, a message that arrives or is archived between two calls
+  shifts the rows, so a pointer is exact only on a stable selection. An empty page
   over a non-empty selection is itself a cut read and carries the block (`served_rows: 0`, the
   unread rows not shown, `resume` back to `page: 1`); it never reads as an empty inbox.
+  The JSON budget is counted on the compact size of each row while the output is indented:
+  the rendered reply can therefore exceed `maxChars` — the budget bounds the rows served,
+  not the bytes on the wire.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
