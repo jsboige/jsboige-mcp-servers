@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName } from '../dashboard.js';
+import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs } from '../dashboard.js';
 import { resolveMentionTarget } from '@/utils/dashboard-helpers';
 import { resetChatOpenAIClient } from '@/services/openai';
 
@@ -49,6 +49,10 @@ describe('roosync_dashboard', () => {
   beforeEach(async () => {
     // #4527 - suite sur la SEMANTIQUE de la passe : chemin synchrone conserve.
     process.env.CONDENSE_DETACHED = '0';
+    // #5886 — the LLM retry backoff is read per call: a rejected summary retried
+    // for real at 2 s + 4 s per condensation (57 s across this file). A few ms
+    // keeps the retry path exercised without the wall-clock wait.
+    process.env.LLM_INITIAL_BACKOFF_MS = '5';
     tmpDir = await mkdtemp(testTmpBase);
     process.env.ROOSYNC_SHARED_PATH = tmpDir;
     process.env.ROOSYNC_MACHINE_ID = 'test-machine';
@@ -79,6 +83,7 @@ describe('roosync_dashboard', () => {
     delete process.env.ROOSYNC_MACHINE_ID;
     delete process.env.ROOSYNC_WORKSPACE_ID;
     delete process.env.ROOSYNC_TRUSTED_CALLER_IDS; // #4135
+    delete process.env.LLM_INITIAL_BACKOFF_MS;
   });
 
   // === Test 1: Création dashboard global ===
@@ -1027,6 +1032,56 @@ describe('roosync_dashboard', () => {
         readFileMock.mockImplementation((...args: unknown[]) => fsReal.readFile!(...args));
         if (setupLockDir === undefined) delete process.env.ROOSYNC_LOCK_DIR;
         else process.env.ROOSYNC_LOCK_DIR = setupLockDir;
+      }
+    });
+  });
+
+  describe('LLM retry backoff (#5886)', () => {
+    it('defaults to 2000 ms when unset and honours a per-call override', () => {
+      // Unset first: the suite runs on 5 ms (beforeEach) and a seat .env must not mask the default.
+      delete process.env.LLM_INITIAL_BACKOFF_MS;
+      expect(llmInitialBackoffMs()).toBe(2000);
+      process.env.LLM_INITIAL_BACKOFF_MS = '5';
+      expect(llmInitialBackoffMs()).toBe(5);
+      // Garbage and zero fall back to the default: the backoff cannot be switched off.
+      process.env.LLM_INITIAL_BACKOFF_MS = 'abc';
+      expect(llmInitialBackoffMs()).toBe(2000);
+      process.env.LLM_INITIAL_BACKOFF_MS = '0';
+      expect(llmInitialBackoffMs()).toBe(2000);
+    });
+
+    it('the summary leg asks for 2000 ms then 4000 ms when the variable is unset', async () => {
+      delete process.env.LLM_INITIAL_BACKOFF_MS;
+      const realSetTimeout = globalThis.setTimeout;
+      const requested: number[] = [];
+      // Recorded, not waited: the proof must not cost the 6 s it pins.
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        if (ms === 2000 || ms === 4000) {
+          requested.push(ms);
+          return realSetTimeout(fn, 0);
+        }
+        return realSetTimeout(fn, ms);
+      }) as unknown as typeof globalThis.setTimeout);
+      try {
+        mockGetChatClient.mockReturnValue({
+          chat: { completions: { create: mockChatCreate } }
+        });
+        // Rejected by the completeness guard (#4434): both retries fire.
+        mockChatCreate.mockResolvedValue({
+          choices: [{ message: { content: '## Summary\n\nArchived' } }]
+        });
+
+        await roosyncDashboard({ action: 'write', type: 'global', content: '# Init #5886-backoff' });
+        const filler = 'Z'.repeat(3000);
+        let condensed = false;
+        for (let i = 0; i < 16 && !condensed; i++) {
+          const result = await roosyncDashboard({ action: 'append', type: 'global', content: `${filler} bk-${i}` });
+          condensed = result.condensed === true;
+        }
+        expect(condensed).toBe(true);
+        expect(requested).toEqual([2000, 4000]);
+      } finally {
+        spy.mockRestore();
       }
     });
   });

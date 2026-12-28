@@ -304,6 +304,11 @@ export const STATUS_REF_DENSITY_MIN_KB = 0.3;
 const MAX_SUMMARY_SIZE_BYTES = 5 * 1024;  // 5 KB
 const LLM_MAX_RETRIES = 3;
 const LLM_INITIAL_BACKOFF_MS = 2000; // 2s, doubles each retry
+// Read per call (not at module load), like appendLockRetryMs: a test suite
+// shortens the REAL wait without touching the production default.
+export function llmInitialBackoffMs(): number {
+  return Number(process.env.LLM_INITIAL_BACKOFF_MS) || LLM_INITIAL_BACKOFF_MS;
+}
 // #2998: Cloud fallback retry — the fallback endpoint (z.ai) intermittently returns
 // 429 (service overloaded) which is transient by definition. Retry up to 3 times
 // with exponential backoff, matching the primary's retry pattern. Only 429 and 5xx
@@ -6564,7 +6569,7 @@ FORMAT :
         stats.nullCount += 1;
         logger.warn('LLM returned empty summary', { attempt, finishReason: response.choices[0]?.finish_reason, usage: usage ?? 'unreported' });
         if (attempt < LLM_MAX_RETRIES) {
-          const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
           logger.info(`Retrying summary in ${backoff}ms...`, { attempt, backoff });
           await new Promise(resolve => setTimeout(resolve, backoff));
           continue;
@@ -6592,7 +6597,7 @@ FORMAT :
       if (guardReason) {
         logger.warn('#4434 primary summary rejected by the completeness guard', { attempt, guardReason });
         if (attempt < LLM_MAX_RETRIES) {
-          const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
           logger.info(`Retrying summary in ${backoff}ms...`, { attempt, backoff, reason: 'guard-rejected' });
           await new Promise(resolve => setTimeout(resolve, backoff));
           continue;
@@ -6639,7 +6644,7 @@ FORMAT :
       // fallback's classifier so a dead primary fails over to the cloud fallback on
       // attempt 1 instead of burning LLM_MAX_RETRIES on a call that can't heal.
       if (!isTimeout && isRetryableFallbackError(error) && attempt < LLM_MAX_RETRIES) {
-        const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+        const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
         logger.info(`Retrying summary in ${backoff}ms...`, { attempt, backoff });
         await new Promise(resolve => setTimeout(resolve, backoff));
         continue;
@@ -6938,7 +6943,7 @@ Mets à jour le statut en intégrant les informations des messages [SERA ARCHIV�
         stats.nullCount += 1;
         logger.warn('LLM returned empty status update', { attempt, finishReason: response.choices[0]?.finish_reason, usage: usage ?? 'unreported' });
         if (attempt < LLM_MAX_RETRIES) {
-          const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
           logger.info(`Retrying status update in ${backoff}ms...`, { attempt, backoff });
           await new Promise(resolve => setTimeout(resolve, backoff));
           continue;
@@ -6974,7 +6979,7 @@ Mets à jour le statut en intégrant les informations des messages [SERA ARCHIV�
       // #2267 follow-up: do NOT retry a timeout (see generateLLMSummary catch).
       // #1130: also fail fast on non-retryable errors (401/403 auth) — see generateLLMSummary.
       if (!isTimeout && isRetryableFallbackError(error) && attempt < LLM_MAX_RETRIES) {
-        const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+        const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
         logger.info(`Retrying status update in ${backoff}ms...`, { attempt, backoff });
         await new Promise(resolve => setTimeout(resolve, backoff));
         continue;
