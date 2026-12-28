@@ -1721,6 +1721,39 @@ def test_reseal_keeps_everything_without_an_integration_ref(tmp_path):
     assert len(list((wt / "scripts/notebook_tools/twin_pairs.d/demo-pair").glob("*.yaml"))) == 4
 
 
+def test_the_seal_keeps_its_own_budget(monkeypatch, tmp_path):
+    """The seal is not a guard: a guard that times out is unmeasured (never red),
+    a seal that times out refuses the delivery the critic had approved -- 28/12,
+    po-2025: four runs ended `pr-integration-red:rust-side` after a 900 s seal
+    timeout on a loaded host. The seal gets RESEAL_TIMEOUT_S; the guard replay
+    keeps GUARD_TIMEOUT_S."""
+    seen: list[tuple] = []
+
+    class _P:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+        timed_out = False
+
+    def fake(cmd, **kw):
+        seen.append((tuple(cmd[:1]), kw.get("timeout")))
+        return _P()
+
+    monkeypatch.setattr(nbci, "run_guard_bounded", fake)
+    wt = _branch_with_attestations(tmp_path)
+    nbci.reseal_pair(wt, "Demo Pair", "myia-po-2025:roo-extensions")
+    assert seen, seen
+    assert all(timeout == nbci.RESEAL_TIMEOUT_S for _, timeout in seen), seen
+    assert nbci.RESEAL_TIMEOUT_S > nbci.GUARD_TIMEOUT_S
+
+    guards: list[tuple] = []
+    monkeypatch.setattr(nbci, "run_guard_bounded",
+                        lambda cmd, **kw: (guards.append(kw.get("timeout")), _P())[1])
+    nbci.replay_guards(wt)
+    assert guards, guards
+    assert all(timeout == nbci.GUARD_TIMEOUT_S for timeout in guards), guards
+
+
 def test_attestation_by_reads_plain_and_quoted():
     assert nbci._attestation_by("date: x\nby: myia-ai-01:vllm\n") == "myia-ai-01:vllm"
     assert nbci._attestation_by("by: 'myia-po-2028:claudish'\n") == "myia-po-2028:claudish"
