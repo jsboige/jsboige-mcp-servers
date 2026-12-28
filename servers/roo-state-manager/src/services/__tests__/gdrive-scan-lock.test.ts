@@ -79,4 +79,19 @@ describe('gdrive-scan-lock (#4131 B16)', () => {
       await release!();
     }
   });
+
+  // #5897 — an explicit "wait for the full pool" caller (deep inbox read) waits
+  // for a releasing neighbour instead of being answered "busy".
+  test('waitMs waits for a releasing holder instead of answering busy (#5897)', async () => {
+    const release = await acquireGdriveScanLock(scope);
+    expect(typeof release).toBe('function');
+    const timer = setTimeout(() => { void release!(); }, 150);
+    try {
+      const second = await acquireGdriveScanLock(scope, { waitMs: 5000 });
+      expect(typeof second).toBe('function');
+      await second!();
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 });

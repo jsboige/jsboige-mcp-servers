@@ -59,13 +59,26 @@ function scanLockDir(): string {
  * scanner — a refused acquirer defers its pass and retries on its own cadence
  * (TTL expiry for the inbox rebuild, next daemon tick for the reconcile).
  *
+ * @param opts.waitMs — #5897: an explicit "wait for the full pool" caller (a
+ *   deep inbox read) accepts waiting for the neighbour's scan to end instead
+ *   of being served a partial answer. Omitted (the default) keeps the short
+ *   bounded retry that yields "busy" promptly.
  * @returns the release function on success, or **null** when another process
  *   on this host holds the lock — "busy" is a normal, logged-at-caller
  *   outcome, never an error.
  */
-export async function acquireGdriveScanLock(scope: string): Promise<(() => Promise<void>) | null> {
+export async function acquireGdriveScanLock(scope: string, opts?: { waitMs?: number }): Promise<(() => Promise<void>) | null> {
   const dir = scanLockDir();
   const target = join(dir, `gdrive-scan-${scope}.lock`);
+  // Default: short bounded retry (~0.5 s), NOT a queue: it absorbs a holder
+  // that is releasing right now, while a real scan still yields "busy"
+  // promptly instead of stalling 74 processes. #5897 waitMs > 0 schedules
+  // attempts over the whole wait (0.5 s, 1 s, then 2 s per step) so the wait
+  // stays within waitMs.
+  const waitMs = opts?.waitMs ?? 0;
+  const retries = waitMs > 0
+    ? { retries: Math.max(1, Math.ceil(Math.max(0, waitMs - 1500) / 2000)), minTimeout: 500, maxTimeout: 2000 }
+    : { retries: 3, minTimeout: 50, maxTimeout: 200 };
   try {
     await mkdir(dir, { recursive: true });
     // proper-lockfile locks AROUND an existing path — ensure the target exists
@@ -76,10 +89,7 @@ export async function acquireGdriveScanLock(scope: string): Promise<(() => Promi
       /* already exists — a previous holder left it; the lock file is the sibling */
     }
     const release = await lockfile.lock(target, {
-      // Short bounded retry (~0.5 s), NOT a queue: it absorbs a holder that is
-      // releasing right now, while a real scan (seconds to its 60 s budget)
-      // still yields "busy" promptly instead of stalling 74 processes.
-      retries: { retries: 3, minTimeout: 50, maxTimeout: 200 },
+      retries,
       stale: SCAN_LOCK_STALE_MS,
       update: SCAN_LOCK_UPDATE_MS,
       realpath: false,
