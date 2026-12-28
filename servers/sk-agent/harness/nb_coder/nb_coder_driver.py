@@ -187,11 +187,46 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
     """REST-only GitHub calls (GraphQL bucket is fleet-shared).
 
     Once the run holds a paid build (`arm_github_wait`), a drained bucket is waited out and
-    the call repeated: GitHub refused it before doing anything, so a write is safe too."""
+    the call repeated: GitHub refused it before doing anything, so a write is safe too.
+
+    A transport that died BEFORE the request reached GitHub is repeated too (28/12:
+    `gh api repos/jsboige/CoursIA/pulls` died on "net/http: TLS handshake timeout" and
+    the grain ended `pr-create-failed` on a build the critic had approved and pushed).
+    Only the failures that send nothing are replayed: the handshake and the dial never
+    reached the server, so a write cannot be duplicated by the retry."""
     rc, out = _gh_once(args, token, timeout)
+    for attempt in range(1, GH_TRANSPORT_RETRIES + 1):
+        if rc == 0 or not github_transport_failed(out):
+            break
+        print(f"[nb_coder] GitHub transport failed ({out[:120]}), "
+              f"retrying {attempt}/{GH_TRANSPORT_RETRIES}", file=sys.stderr, flush=True)
+        time.sleep(GH_TRANSPORT_RETRY_S * attempt)
+        rc, out = _gh_once(args, token, timeout)
     while rc != 0 and github_rate_limited(out) and wait_github_refill(out, token):
         rc, out = _gh_once(args, token, timeout)
     return rc, out
+
+
+# A transport that failed BEFORE the request reached GitHub: nothing was written, so the
+# call can be repeated without risk of a duplicate. Measured 28/12 on po-2025: a PR
+# creation died on "net/http: TLS handshake timeout" (the TLS handshake with
+# api.github.com, 120 s of timeout) and the run ended `pr-create-failed` -- the build was
+# approved, sealed and pushed, and the delivery was lost to the network.
+#
+# Only failures that send NOTHING are listed. "connection reset by peer" and "EOF" are
+# NOT: they can arrive after the server read the request, and replaying those could
+# create the same PR twice.
+_GH_TRANSPORT_RE = re.compile(
+    r"TLS handshake timeout|dial tcp .*(i/o timeout|timeout)|"
+    r"no such host|connection refused",
+    re.I)
+GH_TRANSPORT_RETRIES = 3
+GH_TRANSPORT_RETRY_S = 5
+
+
+def github_transport_failed(text: str) -> bool:
+    """True when the call died before GitHub saw it: replaying it is safe, writes included."""
+    return bool(_GH_TRANSPORT_RE.search(text or ""))
 
 
 # GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
