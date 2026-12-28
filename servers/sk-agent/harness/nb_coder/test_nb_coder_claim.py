@@ -250,7 +250,7 @@ def test_start_kernel_sends_working_dir(monkeypatch, tmp_path):
     """#27021: the kernel cwd must be the source notebook's directory, not the out-dir."""
     captured = {}
 
-    async def fake_pm_call(pm, tool, payload):
+    async def fake_pm_call(pm, tool, payload, read_timeout_s=None):
         captured["tool"] = tool
         captured["payload"] = payload
         return {"kernel_id": "k-466"}

@@ -115,6 +115,16 @@ LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 
 GUARD_TIMEOUT_S = 900
 
+# The twin-parity seal (`check_twin_parity.py --update`, then `--check --pair`) reads the
+# whole twin registry through the repository's own organ: 61 s measured on a quiet host
+# (po-2025, 28/12 05:46Z, a delivery that reached a PR), and PAST the 900 s guard bound at
+# 06:00-08:30Z of the same day while four to six grains held their stage 5 together.
+# A timed-out seal is not "unmeasured", unlike a timed-out guard: `declare_and_seal` takes
+# the Rust declaration back and `rust_side_guard` turns the run red
+# (`pr-integration-red:rust-side`) on a build the critic had already approved -- four
+# deliveries lost that way on 28/12. The seal gets an hour; the guards keep theirs.
+RESEAL_TIMEOUT_S = 3600
+
 # How long the post-deadline read may wait once the guard tree has been killed.
 GUARD_KILL_GRACE_S = 30
 
@@ -2554,7 +2564,7 @@ def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
         ["scripts/notebook_tools/check_twin_parity.py", "--update",
          "--pair", pair_name, "--by", lane, "--reason", reason,
          "--audit-kind", "measured"],
-        cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+        cwd=worktree, timeout=RESEAL_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
     audit = _attested(worktree, pair_name)
     if getattr(proc, "timed_out", False) or proc.returncode != 0 or not audit:
         return out | {"ok": False,
@@ -2566,7 +2576,7 @@ def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
     chk = run_guard_bounded(
         ["scripts/notebook_tools/check_twin_parity.py", "--check",
          "--pair", pair_name],
-        cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+        cwd=worktree, timeout=RESEAL_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
     if getattr(chk, "timed_out", False) or chk.returncode != 0:
         return out | {"ok": False,
                       "why": f"rejeu --check rc={getattr(chk, 'returncode', None)}",
@@ -2596,7 +2606,7 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str,
             ["scripts/notebook_tools/check_twin_parity.py",
              *extra, "--pair", pair_name]
             + (["--by", lane] if "--update" in extra else []),
-            cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+            cwd=worktree, timeout=RESEAL_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
 
     earlier = branch_attestations(worktree, pair_name, lane) \
         if notebook and is_rust_port(notebook) else []
@@ -2636,7 +2646,7 @@ def reseal_pair_from(worktree: Path, pair_name: str, lane: str, notebook: str | 
         # A timed-out seal is not a "no-op that --force might fix": re-running the same
         # 900 s guard twice more would spend 30 min to reach the same wall (27/11).
         return out | {"ok": False, "rc": None, "timed_out": True, "audit_files": [],
-                      "tail": _tail_with_prefix(_timed_out_note(proc, GUARD_TIMEOUT_S),
+                      "tail": _tail_with_prefix(_timed_out_note(proc, RESEAL_TIMEOUT_S),
                                                 proc.stdout or "")}
     audit = _attested(worktree, pair_name)
     if proc.returncode == 0 and audit:

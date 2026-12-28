@@ -2087,3 +2087,33 @@ def test_the_worktree_is_read_beside_the_verifier_once_and_only_to_deliver(tmp_p
     rec = {"stages": {"worktree": {"path": str(tmp_path)}}}
     d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec).join(30)
     assert rec["stages"]["worktree_warm"] == {"error": "RuntimeError: no"}
+
+
+def test_a_kernel_start_is_not_capped_by_the_flat_client_budget():
+    """28/12, po-2025 (SL-09, and the four grains of the 07:28Z cohort): the client's flat
+    300 s expired while the server was still starting the Rust kernel -- the server's own
+    budget for a start is the kernel's `kernel_start_timeout` (600 s on that seat) plus its
+    transport margin. The transport then died and the whole grain ended
+    `crashed:ExceptionGroup: ... I/O operation on closed pipe`. The client's cap on a
+    start has to sit ABOVE the server's budget, or the client always gives up first.
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    seen = []
+
+    class FakeSession:
+        async def call_tool(self, tool, payload, read_timeout_seconds=None):
+            seen.append((tool, read_timeout_seconds.total_seconds()))
+            return SimpleNamespace(content=[SimpleNamespace(text='{"kernel_id": "k1"}')])
+
+    kid = asyncio.run(d.start_kernel(FakeSession(), "rust", Path(".")))
+    assert kid == "k1"
+    assert seen[0][0] == "manage_kernel"
+    assert seen[0][1] == d.KERNEL_START_READ_TIMEOUT_S
+    assert d.KERNEL_START_READ_TIMEOUT_S > d.PM_READ_TIMEOUT_S
+
+    # every other papermill call keeps the flat cap
+    seen.clear()
+    asyncio.run(d.pm_call(FakeSession(), "read_notebook", {}))
+    assert seen[0][1] == d.PM_READ_TIMEOUT_S
