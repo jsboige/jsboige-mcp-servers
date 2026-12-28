@@ -7722,6 +7722,15 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
 
 PM_READ_TIMEOUT_S = 300
 
+# A kernel start is the one papermill call the driver must not cap on its own: the
+# server's budget for it is the kernel's own `kernel_start_timeout` (600 s on this seat)
+# plus its transport margin, so the client's flat 300 s expired while the server was
+# still starting the kernel. The transport then died and the whole grain ended
+# `crashed:ExceptionGroup: ... I/O operation on closed pipe` (28/12, 09:30Z, po-2025:
+# SL-09, and the four grains of the 07:28Z cohort). The client's cap has to sit above
+# the server's budget, or the client always gives up first.
+KERNEL_START_READ_TIMEOUT_S = 900
+
 
 def pm_read_timeout_s(payload: dict) -> int:
     """The client waits past the server's own budget: for one cell, the MCP's transport
@@ -7734,10 +7743,12 @@ def pm_read_timeout_s(payload: dict) -> int:
     return max(PM_READ_TIMEOUT_S, asked + 60)
 
 
-async def pm_call(session: ClientSession, tool: str, payload: dict) -> dict:
+async def pm_call(session: ClientSession, tool: str, payload: dict,
+                  read_timeout_s: int | None = None) -> dict:
     try:
         res = await session.call_tool(tool, payload,
-                                      read_timeout_seconds=timedelta(seconds=pm_read_timeout_s(payload)))
+                                      read_timeout_seconds=timedelta(
+                                          seconds=read_timeout_s or pm_read_timeout_s(payload)))
         raw = "\n".join(getattr(c, "text", "") for c in res.content)
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
@@ -7951,7 +7962,8 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
         return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
-        r = await pm_call(pm, "manage_kernel", payload)
+        r = await pm_call(pm, "manage_kernel", payload,
+                          read_timeout_s=KERNEL_START_READ_TIMEOUT_S)
         kid = r.get("kernel_id")
         if kid:
             if attempt > 1:
