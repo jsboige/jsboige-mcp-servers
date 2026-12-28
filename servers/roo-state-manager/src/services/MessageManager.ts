@@ -2255,7 +2255,11 @@ export class MessageManager {
       const keyReader = getChannelPgReader();
       if (keyReader) {
         const lookup = await lookupChannelMessageInPg(keyReader, messageId);
-        if (lookup.status === 'found') return lookup.message;
+        if (lookup.status === 'found') {
+          // #5884 pt1 — absorbé DEPUIS PostgreSQL : le message est dans le magasin.
+          noteChannelMessageStorageOutcome(lookup.message, 'pg');
+          return lookup.message;
+        }
         if (lookup.status === 'absent') return null;
       }
     }
@@ -2366,7 +2370,15 @@ export class MessageManager {
           throw this.accessDeniedError(messageId, message, callerId!);
         }
 
-        return applyAccessVerdict(message, verdict);
+        // #5884 pt1 — lookup d'idempotence sous PG primaire : ce message vient
+        // du FICHIER (PG n'a pas répondu, sinon `lookup` aurait tranché plus
+        // haut). Le rejeu d'un envoi drive-only porte le même avertissement
+        // que la première tentative.
+        const granted = applyAccessVerdict(message, verdict);
+        if (options.outgoingKey && isChannelPgPrimary()) {
+          noteChannelMessageStorageOutcome(granted, 'drive-only');
+        }
+        return granted;
       } catch (error) {
         // po-2024: the access-denied throw above is a protocol error, not a
         // filesystem error — never swallow it into "try the next path".
@@ -2416,7 +2428,12 @@ export class MessageManager {
         throw this.accessDeniedError(messageId, cached, callerId!);
       }
       // Return cached message with archived status so callers treat it as processed
-      return { ...applyAccessVerdict(cached, verdict), status: 'archived' as const };
+      const cachedCopy = { ...applyAccessVerdict(cached, verdict), status: 'archived' as const };
+      // #5884 pt1 — même règle que le retour fichier ci-dessus : copie hors PG.
+      if (options.outgoingKey && isChannelPgPrimary()) {
+        noteChannelMessageStorageOutcome(cachedCopy, 'drive-only');
+      }
+      return cachedCopy;
     }
 
     return null;

@@ -779,7 +779,10 @@ CLAUSES: dict[str, Callable[..., str]] = {
         "version des jumeaux C# voisins de la série sur `main`) ; aucun autre NuGet, ni réseau, ni Lean, ni accès "
         "au compendium privé."),
     "nav": _const(
-        "Navigation : `[Version Python]` vers le carnet Python ; les liens de fratrie pointent vers le jumeau du "
+        "Navigation : un lien vers le carnet Python, avec le mot que la barre de navigation du carnet Python "
+        "donne déjà à ses jumeaux — sa barre nomme ses jumeaux `[Version C#]` / `[Version Rust]` : le lien se lit "
+        "`[Version Python]` ; sa barre ne nomme aucun jumeau : `[jumeau Python]`. "
+        "Jamais un mot qu'aucun carnet de la série n'écrit. Les liens de fratrie pointent vers le jumeau du "
         "même langage quand il existe sur `main` (mesuré au moment de l'écrire), sinon vers le carnet Python — "
         "jamais vers un jumeau absent. Ne modifie AUCUN carnet Python de la série, hormis le lien entrant dans le "
         "carnet source."),

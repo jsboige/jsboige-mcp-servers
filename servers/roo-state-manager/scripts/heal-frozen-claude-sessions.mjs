@@ -48,12 +48,17 @@
  * plans WHERE the missing blocks would go: how many rows, what they carry, what
  * an insertion would renumber, and which blocks cannot be proven.
  *
- * IT WRITES NOTHING, AND IT CANNOT: there is no write path for it in this
- * script nor in the module it calls — not one behind a flag. A write would
- * renumber the rows the readers already serve (the search index, the archives,
- * the fork detection): that is a separate decision, taken by the coordinator on
- * the counts this mode returns (#5616, 23/12 22:40Z). --apply with
- * --fill-blocks is refused (exit 2), and so is --fill-blocks without --task.
+ * WITHOUT --apply IT WRITES NOTHING: it prints the plan of the blocks. THE
+ * WRITE IS ITS OWN DECISION (the coordinator's, 25/12: "yes, the missing blocks
+ * are written back into the store") and a mode of its own: --fill-blocks
+ * --apply --backup-file <path> writes ONE session in ONE transaction, after
+ * saving the session's rows to <path> (refused if that file exists), the plan
+ * recomputed on the locked rows inside the transaction — any refused block or
+ * accounting gap other than 0 writes nothing —, a session touched in the last
+ * 24 h refused, the rows above each block renumbered, and the whole task read
+ * back and compared before COMMIT. The module is
+ * services/unified-store/write-block-backfill.js (#5616). --apply without
+ * --backup-file is refused (exit 2), and so is --fill-blocks without --task.
  *
  * Usage (from servers/roo-state-manager/, after `npm run build`):
  *   node scripts/heal-frozen-claude-sessions.mjs                      # dry-run, every session
@@ -63,6 +68,7 @@
  *   node scripts/heal-frozen-claude-sessions.mjs --min-lag-hours 1 --max-rows 50000
  *   node scripts/heal-frozen-claude-sessions.mjs --fill-gaps --task claude-<project>--<sessionUuid>
  *   node scripts/heal-frozen-claude-sessions.mjs --fill-blocks --task claude-<project>--<sessionUuid>
+ *   node scripts/heal-frozen-claude-sessions.mjs --fill-blocks --apply --task claude-<project>--<sessionUuid> --backup-file <path>
  *
  * Bounded on purpose: --limit sessions per run, --max-rows rows per session
  * (per hole in --fill-gaps mode), and --max-duration-seconds for an unattended
@@ -153,18 +159,24 @@ const MAX_DURATION_INVALID = args.includes('--max-duration-seconds')
 // #5303 — the second mode: fill the INNER holes of one session's rows.
 const FILL_GAPS = args.includes('--fill-gaps');
 // #5616 — the third mode: MEASURE where the missing blocks of one session
-// would go. There is no write path for it, in this script or in the module it
-// calls: a write is a separate decision (the coordinator's, on the counts).
+// would go, and — with --apply and a --backup-file — WRITE them, one session
+// in one transaction (write-block-backfill.js).
 const FILL_BLOCKS = args.includes('--fill-blocks');
+// #5616 — where the session's rows are saved BEFORE the first write of a
+// --fill-blocks --apply run (created exclusively: never overwritten).
+const BACKUP_FILE = readOpt('--backup-file');
 
 if (HELP) {
-  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--max-duration-seconds S] [--fill-gaps] [--fill-blocks] [--help]
+  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--max-duration-seconds S] [--fill-gaps] [--fill-blocks] [--backup-file PATH] [--help]
 
                 DRY-RUN by default: plans and prints counts, writes nothing.
   --apply            Write the planned rows into the unified store.
   --limit N          At most N sessions this run (the most frozen first).
   --max-rows N       At most N rows per session (default 100000); in
-                     --fill-gaps mode, per hole.
+                     --fill-gaps mode, per hole; in --fill-blocks --apply mode,
+                     the cap on the rows ONE write may insert (default 1000 —
+                     a big session is a deliberate choice: the run is refused
+                     above the cap).
   --min-lag-hours H  Only sessions whose header is at least H hours ahead of
                      their last stored row (default 24). Not applied to a task
                      asked for by name with --task.
@@ -191,9 +203,16 @@ if (HELP) {
                      contiguous, so --fill-gaps cannot see the form. Prints how
                      many blocks there are, how many rows they hold, what those
                      rows carry, what an insertion would renumber, and which
-                     blocks cannot be proven. REQUIRES --task. WRITES NOTHING and
-                     CANNOT: --apply with --fill-blocks is refused, the write
-                     being a separate decision (#5616).
+                     blocks cannot be proven. REQUIRES --task. DRY RUN unless
+                     --apply: with --apply and --backup-file it WRITES the
+                     blocks of that one session, in one transaction, after
+                     saving the session's rows to the backup file and
+                     recomputing the plan on the locked rows. Any refused
+                     block, any accounting gap, a session touched in the last
+                     24 h: nothing is written.
+  --backup-file PATH Where the session's rows are saved (one JSON line each)
+                     before the first write of --fill-blocks --apply. REQUIRED
+                     with --fill-blocks --apply; the file is never overwritten.
   --help             Show this help.
 
 Runs on the seat that holds the transcripts. Requires a fresh build ("npm run build").
@@ -206,10 +225,17 @@ if (FILL_GAPS && !TASK) {
   console.error('--fill-gaps fills the holes of ONE session: --task is required (claude-<project>--<sessionUuid>). Nothing was done.');
   process.exit(2);
 }
-// #5616 — --fill-blocks measures ONE session, and it has no write path at all:
-// --apply would suggest a write that does not exist. Refused, not ignored.
-if (FILL_BLOCKS && APPLY) {
-  console.error('--fill-blocks has no write path: it measures the plan, it never writes. --apply is refused, nothing was done (#5616).');
+// #5616 — --fill-blocks --apply writes, and it writes only what it can restore
+// row by row: the session's rows are saved to --backup-file BEFORE the first
+// write. Without that path the run is refused, not run unguarded.
+if (FILL_BLOCKS && APPLY && (!BACKUP_FILE || BACKUP_FILE.trim() === '')) {
+  console.error('--fill-blocks --apply writes the missing blocks: --backup-file <path> is required (the session\'s rows are saved there before the first write). Nothing was done.');
+  process.exit(2);
+}
+// A flag that swallows the next flag as its value would save the rows to a
+// file named after a flag: refused, not guessed.
+if (BACKUP_FILE !== undefined && BACKUP_FILE.trim().startsWith('--')) {
+  console.error(`--backup-file takes a path, not the flag "${BACKUP_FILE}" — nothing was done.`);
   process.exit(2);
 }
 if (FILL_BLOCKS && FILL_GAPS) {
@@ -270,7 +296,9 @@ if (!liveWriter) {
 if (APPLY) {
   console.log(FILL_GAPS
     ? '⚠️  LIVE mode — the proven inner holes of this session WILL be written into the unified store.'
-    : '⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
+    : FILL_BLOCKS
+      ? '⚠️  LIVE mode — the planned blocks of this ONE session WILL be written into the unified store (one transaction, backup first).'
+      : '⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
 }
 
 // This seat's Claude sessions: the live scan's per-session taskId and its transcript.
@@ -306,10 +334,44 @@ console.log(`Claude sessions on this seat: ${taskIds.length}`);
 console.log('');
 
 if (FILL_BLOCKS) {
-  // #5616 — MEASURE the missing blocks of ONE session. Nothing is written
-  // here, and nothing can be: the module holds no write path and this branch
-  // holds no write call. The write is a separate decision (the coordinator's,
-  // taken on the counts printed below).
+  if (APPLY) {
+    // #5616 — LIVE: write the missing blocks of ONE session, in ONE
+    // transaction. The module locks the rows, recomputes the plan on them,
+    // saves the session's rows to the backup file first, refuses a session
+    // touched in the last 24 h, renumbers and verifies before COMMIT.
+    const { writeBlockBackfill } = await import(buildUrl('services/unified-store/write-block-backfill.js'));
+    const result = await writeBlockBackfill(TASK, {
+      connectionString: process.env.UNIFIED_STORE_PG_URL,
+      transcriptPath: transcripts.get(TASK) ?? null,
+      backupPath: BACKUP_FILE,
+      // The cap on the rows of ONE write (the module's default is 1000):
+      // a big session is a deliberate choice, so the operator raises it.
+      maxRows: MAX_ROWS,
+    });
+    console.log('=== Block write (#5616) — LIVE, one session, one transaction ===');
+    console.log(`  task:            ${result.taskId}`);
+    console.log(`  status:          ${result.status}`);
+    if (result.reason) console.log(`  reason:          ${result.reason}`);
+    console.log(`  store rows:      ${result.storeRows}`);
+    console.log(`  transcript rows: ${result.transcriptRows}`);
+    console.log(`  blocks written:  ${result.plannedBlocks}`);
+    console.log(`  rows inserted:   ${result.rowsInserted}`);
+    console.log(`  renumbered rows: ${result.renumberedRows}`);
+    console.log(`  backup:          ${result.backupPath ? `${result.backupPath} (${result.backupRows} rows)` : 'none written'}`);
+    console.log('');
+    if (result.status === 'written') {
+      console.log('LIVE write COMMITTED — the rows read back as planned (exit 0).');
+      process.exit(0);
+    }
+    if (result.status === 'nothing-to-do') {
+      console.log('Nothing to do — 0 rows written (exit 0).');
+      process.exit(0);
+    }
+    console.log(`LIVE write ${String(result.status).toUpperCase()} — nothing was written (exit 1).`);
+    process.exit(1);
+  }
+  // #5616 — DRY RUN: MEASURE the missing blocks of ONE session. Nothing is
+  // written here: the write only runs behind --apply, above.
   const { getUnifiedStoreReader } = await import(buildUrl('services/unified-store/reader-factory.js'));
   const { planBlockBackfill } = await import(buildUrl('services/unified-store/plan-block-backfill.js'));
 
@@ -395,7 +457,7 @@ if (FILL_BLOCKS) {
     console.log('DRY RUN FAILED (exit 1) — the plan could not be proven, nothing was written.');
     process.exit(1);
   }
-  console.log('DRY RUN complete — 0 rows written. There is no write path for --fill-blocks: the write is a separate decision (#5616).');
+  console.log('DRY RUN complete — 0 rows written. To write this plan: --fill-blocks --apply --task <ID> --backup-file <path> (#5616).');
   process.exit(0);
 }
 

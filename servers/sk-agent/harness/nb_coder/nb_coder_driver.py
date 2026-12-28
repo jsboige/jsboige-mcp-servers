@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Copied verbatim from jsboige/vllm @ 7a09e1caec22441d9402ab25a222206c8905bfe1
+# Copied from jsboige/vllm @ 7a09e1caec22441d9402ab25a222206c8905bfe1; verbatim until
+# jsboige-mcp-servers#2509 (28/12) changed the GitHub transport below (gh, GhOutput,
+# GhTimeout, github_transport_failed) -- no longer a verbatim copy since.
 # original path: myia_vllm/scripts/adoption/nb_coder/nb_coder_driver.py
 # Source of truth is THIS tree since the 22/11 cutover (#4781): fix bugs here. The
 # jsboige/vllm copy is frozen at the SHA above: never re-copy it over this tree.
@@ -174,13 +176,57 @@ def normalize_sources(nb_path: Path) -> int:
     return n
 
 
-def _gh_once(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
+class GhOutput(str):
+    """One `gh` answer: the text callers read, and the error stream kept apart.
+
+    Measured 28/12 on gh 2.91.0: an HTTP refusal prints the body GitHub chose on stdout
+    and gh's own line on stderr (`gh: Not Found (HTTP 404)`); a transport failure prints
+    on stderr alone. The body can quote anything -- "no such host" included -- so the
+    value alone cannot say how the call ended. `err` is stderr, the part gh writes
+    itself."""
+    err: str = ""
+
+    def __new__(cls, body: str, err: str = "") -> "GhOutput":
+        out = super().__new__(cls, body)
+        out.err = err or ""
+        return out
+
+
+class GhTimeout(subprocess.TimeoutExpired):
+    """`gh` outlived its budget. Still a TimeoutExpired: every catcher of that class
+    (claim guard, token mint, worktree) keeps its own handling.
+
+    The request may have reached GitHub and only its answer be late, so nothing replays
+    a call that ended here: a write sent twice is what the transport retry exists to
+    prevent. The main handler names it (GITHUB_TIMEOUT_VERDICT)."""
+
+    def __init__(self, args: list[str], timeout: float | None):
+        super().__init__(["gh", *args], timeout)
+        # two leading words only (`api repos/<owner>/<repo>/pulls`, `pr list`): the rest
+        # of a write's command line is a title, a body file, a head -- not for a trace.
+        self.call = " ".join(str(a) for a in args[:2])
+
+
+# A `gh` call outlived its budget (ms#2509 review, 28/12). A named deferral: the
+# scheduler waits the ordinary backoff with the claim kept. It used to surface as
+# `crashed:TimeoutExpired` -- a run failure that released the claim and the worktree of
+# a grain nothing had judged. Same name in nb_coder_scheduler.py, which lists it in
+# DEFERRED_VERDICT_PREFIXES.
+GITHUB_TIMEOUT_VERDICT = "deferred-by-github-timeout"
+
+
+def _gh_once(args: list[str], token: str | None = None,
+             timeout: int = 60) -> tuple[int, GhOutput]:
     env = {**os.environ}
     if token:
         env["GH_TOKEN"] = token
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, env=env)
-    return p.returncode, (p.stdout or p.stderr).strip()
+    try:
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise GhTimeout(args, timeout) from exc
+    err = (p.stderr or "").strip()
+    return p.returncode, GhOutput((p.stdout or p.stderr).strip(), err)
 
 
 def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
@@ -193,7 +239,9 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
     `gh api repos/jsboige/CoursIA/pulls` died on "net/http: TLS handshake timeout" and
     the grain ended `pr-create-failed` on a build the critic had approved and pushed).
     Only the failures that send nothing are replayed: the handshake and the dial never
-    reached the server, so a write cannot be duplicated by the retry."""
+    reached the server, so a write cannot be duplicated by the retry. How the call ended
+    is read on stderr alone (GhOutput). A call that outlives its budget raises GhTimeout
+    and is never repeated here."""
     rc, out = _gh_once(args, token, timeout)
     for attempt in range(1, GH_TRANSPORT_RETRIES + 1):
         if rc == 0 or not github_transport_failed(out):
@@ -216,16 +264,46 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
 # Only failures that send NOTHING are listed. "connection reset by peer" and "EOF" are
 # NOT: they can arrive after the server read the request, and replaying those could
 # create the same PR twice.
+#
+# What gh 2.91.0 prints on this seat (po-2025, Windows; measured 28/12, stdout empty and
+# rc=1 each time):
+#   * a stalled TLS handshake (10 s): `net/http: TLS handshake timeout` -- the incident;
+#   * a refused dial: `dial tcp 127.0.0.1:9: connectex: No connection could be made
+#     because the target machine actively refused it.` -- Windows says "actively
+#     refused", the Unix wording is "connect: connection refused";
+#   * a name that does not resolve: `error connecting to <host>` then `check your internet
+#     connection or https://githubstatus.com` (gh internal/ghcmd/cmd.go printError, on a
+#     *net.DNSError: the name never resolved, so no connection was opened). The raw
+#     "no such host" text is what an older gh printed.
+# The first pattern set (ms#2509) matched the Go-level wording of the last two only.
 _GH_TRANSPORT_RE = re.compile(
     r"TLS handshake timeout|dial tcp .*(i/o timeout|timeout)|"
-    r"no such host|connection refused",
+    r"no such host|connection refused|actively refused|"
+    r"error connecting to \S+\s+check your internet connection or ",
     re.I)
 GH_TRANSPORT_RETRIES = 3
 GH_TRANSPORT_RETRY_S = 5
 
+# An answer that carries an HTTP status comes from a server (GitHub's, a proxy's): the
+# request reached one. Never replayed, whatever else the text says.
+_GH_HTTP_STATUS_RE = re.compile(
+    r"\(HTTP \d{3}\)|HTTP/\d(?:\.\d)? \d{3}\b|\bHTTP [1-5]\d{2}\b|"
+    r"[\"']?status[\"']?\s*[:=]\s*[\"']?[1-5]\d{2}",
+    re.I)
+
 
 def github_transport_failed(text: str) -> bool:
-    """True when the call died before GitHub saw it: replaying it is safe, writes included."""
+    """True when the call died before GitHub saw it: replaying it is safe, writes included.
+
+    A GhOutput is judged on its stderr alone: its stdout is whatever came back, and a
+    refusal body that quotes a network failure is still an answer (ms#2509 review). A
+    plain str -- the text without its stream -- is refused as soon as it carries an HTTP
+    status."""
+    how = getattr(text, "err", None)
+    if how is not None:
+        text = how
+    if _GH_HTTP_STATUS_RE.search(text or ""):
+        return False
     return bool(_GH_TRANSPORT_RE.search(text or ""))
 
 
@@ -9671,10 +9749,33 @@ def strip_kernel_extension_banner(nb_path: Path) -> dict:
     return {"ok": True, "removed": removed}
 
 
+# The CoursIA tree moved its probe-banner tool on 27/12 22:44:05Z (2a5e395025, #34140:
+# `notebook_tools/` got an `environnement/` sub-folder). A harness pinned before the move
+# kept the old path, recorded `strip tool absent` and handed the banner to the verify:
+# lot 35 (C# twins of Serre100), 5 grains out of 5 rejected twice on 28/12. Newest first,
+# oldest as the fallback; a worktree on either side of the move resolves one.
+STRIP_TOOL_CANDIDATES = (
+    "scripts/notebook_tools/environnement/strip_probe_banner.py",
+    "scripts/notebook_tools/strip_probe_banner.py",
+)
+
+
+def strip_tool_path(wt_path: Path) -> Path:
+    """The repo's probe-banner tool inside the worktree: the first candidate that is a
+    file, else the first candidate (so the record still names a path that was looked
+    for and `strip_dotnet_banner` still reports `absent`)."""
+    for rel in STRIP_TOOL_CANDIDATES:
+        p = wt_path / rel
+        if p.is_file():
+            return p
+    return wt_path / STRIP_TOOL_CANDIDATES[0]
+
+
 def strip_dotnet_banner(tool: Path, nb_path: Path) -> dict:
     """Post-execution hygiene the CoursIA issues mandate verbatim: any .NET Interactive
     re-execution injects a probeAddresses JS banner into cell outputs, and
-    `scripts/notebook_tools/strip_probe_banner.py --apply <nb>` must run BEFORE commit
+    `<strip_tool_path(worktree)> --apply <nb>` (the repo's strip_probe_banner.py; see
+    STRIP_TOOL_CANDIDATES for where it lives) must run BEFORE commit
     (the canonical-kernel criterion). 17/11 #27104 blank pass: the verify rejected the
     banner as a MAJOR finding. The tool lives in the CoursIA tree (the worktree carries
     it); a missing tool or failure is RECORDED, not fatal — the verify stays the judge
@@ -12589,8 +12690,9 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     gate (its `## Tolerances` table downgrades the strict rule per cell)."""
     if args.max_stage >= 3 and rec.get("verdict") == "built-executed-ok" and built_path.is_file():
         if kname.startswith(".net"):
-            rec["banner_strip"] = strip_dotnet_banner(
-                wt_path / "scripts" / "notebook_tools" / "strip_probe_banner.py", built_path)
+            rec["banner_strip"] = strip_dotnet_banner(strip_tool_path(wt_path), built_path)
+            if "absent" in str(rec["banner_strip"].get("error", "")):
+                rec["banner_strip"]["looked_for"] = list(STRIP_TOOL_CANDIDATES)
         rec["ext_banner_strip"] = strip_kernel_extension_banner(built_path)
         rel = _norm_rel(getattr(args, "notebook", None) or "")
         if create_mode and rel:
@@ -15771,6 +15873,22 @@ def main() -> int:
     try:
         rec = asyncio.run(run_revision(args, rec)
                           if (args.revise_from or args.verify_from) else run(args, rec))
+    except GhTimeout as exc:
+        # A gh call outlived its budget (ms#2509 review, 28/12). Its request may have
+        # reached GitHub, so it is not replayed. A named deferral: the grain waits the
+        # ordinary backoff with its claim, where the same TimeoutExpired was a `crashed:`
+        # verdict -- a run failure that released a build nothing had judged. A relaunch
+        # whose delivery branch was already pushed is stopped by _refuse_held_branch
+        # before any spend.
+        rec["gh_timeout"] = {"call": exc.call, "timeout_s": exc.timeout,
+                             "stages": sorted(rec.get("stages") or {}),
+                             "stage5_steps": [s.get("name") for s in rec.get("stage5_steps") or []
+                                              if isinstance(s, dict)],
+                             # the frames alone: the exception's own text repeats the
+                             # whole command line, a write's title included
+                             "traceback_tail": "".join(traceback.format_tb(
+                                 exc.__traceback__))[-1500:]}
+        rec["verdict"] = GITHUB_TIMEOUT_VERDICT
     except Exception as exc:  # a trace is always written: a dead harness must not look like a quiet one
         # Keep what was already paid for, and keep WHY (F4, vllm#441). Rebuilding rec here threw
         # away the calls, the last stage and the plan: a stage-5 crash produced the same
