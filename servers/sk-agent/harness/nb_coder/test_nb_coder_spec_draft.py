@@ -780,7 +780,47 @@ def test_reference_invariants():
     ref = spec.DRAFT_REFERENCE
     assert ref['ref'] == spec.CLASSIFY_REF and re.fullmatch('[0-9a-f]{40}', ref['ref'])
     assert re.fullmatch('[0-9a-f]{64}', ref['page_sha256'])
+    assert re.fullmatch('[0-9a-f]{64}', ref['composer_sha256'])
     assert spec.validate_draft(ref['entry'])['source'] == ref['entry']['source']
+
+
+def test_reference_pin_names_the_sources_that_write_the_page():
+    """#2506: the pin moves with the composer that writes the page. No CI job holds a CoursIA
+    checkout, so this comparison is what sees the drift: a composer change would otherwise leave
+    page_sha256 stale, and the control would go red on the next seat that runs it."""
+    assert spec.composer_fingerprint() == spec.DRAFT_REFERENCE['composer_sha256'], (
+        'the sources that write the page changed since DRAFT_REFERENCE was measured: re-measure '
+        'it on a CoursIA checkout that holds the pinned commit and set page_sha256 and '
+        'composer_sha256 together')
+
+
+def test_composer_fingerprint_sees_a_changed_composer(tmp_path):
+    """The detector must not be vacuous: a changed composer moves the fingerprint, a changed
+    line ending does not (the same source, checked out on another platform)."""
+    composer = Path(spec.__file__).resolve().parent / 'nb_coder_blank_spec.py'
+    changed = tmp_path / 'nb_coder_blank_spec.py'
+    changed.write_bytes(composer.read_bytes() + b'\n# drift\n')
+    assert spec.composer_fingerprint(changed) != spec.composer_fingerprint()
+    crlf = tmp_path / 'crlf.py'
+    crlf.write_bytes(composer.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+    assert spec.composer_fingerprint(crlf) == spec.composer_fingerprint()
+
+
+def test_reference_control_on_a_coursia_checkout(capsys):
+    """The real control needs the pinned CoursIA commit: it runs where a checkout is present and
+    is skipped elsewhere. The fingerprint comparison above is what CI can see."""
+    repo = os.environ.get('COURSIA_REPO')
+    if not repo:
+        pytest.skip('no CoursIA checkout: set COURSIA_REPO to run the control')
+    path = Path(repo)
+    if not path.is_dir():
+        pytest.skip(f'COURSIA_REPO is not a directory: {repo}')
+    probe = subprocess.run(['git', '-C', str(path), 'cat-file', '-e', spec.CLASSIFY_REF + '^{commit}'],
+                            capture_output=True)
+    if probe.returncode:
+        pytest.skip('the checkout does not hold the pinned commit')
+    assert spec.main(['draft', '--repo', str(path), '--reference']) == 0
+    assert '"status": "ok"' in capsys.readouterr().out
 
 
 def test_reference_skip_does_not_load(repo, capsys):
