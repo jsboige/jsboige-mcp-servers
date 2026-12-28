@@ -43,7 +43,7 @@ import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
-import { makePgReadFailure, type PgReadFailure } from './pg-read-failure.js';
+import { makePgReadFailure, pgReadFailureReason, type PgReadFailure } from './pg-read-failure.js';
 import { normalizeDashboardMachineId } from '../../utils/dashboard-activity.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import {
@@ -117,7 +117,7 @@ export async function readDashboardFromPgUngated(key: string): Promise<Dashboard
     if (!result) return null;
     return mapRowsToDashboard(result.dashboard, result.messages);
   } catch (error) {
-    logger.warn('[dashboard-pg] ungated read failed — caller falls back', { key, error: String(error) });
+    logger.warn('[dashboard-pg] ungated read failed — caller falls back', { key, error: pgReadFailureReason(error) });
     return null;
   }
 }
@@ -305,7 +305,7 @@ export async function readDashboardFromPg(
     // the caller falls back to the file and receives the failure for THIS
     // call, so its answer can say so.
     const failure = makePgReadFailure(error);
-    logger.warn('[dashboard-pg] read failed — caller should fall back to GDrive', { key, error: String(error) });
+    logger.warn('[dashboard-pg] read failed — caller should fall back to GDrive', { key, error: failure.reason });
     notify({ status: 'failed', failure });
     return null;
   }
@@ -1096,7 +1096,7 @@ export async function listRooSyncDashboardKeysFromPg(): Promise<string[] | null>
     return keys.filter(isValidDashboardKeyShape);
   } catch (error) {
     logger.warn('[dashboard-pg] key list failed — caller should fall back to GDrive', {
-      error: String(error),
+      error: pgReadFailureReason(error),
     });
     return null;
   }
