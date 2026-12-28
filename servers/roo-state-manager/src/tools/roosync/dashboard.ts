@@ -73,6 +73,7 @@ import { advanceGlobalSeenCursor, advanceMachineSeenCursor, isEffectiveMachineRe
 import {
   readDashboardFromPg,
   readDashboardFromPgUngated,
+  type PgDashboardReadOutcome,
   dualWriteDashboardSync,
   dualWriteDashboardDelete,
   getDashboardPgReader,
@@ -97,12 +98,9 @@ import {
 } from '../../services/unified-store/roosync-dashboard-store.js';
 import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
 // #5884 — a read served by the file because the PG read FAILED says so; the
-// tracker is owned by the store (separate module: the store itself is mocked
-// with a fixed export list by many suites).
-import {
-  lastDashboardPgReadFailure,
-  type PgReadFailure,
-} from '../../services/unified-store/pg-read-failure-tracker.js';
+// failure travels back through the call itself (separate module: the store
+// itself is mocked with a fixed export list by many suites).
+import type { PgReadFailure } from '../../services/unified-store/pg-read-failure.js';
 // #5148 — pinned per-lane blocks: condensation-blind by construction (journal
 // rows born archived), capped in the writer's transaction.
 import {
@@ -4043,7 +4041,10 @@ export async function withAppendLockRequired<T>(
  * purges) mais le choke point rend la clé absente pour read/append/merge.
  * Fail-open : lookup PG injoignable ⇒ clé traitée comme non retirée (comportement d'avant).
  */
-export async function readDashboardFile(key: string): Promise<Dashboard | null> {
+export async function readDashboardFile(
+  key: string,
+  onPgOutcome?: (outcome: PgDashboardReadOutcome) => void
+): Promise<Dashboard | null> {
   // #3782 — retired key: ignore it before touching either half. The retained
   // PG rows would otherwise serve the fork (the rows survive the mark by
   // design), and the preserved file (deleteSource:false) would serve it too.
@@ -4061,7 +4062,11 @@ export async function readDashboardFile(key: string): Promise<Dashboard | null> 
   // key has no row — all three mean "not authoritative", fall through to the
   // file. Under-show protection mirrors the Phase B message channel: a store
   // that was never backfilled must NOT present as an empty dashboard.
-  const pgDashboard = await readDashboardFromPg(key);
+  // No observer → keep the one-argument call (existing mocks assert the exact
+  // argument list of `readDashboardFromPg`).
+  const pgDashboard = onPgOutcome
+    ? await readDashboardFromPg(key, onPgOutcome)
+    : await readDashboardFromPg(key);
   if (pgDashboard !== null) return pgDashboard;
   return readDashboardFromGdrive(key);
 }
@@ -4079,20 +4084,18 @@ export interface DashboardReadOutcome {
 
 /**
  * #5884 — même lecture que `readDashboardFile`, plus la trace d'un échec de
- * la lecture PostgreSQL. `readDashboardFromPg` ne distingue plus (gate off /
- * sans ligne / échec) qu'en interne : le tracker enregistre l'échec par clé
- * avec un numéro de séquence, et on ne retient ici qu'un échec POSTÉRIEUR à
- * l'entrée dans l'appel (un échec antérieur ou un succès qui l'a effacé ne
- * comptent pas).
+ * la lecture PostgreSQL. L'issue voyage par L'APPEL (`onPgOutcome` passé à
+ * `readDashboardFromPg`) : deux lectures concurrentes de la même clé ne
+ * peuvent plus se prêter ni s'effacer leur échec (revue ms#2507, point 2).
+ * Un store mocké qui n'appelle jamais l'observateur ne produit simplement
+ * aucune notice.
  */
 export async function readDashboardFileWithOutcome(key: string): Promise<DashboardReadOutcome> {
-  const before = lastDashboardPgReadFailure(key)?.seq ?? 0;
-  const dashboard = await readDashboardFile(key);
-  const after = lastDashboardPgReadFailure(key);
-  if (after && after.seq > before) {
-    return { dashboard, pgReadFailure: after };
-  }
-  return { dashboard };
+  let pgReadFailure: PgReadFailure | undefined;
+  const dashboard = await readDashboardFile(key, (outcome) => {
+    if (outcome.status === 'failed') pgReadFailure = outcome.failure;
+  });
+  return pgReadFailure ? { dashboard, pgReadFailure } : { dashboard };
 }
 
 /**

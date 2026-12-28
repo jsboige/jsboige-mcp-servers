@@ -258,6 +258,12 @@ async function sendNewMessage(
           existingTimestamp: existing.timestamp,
           dedupMs
         });
+        // #5884 pt1 — l'existant retrouvé n'est que sur le Drive (PG muet) :
+        // le rejeu absorbé porte le même avertissement que la 1re tentative.
+        const absorbedDriveOnly = getChannelMessageStorageOutcome(existing) === 'drive-only';
+        const absorbedPgWarning = absorbedDriveOnly
+          ? `\n\n⚠️ **[PG-REFUS #5884] Ce message n'existe QUE sur le Drive (G:), pas dans le magasin PostgreSQL** — PostgreSQL n'a pas répondu : la copie trouvée est celle de la tentative précédente. Les sièges qui lisent PostgreSQL ne le voient pas — **le destinataire ${existing.to} ne peut pas le lire**. Une fois PostgreSQL rétabli, **renvoyer avec le même \`messageId\` : \`${existing.id}\`** (renvoi idempotent, aucun doublon).`
+          : '';
         const contentMismatch = (existing.body ?? '') !== (args.body ?? '');
         return `♻️ **Message absorbé par idempotence (#3654)** — un message avec l'id \`${args.messageId}\` existe déjà (envoyé le ${formatDateFull(existing.timestamp)}, depuis \`${existing.from}\`). La réémission a été ignorée.
 
@@ -266,7 +272,7 @@ async function sendNewMessage(
 **À :** ${existing.to}
 **Sujet :** ${existing.subject}
 **Priorité :** ${getPriorityIcon(existing.priority)} ${existing.priority}
-**Timestamp :** ${formatDate(existing.timestamp)}${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` à la place.` : ''}
+**Timestamp :** ${formatDate(existing.timestamp)}${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` à la place.` : ''}${absorbedPgWarning}
 
 ---
 
@@ -543,6 +549,12 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
           existingTimestamp: existing.timestamp,
           inReplyTo: args.message_id
         });
+        // #5884 pt1 — miroir du send : une réponse absorbée dont la copie
+        // n'est que sur le Drive (PG muet) porte le même avertissement.
+        const replyAbsorbedDriveOnly = getChannelMessageStorageOutcome(existing) === 'drive-only';
+        const replyAbsorbedPgWarning = replyAbsorbedDriveOnly
+          ? `\n\n⚠️ **[PG-REFUS #5884] Cette réponse n'existe QUE sur le Drive (G:), pas dans le magasin PostgreSQL** — PostgreSQL n'a pas répondu : la copie trouvée est celle de la tentative précédente. Les sièges qui lisent PostgreSQL ne la voient pas — **le destinataire ${existing.to} ne peut pas la lire**. Une fois PostgreSQL rétabli, **renvoyer la réponse avec le même \`messageId\` : \`${existing.id}\`** (renvoi idempotent, aucun doublon).`
+          : '';
         const contentMismatch = (existing.body ?? '') !== (args.body ?? '');
         return `♻️ **Réponse absorbée par idempotence (#1170)** — une réponse avec l'id \`${args.messageId}\` existe déjà (envoyée le ${formatDateFull(existing.timestamp)}, depuis \`${existing.from}\`). La réémission a été ignorée.
 
@@ -552,7 +564,7 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
 **Sujet :** ${existing.subject}
 **Priorité :** ${getPriorityIcon(existing.priority)} ${existing.priority}
 **Timestamp :** ${formatDateFull(existing.timestamp)}${existing.thread_id ? `\n**Thread :** \`${existing.thread_id}\`` : ''}
-**En réponse à :** \`${args.message_id}\`${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` avec \`message_id: ${existing.id}\` à la place.` : ''}
+**En réponse à :** \`${args.message_id}\`${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` avec \`message_id: ${existing.id}\` à la place.` : ''}${replyAbsorbedPgWarning}
 
 ---
 
