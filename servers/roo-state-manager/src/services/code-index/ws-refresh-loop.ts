@@ -65,7 +65,9 @@ import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { isProcessAlive } from '../pid-liveness.js';
 import { withWsRefreshMutex } from './ws-refresh-mutex.js';
-import leaseThreshold from './ws-refresh-lease.json';
+// Node links a JSON module only with its import attribute: without it the
+// compiled loop dies at load (tests/unit/ws-refresh-loop-compiled.test.ts).
+import leaseThreshold from './ws-refresh-lease.json' with { type: 'json' };
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
