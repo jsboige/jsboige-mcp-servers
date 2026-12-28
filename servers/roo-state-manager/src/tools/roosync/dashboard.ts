@@ -96,6 +96,13 @@ import {
   type RooSyncLockHolderLiveness,
 } from '../../services/unified-store/roosync-dashboard-store.js';
 import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
+// #5884 — a read served by the file because the PG read FAILED says so; the
+// tracker is owned by the store (separate module: the store itself is mocked
+// with a fixed export list by many suites).
+import {
+  lastDashboardPgReadFailure,
+  type PgReadFailure,
+} from '../../services/unified-store/pg-read-failure-tracker.js';
 // #5148 — pinned per-lane blocks: condensation-blind by construction (journal
 // rows born archived), capped in the writer's transaction.
 import {
@@ -4060,6 +4067,48 @@ export async function readDashboardFile(key: string): Promise<Dashboard | null> 
 }
 
 /**
+ * #5884 — résultat de lecture : le dashboard, et la trace d'un échec PG.
+ * `pgReadFailure` n'est posé que si la lecture PostgreSQL a LEVÉ pendant cet
+ * appel (le fichier a alors servi la réponse) ; absent pour « pas de ligne »
+ * et pour la porte fermée — ces deux cas ne sont pas des pannes.
+ */
+export interface DashboardReadOutcome {
+  dashboard: Dashboard | null;
+  pgReadFailure?: PgReadFailure;
+}
+
+/**
+ * #5884 — même lecture que `readDashboardFile`, plus la trace d'un échec de
+ * la lecture PostgreSQL. `readDashboardFromPg` ne distingue plus (gate off /
+ * sans ligne / échec) qu'en interne : le tracker enregistre l'échec par clé
+ * avec un numéro de séquence, et on ne retient ici qu'un échec POSTÉRIEUR à
+ * l'entrée dans l'appel (un échec antérieur ou un succès qui l'a effacé ne
+ * comptent pas).
+ */
+export async function readDashboardFileWithOutcome(key: string): Promise<DashboardReadOutcome> {
+  const before = lastDashboardPgReadFailure(key)?.seq ?? 0;
+  const dashboard = await readDashboardFile(key);
+  const after = lastDashboardPgReadFailure(key);
+  if (after && after.seq > before) {
+    return { dashboard, pgReadFailure: after };
+  }
+  return { dashboard };
+}
+
+/**
+ * #5884 — une ligne pour une lecture servie par le fichier GDrive parce que la
+ * lecture PostgreSQL a ÉCHOUÉ (≠ « pas de ligne », ≠ porte fermée). Dit la
+ * source réelle et la date de l'élément le plus récent servi : une copie
+ * ancienne datée est utile, une copie non datée induit en erreur.
+ */
+export function formatPgReadFailureNotice(failure: PgReadFailure, newestServedAt: string | null): string {
+  return (
+    `⚠️ Lecture PostgreSQL en échec (${failure.reason}) — réponse servie depuis le fichier GDrive, ` +
+    `pas depuis le magasin PG. Élément le plus récent servi : ${newestServedAt ?? 'inconnu'}.`
+  );
+}
+
+/**
  * #4439 — horodatage le plus récent d'un dashboard (max des messages, pas le
  * dernier élément : skew d'horloge cross-machine, même règle que le curseur
  * global #3226). Sert de clef de fraîcheur au choix de la jumelle.
@@ -4396,6 +4445,13 @@ export interface WriteVerifyResult {
    * refus ne se déduit pas de l'état ambiant, il se lit dans le résultat.
    */
   gdriveSkippedReason?: string;
+  /**
+   * #5884 — la porte PG-primaire était armée et PostgreSQL a REFUSÉ
+   * l'écriture (`reason` du store : exhausted / breaker-skip / deterministic) :
+   * le message n'existe que dans les fichiers GDrive, que les lecteurs PG ne
+   * lisent pas. Le succès n'est plus plat — l'appelant doit le voir.
+   */
+  pgWriteRefused?: string;
 }
 
 /**
@@ -5106,6 +5162,10 @@ export async function writeDashboardFile(
   // dual-write re-tentera le miroir PG) : contrat d'échec inversé du canal
   // (roosync-channel-write.ts) — une panne PG dégrade au comportement
   // d'avant, elle ne perd jamais le message.
+  // #5884 — la porte PG-primaire était armée et le checked a REFUSÉ : si la
+  // dernière tentative (après la moitié fichier) échoue aussi, le message ne
+  // vit que sur le Drive et le verdict doit le porter (plus un succès plat).
+  let pgPrimaryRefusalReason: string | undefined;
   if (isDashboardPgPrimary()) {
     // Deux entrées vers le miroir best-effort : (a) la moitié PG vient
     // d'écrire avec succès ; (b) appelant interne sous verrou append
@@ -5117,6 +5177,7 @@ export async function writeDashboardFile(
       if (pgOutcome.ok) {
         pgMirrorMode = true;
       } else {
+        pgPrimaryRefusalReason = pgOutcome.reason;
         logger.warn('[PG-PRIMARY #4131] écriture PG primaire échouée — repli sur le chemin GDrive-first', {
           key,
           reason: pgOutcome.reason
@@ -5220,6 +5281,15 @@ export async function writeDashboardFile(
       );
     }
     wv = { ...wv, gdriveDegraded: gdriveFailure };
+  } else if (pgPrimaryRefusalReason !== undefined) {
+    // #5884 — PG-primaire avait refusé ; cette dernière tentative (après la
+    // moitié fichier) dit si PG a fini par prendre l'écriture. Sinon le
+    // message n'est que sur le Drive : le verdict le nomme (le checked dit
+    // pourquoi, le void `dualWriteDashboardSync` l'aurait avalé).
+    const pgOutcome = await dualWriteDashboardSyncChecked(dashboard, opts);
+    if (!pgOutcome.ok) {
+      wv = { ...wv, pgWriteRefused: pgOutcome.reason };
+    }
   } else {
     await dualWriteDashboardSync(dashboard, opts);
   }
@@ -5410,12 +5480,15 @@ async function appendDashboardIncremental(
   // last-writer-wins). Échec PG → repli sur le chemin GDrive-first complet
   // ci-dessous (dual-write inclus) — le message n'est jamais perdu.
   let pgPrimaryOk = false;
+  // #5884 — motif du refus PG-primaire (undefined = porte non armée ou écriture prise).
+  let pgPrimaryRefusalReason: string | undefined;
   if (isDashboardPgPrimary()) {
     const pgT0 = Date.now();
     const pgOutcome = await dualWriteDashboardSyncChecked(dashboard);
     if (stages) stages.pgPrimaryWriteMs = Date.now() - pgT0;
     pgPrimaryOk = pgOutcome.ok;
     if (!pgPrimaryOk) {
+      pgPrimaryRefusalReason = pgOutcome.reason;
       logger.warn('[PG-PRIMARY #4131] append PG échoué — repli sur le chemin GDrive-first', {
         key,
         reason: pgOutcome.reason
@@ -5441,6 +5514,7 @@ async function appendDashboardIncremental(
     if (stages) stages.pgPrimaryWriteMs = Date.now() - pgT0;
     pgPrimaryOk = pgOutcome.ok;
     if (!pgPrimaryOk) {
+      pgPrimaryRefusalReason = pgOutcome.reason;
       logger.warn('[PG-FIRST #4286] écriture PG d\'abord échouée — repli sur le chemin GDrive-first', {
         key,
         reason: pgOutcome.reason
@@ -5886,6 +5960,17 @@ async function appendDashboardIncremental(
       );
     }
     wv = { ...wv, gdriveDegraded: gdriveFailure };
+  } else if (pgPrimaryRefusalReason !== undefined) {
+    // #5884 — PG-primaire avait refusé l'écriture ; le miroir PG ci-dessous
+    // était un void qui avalait l'échec. Le checked dit s'il a fini par
+    // prendre : sinon le message n'est que sur le Drive (lecteurs PG aveugles)
+    // et le verdict le nomme au lieu d'un succès plat.
+    const mirrorT0 = Date.now();
+    const pgOutcome = await dualWriteDashboardSyncChecked(dashboard);
+    if (stages) stages.pgMirrorWriteMs = Date.now() - mirrorT0;
+    if (!pgOutcome.ok) {
+      wv = { ...wv, pgWriteRefused: pgOutcome.reason };
+    }
   } else {
     const mirrorT0 = Date.now();
     await dualWriteDashboardSync(dashboard);
@@ -10867,6 +10952,13 @@ export interface DashboardResult {
    */
   fileCopyNotice?: string;
   /**
+   * #5884 — one-line warning present when the PostgreSQL read was TENTÉE and
+   * FAILED (the file served the answer): names the newest item served. Absent
+   * when PG answered "no row", when the gate is off, and when PG served.
+   * Distinct from `fileCopyNotice` (#5859: the marker lookup failed instead).
+   */
+  pgReadFailureNotice?: string;
+  /**
    * #5295 (tranche 3) — contrôle des champs du mandat user (format du 25/09)
    * sur un append ASK-USER. Présent seulement quand l'append est une
    * déclaration ASK-USER (une fermeture, une sonnerie ou un cross-post ne pose
@@ -11521,7 +11613,8 @@ function buildMarkdownOutput(
   pinnedView?: PinnedView | null,
   pinnedRender?: { index: boolean; machine: string; workspace: string },
   intercomNotice?: string,
-  fileCopyNotice?: string | null
+  fileCopyNotice?: string | null,
+  pgReadFailureNotice?: string | null
 ): string {
   const parts: string[] = [];
 
@@ -11590,6 +11683,13 @@ function buildMarkdownOutput(
   // marker lookup failed: say it in one line, after the pinned blocks.
   if (fileCopyNotice) {
     parts.push(fileCopyNotice);
+    parts.push('');
+  }
+
+  // #5884 — the PostgreSQL read FAILED and the file served the answer: one
+  // line, same slot, with the date of the newest item served.
+  if (pgReadFailureNotice) {
+    parts.push(pgReadFailureNotice);
     parts.push('');
   }
 
@@ -11691,7 +11791,11 @@ async function handleRead(
     logger.warn('[#4293] magasin partagé absent — lecture dashboard tentée sur PG', { key });
   }
 
-  let dashboard = await readDashboardFile(key);
+  // #5884 — la lecture rapporte aussi un échec PostgreSQL (le fichier a alors
+  // servi la réponse) : l'answer doit le dire, avec la date du plus récent servi.
+  const firstRead = await readDashboardFileWithOutcome(key);
+  let dashboard = firstRead.dashboard;
+  let pgReadFailure = firstRead.pgReadFailure;
   // #4439 — la moitié fichier de ce montage peut ne connaître le dashboard que
   // sous sa jumelle DriveFS « key (N) » : on sert alors la plus récente sous
   // étiquette au lieu de mentir « introuvable ». Read SEULEMENT — l'auto-ACK
@@ -11790,12 +11894,15 @@ async function handleRead(
         acquiredAt: new Date().toISOString()
       };
       await withAppendLock(key, holder, async () => {
-        const fresh = await readDashboardFile(key);
+        const freshRead = await readDashboardFileWithOutcome(key);
+        const fresh = freshRead.dashboard;
         if (!fresh) return; // disparu entre-temps — rien à ack-er
         if (ackMark(fresh, resolvedMachineId)) {
           await writeDashboardFile(key, fresh);
         }
         dashboard = fresh; // servir l'état post-ack, pas le snapshot pré-verrou
+        // #5884 — l'état servi est celui de cette relecture : son échec PG fait foi.
+        pgReadFailure = freshRead.pgReadFailure;
       });
     } catch (err) {
       logger.warn('Auto-ACK write failed', { key, error: String(err) });
@@ -11855,6 +11962,14 @@ async function handleRead(
     return newest || dashboard.lastModified;
   })();
   const fileCopyNotice = formatBackfillFileCopyNoticeForRead('dashboard', newestServedAt);
+  // #5884 — la lecture PostgreSQL a LEVÉ : la réponse vient du fichier, elle
+  // le dit en une ligne (markdown) et dans un champ (json), avec la date du
+  // plus récent élément servi. Distinct de #5859 (marqueur non prouvé) : ici
+  // la lecture a été TENTÉE et a échoué. Muet pour « pas de ligne » et porte
+  // fermée (le tracker n'enregistre que le catch).
+  const pgReadFailureNotice = pgReadFailure && readSection !== 'pinned'
+    ? formatPgReadFailureNotice(pgReadFailure, newestServedAt)
+    : null;
 
   const jsonResult: DashboardResult = {
     success: true,
@@ -11865,6 +11980,7 @@ async function handleRead(
     sizes: buildSizes(dashboard),
     ...(truncation ? { truncation } : {}),
     ...(fileCopyNotice ? { fileCopyNotice } : {}),
+    ...(pgReadFailureNotice ? { pgReadFailureNotice } : {}),
     data,
     messageCount: dashboard.intercom.messages.length
   };
@@ -11933,7 +12049,8 @@ async function handleRead(
       pinnedView,
       pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined,
       intercomNotice,
-      fileCopyNotice
+      fileCopyNotice,
+      pgReadFailureNotice
     );
   }
 
@@ -13125,6 +13242,17 @@ async function handleAppend(
   // the messages are still visible), but the silent-success shape is gone.
   const summaryFailed = condenseDiagnostics.some(d => d.outcome === 'fallback-truncated');
 
+  // #5884 — PG-primaire armé et PostgreSQL a REFUSÉ l'écriture : le message
+  // n'est que sur le Drive (les lecteurs PG ne le lisent pas). Plus un succès
+  // plat : avis autonome + suffixe, avec les ids pour renvoyer à l'identique.
+  const pgRefusedIds = newMessages.map(m => m.id).join(', ');
+  const pgRefusedMessage = writeVerify.pgWriteRefused
+    ? ` — ⚠️ [PG-REFUS #5884] PostgreSQL a refusé l'écriture (${writeVerify.pgWriteRefused}) : ce message est gardé sur le Drive seulement — les lecteurs PostgreSQL ne le voient pas, le destinataire ne peut pas le lire. Renvoyer avec le même messageId : ${pgRefusedIds} (renvoi idempotent, aucun doublon).`
+    : '';
+  const pgRefusedWarning = writeVerify.pgWriteRefused
+    ? `⚠️ [PG-REFUS #5884] PostgreSQL a refusé l'écriture (${writeVerify.pgWriteRefused}) — le message est gardé sur le Drive seulement : les lecteurs PostgreSQL ne le voient pas, le destinataire ne peut pas le lire. Renvoyer avec le même messageId : ${pgRefusedIds}.`
+    : undefined;
+
   return {
     success: true,
     action: 'append',
@@ -13215,13 +13343,16 @@ async function handleAppend(
       futureTitleAdvisory,
       // #5016 (d) — [REPAIRED] sans portée lisible (avis non bloquant).
       repairedScopeAdvisory,
+      // #5884 — PostgreSQL a refusé l'écriture (PG-primaire armé), le message
+      // est gardé sur le Drive seulement : avis autonome, jamais un succès plat.
+      pgRefusedWarning,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
     // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
     ...(askUserMandate ? { askUserMandate } : {}),
     // #4286 — le miroir différé est un état, pas une panne : l'appelant doit
     // savoir que le fichier suit derrière (il ne peut pas en déduire l'inverse
     // d'un simple succès).
-    writeVerification: (writeVerify.forkSuspected || writeVerify.gdriveDegraded || writeVerify.gdriveDeferred || writeVerify.gdriveSkipped) ? writeVerify : undefined,
+    writeVerification: (writeVerify.forkSuspected || writeVerify.gdriveDegraded || writeVerify.gdriveDeferred || writeVerify.gdriveSkipped || writeVerify.pgWriteRefused) ? writeVerify : undefined,
     durationBreakdown: {
       totalMs,
       preemptiveCondenseMs,
@@ -13229,7 +13360,7 @@ async function handleAppend(
       writeMs,
       ...(Object.keys(writeStages).length > 0 ? { writeBreakdown: writeStages } : {})
     },
-    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}${futureTitleAdvisory ? ` — ${futureTitleAdvisory}` : ''}${repairedScopeAdvisory ? ` — ${repairedScopeAdvisory}` : ''}`
+    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${pgRefusedMessage}${writeVerify.gdriveDegraded ?` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}${futureTitleAdvisory ? ` — ${futureTitleAdvisory}` : ''}${repairedScopeAdvisory ? ` — ${repairedScopeAdvisory}` : ''}`
   };
 }
 

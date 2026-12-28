@@ -24,6 +24,10 @@ import {
 import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
 import { getRooSyncService } from '../../services/lazy-roosync.js';
 import { updateDashboardActivityAsync, validateSendMessageRecipient } from '../../utils/dashboard-helpers.js';
+// #5884 — PG-primaire armé et l'écriture PostgreSQL refusée : le message n'est
+// que sur le Drive, le destinataire (lecture PG) ne peut pas le lire. La
+// réponse doit le dire au lieu d'un succès plat.
+import { getChannelMessageStorageOutcome } from '../../services/unified-store/channel-storage-outcome.js';
 
 /**
  * #3584 — frontière unique de masquage pour les messages RooSync (send/reply/amend).
@@ -310,6 +314,8 @@ async function sendNewMessage(
       : autoDestructOpts
   );
   const writeMs = Date.now() - writeStart;
+  // #5884 — 'drive-only' = PG-primaire armé, insert refusé par PostgreSQL.
+  const driveOnly = getChannelMessageStorageOutcome(message) === 'drive-only';
 
   // Traiter les pièces jointes (#674)
   let attachmentRefs: Array<{ uuid: string; filename: string; sizeBytes: number }> = [];
@@ -374,7 +380,11 @@ async function sendNewMessage(
   const fromDerivedNote = callerIdentity.derived
     ? `\n⚠️ **Expéditeur résolu du process hôte** (\`as\` absent) — si ce message doit porter une autre lane (siège passerelle), renvoyer avec \`as: "<machine>:<workspace>".\n`
     : '';
-  const result = `✅ **Message envoyé avec succès**
+  const pgRefusedHeader = '⚠️ **Message gardé sur le Drive seulement — l\'écriture PostgreSQL a ÉCHOUÉ**';
+  const pgRefusedBody = driveOnly
+    ? `\n\n---\n\n⚠️ **[PG-REFUS #5884] PostgreSQL a refusé l'écriture** : ce message n'existe QUE dans les fichiers du Drive (G:), pas dans le magasin PostgreSQL. Les sièges qui lisent PostgreSQL ne le voient pas — **le destinataire ${message.to} ne peut pas le lire**. Une fois PostgreSQL rétabli, **renvoyer le message avec le même \`messageId\` : \`${message.id}\`** (renvoi idempotent, aucun doublon).`
+    : '';
+  const result = `${driveOnly ? pgRefusedHeader : '✅ **Message envoyé avec succès**'}
 
 **ID :** ${message.id}
 **De :** ${message.from}${fromDerivedNote}
@@ -383,7 +393,9 @@ async function sendNewMessage(
 **Priorité :** ${getPriorityIcon(message.priority)} ${message.priority}
 **Timestamp :** ${formatDate(message.timestamp)}
 ${args.tags && args.tags.length > 0 ? `**Tags :** ${args.tags.join(', ')}\n` : ''}${args.thread_id ? `**Thread :** ${args.thread_id}\n` : ''}${args.reply_to ? `**En réponse à :** ${args.reply_to}\n` : ''}${autoDestructInfo}${attachmentInfo}${failedAttachmentInfo}
-Le message a été livré dans l'inbox de **${args.to}**.
+${driveOnly
+    ? `⚠️ **Message NON livré** : gardé sur le Drive seulement ; **${message.to} ne peut pas le lire**. Renvoyer avec le même \`messageId\` : \`${message.id}\`.`
+    : `Le message a été livré dans l'inbox de **${args.to}**.`}${pgRefusedBody}
 ${writeMs > 1000 ? `\n⏱️ **Durée réelle du write côté serveur (#3654) :** ${writeMs} ms — c'est ce que la persistance GDrive+PG a pris ; un timeout client >cette valeur mais <quelques minutes peut quand même laisser le write atterrir (cf. po-2025 14/09 : writeMs≈63s, timeout client 120s, messageId absorbé au retry).` : ''}
 
 ---
@@ -619,7 +631,12 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
   const autoDestructInfo = replyMessageObj.auto_destruct
     ? `\n**🔥 Auto-destruction :** Activée${replyMessageObj.destruct_after ? ` (TTL: ${replyMessageObj.destruct_after})` : ''}${replyMessageObj.destruct_after_read_by ? ` (après lecture par: ${replyMessageObj.destruct_after_read_by.join(', ')})` : ' (après lecture par destinataire)'}${replyMessageObj.expires_at ? `\n**⏰ Expire :** ${formatDateFull(replyMessageObj.expires_at)}` : ''}`
     : '';
-  let result = `✅ **Réponse envoyée avec succès**
+  // #5884 — PG-primaire armé et insert refusé : la réponse n'est pas partie
+  // dans PostgreSQL, seulement sur le Drive — plus un succès plat.
+  const replyDriveOnly = getChannelMessageStorageOutcome(replyMessageObj) === 'drive-only';
+  let result = `${replyDriveOnly
+    ? '⚠️ **Réponse gardée sur le Drive seulement — l\'écriture PostgreSQL a ÉCHOUÉ**'
+    : '✅ **Réponse envoyée avec succès**'}
 
 ---
 
@@ -665,6 +682,11 @@ ${truncateBodyPreview(args.body!)}
 - 📋 **Voir la réponse** : Utilisez \`roosync_messages\` avec \`action: "message"\` et \`message_id: ${replyMessageObj.id}\`
 - 🔗 **Voir le thread** : Filtrez par thread_id \`${threadId}\` dans \`roosync_messages\` avec \`action: "inbox"\`
 - 📦 **Archiver l'original** : Utilisez \`roosync_messages\` avec \`action: "archive"\` et \`message_id: ${originalMessage.id}\``;
+
+  // #5884 — PG-primaire armé, insert refusé : le dire, avec l'id pour renvoyer.
+  if (replyDriveOnly) {
+    result += `\n\n---\n\n⚠️ **[PG-REFUS #5884] PostgreSQL a refusé l'écriture** : cette réponse n'existe QUE dans les fichiers du Drive (G:), pas dans le magasin PostgreSQL. Les sièges qui lisent PostgreSQL ne la voient pas — **le destinataire ${replyTo} ne peut pas la lire**. Une fois PostgreSQL rétabli, **renvoyer la réponse avec le même \`messageId\` : \`${replyMessageObj.id}\`** (renvoi idempotent, aucun doublon).\n`;
+  }
 
   // #3995 — rapport des attachments, miroir du send : visibles au caller,
   // échec de persistance des refs annoncé (jamais un succès muet).

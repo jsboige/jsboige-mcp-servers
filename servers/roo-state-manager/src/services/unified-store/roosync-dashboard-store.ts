@@ -43,6 +43,7 @@ import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
+import { clearDashboardPgReadFailure, recordDashboardPgReadFailure } from './pg-read-failure-tracker.js';
 import { normalizeDashboardMachineId } from '../../utils/dashboard-activity.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import {
@@ -260,7 +261,8 @@ export function mapRowToIntercomMessage(m: RooSyncDashboardMessageRow): Intercom
  */
 export async function readDashboardFromPg(key: string): Promise<Dashboard | null> {
   const reader = getDashboardPgReader();
-  if (!reader) return null;
+  // #5884 — gate off: not a failure, nothing to report downstream.
+  if (!reader) { clearDashboardPgReadFailure(key); return null; }
   // #4304 — instrument: every PG-served read emits a grep-able info line
   // (same family as "[channel-pg] inbox served", MessageManager), so the
   // PG/file ratio can be measured on a seat before the 27/10 switchover.
@@ -270,6 +272,8 @@ export async function readDashboardFromPg(key: string): Promise<Dashboard | null
       () => reader.getRooSyncDashboard(key),
       `dashboard-read:${key}`
     );
+    // #5884 — PostgreSQL ANSWERED (no row, or a dashboard): not a failure.
+    clearDashboardPgReadFailure(key);
     if (!result) return null;
     const dashboard = mapRowsToDashboard(result.dashboard, result.messages);
     logger.info(
@@ -277,6 +281,10 @@ export async function readDashboardFromPg(key: string): Promise<Dashboard | null
     );
     return dashboard;
   } catch (error) {
+    // #5884 — the read FAILED (distinct from "no row" and from gate off):
+    // the caller falls back to the file, and the read path must be able to
+    // say so in its answer.
+    recordDashboardPgReadFailure(key, error);
     logger.warn('[dashboard-pg] read failed — caller should fall back to GDrive', { key, error: String(error) });
     return null;
   }
