@@ -46,6 +46,8 @@ import {
 	tryAcquireWsRefreshLease,
 	tryTakeOverWsRefreshLease,
 	releaseWsRefreshLeaseIfOurs,
+	isWsRefreshLeaseStale,
+	WS_REFRESH_LEASE_STALE_MS,
 	type WsRefreshCheckDeps,
 	type WsRefreshSignal,
 } from '../ws-refresh-loop.js';
@@ -883,12 +885,49 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
 	});
 
-	test('a stale but living foreign holder is never stolen', () => {
+	test('a living foreign holder with a FRESH lease (under the stale threshold) is never stolen', () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
 		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
 		const holder = JSON.parse(readFileSync(leasePath, 'utf8'));
 		expect(holder.pid).toBe(foreignLivePid());
+	});
+
+	/**
+	 * The PID probe alone cannot decide: `isProcessAlive` proves that SOME
+	 * process holds the PID, not that it wrote the lock, and PIDs are
+	 * recycled. A lease left by a crashed writer whose PID was later reused
+	 * wedged the loop FOREVER — the probe said "alive", the takeover refused,
+	 * and the retry controller retried every 15-30 s without a pass ever
+	 * running. The heartbeat age is the net the probe cannot replace.
+	 */
+	test('a RECYCLED pid whose lease is stale is taken over', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, {
+			pid: foreignLivePid(), // alive…
+			timestamp: Date.now() - (WS_REFRESH_LEASE_STALE_MS + 60_000), // …but not renewing
+		});
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(true);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
+		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
+	});
+
+	test('a living holder just UNDER the stale threshold is still never stolen', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, {
+			pid: foreignLivePid(),
+			timestamp: Date.now() - (WS_REFRESH_LEASE_STALE_MS - 60_000),
+		});
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(false);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	test('isWsRefreshLeaseStale: a non-finite timestamp proves nothing (fail-closed)', () => {
+		expect(isWsRefreshLeaseStale(null)).toBe(false);
+		expect(isWsRefreshLeaseStale({ timestamp: Number.NaN })).toBe(false);
+		expect(isWsRefreshLeaseStale({ timestamp: 0 })).toBe(false);
+		expect(isWsRefreshLeaseStale({ timestamp: Date.now() - WS_REFRESH_LEASE_STALE_MS - 1 })).toBe(true);
+		expect(isWsRefreshLeaseStale({ timestamp: Date.now() })).toBe(false);
 	});
 
 	test('an unparseable lease is never stolen without proof the creator is dead', async () => {
