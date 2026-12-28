@@ -65,6 +65,7 @@ import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { isProcessAlive } from '../pid-liveness.js';
 import { withWsRefreshMutex } from './ws-refresh-mutex.js';
+import leaseThreshold from './ws-refresh-lease.json';
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -185,8 +186,12 @@ export function wsRefreshDegradedMessageId(writer: string, openedIso: string, ki
  * and `stop()` must release the lease before process.exit() in the shutdown
  * path — a fire-and-forget async unlink would race it.
  */
-/** Keep the independent probe's stale threshold in sync (scripts/probe-ws-refresh.mjs). */
-export const WS_REFRESH_LEASE_STALE_MS = 15 * 60 * 1000;
+/**
+ * The single stale threshold, shared with the independent probe
+ * (scripts/probe-ws-refresh.mjs reads this very file). One definition, one
+ * value: a lease older than 15 minutes proves its holder stopped renewing.
+ */
+export const WS_REFRESH_LEASE_STALE_MS = leaseThreshold.staleMs;
 
 export function defaultWsRefreshLeasePath(): string {
 	return join(homedir(), '.roo-state-manager', 'ws-refresh-loop.lock');
@@ -308,8 +313,8 @@ export async function tryTakeOverWsRefreshLease(options: WsRefreshLeaseOptions =
 			writeFileSync(leasePath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }), { flag: 'wx' });
 			if (existing) {
 				const age = Number.isFinite(existing.timestamp) ? `${Math.max(0, Date.now() - existing.timestamp)}ms` : 'unknown';
-				const why = holderAlive ? 'stale holder (recycled pid)' : 'dead holder';
-				try { options.log?.(`[WsRefresh] took over ${why} pid=${existing.pid} age=${age}`); } catch { /* Logging must not invalidate ownership. */ }
+				const why = holderAlive ? 'stale-live-holder' : 'dead-holder';
+				try { options.log?.(`[WsRefresh] took over reason=${why} pid=${existing.pid} age=${age}`); } catch { /* Logging must not invalidate ownership. */ }
 			}
 			return true;
 		});
