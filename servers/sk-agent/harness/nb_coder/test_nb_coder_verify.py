@@ -241,6 +241,24 @@ def test_marker_is_invariant_to_base64_line_wrapping():
     assert v.nbcd.nontext_witness(whole) == v.nbcd.nontext_witness(wrapped)
 
 
+def test_a_widget_view_object_is_no_payload_and_never_crashes_the_witness():
+    """CoursIA App-19-WFC (grain #35241, 28/12): an ipywidgets view is a JSON OBJECT under a
+    non-text mime — `application/vnd.jupyter.widget-view+json`, a model_id that changes per
+    run. `_text` let the dict through to `nontext_marker`, whose `.encode()` raised
+    AttributeError and killed the 2-build stage of the whole grain. A non-str payload is
+    skipped; a figure beside it keeps its witness, and nothing of the widget is hashed."""
+    widget = {"output_type": "display_data", "metadata": {},
+              "data": {"application/vnd.jupyter.widget-view+json":
+                       {"model_id": "8773b9a6ab3843f49b49038d3b9ac57a",
+                        "version_major": 2, "version_minor": 0},
+                       "text/plain": "IntSlider(value=0, description='t')"}}
+    png = {"output_type": "display_data", "metadata": {},
+           "data": {"image/png": "iVBORw0KGgo=", "text/plain": "<Figure size 640x480>"}}
+    assert v.nbcd.nontext_payloads(_code([widget])) == []
+    assert v.nbcd.nontext_witness(_code([widget])) == []
+    assert v.nbcd.nontext_witness(_code([widget, png])) == v.nbcd.nontext_witness(_code([png]))
+
+
 def test_prompt_says_what_the_nontext_field_is():
     """The critic reads a new field: the annex header must say it is the real output of the
     executed notebook, never cut — and nothing about how to judge it."""

@@ -8208,7 +8208,13 @@ def is_nontext_mime(mime) -> bool:
 
 def nontext_payloads(cell: dict) -> list[tuple[str, str]]:
     """`(mime, payload-as-text)` of every non-text payload of a cell's outputs — a figure, a
-    PDF — in output order, each output's mimes sorted: the order every consumer shares."""
+    PDF — in output order, each output's mimes sorted: the order every consumer shares.
+
+    Only a TEXT payload is a blob to fingerprint. An ipywidgets view is a JSON OBJECT under a
+    non-text mime (`application/vnd.jupyter.widget-view+json`: a model_id, random per run):
+    `_text` let the dict through and `nontext_marker`'s `.encode()` killed the whole 2-build
+    stage of App-19-WFC (CoursIA#35241, 28/12, AttributeError: 'dict' object has no attribute
+    'encode'). A non-str payload is skipped, never hashed: a random model_id is no figure."""
     rows: list[tuple[str, str]] = []
     for o in cell.get("outputs") or []:
         if not isinstance(o, dict) or o.get("output_type") == "stream":
@@ -8217,7 +8223,7 @@ def nontext_payloads(cell: dict) -> list[tuple[str, str]]:
         for mime in (sorted(data) if isinstance(data, dict) else []):
             if is_nontext_mime(mime):
                 blob = _text(data.get(mime))
-                if blob:
+                if isinstance(blob, str) and blob:
                     rows.append((mime, blob))
     return rows
 
