@@ -64,8 +64,14 @@ const STUBS: Record<string, string> = {
   // #5616 — the write path: the result is the test's; the script's job is what
   // it prints and which exit code it takes from the status.
   'services/unified-store/write-block-backfill.js': `
+    import { writeFileSync } from 'node:fs';
     export async function writeBlockBackfill(taskId, options) {
       const out = JSON.parse(process.env.HEAL_CLI_BLOCK_WRITE ?? '{}');
+      // What the script passed, the cap especially: the test reads it back.
+      if (process.env.HEAL_CLI_BLOCK_OPTIONS_FILE) {
+        writeFileSync(process.env.HEAL_CLI_BLOCK_OPTIONS_FILE,
+          JSON.stringify({ maxRows: options.maxRows ?? null, backupPath: options.backupPath, transcriptPath: options.transcriptPath }));
+      }
       return { taskId, status: 'written', storeRows: 100, transcriptRows: 114, plannedBlocks: 2,
                rowsInserted: 14, renumberedRows: 6480, backupPath: options.backupPath, backupRows: 100,
                ...out };
@@ -679,6 +685,42 @@ describe('heal-frozen-claude-sessions.mjs — --fill-blocks measures, and writes
     expect(run.status, run.stderr).toBe(2);
   });
 
+  // ─── review of ms#2505 (ai-01, 28/12): a flag swallowed as a path, and the cap on the rows of ONE write ───
+
+  test('--backup-file given another flag as its value is refused (exit 2): the rows are never saved to a file named after a flag', () => {
+    const run = runCli(['--fill-blocks', '--apply', '--task', TASK, '--backup-file', '--max-rows', '5'], {}, 0, {
+      ...seatWithTranscript(), ...live,
+    });
+
+    expect(run.stderr).toContain('--backup-file takes a path, not the flag "--max-rows"');
+    expect(run.stdout).not.toContain('Writer:');
+    expect(run.status, run.stderr).toBe(2);
+  });
+
+  test('--max-rows reaches the write as the cap on the rows of ONE write; ungiven, the module\'s own default (1000) applies', () => {
+    const seen = path.join(root, 'block-options.json');
+    const backup = path.join(root, 'backup.jsonl');
+    const raised = runCli(
+      ['--fill-blocks', '--apply', '--task', TASK, '--backup-file', backup, '--max-rows', '17078'], {}, 0,
+      { ...seatWithTranscript(), ...live, HEAL_CLI_BLOCK_OPTIONS_FILE: seen },
+    );
+
+    expect(raised.stdout).toContain('Max rows per session: 17078');
+    expect(JSON.parse(readFileSync(seen, 'utf-8'))).toEqual({
+      maxRows: 17078, backupPath: backup, transcriptPath: path.join(root, 'projects', 'proj', 'abc.jsonl'),
+    });
+    expect(raised.status, raised.stderr).toBe(0);
+
+    const unraised = runCli(
+      ['--fill-blocks', '--apply', '--task', TASK, '--backup-file', backup], {}, 0,
+      { ...seatWithTranscript(), ...live, HEAL_CLI_BLOCK_OPTIONS_FILE: seen },
+    );
+
+    expect(JSON.parse(readFileSync(seen, 'utf-8')).maxRows).toBeNull();
+    expect(unraised.stdout).toContain('LIVE write COMMITTED');
+    expect(unraised.status, unraised.stderr).toBe(0);
+  });
+
   test('--fill-blocks with --fill-gaps is refused (exit 2): two different forms, one at a time', () => {
     const run = runCli(['--fill-blocks', '--fill-gaps', '--task', TASK], {}, 0, seatWithTranscript());
 
@@ -746,6 +788,9 @@ describe('heal-frozen-claude-sessions.mjs — --fill-blocks measures, and writes
     expect(run.stdout).toContain('DRY RUN unless');
     expect(run.stdout).toContain('NOT applied in --fill-gaps and --fill-blocks modes');
     expect(run.stdout).not.toContain('WRITES NOTHING and');
+    // review of ms#2505: the cap on the rows of ONE write is said where the flag is read
+    expect(run.stdout).toContain('the cap on the rows ONE write may insert (default 1000');
+    expect(run.stdout).toContain('refused');
     expect(run.status).toBe(0);
   });
 

@@ -173,7 +173,10 @@ if (HELP) {
   --apply            Write the planned rows into the unified store.
   --limit N          At most N sessions this run (the most frozen first).
   --max-rows N       At most N rows per session (default 100000); in
-                     --fill-gaps mode, per hole.
+                     --fill-gaps mode, per hole; in --fill-blocks --apply mode,
+                     the cap on the rows ONE write may insert (default 1000 —
+                     a big session is a deliberate choice: the run is refused
+                     above the cap).
   --min-lag-hours H  Only sessions whose header is at least H hours ahead of
                      their last stored row (default 24). Not applied to a task
                      asked for by name with --task.
@@ -227,6 +230,12 @@ if (FILL_GAPS && !TASK) {
 // write. Without that path the run is refused, not run unguarded.
 if (FILL_BLOCKS && APPLY && (!BACKUP_FILE || BACKUP_FILE.trim() === '')) {
   console.error('--fill-blocks --apply writes the missing blocks: --backup-file <path> is required (the session\'s rows are saved there before the first write). Nothing was done.');
+  process.exit(2);
+}
+// A flag that swallows the next flag as its value would save the rows to a
+// file named after a flag: refused, not guessed.
+if (BACKUP_FILE !== undefined && BACKUP_FILE.trim().startsWith('--')) {
+  console.error(`--backup-file takes a path, not the flag "${BACKUP_FILE}" — nothing was done.`);
   process.exit(2);
 }
 if (FILL_BLOCKS && FILL_GAPS) {
@@ -335,6 +344,9 @@ if (FILL_BLOCKS) {
       connectionString: process.env.UNIFIED_STORE_PG_URL,
       transcriptPath: transcripts.get(TASK) ?? null,
       backupPath: BACKUP_FILE,
+      // The cap on the rows of ONE write (the module's default is 1000):
+      // a big session is a deliberate choice, so the operator raises it.
+      maxRows: MAX_ROWS,
     });
     console.log('=== Block write (#5616) — LIVE, one session, one transaction ===');
     console.log(`  task:            ${result.taskId}`);

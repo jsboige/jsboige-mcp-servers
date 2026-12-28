@@ -53,11 +53,22 @@ import type { MessageRow } from './types.js';
 import { mapConversationSliceToRows } from './dual-write.js';
 import { ClaudeStorageDetector } from '../../utils/claude-storage-detector.js';
 import { planBlockBackfill, type BlockBackfillReport } from './plan-block-backfill.js';
+import { pgApplicationName } from './pg-application-name.js';
 
 const NUL_RE = /\x00/g;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 const INT4_MAX = 2_147_483_647;
 const DEFAULT_QUIET_HOURS = 24;
+/**
+ * The cap on the rows ONE write may insert. A big session is a deliberate
+ * choice: the caller raises it explicitly (the CLI's `--max-rows`), it is
+ * never a default. A run above the cap is refused BEFORE any write.
+ */
+const DEFAULT_MAX_ROWS = 1000;
+/** The bounds of the connection (the writer's convention, #4131 B15 / #2191 / #5330). */
+const STATEMENT_TIMEOUT_MS = 15_000;
+const CONNECTION_TIMEOUT_MS = 15_000;
+const LOCK_TIMEOUT_MS = 15_000;
 
 type Row = Record<string, unknown>;
 
@@ -92,14 +103,34 @@ export interface WriteBlockBackfillOptions {
   connectionString?: string;
   /** A connected client (tests, callers that own one). The module never closes it. */
   client?: BlockBackfillClient;
+  /** Opens the connection itself (tests inject a failing one). Default: a bounded `pg.Client`. */
+  connect?: (connectionString: string) => Promise<BlockBackfillClient>;
   /** The task's transcript on this seat; null when the seat holds none. */
   transcriptPath: string | null;
   /** Where the session's rows are saved before the first write. Never overwritten. */
   backupPath: string;
   /** A session touched less than this many hours ago is refused. Default 24. */
   minQuietHours?: number;
+  /** The cap on the rows one write may insert. Default 1000 — a big session is deliberate. */
+  maxRows?: number;
   /** Clock for tests; default Date.now. */
   now?: () => number;
+}
+
+/**
+ * The configuration of the connection this module opens: the bounds the
+ * writer's pool uses (statement timeout #4131 B15, connection timeout #2191,
+ * lock timeout for the `FOR UPDATE` of the session's rows) and the
+ * `application_name` that names this seat in the server's log (#5330).
+ */
+export function blockBackfillClientConfig(connectionString: string) {
+  return {
+    connectionString,
+    statement_timeout: STATEMENT_TIMEOUT_MS,
+    connectionTimeoutMillis: CONNECTION_TIMEOUT_MS,
+    lock_timeout: LOCK_TIMEOUT_MS,
+    application_name: pgApplicationName('writer'),
+  };
 }
 
 /** #3342/#5303: NUL and lone surrogates as U+FFFD — what the store can hold. */
@@ -127,6 +158,23 @@ function instantMs(ts: unknown): number {
   if (ts instanceof Date) return ts.getTime();
   const parsed = Date.parse(String(ts ?? ''));
   return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+/**
+ * A canonical form of a jsonb value (the keys sorted): two values compare by
+ * their CONTENT, not by the order their keys came back in. `null` and
+ * `undefined` are the same absence, and an object key whose value is
+ * `undefined` is ABSENT — the rule `JSON.stringify` applies, so the form
+ * compared here is the form that was sent.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 
 function parseRow(r: Row, taskId: string): MessageRow {
@@ -180,13 +228,8 @@ export async function writeBlockBackfill(
 
   let client = options.client;
   let ownClient: pg.Client | null = null;
-  if (!client) {
-    if (!options.connectionString) {
-      return { ...result, status: 'refused', reason: 'no PG connection was given — nothing was written' };
-    }
-    ownClient = new pg.Client({ connectionString: options.connectionString });
-    await ownClient.connect();
-    client = ownClient as unknown as BlockBackfillClient;
+  if (!client && !options.connectionString) {
+    return { ...result, status: 'refused', reason: 'no PG connection was given — nothing was written' };
   }
 
   let inTransaction = false;
@@ -201,6 +244,20 @@ export async function writeBlockBackfill(
   };
 
   try {
+    // The connection is opened INSIDE the try: a refused connection is an
+    // error of THIS run (status `error`), never an unhandled rejection of the
+    // caller. The client is bounded (#4131 B15, #2191) and names its seat
+    // (#5330).
+    if (!client) {
+      if (options.connect) {
+        client = await options.connect(options.connectionString!);
+      } else {
+        ownClient = new pg.Client(blockBackfillClientConfig(options.connectionString!));
+        await ownClient.connect();
+        client = ownClient as unknown as BlockBackfillClient;
+      }
+    }
+
     await client.query('BEGIN');
     inTransaction = true;
 
@@ -239,6 +296,17 @@ export async function writeBlockBackfill(
     const conversation = await client.query('SELECT last_ts FROM conversations WHERE task_id = $1', [taskId]);
     const headerLast = instantMs((conversation.rows[0] ?? {}).last_ts);
     if (Number.isFinite(headerLast) && headerLast > touchMs) touchMs = headerLast;
+    // An UNREADABLE touch is not an old touch: the window cannot be proven,
+    // so the write is refused (the review of 28/12: an unknown instant must
+    // not pass for a quiet session).
+    if (!Number.isFinite(touchMs)) {
+      await rollback();
+      return {
+        ...result,
+        status: 'refused',
+        reason: 'the session\'s last touch cannot be read (no stored instant, no header instant) — the quiet window cannot be proven, nothing was written',
+      };
+    }
     if (nowMs - touchMs < quietMs) {
       await rollback();
       const hours = Number.isFinite(touchMs) ? ((nowMs - touchMs) / 3_600_000).toFixed(1) : '?';
@@ -330,6 +398,17 @@ export async function writeBlockBackfill(
     if (total !== report.rowsToInsert) {
       await rollback();
       return { ...result, status: 'refused', reason: `the blocks carry ${total} rows where the plan says ${report.rowsToInsert} — nothing was written` };
+    }
+    // The cap on the rows of ONE write: a big session is a deliberate choice
+    // (the caller raises it), never a default. Refused BEFORE any write.
+    const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
+    if (total > maxRows) {
+      await rollback();
+      return {
+        ...result,
+        status: 'refused',
+        reason: `the plan inserts ${total} rows, above the cap of ${maxRows} — a big session is a deliberate choice (raise the cap explicitly: --max-rows), nothing was written`,
+      };
     }
 
     // 5. The final seq of every stored row and of every inserted row.
@@ -468,7 +547,8 @@ export async function writeBlockBackfill(
         now.role !== old.role ||
         (now.content ?? null) !== (old.content ?? null) ||
         instantMs(now.ts) !== instantMs(old.ts) ||
-        (now.message_id ?? null) !== (old.message_id ?? null)
+        (now.message_id ?? null) !== (old.message_id ?? null) ||
+        canonicalJson(now.tool_calls) !== canonicalJson(old.tool_calls)
       ) {
         mismatch = `the stored row of seq ${k} changed at its new seq ${newSeqOf[k]}`;
       }
@@ -477,11 +557,15 @@ export async function writeBlockBackfill(
       const ins = inserted[k];
       const now = afterRows[ins.seq];
       const expectedContent = safeText(ins.row.content ?? null);
+      const expectedMessageId = safeText(ins.row.message_id ?? null);
+      const expectedToolCalls = canonicalJson(safeJson(ins.row.tool_calls ?? null));
       if (
         !now ||
         now.role !== ins.row.role ||
         (now.content ?? null) !== expectedContent ||
-        instantMs(now.ts) !== instantMs(ins.row.ts)
+        instantMs(now.ts) !== instantMs(ins.row.ts) ||
+        (now.message_id ?? null) !== expectedMessageId ||
+        canonicalJson(now.tool_calls) !== expectedToolCalls
       ) {
         mismatch = `the inserted row at seq ${ins.seq} does not read back as the transcript row`;
       }
