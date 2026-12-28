@@ -31,14 +31,15 @@ const { MACHINE, WORKSPACE, holder, pgState } = vi.hoisted(() => ({
   holder: {} as { storePath?: string; manager?: any },
   // 'fail'  → every pool call rejects (PostgreSQL unreachable)
   // 'empty' → the pool answers, with zero rows (PostgreSQL says "no row")
-  pgState: { mode: 'fail' as 'fail' | 'empty', rows: [] as Array<{ key: string; value: string }> },
+  // error   → the message those rejections carry (default: a generic one)
+  pgState: { mode: 'fail' as 'fail' | 'empty', rows: [] as Array<{ key: string; value: string }>, error: undefined as string | undefined },
 }));
 
 // The marker lookup's short-lived client, plus the reader/writer pool.
 vi.mock('pg', () => {
   class Client {
     async connect(): Promise<void> {
-      if (pgState.mode === 'fail') throw new Error('connect ECONNREFUSED');
+      if (pgState.mode === 'fail') throw new Error(pgState.error ?? 'connect ECONNREFUSED');
     }
     async query(): Promise<{ rows: Array<{ key: string; value: string }> }> {
       return { rows: pgState.rows };
@@ -48,11 +49,11 @@ vi.mock('pg', () => {
   class Pool {
     on(): void {}
     async connect(): Promise<any> {
-      if (pgState.mode === 'fail') throw new Error('PG pool unavailable');
+      if (pgState.mode === 'fail') throw new Error(pgState.error ?? 'PG pool unavailable');
       return { query: async () => ({ rows: [], rowCount: 0 }), release: () => undefined };
     }
     async query(): Promise<{ rows: unknown[]; rowCount: number }> {
-      if (pgState.mode === 'fail') throw new Error('PG pool unavailable');
+      if (pgState.mode === 'fail') throw new Error(pgState.error ?? 'PG pool unavailable');
       return { rows: [], rowCount: 0 };
     }
     async end(): Promise<void> {}
@@ -120,7 +121,6 @@ import { roosyncMessages } from '../messages.js';
 import { MessageManager } from '../../../services/MessageManager.js';
 import { resetReaderInstance } from '../../../services/unified-store/reader-factory.js';
 import { resetWriterInstance } from '../../../services/unified-store/writer-factory.js';
-import { resetDashboardPgReadFailures } from '../../../services/unified-store/pg-read-failure-tracker.js';
 
 const PG_URL = 'postgres://t:t@localhost:5432/x';
 const WS = { type: 'workspace', workspace: WORKSPACE } as const;
@@ -220,7 +220,7 @@ describe('#5884 — PostgreSQL failures are named in the answers', () => {
     holder.manager = new MessageManager(tmpDir);
     pgState.mode = 'fail';
     pgState.rows = [];
-    resetDashboardPgReadFailures();
+    pgState.error = undefined;
     resetReaderInstance();
     resetWriterInstance();
     await seedInbox();
@@ -229,7 +229,6 @@ describe('#5884 — PostgreSQL failures are named in the answers', () => {
   afterEach(async () => {
     resetReaderInstance();
     resetWriterInstance();
-    resetDashboardPgReadFailures();
     await rm(tmpDir, { recursive: true, force: true });
     for (const k of WATCHED_ENV) {
       if (savedEnv[k] === undefined) delete process.env[k];
@@ -349,5 +348,68 @@ describe('#5884 — PostgreSQL failures are named in the answers', () => {
     expect(res.message).toContain('même messageId');
     expect(res.message).toContain('pg-refused-5884-append');
     expect(res.writeVerification?.pgWriteRefused).toBeTruthy();
+  });
+
+  // (e) point 1 (ai-01 review of ms#2507): a second send with the same id
+  // while PostgreSQL is still down is absorbed from the FILE — the answer
+  // carries the same Drive-only warning as the first attempt.
+  it('roosync_messages send: a second send with the same messageId while PG is still down warns both times', async () => {
+    pgState.mode = 'fail';
+    armPg({ UNIFIED_STORE_PG_URL: PG_URL, UNIFIED_STORE_CHANNEL_PG_PRIMARY: '1' });
+    const args = {
+      to: RECIPIENT,
+      subject: 'PG refuse 5884 rejeu',
+      body: 'texte gardé sur le drive seulement',
+      messageId: 'pg-refused-5884-replay',
+    };
+
+    const first = await sendText(args);
+    expect(first).toContain('Drive seulement');
+    expect(first).toContain('ne peut pas le lire');
+
+    const second = await sendText(args);
+    expect(second).toContain('absorbé par idempotence');
+    expect(second).not.toContain('Message envoyé avec succès');
+    expect(second).toContain('PG-REFUS #5884');
+    expect(second).toContain('sur le Drive (G:)');
+    expect(second).toContain('ne peut pas le lire');
+    expect(second).toContain('pg-refused-5884-replay');
+  });
+
+  it('roosync_messages reply: a second reply with the same messageId while PG is still down warns both times', async () => {
+    pgState.mode = 'fail';
+    armPg({ UNIFIED_STORE_PG_URL: PG_URL, UNIFIED_STORE_CHANNEL_PG_PRIMARY: '1' });
+    const reply = () => roosyncMessages({
+      action: 'reply',
+      message_id: ORIGINAL_ID,
+      body: 'réponse gardée sur le drive seulement',
+      messageId: 'pg-refused-5884-reply-replay',
+    } as never) as Promise<{ content: Array<{ text: string }> }>;
+
+    const first = (await reply()).content[0].text;
+    expect(first).toContain('ne peut pas la lire');
+
+    const second = (await reply()).content[0].text;
+    expect(second).toContain('absorbée par idempotence');
+    expect(second).not.toContain('Réponse envoyée avec succès');
+    expect(second).toContain('PG-REFUS #5884');
+    expect(second).toContain('sur le Drive (G:)');
+    expect(second).toContain('ne peut pas la lire');
+    expect(second).toContain('pg-refused-5884-reply-replay');
+  });
+
+  // (f) point 3 (ai-01 review of ms#2507): the raw PostgreSQL error text is
+  // masked before it is rendered in the answer.
+  it('roosync_dashboard read: a PG error that quotes a credential is masked in the notice', async () => {
+    await seedDashboard();
+    pgState.mode = 'fail';
+    pgState.error = 'proxy refused: Bearer tok-SUPERSECRET-5884-VALUE';
+    armPg({ UNIFIED_STORE_PG_URL: PG_URL, UNIFIED_STORE_DASHBOARD_READ_PG: '1' });
+
+    const md: any = await roosyncDashboard({ action: 'read', ...WS, section: 'intercom' });
+    expect(md.success).toBe(true);
+    expect(md.markdownContent).toContain('Lecture PostgreSQL en échec');
+    expect(md.markdownContent).not.toContain('SUPERSECRET');
+    expect(md.markdownContent).toContain('Bearer <redacted>');
   });
 });

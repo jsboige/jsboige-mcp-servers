@@ -43,7 +43,7 @@ import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
-import { clearDashboardPgReadFailure, recordDashboardPgReadFailure } from './pg-read-failure-tracker.js';
+import { makePgReadFailure, type PgReadFailure } from './pg-read-failure.js';
 import { normalizeDashboardMachineId } from '../../utils/dashboard-activity.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import {
@@ -254,15 +254,35 @@ export function mapRowToIntercomMessage(m: RooSyncDashboardMessageRow): Intercom
 }
 
 /**
+ * #5884 — issue of ONE `readDashboardFromPg` call, handed to that caller only
+ * (never a shared table: two concurrent reads of the same key used to lend
+ * each other their failure, or erase it — ai-01 review of ms#2507, point 2).
+ */
+export type PgDashboardReadOutcome =
+  | { status: 'gate-off' }
+  | { status: 'no-row' }
+  | { status: 'pg' }
+  | { status: 'failed'; failure: PgReadFailure };
+
+/**
  * Read one dashboard from PG.
  *
+ * @param onOutcome Optional observer of THIS call's outcome (gate off / no
+ *   row / served by PG / read failed). A throwing observer never changes the
+ *   read it observes.
  * @returns The dashboard, or null when the gate is off, PG fails, or the key
  *   has no row — the caller falls back to the GDrive file in all three cases.
  */
-export async function readDashboardFromPg(key: string): Promise<Dashboard | null> {
+export async function readDashboardFromPg(
+  key: string,
+  onOutcome?: (outcome: PgDashboardReadOutcome) => void
+): Promise<Dashboard | null> {
+  const notify = (outcome: PgDashboardReadOutcome): void => {
+    try { onOutcome?.(outcome); } catch { /* the observer must not break the read */ }
+  };
   const reader = getDashboardPgReader();
   // #5884 — gate off: not a failure, nothing to report downstream.
-  if (!reader) { clearDashboardPgReadFailure(key); return null; }
+  if (!reader) { notify({ status: 'gate-off' }); return null; }
   // #4304 — instrument: every PG-served read emits a grep-able info line
   // (same family as "[channel-pg] inbox served", MessageManager), so the
   // PG/file ratio can be measured on a seat before the 27/10 switchover.
@@ -273,19 +293,20 @@ export async function readDashboardFromPg(key: string): Promise<Dashboard | null
       `dashboard-read:${key}`
     );
     // #5884 — PostgreSQL ANSWERED (no row, or a dashboard): not a failure.
-    clearDashboardPgReadFailure(key);
-    if (!result) return null;
+    if (!result) { notify({ status: 'no-row' }); return null; }
     const dashboard = mapRowsToDashboard(result.dashboard, result.messages);
     logger.info(
       `[dashboard-pg] dashboard served from PG in ${Date.now() - startedAt}ms (${key}, ${result.messages.length} messages)`
     );
+    notify({ status: 'pg' });
     return dashboard;
   } catch (error) {
     // #5884 — the read FAILED (distinct from "no row" and from gate off):
-    // the caller falls back to the file, and the read path must be able to
-    // say so in its answer.
-    recordDashboardPgReadFailure(key, error);
+    // the caller falls back to the file and receives the failure for THIS
+    // call, so its answer can say so.
+    const failure = makePgReadFailure(error);
     logger.warn('[dashboard-pg] read failed — caller should fall back to GDrive', { key, error: String(error) });
+    notify({ status: 'failed', failure });
     return null;
   }
 }

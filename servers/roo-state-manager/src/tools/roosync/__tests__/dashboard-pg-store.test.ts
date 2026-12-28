@@ -163,7 +163,9 @@ mockProbeHydration.mockReset().mockResolvedValue({ kind: 'empty' });
       section: 'all',
     });
     expect(result.success).toBe(true);
-    expect(mockReadDashboardFromPg).toHaveBeenCalledWith('workspace-test-workspace');
+    // #5884 — the read carries its outcome back through the call (2nd arg:
+    // the observer); the key is still the first argument.
+    expect(mockReadDashboardFromPg).toHaveBeenCalledWith('workspace-test-workspace', expect.any(Function));
     // The PG markdown wins even though the file on disk does not exist
     expect(JSON.stringify(result)).toContain('# From PG');
     expect(JSON.stringify(result)).toContain('message from PG');
