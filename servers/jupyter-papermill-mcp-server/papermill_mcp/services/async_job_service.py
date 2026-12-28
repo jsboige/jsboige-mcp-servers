@@ -1835,18 +1835,9 @@ class AsyncJobService:
         if conda_exe.exists():
             conda_vars["CONDA_EXE"] = conda_exe.as_posix()
 
-        # Variables critiques pour .NET
-        # GRAIN SUIVANT (hors périmètre du fix async, review ai-01 ms#1716) :
-        # NUGET_PACKAGES / MSBuildUserExtensionsPath / versions du SDK restent des
-        # littéraux machine — grain « papermill-dotnet-env » à livrer séparément.
+        # Let dotnet resolve its installed SDK and user paths; inherited
+        # overrides remain intact instead of replacing them with machine paths.
         dotnet_vars = {
-            "DOTNET_ROOT": "C:\\Program Files\\dotnet",
-            "DOTNET_HOST_PATH": "C:\\Program Files\\dotnet\\dotnet.exe",
-            "NUGET_PACKAGES": "C:\\Users\\jsboi\\.nuget\\packages",
-            "MSBuildExtensionsPath": "C:\\Program Files\\dotnet\\sdk\\9.0.305",
-            "MSBuildSDKsPath": "C:\\Program Files\\dotnet\\sdk\\9.0.305\\Sdks",
-            "MSBuildToolsPath": "C:\\Program Files\\dotnet\\sdk\\9.0.305",
-            "MSBuildUserExtensionsPath": "C:\\Users\\jsboi\\AppData\\Local\\Microsoft\\MSBuild",
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
             "DOTNET_NOLOGO": "1",
             "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
