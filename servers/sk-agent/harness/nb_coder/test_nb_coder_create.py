@@ -740,6 +740,37 @@ def test_strip_dotnet_banner_records_and_never_fatals(tmp_path):
     assert bad["ok"] is False and bad["rc"] == 3
 
 
+def test_strip_tool_path_follows_the_tool_move(tmp_path):
+    """CoursIA 2a5e395025 (27/12 22:44:05Z) moved strip_probe_banner.py under
+    environnement/. A worktree after the move resolves the new path, one before it
+    the old path; with both, the new one; with neither, the record still names a path
+    and `strip_dotnet_banner` still reports `absent` (lot 35, 5/5 rejected on 28/12)."""
+    def wt(name):
+        return tmp_path / name
+
+    def tool(root, *rel):
+        p = root.joinpath("scripts", "notebook_tools", *rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("import sys\n", encoding="utf-8")
+        return p
+
+    after = wt("after")
+    new = tool(after, "environnement", "strip_probe_banner.py")
+    assert D.strip_tool_path(after) == new
+    before = wt("before")
+    old = tool(before, "strip_probe_banner.py")
+    assert D.strip_tool_path(before) == old
+    both = wt("both")
+    tool(both, "strip_probe_banner.py")
+    newest = tool(both, "environnement", "strip_probe_banner.py")
+    assert D.strip_tool_path(both) == newest
+    none = wt("none")
+    resolved = D.strip_tool_path(none)
+    assert resolved == none.joinpath(*D.STRIP_TOOL_CANDIDATES[0].split("/"))
+    miss = D.strip_dotnet_banner(resolved, write_nb(tmp_path / "nb2.ipynb", []))
+    assert miss["ok"] is False and "absent" in miss["error"]
+
+
 # ---------------------------------------------------------------- repair loop
 def test_apply_repairs_replaces_and_resets(tmp_path):
     nb = tmp_path / "b.ipynb"
