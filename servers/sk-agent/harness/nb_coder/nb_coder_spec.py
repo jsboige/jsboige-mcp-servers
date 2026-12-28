@@ -187,6 +187,11 @@ def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
 # CoursIA 5b0c4b98dc, Python 3.13.16, RULE and INDEX below, measured 2026-12-07.
 # The control compares the FULLY-RESOLVED commit by equality, never by prefix: a
 # branch that points at this exact commit passes, any other object id is skipped.
+# page_sha256 is the page that the sources fingerprinted in composer_sha256 write at that
+# commit; the two move together (#2506). A composer change alters the page while the pin
+# stays, and no CI job holds a CoursIA checkout to run the control: the test compares the
+# fingerprint instead. Re-measure on a checkout that has the commit:
+#   python nb_coder_spec.py draft --repo <CoursIA> --reference
 CLASSIFY_REF = '5b0c4b98dcb1ece878bd0d060b56e64a4b11857a'
 DRAFT_REFERENCE = {
     'ref': CLASSIFY_REF,
@@ -199,7 +204,10 @@ DRAFT_REFERENCE = {
         'objet': "Cette entrée est la référence du contrôle d'intégration draft (jsboige-mcp-servers #1927), jamais publiée et non un grain.",
         'notes': [],
     },
-    'page_sha256': 'f8e3ce65127eea8db2193348947fb1e9dc2abc1271a450de7614d68ddf09c4b0',
+    # Re-measured 2026-12-28 from myia-po-2027 (Python 3.13.15): the composer moved in
+    # #2154 (page 1e5649ac...) then #2457 (this page) while the pin stayed at #2128.
+    'page_sha256': '9d3fd319ff0c383ac5ca3169f98d066444c034bf84cfe015d6aa8d8ad3c3bb43',
+    'composer_sha256': '72e2ab805ad6167f38fe0c9c3f41fcc34e6e92c97447dcc60dd2d0672edee441',
 }
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.
@@ -589,6 +597,21 @@ def render_draft(repo: Path, resolved: str, entry: object):
     return body.encode('utf-8'), measure
 
 
+def composer_fingerprint(composer: Path | None = None) -> str:
+    """sha256 over the sources that write the page: the shared composer and render_draft.
+
+    The control hashes a page these sources write: a pin measured with other sources compares
+    a page nobody renders. CI holds no CoursIA checkout, so this fingerprint is what sees the
+    drift there, and it moves as soon as the composer changes."""
+    import hashlib
+    import inspect
+    if composer is None:
+        composer = Path(__file__).resolve().parent / 'nb_coder_blank_spec.py'
+    surface = composer.read_bytes().replace(b'\r\n', b'\n')
+    surface += b'\n' + inspect.getsource(render_draft).replace('\r\n', '\n').encode('utf-8')
+    return hashlib.sha256(surface).hexdigest()
+
+
 def git_operation(cmd) -> str:
     """The operation a failed Git read names in the exit-2 diagnostic.
 
@@ -644,7 +667,9 @@ def run_draft(args, resolved: str) -> int:
     if args.reference:
         expected = DRAFT_REFERENCE['page_sha256']
         ok = digest == expected
-        print(json.dumps({'reference_check': {'status': 'ok' if ok else 'mismatch', 'actual': digest, 'expected': expected}}))
+        print(json.dumps({'reference_check': {'status': 'ok' if ok else 'mismatch', 'actual': digest, 'expected': expected,
+                                              'composer_sha256': composer_fingerprint(),
+                                              'expected_composer_sha256': DRAFT_REFERENCE.get('composer_sha256')}}))
         return int(not ok)
     cells = measure.nb.get('cells', [])
     receipt = (f'draft ref={resolved} source_blob={measure.sha} cells={len(cells)} '
