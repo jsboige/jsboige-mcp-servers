@@ -465,8 +465,22 @@ export function validateSendMessageRecipient(
 /** Priority classes a mention notification can take (#5411). */
 export type MentionNotificationPriority = 'HIGH' | 'MEDIUM';
 
-/** Source tags that raise a mention notification to HIGH (#5411). */
-const MENTION_HIGH_TAGS: ReadonlySet<string> = new Set(['ERROR', 'BLOCKED', 'ASK']);
+/**
+ * Source tags that raise a mention notification to HIGH (#5411).
+ *
+ * The alert tags (DEGRADED, ESCALATE, FLEET-ALERT) are listed on purpose: an
+ * unlisted tag is ignored, so a mixed title such as `[ESCALATE][INFO]` sent
+ * nothing and `[DEGRADED][WARN]` fell to MEDIUM. Listed, the most urgent tag
+ * wins over the lower classes.
+ */
+const MENTION_HIGH_TAGS: ReadonlySet<string> = new Set([
+  'ERROR',
+  'BLOCKED',
+  'ASK',
+  'DEGRADED',
+  'ESCALATE',
+  'FLEET-ALERT'
+]);
 
 /** Source tags that lower a mention notification to MEDIUM (#5411). */
 const MENTION_MEDIUM_TAGS: ReadonlySet<string> = new Set(['TASK', 'PROPOSAL', 'WARN', 'REPLY']);
@@ -477,7 +491,7 @@ const MENTION_SILENT_TAGS: ReadonlySet<string> = new Set(['ACK', 'INFO', 'DONE',
 /**
  * #5411 — derive the mention-notification priority from the source message tags.
  *
- * - `HIGH`   : ERROR, BLOCKED, ASK, WAKE-* (prefix) ;
+ * - `HIGH`   : ERROR, BLOCKED, ASK, DEGRADED, ESCALATE, FLEET-ALERT, WAKE-* (prefix) ;
  * - `MEDIUM` : TASK, PROPOSAL, WARN, REPLY ;
  * - `null`   : ACK, INFO, DONE, IDLE — no mention message is sent.
  *

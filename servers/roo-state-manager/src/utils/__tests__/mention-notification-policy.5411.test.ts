@@ -3,7 +3,8 @@
  * source message tag, and the workspace-aware self-mention guard.
  *
  * Policy under test (approved for #5411):
- * - HIGH   for source tags ERROR, BLOCKED, ASK, WAKE-* ;
+ * - HIGH   for source tags ERROR, BLOCKED, ASK, DEGRADED, ESCALATE, FLEET-ALERT,
+ *   WAKE-* ;
  * - MEDIUM for TASK, PROPOSAL, WARN, REPLY ;
  * - ACK, INFO, DONE, IDLE send NO mention message.
  * - A lane mentioning its own machine must not notify the entire machine,
@@ -54,6 +55,12 @@ function sentPriority(): string | undefined {
 	return mockSendMessage.mock.calls[0]?.[4];
 }
 
+/** Priority of a dashboard title, read the way the append path reads it. */
+async function titlePriority(title: string) {
+	const { collectMentionSourceTags, mentionNotificationPriority } = await getModule();
+	return mentionNotificationPriority(collectMentionSourceTags(undefined, title));
+}
+
 // ─── mentionNotificationPriority — tag → priority mapping (#5411) ────────────
 
 describe('mentionNotificationPriority — source tag classes (#5411)', () => {
@@ -71,6 +78,15 @@ describe('mentionNotificationPriority — source tag classes (#5411)', () => {
 		// Free-form tags pass through normalizeDashboardTag verbatim — the
 		// mapper must not depend on the lane's casing.
 		expect(mentionNotificationPriority(['wake-up'])).toBe('HIGH');
+	});
+
+	it('maps the alert tags DEGRADED, ESCALATE, FLEET-ALERT to HIGH, case-insensitively', async () => {
+		const { mentionNotificationPriority } = await getModule();
+		expect(mentionNotificationPriority(['DEGRADED'])).toBe('HIGH');
+		expect(mentionNotificationPriority(['ESCALATE'])).toBe('HIGH');
+		expect(mentionNotificationPriority(['FLEET-ALERT'])).toBe('HIGH');
+		expect(mentionNotificationPriority(['degraded'])).toBe('HIGH');
+		expect(mentionNotificationPriority(['Fleet-Alert'])).toBe('HIGH');
 	});
 
 	it('maps TASK, PROPOSAL, WARN, REPLY to MEDIUM', async () => {
@@ -110,6 +126,17 @@ describe('mentionNotificationPriority — source tag classes (#5411)', () => {
 		// Unnamed tags never lift a silent status.
 		expect(mentionNotificationPriority(['DONE', 'CLAIMED'])).toBeNull();
 		expect(mentionNotificationPriority(['DONE', 'claude-interactive'])).toBeNull();
+	});
+
+	it('reads a mixed title: the most urgent tag wins over the lower classes', async () => {
+		// The example of the dispatch: an alert beside an unlisted status tag.
+		expect(await titlePriority('[DEGRADED][CLAIMED] lane resumed')).toBe('HIGH');
+		// Before the alert tags were listed, these lost: MEDIUM, then silence.
+		expect(await titlePriority('[DEGRADED][WARN] store absent')).toBe('HIGH');
+		expect(await titlePriority('[ESCALATE][INFO] deadline passed')).toBe('HIGH');
+		expect(await titlePriority('[FLEET-ALERT][DONE] sweep complete')).toBe('HIGH');
+		// The order of the markers does not matter.
+		expect(await titlePriority('[REPLY][ESCALATE] answer to the coordinator')).toBe('HIGH');
 	});
 });
 
@@ -297,6 +324,24 @@ describe('sendStructuredMentionNotificationsAsync — #5411 policy (v3 structure
 		);
 		expect(mockSendMessage).toHaveBeenCalledTimes(1);
 		expect(sentPriority()).toBe('MEDIUM');
+	});
+
+	it('sends at HIGH for a mixed alert title: [ESCALATE][INFO] no longer falls silent', async () => {
+		const { sendStructuredMentionNotificationsAsync, collectMentionSourceTags } = await getModule();
+		const content = '[ESCALATE][INFO] deadline passed @po-2023';
+		// The append path hands the sender the tags it read from the message.
+		const sourceTags = collectMentionSourceTags(undefined, content);
+		expect(sourceTags).toEqual(['ESCALATE', 'INFO']);
+		await sendStructuredMentionNotificationsAsync(
+			fromAI01,
+			'msg-12b',
+			[{ machineId: 'myia-po-2023', workspace: 'roo-extensions' }],
+			'workspace-roo-extensions',
+			content,
+			{ sourceTags }
+		);
+		expect(mockSendMessage).toHaveBeenCalledTimes(1);
+		expect(sentPriority()).toBe('HIGH');
 	});
 
 	it.each([['ACK'], ['INFO'], ['DONE'], ['IDLE']])(
