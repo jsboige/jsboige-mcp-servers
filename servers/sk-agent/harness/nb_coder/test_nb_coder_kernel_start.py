@@ -28,7 +28,7 @@ TIMEOUT = {"error": "Failed to start kernel 'rust': Kernel didn't respond in 30 
 def _fake(monkeypatch, answers):
     calls, sleeps = [], []
 
-    async def fake_pm_call(pm, tool, payload):
+    async def fake_pm_call(pm, tool, payload, read_timeout_s=None):
         calls.append((tool, dict(payload)))
         return answers[len(calls) - 1]
 
