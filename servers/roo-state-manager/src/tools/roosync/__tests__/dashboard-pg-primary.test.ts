@@ -13,7 +13,8 @@
  *  2. append nominal PG-premier : checked AVANT le fichier, miroir écrit,
  *     pas de dual-write void, verdict store complet ;
  *  3. PG ok + GDrive hang → succès dégradé (gdriveDegraded), message publié ;
- *  4. PG en échec → repli GDrive-first complet (fichier + dual-write void) ;
+ *  4. PG en échec → repli GDrive-first complet (fichier + dernière tentative PG
+ *     checked qui NOMME le refus #5884 au lieu d'un void qui l'avalait) ;
  *  5. PG en échec + GDrive en échec → échec total « aucune surface » ;
  *  6. full-write miroir (fichier absent) : pas de SECOND checked PG —
  *     pgPrimaryPreWritten neutralise le re-write idempotent et le throw
@@ -295,7 +296,7 @@ describe('PG-premier, GDrive miroir borné (#4131 G-B lot 2)', () => {
     expect(mockDualWriteSync).not.toHaveBeenCalled();
   });
 
-  it('PG en échec : repli intégral sur le chemin GDrive-first du lot 1 (fichier + dual-write void)', async () => {
+  it('PG en échec : repli intégral sur le chemin GDrive-first du lot 1 (fichier + refus PG nommé #5884)', async () => {
     mockIsDashboardPgPrimary.mockReturnValue(true);
     mockDualWriteSyncChecked.mockResolvedValue({ ok: false, reason: 'exhausted' });
     // Ce test ne mesure PAS la borne : il exige que la moitié GDrive RÉUSSISSE
@@ -313,12 +314,16 @@ describe('PG-premier, GDrive miroir borné (#4131 G-B lot 2)', () => {
     });
 
     expect(result.success).toBe(true);
-    // Le repli a couru COMPLET : fichier primaire + miroir PG void. Le checked
-    // a couru DEUX fois (appendDashboardIncremental PUIS le writeDashboardFile
-    // du repli — pgPrimaryPreWritten n'était pas posé puisque le premier PG
-    // avait échoué) : chaque site retente PG une fois avant de se replier.
-    expect(mockDualWriteSyncChecked).toHaveBeenCalledTimes(2);
-    expect(mockDualWriteSync).toHaveBeenCalledTimes(1);
+    // Le repli a couru COMPLET : fichier primaire + dernière tentative PG. Le
+    // checked a couru TROIS fois (appendDashboardIncremental, le
+    // writeDashboardFile du repli — pgPrimaryPreWritten n'était pas posé
+    // puisque le premier PG avait échoué — puis la dernière tentative de
+    // writeDashboardFile) : chaque site retente PG une fois avant de se
+    // replier. #5884 — cette dernière tentative est un CHECKED, pas un void :
+    // le refus est nommé au lieu d'un succès plat.
+    expect(mockDualWriteSyncChecked).toHaveBeenCalledTimes(3);
+    expect(mockDualWriteSync).toHaveBeenCalledTimes(0);
+    expect(result.writeVerification?.pgWriteRefused).toBe('exhausted');
     expect(result.writeVerification?.gdriveDegraded).toBeFalsy();
     const filePath = path.join(tmpDir, 'dashboards', `${result.key}.md`);
     const content = await readFile(filePath, 'utf8');

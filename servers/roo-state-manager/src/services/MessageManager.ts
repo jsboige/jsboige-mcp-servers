@@ -65,6 +65,9 @@ import {
   destroyRooSyncMessageInStore,
   purgeArchivedChannelMessages,
 } from './unified-store/roosync-channel-write.js';
+// #5884 — où le message a réellement atterri (PG vs Drive seul), lu par
+// send/reply pour ne plus répondre un succès plat quand PG a refusé.
+import { noteChannelMessageStorageOutcome } from './unified-store/channel-storage-outcome.js';
 // #3292 — periodic GDrive→PG reconcile: heals the dual-write loss classes
 // (hard kill, PG outage, machine state regression) that block #3151 Phase B.
 import {
@@ -1635,10 +1638,17 @@ export class MessageManager {
       // insertRooSyncMessagePrimary returns false on PG failure, falling
       // through to the file path below — the send is never lost as long as
       // the file path can still be written: see the lazy mkdir just below.
-      if (isChannelPgPrimary() && await insertRooSyncMessagePrimary(message)) {
-        this.addToCache(message);
-        logger.info(`Message sent (PG primary): ${message.id}`);
-        return message;
+      if (isChannelPgPrimary()) {
+        if (await insertRooSyncMessagePrimary(message)) {
+          noteChannelMessageStorageOutcome(message, 'pg');
+          this.addToCache(message);
+          logger.info(`Message sent (PG primary): ${message.id}`);
+          return message;
+        }
+        // #5884 — PG-primaire armé et l'insert a été REFUSÉ : le message ne
+        // vivra que dans les fichiers GDrive. La trace voyage avec l'objet
+        // rendu pour que send/reply cessent de répondre un succès plat.
+        noteChannelMessageStorageOutcome(message, 'drive-only');
       }
 
       // #4596 (review follow-up): on a PG-primary seat the constructor no
