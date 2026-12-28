@@ -9671,10 +9671,33 @@ def strip_kernel_extension_banner(nb_path: Path) -> dict:
     return {"ok": True, "removed": removed}
 
 
+# The CoursIA tree moved its probe-banner tool on 27/12 22:44:05Z (2a5e395025, #34140:
+# `notebook_tools/` got an `environnement/` sub-folder). A harness pinned before the move
+# kept the old path, recorded `strip tool absent` and handed the banner to the verify:
+# lot 35 (C# twins of Serre100), 5 grains out of 5 rejected twice on 28/12. Newest first,
+# oldest as the fallback; a worktree on either side of the move resolves one.
+STRIP_TOOL_CANDIDATES = (
+    "scripts/notebook_tools/environnement/strip_probe_banner.py",
+    "scripts/notebook_tools/strip_probe_banner.py",
+)
+
+
+def strip_tool_path(wt_path: Path) -> Path:
+    """The repo's probe-banner tool inside the worktree: the first candidate that is a
+    file, else the first candidate (so the record still names a path that was looked
+    for and `strip_dotnet_banner` still reports `absent`)."""
+    for rel in STRIP_TOOL_CANDIDATES:
+        p = wt_path / rel
+        if p.is_file():
+            return p
+    return wt_path / STRIP_TOOL_CANDIDATES[0]
+
+
 def strip_dotnet_banner(tool: Path, nb_path: Path) -> dict:
     """Post-execution hygiene the CoursIA issues mandate verbatim: any .NET Interactive
     re-execution injects a probeAddresses JS banner into cell outputs, and
-    `scripts/notebook_tools/strip_probe_banner.py --apply <nb>` must run BEFORE commit
+    `<strip_tool_path(worktree)> --apply <nb>` (the repo's strip_probe_banner.py; see
+    STRIP_TOOL_CANDIDATES for where it lives) must run BEFORE commit
     (the canonical-kernel criterion). 17/11 #27104 blank pass: the verify rejected the
     banner as a MAJOR finding. The tool lives in the CoursIA tree (the worktree carries
     it); a missing tool or failure is RECORDED, not fatal — the verify stays the judge
@@ -12589,8 +12612,9 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     gate (its `## Tolerances` table downgrades the strict rule per cell)."""
     if args.max_stage >= 3 and rec.get("verdict") == "built-executed-ok" and built_path.is_file():
         if kname.startswith(".net"):
-            rec["banner_strip"] = strip_dotnet_banner(
-                wt_path / "scripts" / "notebook_tools" / "strip_probe_banner.py", built_path)
+            rec["banner_strip"] = strip_dotnet_banner(strip_tool_path(wt_path), built_path)
+            if "absent" in str(rec["banner_strip"].get("error", "")):
+                rec["banner_strip"]["looked_for"] = list(STRIP_TOOL_CANDIDATES)
         rec["ext_banner_strip"] = strip_kernel_extension_banner(built_path)
         rel = _norm_rel(getattr(args, "notebook", None) or "")
         if create_mode and rel:
