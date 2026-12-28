@@ -177,7 +177,9 @@ export function wsRefreshDegradedMessageId(writer: string, openedIso: string, ki
  * catch-up on web1 vs a 15 min steal window, which is exactly the "second host
  * steals mid-pass" window the ms#1782 review flagged), fail-closed on any
  * unexpected error, and serialized dead-holder takeover after a PID probe.
- * An old heartbeat alone never proves that a living holder is dead.
+ * An old heartbeat alone never proves that a living holder is dead — but it
+ * does prove the holder stopped renewing, and that (not the PID probe) is
+ * what releases a lease whose PID was recycled; see tryTakeOverWsRefreshLease.
  *
  * SYNC fs on purpose: the whole loop module writes its state synchronously,
  * and `stop()` must release the lease before process.exit() in the shutdown
@@ -248,9 +250,39 @@ export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): b
 }
 
 /**
+ * A lease whose heartbeat is older than the stale threshold: its holder has
+ * stopped renewing it. The holder renews on EVERY tick and every staleMs/3
+ * while a pass is in flight, so an age beyond the threshold proves the holder
+ * is gone or hung — not that it is merely busy.
+ *
+ * A non-finite timestamp proves nothing: the lease is then treated as fresh
+ * (fail-closed), never as stale.
+ */
+export function isWsRefreshLeaseStale(
+	existing: { timestamp?: number } | null,
+	staleMs: number = WS_REFRESH_LEASE_STALE_MS,
+	now: number = Date.now(),
+): boolean {
+	if (!existing || typeof existing.timestamp !== 'number' || !Number.isFinite(existing.timestamp) || existing.timestamp <= 0) return false;
+	return now - existing.timestamp > staleMs;
+}
+
+/**
  * Attempt a dead-holder takeover under the process-owned mutex. The existing
- * holder is re-read inside the critical section; no living PID is displaced.
+ * holder is re-read inside the critical section; a living PID is displaced
+ * ONLY when its lease is stale (a recycled PID — see below).
  * The retry controller calls this after synchronous acquisition fails.
+ *
+ * The PID probe alone cannot decide: `isProcessAlive` proves that SOME process
+ * holds the PID, not that it is the process that wrote the lock, and PIDs are
+ * recycled (pid-liveness.ts says so in its own reserve). A lease left behind
+ * by a crashed writer whose PID was later reused therefore wedged the loop
+ * FOREVER: the probe said "alive", the takeover refused, the retry controller
+ * retried every 15-30 s, and no pass ever ran again. The age of the heartbeat
+ * is the net that catches what the probe cannot see: the holder renews every
+ * tick and every staleMs/3 during a pass, so a lease older than the threshold
+ * proves the holder stopped renewing — the same verdict the independent
+ * probe already renders as 'stale-live-holder' (scripts/probe-ws-refresh.mjs).
  */
 export async function tryTakeOverWsRefreshLease(options: WsRefreshLeaseOptions = {}): Promise<boolean> {
 	const leasePath = options.leasePath ?? defaultWsRefreshLeasePath();
@@ -261,8 +293,13 @@ export async function tryTakeOverWsRefreshLease(options: WsRefreshLeaseOptions =
 				const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
 				if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) existing = parsed;
 			} catch { /* An absent or malformed file is handled below. */ }
+			let holderAlive = false;
 			if (existing) {
-				if (existing.pid === process.pid || isProcessAlive(existing.pid)) return false;
+				if (existing.pid === process.pid) return false;
+				holderAlive = isProcessAlive(existing.pid);
+				// A living holder with a FRESH lease is never displaced. A living
+				// holder with a STALE lease stopped renewing: the PID was recycled.
+				if (holderAlive && !isWsRefreshLeaseStale(existing)) return false;
 			} else if (existsSync(leasePath)) {
 				// No trustworthy PID: age cannot prove that the creator is dead.
 				return false;
@@ -271,7 +308,8 @@ export async function tryTakeOverWsRefreshLease(options: WsRefreshLeaseOptions =
 			writeFileSync(leasePath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }), { flag: 'wx' });
 			if (existing) {
 				const age = Number.isFinite(existing.timestamp) ? `${Math.max(0, Date.now() - existing.timestamp)}ms` : 'unknown';
-				try { options.log?.(`[WsRefresh] took over dead holder pid=${existing.pid} age=${age}`); } catch { /* Logging must not invalidate ownership. */ }
+				const why = holderAlive ? 'stale holder (recycled pid)' : 'dead holder';
+				try { options.log?.(`[WsRefresh] took over ${why} pid=${existing.pid} age=${age}`); } catch { /* Logging must not invalidate ownership. */ }
 			}
 			return true;
 		});
