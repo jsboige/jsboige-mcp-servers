@@ -69,6 +69,30 @@ function toIsoString(value: unknown): string | null {
 }
 
 /**
+ * #5896 — a `timestamptz` comes back from the driver as a `Date`, but the
+ * typed rows declare an ISO 8601 `string` (`MessageRow.ts`, `ConversationRow`).
+ * A `Date` becomes its ISO string; a string is left ALONE — it may carry the
+ * microseconds a `Date` cannot hold, and the value must not lose precision on
+ * the way out (nor be used as an equality key: the driver has already cut
+ * what a `Date` holds).
+ *
+ * The reader is the boundary where that normalisation belongs: a consumer that
+ * treats `ts` as a string (`startsWith`, a comparison against an ISO literal)
+ * threw a `TypeError`, and `JSON.stringify` hid it — a `Date` serializes as
+ * its ISO string, so the JSON/MCP surfaces looked fine and only the in-process
+ * consumers saw it.
+ *
+ * NOT `toIsoString` (#3544): that one re-parses a string through `Date`, which
+ * cuts the microseconds the column can carry. Here a string is already the
+ * declared type — it is passed through untouched.
+ */
+function isoTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+/**
  * #5002 — the PostgreSQL (ARE, matched with `~*`) pattern of a body that
  * OPENS with one of `tokens` written `[TOKEN]`: optional whitespace and
  * `[msg:/reply-to:/ack:/tags:]` meta lines first, then the token. Anchored, so
@@ -1527,11 +1551,13 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       workspace: row.workspace ?? null,
       parent_task_id: row.parent_task_id ?? null,
       title: row.title ?? null,
-      first_ts: row.first_ts ?? null,
-      last_ts: row.last_ts ?? null,
+      // #5896 — the driver hands the `timestamptz` columns back as `Date`s;
+      // the type declares ISO strings.
+      first_ts: isoTimestamp(row.first_ts),
+      last_ts: isoTimestamp(row.last_ts),
       msg_count: row.msg_count ?? 0,
       metadata: row.metadata ?? null,
-      ingested_at: row.ingested_at,
+      ingested_at: isoTimestamp(row.ingested_at) ?? undefined,
     };
   }
 
@@ -1544,7 +1570,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       role: row.role,
       content: row.content ?? null,
       tool_calls: row.tool_calls ?? null,
-      ts: row.ts,
+      // `messages.ts` is NOT NULL: the column always carries an instant, so the
+      // cast is the type's, not the value's.
+      ts: isoTimestamp(row.ts) as string,
     };
   }
 }
