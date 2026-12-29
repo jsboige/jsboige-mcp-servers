@@ -94,6 +94,35 @@ def test_an_admitted_operator_notebook_is_traced_and_skips_the_plan(monkeypatch,
     assert got["calls"] == []
 
 
+def test_operator_metadata_is_carried_to_real_gates(monkeypatch, tmp_path):
+    op = _nb()
+    op["metadata"]["language_info"]["version"] = "3.13.7"
+    _stub(monkeypatch, tmp_path, op)
+    monkeypatch.setattr(D, "series_canonical_meta", lambda *a: op["metadata"])
+    rec = {"stages": {}, "calls": []}
+    got = asyncio.run(D.run(_run_args(tmp_path), rec))
+    assert got["verdict"] == "deferred-by-capacity-gate"
+    assert got["create_metadata"]["language_version"] == "3.13.7"
+    got["verdict"] = "built-executed-ok"
+    src = tmp_path / "wt/Series/Old-01.ipynb"
+    built = tmp_path / "op.ipynb"
+    args = _run_args(tmp_path, max_stage=3)
+    D.gates_then_verify(args, got, src, built, True, "python3", tmp_path / "wt", tmp_path)
+    gate = next(g for g in got["gates"] if g["gate"] == "language-info")
+    assert gate["ok"] and gate["detail"] == {"canon": "3.13.7", "built": "3.13.7"}
+
+
+@pytest.mark.parametrize("field,value", [("kernelspec", "wrong"), ("language_info", "0.1")])
+def test_operator_metadata_mismatch_stops_before_capacity_gate(monkeypatch, tmp_path, field, value):
+    op = _nb()
+    op["metadata"][field]["name" if field == "kernelspec" else "version"] = value
+    _stub(monkeypatch, tmp_path, op)
+    monkeypatch.setattr(D, "series_canonical_meta", lambda *a: _nb()["metadata"])
+    monkeypatch.setattr(D, "gate_call", lambda *a: pytest.fail("capacity gate reached"))
+    got = asyncio.run(D.run(_run_args(tmp_path), {"stages": {}, "calls": []}))
+    assert got["verdict"] == "refused-operator-notebook-metadata"
+
+
 def test_an_operator_notebook_takes_zero_coder_rounds_by_default():
     args = SimpleNamespace(revise_rounds=None, operator_cells=None, operator_notebook="op.ipynb")
     assert D.default_revise_rounds(args) == 0

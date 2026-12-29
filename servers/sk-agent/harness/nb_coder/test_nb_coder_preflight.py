@@ -640,12 +640,26 @@ def _nb_repo(tmp_path, twin=None):
     return twin
 
 
-def test_an_operator_notebook_aligned_with_the_source_twin_is_admitted(tmp_path):
-    _nb_repo(tmp_path)
+@pytest.mark.parametrize("built_kernel,built_version,admitted", [
+    ("python3", "3.13.7", True), ("other", "3.13.7", False),
+    ("python3", "3.12", False), ("python3", None, False),
+])
+def test_operator_admission_checks_canonical_metadata(tmp_path, built_kernel, built_version, admitted):
+    twin = json.loads(_nb_text())
+    twin["metadata"] = {"kernelspec": {"name": "python3"},
+                        "language_info": {"version": "3.13.7"}}
+    _nb_repo(tmp_path, json.dumps(twin))
+    built = json.loads(_nb_text())
+    built["metadata"] = {"kernelspec": {"name": built_kernel},
+                         "language_info": {"version": built_version}}
     op = tmp_path / "op.ipynb"
-    op.write_text(_nb_text(), encoding="utf-8")
-    args = _args(tmp_path, source_nb="S/Twin.ipynb", operator_notebook=str(op))
-    assert D._operator_notebook_gap(args) is None
+    op.write_text(json.dumps(built), encoding="utf-8")
+    args = _args(tmp_path, source_nb="S/Twin.ipynb", meta_from="S/Twin.ipynb",
+                 operator_notebook=str(op))
+    gap = D._operator_notebook_gap(args)
+    assert (gap is None) is admitted
+    if not admitted:
+        assert gap["reason"] == "metadata-mismatch"
 
 
 @pytest.mark.parametrize("made, reason", [
@@ -687,6 +701,55 @@ def test_a_missing_operator_notebook_is_refused(tmp_path):
     gap = D._operator_notebook_gap(_args(tmp_path, source_nb="S/Twin.ipynb",
                                          operator_notebook=str(tmp_path / "absent.ipynb")))
     assert gap["reason"] == "operator-notebook-missing"
+
+
+def test_operator_metadata_uses_target_language_sibling_at_origin(tmp_path):
+    source = json.loads(_nb_text())
+    source["metadata"] = {"kernelspec": {"name": "python3"},
+                          "language_info": {"version": "3.13"}}
+    donor = json.loads(_nb_text())
+    donor["metadata"] = {"kernelspec": {"name": ".net-csharp"},
+                         "language_info": {"version": "1.0"}}
+    _repo_with(tmp_path, files=("S/Twin.ipynb", "S/Other-CSharp.ipynb"),
+               contents={"S/Twin.ipynb": json.dumps(source),
+                         "S/Other-CSharp.ipynb": json.dumps(donor)})
+    op = tmp_path / "op.ipynb"
+    op.write_text(json.dumps(donor), encoding="utf-8")
+    args = _args(tmp_path, notebook="S/New-CSharp.ipynb", source_nb="S/Twin.ipynb",
+                 operator_notebook=str(op))
+    assert D._operator_notebook_gap(args) is None
+    donor["metadata"]["language_info"]["version"] = "2.0"
+    op.write_text(json.dumps(donor), encoding="utf-8")
+    assert D._operator_notebook_gap(args)["reason"] == "metadata-mismatch"
+
+
+def test_operator_metadata_refusal_precedes_reservation(monkeypatch, tmp_path):
+    twin = json.loads(_nb_text())
+    twin["metadata"] = {"kernelspec": {"name": "python3"},
+                        "language_info": {"version": "3.13.7"}}
+    _nb_repo(tmp_path, json.dumps(twin))
+    _seat(monkeypatch, tmp_path)
+    op = tmp_path / "op.ipynb"
+    op.write_text(_nb_text(), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path, "--source-nb", "S/Twin.ipynb",
+                                           "--meta-from", "S/Twin.ipynb",
+                                           "--operator-notebook", str(op)))
+    with pytest.raises(SystemExit) as exc:
+        D.main()
+    assert exc.value.code == 2
+    rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
+    assert rec["operator_notebook_gap"]["reason"] == "metadata-mismatch"
+    assert not (tmp_path / "wt").exists()
+
+
+def test_operator_notebook_rejects_stage_one(monkeypatch, tmp_path, capsys):
+    _seat(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path, "--source-nb", "S/Twin.ipynb",
+                                           "--operator-notebook", "op.ipynb", "--max-stage", "1"))
+    with pytest.raises(SystemExit) as exc:
+        D.main()
+    assert exc.value.code == 2
+    assert "--max-stage >= 2" in capsys.readouterr().err
 
 
 def test_operator_notebook_requires_a_source_twin(monkeypatch, tmp_path, capsys):

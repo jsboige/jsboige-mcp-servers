@@ -12089,8 +12089,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
            f"réexécuté en noyau neuf et re-vérifié.\n" if rec.get("revisions") else "")
         + operator_revision_pr_lines(rec.get("operator_revisions"))
         + operator_notebook_pr_lines(rec.get("operator_notebook"))
-        + f"- **Trace** : conversation producteur `{rec.get('conversation_id')}`, "
-        f"conversation vérificateur `{(rec.get('verify') or {}).get('conversation_id')}`, "
+        + ("- **Trace** : conversation producteur aucune, " if rec.get("operator_notebook")
+           else f"- **Trace** : conversation producteur `{rec.get('conversation_id')}`, ")
+        + f"conversation vérificateur `{(rec.get('verify') or {}).get('conversation_id')}`, "
         f"run record complet dans le out-dir du harnais.\n"
         + integration_pr_lines(entry.get("integration"))
         + ("\n- Jumeau source modifié **en markdown seul** sur `main` depuis la construction "
@@ -15061,6 +15062,18 @@ async def run(args, rec: dict) -> dict:
             rec["verdict"] = mismatch or ("create-no-canonical-meta:"
                                           f"{Path(args.notebook).parent.as_posix()}")
             return rec
+    if create_mode:
+        rec["create_metadata"] = {"kernelspec": (twin_meta.get("kernelspec") or {}).get("name"),
+                                  "language_version": (twin_meta.get("language_info") or {}).get("version")}
+        if op_nb is not None:
+            op_meta = nb_obj.get("metadata") or {}
+            actual = {"kernelspec": (op_meta.get("kernelspec") or {}).get("name"),
+                      "language_version": (op_meta.get("language_info") or {}).get("version")}
+            if actual != rec["create_metadata"]:
+                rec["operator_notebook"]["metadata_mismatch"] = {
+                    "expected": rec["create_metadata"], "actual": actual}
+                rec["verdict"] = "refused-operator-notebook-metadata"
+                return rec
     rec["kernel"] = kernel
     rec["src_nb"] = str(src_nb)
     # The kernel runs where the DELIVERABLE will live: a from-spec twin sits in the out
@@ -15166,9 +15179,6 @@ async def run(args, rec: dict) -> dict:
                 shutil.copy2(op_nb, scratch)
             elif create_mode:
                 meta = twin_meta
-                rec["create_metadata"] = {"kernelspec": (twin_meta.get("kernelspec") or {}).get("name"),
-                                          "language_version":
-                                              (meta.get("language_info") or {}).get("version")}
                 skeleton = {"cells": [], "metadata": meta,
                             "nbformat": 4, "nbformat_minor": 5}
                 scratch.write_text(json.dumps(skeleton, ensure_ascii=False, indent=1) + "\n",
@@ -15651,6 +15661,51 @@ def _launch_target_gap(args) -> dict | None:
     return None
 
 
+def _operator_canonical_meta_at(repo: Path, rev: str, args) -> dict:
+    """Resolve the same creation metadata as run(), from the immutable admission tree."""
+    listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-rz", "--name-only", rev],
+                             capture_output=True, timeout=60, check=True).stdout
+    paths = sorted(p.decode("utf-8") for p in listing.split(b"\0") if p.endswith(b".ipynb"))
+    target = str(args.notebook).replace("\\", "/")
+    parent = Path(target).parent.as_posix()
+    name = Path(target).name
+    stem = Path(target).stem
+    tag = stem.rsplit("-", 1)[1] if "-" in stem else ""
+
+    def read_meta(path):
+        p = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"],
+                           capture_output=True, timeout=60, check=True)
+        try:
+            meta = json.loads(p.stdout).get("metadata") or {}
+            return {k: meta[k] for k in ("kernelspec", "language_info") if k in meta}
+        except (ValueError, AttributeError, TypeError):
+            return {}
+
+    meta_rel = getattr(args, "meta_from", None)
+    meta = read_meta(str(meta_rel).replace("\\", "/")) if meta_rel else {}
+    same_dir = [p for p in paths if Path(p).parent.as_posix() == parent and Path(p).name != name]
+    tagged = [p for p in same_dir if tag and Path(p).name.endswith(f"-{tag}.ipynb")]
+    if not meta:
+        for p in tagged:
+            meta = read_meta(p)
+            if meta:
+                break
+    need = getattr(args, "kernel_override", None) or tag_kernel(target)
+    if need and (meta.get("kernelspec") or {}).get("name") != need:
+        pools = [tagged, same_dir, [p for p in paths if p.startswith("MyIA.AI.Notebooks/")
+                                   and tag and p.endswith(f"-{tag}.ipynb")]]
+        seen = set()
+        for pool in pools:
+            for p in pool:
+                if p in seen or Path(p).name == name:
+                    continue
+                seen.add(p)
+                candidate = read_meta(p)
+                if (candidate.get("kernelspec") or {}).get("name") == need:
+                    return candidate
+    return meta
+
+
 def _operator_notebook_gap(args) -> dict | None:
     """Admit --operator-notebook against the source twin BEFORE any reservation, claim or token.
 
@@ -15710,6 +15765,17 @@ def _operator_notebook_gap(args) -> dict | None:
         if not structure.get("ok"):
             return {"reason": "structure-mismatch", "operator_notebook": norm,
                     "source_nb": twin_rel, "origin_main": rev[:10], "structure": structure}
+        canonical = _operator_canonical_meta_at(repo, rev, args)
+        built = json.loads(op.read_text(encoding="utf-8")).get("metadata") or {}
+        expected = {"kernelspec": (canonical.get("kernelspec") or {}).get("name"),
+                    "language_version": (canonical.get("language_info") or {}).get("version")}
+        actual = {"kernelspec": (built.get("kernelspec") or {}).get("name"),
+                  "language_version": (built.get("language_info") or {}).get("version")}
+        need = getattr(args, "kernel_override", None) or tag_kernel(args.notebook)
+        if not expected["kernelspec"] or (need and expected["kernelspec"] != need) or actual != expected:
+            return {"reason": "metadata-mismatch", "operator_notebook": norm,
+                    "origin_main": rev[:10], "expected": expected, "actual": actual,
+                    "required_kernel": need}
         return None
     except (OSError, subprocess.SubprocessError) as e:
         return {"reason": "origin-main-unreadable", "operator_notebook": norm,
@@ -16250,6 +16316,8 @@ def main() -> int:
     if args.operator_notebook and args.spec_mode == "run":
         ap.error("--operator-notebook and --spec-mode run are exclusive: the operator's "
                  "notebook replaces the coder, no spec or coder turn is paid")
+    if args.operator_notebook and args.max_stage < 2:
+        ap.error("--operator-notebook requires --max-stage >= 2")
     if args.revise_from and args.max_stage < 4:
         ap.error("--revise-from needs --max-stage >= 4 (the review loop re-verifies)")
     if args.revise_from and args.verify_from:
