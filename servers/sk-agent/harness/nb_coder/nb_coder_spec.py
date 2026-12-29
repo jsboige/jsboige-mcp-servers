@@ -208,7 +208,7 @@ DRAFT_REFERENCE = {
     # #2154 (page 1e5649ac...) then #2457 (this page) while the pin stayed at #2128.
     # Again from myia-ai-01 after #2511, then after #2533: same page, the composer alone moved.
     'page_sha256': '9d3fd319ff0c383ac5ca3169f98d066444c034bf84cfe015d6aa8d8ad3c3bb43',
-    'composer_sha256': '1c2e228b07bb7607bb882af8ac7458fb3fb95fc01c3fedcdc7b4052a5750d209',
+    'composer_sha256': '1837038b3b3c2a75066bfcd780a3ceef2f39ff9c16da11eb60ffe6e626e2e3cf',
 }
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.
