@@ -106,19 +106,26 @@ export async function listDefaultBranchPaths(workspaceRoot: string): Promise<Def
 			(err, stdout) => (err ? reject(err) : resolveOut(String(stdout))),
 		);
 	});
-	const candidates: string[] = [];
+	// `origin/HEAD` is the remote's own answer — the ref it points at is the
+	// default branch. When it answers it is the ONLY candidate: falling back to
+	// a guessed name could read a STALE `origin/main` while the real default is
+	// `origin/trunk`, and call a file "absent" that the default branch holds
+	// (#5885 review). When it does not answer (a clone without it), the usual
+	// names are tried below.
+	let pinned: string | null = null;
 	try {
-		// `origin/HEAD` is the remote's own answer — the ref it points at is the
-		// default branch. When it is not set (a clone without it), the usual
-		// names are tried below.
 		const head = (await git(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])).trim();
-		if (head) candidates.push(head.replace(/^refs\/remotes\//, 'origin/'));
+		// `symbolic-ref` prints `refs/remotes/origin/main`: strip the prefix whole,
+		// leaving `origin/main`. `replace(/^refs\/remotes\//, 'origin/')` used to
+		// yield `origin/origin/main` — a ref that never exists, so origin/HEAD was
+		// never read and the loop always fell through to the guessed names.
+		if (head) pinned = head.replace(/^refs\/remotes\//, '');
 	} catch {
 		// no origin/HEAD — the fallbacks below answer or none does
 	}
-	for (const ref of ['origin/main', 'origin/master', 'origin/develop']) {
-		if (!candidates.includes(ref)) candidates.push(ref);
-	}
+	const candidates: string[] = pinned
+		? [pinned]
+		: ['origin/main', 'origin/master', 'origin/develop'];
 	for (const ref of candidates) {
 		try {
 			await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
@@ -126,26 +133,33 @@ export async function listDefaultBranchPaths(workspaceRoot: string): Promise<Def
 			continue; // the ref does not exist here
 		}
 		try {
-			// `ls-tree -r` (with the modes, not `--name-only`): a gitlink is a
+			// `ls-tree -r -z` (with the modes, not `--name-only`): a gitlink is a
 			// `160000 commit` entry, and its FILES are not in this tree at all —
 			// they live in the submodule's own repository. The paths under a
 			// gitlink are therefore not "absent from the default branch": they
 			// are simply not answerable here.
-			const out = await git(['ls-tree', '-r', ref]);
+			//
+			// `-z` is required for the paths: without it git QUOTES any path that
+			// is not plain ASCII (`"docs/\303\251t\303\251.md"`), which equals no
+			// stored path — an accented file the default branch holds read as
+			// absent (measured on ai-01, 29/12: 11 paths on CoursIA, 2 on Epita,
+			// 1 on roo-extensions). With `-z` the paths are raw and NUL-separated:
+			// no trim, no unquote.
+			const out = await git(['ls-tree', '-r', '-z', ref]);
 			const paths = new Set<string>();
 			const gitlinks = new Set<string>();
-			for (const line of out.split('\n')) {
-				const tab = line.indexOf('\t');
+			for (const entry of out.split('\0')) {
+				const tab = entry.indexOf('\t');
 				if (tab < 0) continue;
-				const meta = line.slice(0, tab).split(/\s+/);
-				const path = line.slice(tab + 1).trim();
+				const meta = entry.slice(0, tab).split(/\s+/);
+				const path = entry.slice(tab + 1);
 				if (!path) continue;
 				if (meta[0] === '160000') gitlinks.add(path);
 				else paths.add(path);
 			}
 			return { ref, paths, gitlinks };
 		} catch {
-			// the tree cannot be read — try the next candidate
+			// the tree cannot be read — try the next candidate (none when pinned)
 		}
 	}
 	return null;

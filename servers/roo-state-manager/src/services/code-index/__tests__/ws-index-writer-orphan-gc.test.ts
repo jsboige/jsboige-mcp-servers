@@ -59,6 +59,8 @@ const BRANCHED = 'docs/branched.md';
 const LIVE = ['docs/live-1.md', 'docs/live-2.md', 'docs/live-3.md', 'docs/live-4.md', 'docs/live-5.md'];
 /** A file under a gitlink (a submodule), absent from the disk. */
 const SUB_FILE = 'vendor/lib/a.md';
+/** An accented file the default branch holds while it is absent from the disk. */
+const ACCENTED = 'docs/été.md';
 
 // ── A minimal in-memory Qdrant ───────────────────────────────────────────────
 
@@ -109,6 +111,36 @@ class FakeQdrant implements QdrantLike {
 			&& mustNot.every((m: any) => String(payload?.[m.key]) !== String(m.match?.value));
 		return { count: [...this.points.values()].filter((p) => matches(p.payload)).length };
 	}
+}
+
+/**
+ * A collection whose read of the orphan's points FAILS — the purge read is the
+ * only call that asks a filePath filter with no payload (`with_payload: false`),
+ * so the failure lands there and nowhere else (#5885 review).
+ */
+class ReadFailsOnOrphan extends FakeQdrant {
+	purgeReads = 0;
+
+	async scroll(name: string, body: any) {
+		const value = String(body?.filter?.must?.[0]?.match?.value ?? '');
+		if (body?.with_payload === false && value.includes('orphan')) {
+			this.purgeReads++;
+			throw new Error('simulated read failure during the orphan purge');
+		}
+		return super.scroll(name, body);
+	}
+}
+
+/** Seeds content points whose payload carries the path EXACTLY as given (no native conversion). */
+function seedPointsStoredAs(fake: FakeQdrant, storedPath: string, content: string): string[] {
+	const blocks = parseZooMarkdownContent(joinZooWriterPath(PREFIX, storedPath), content);
+	const ids: string[] = [];
+	for (const b of blocks) {
+		const id = zooPointId(b.segmentHash);
+		fake.points.set(id, { vector: [0.5, 0.5, 0.5, 0.5], payload: toZooPointPayload(b, storedPath) });
+		ids.push(id);
+	}
+	return ids;
 }
 
 /** Seeds Zoo-shaped content points for a file — the corpus the writer inherits. */
@@ -199,6 +231,58 @@ function makeGitlinkWorkspace(): { root: string; listFiles: () => Promise<string
 	// The gitlink alone, no .gitmodules: `vendor/lib` is a `160000 commit` entry.
 	git(root, ['update-index', '--add', '--cacheinfo', `160000,${childSha},vendor/lib`]);
 	git(root, ['commit', '-qm', 'add the gitlink']);
+	git(root, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+	git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+	return { root, listFiles: () => Promise.resolve([...LIVE]) };
+}
+
+/**
+ * A repository whose remote-tracking default is `origin/trunk` while a STALE
+ * `origin/main` still exists. `origin/HEAD` is the only authority on which ref
+ * is the default branch: reading the stale `origin/main` called `docs/new.md`
+ * absent from the default branch while trunk holds it (#5885 review).
+ */
+function makeTrunkWorkspace(): string {
+	const root = mkdtempSync(join(tmpdir(), 'ws-Orphan-Trunk-'));
+	tempDirs.push(root);
+	git(root, ['init', '-q']);
+	git(root, ['config', 'user.email', 'ws-writer@example.invalid']);
+	git(root, ['config', 'user.name', 'ws writer']);
+	git(root, ['checkout', '-q', '-b', 'main']);
+	mkdirSync(join(root, 'docs'), { recursive: true });
+	writeFileSync(join(root, 'docs/old.md'), SMALL);
+	git(root, ['add', '-A']);
+	git(root, ['commit', '-qm', 'old main']);
+	const staleMain = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true }).trim();
+	git(root, ['checkout', '-q', '-b', 'trunk']);
+	writeFileSync(join(root, 'docs/new.md'), SMALL);
+	git(root, ['add', '-A']);
+	git(root, ['commit', '-qm', 'trunk only file']);
+	git(root, ['update-ref', 'refs/remotes/origin/trunk', 'HEAD']);
+	git(root, ['update-ref', 'refs/remotes/origin/main', staleMain]);
+	git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk']);
+	return root;
+}
+
+/**
+ * A workspace whose default branch holds `docs/été.md` while the file is absent
+ * from the disk (another branch is checked out): the branch proves it exists.
+ * Without `ls-tree -z` git QUOTES the accented path and the file reads as
+ * absent (#5885 review).
+ */
+function makeAccentedWorkspace(): { root: string; listFiles: () => Promise<string[]> } {
+	const root = mkdtempSync(join(tmpdir(), 'ws-Orphan-Accent-'));
+	tempDirs.push(root);
+	git(root, ['init', '-q']);
+	git(root, ['config', 'user.email', 'ws-writer@example.invalid']);
+	git(root, ['config', 'user.name', 'ws writer']);
+	git(root, ['checkout', '-q', '-b', 'main']);
+	mkdirSync(join(root, 'docs'), { recursive: true });
+	for (const rel of LIVE) writeFileSync(join(root, rel), SMALL);
+	writeFileSync(join(root, ACCENTED), SMALL);
+	git(root, ['add', '-A']);
+	git(root, ['commit', '-qm', 'initial']);
+	unlinkSync(join(root, ACCENTED)); // absent from the disk only — the branch holds it
 	git(root, ['update-ref', 'refs/remotes/origin/main', 'HEAD']);
 	git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
 	return { root, listFiles: () => Promise.resolve([...LIVE]) };
@@ -378,5 +462,74 @@ describe('the orphan content GC (#5885)', () => {
 		// The second pass finds no orphan among them: the managed set is excluded.
 		const second = await runWsIndexWriter({ ...depsFor(fake, ws.root, ws.listFiles), dryRun: false });
 		expect(second.orphan_purge_sample).not.toContain(LIVE[0]);
+	});
+
+	test('THE PINNED DEFAULT BRANCH — origin/HEAD names origin/trunk while a stale origin/main exists', async () => {
+		const root = makeTrunkWorkspace();
+
+		const branch = await listDefaultBranchPaths(root);
+
+		expect(branch?.ref).toBe('origin/trunk');
+		expect(branch?.paths.has('docs/new.md')).toBe(true);
+
+		// origin/HEAD answers but points at a ref that cannot be read: no guessed
+		// name is tried behind its back — nothing is proven (null), not the stale main.
+		git(root, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/gone']);
+		expect(await listDefaultBranchPaths(root)).toBeNull();
+	});
+
+	test('THE ACCENTED FILE — present on the default branch, absent from the disk, is KEPT', async () => {
+		const ws = makeAccentedWorkspace();
+		const branch = await listDefaultBranchPaths(ws.root);
+		expect(branch?.paths.has(ACCENTED)).toBe(true);
+
+		const fake = new FakeQdrant();
+		const accentedIds = seedContentPoints(fake, ACCENTED, SMALL);
+		for (const rel of LIVE) seedContentPoints(fake, rel, SMALL);
+		process.env.WS_WRITER_ORPHAN_GC = '1';
+
+		const report = await runWsIndexWriter({ ...depsFor(fake, ws.root, ws.listFiles), dryRun: false });
+
+		expect(report.orphan_files_detected).toBe(0);
+		expect(report.orphan_files_purged).toBe(0);
+		for (const id of accentedIds) expect(fake.points.has(id)).toBe(true);
+	});
+
+	test('A PURGE READ FAILURE IS A WARNING — the cache points written by the pass stand', async () => {
+		const ws = makeGitWorkspace();
+		const fake = new ReadFailsOnOrphan();
+		const { orphanIds } = seedCorpus(fake);
+		process.env.WS_WRITER_ORPHAN_GC = '1';
+
+		const report = await runWsIndexWriter({ ...depsFor(fake, ws.root, ws.listFiles), dryRun: false });
+
+		expect(fake.purgeReads).toBeGreaterThan(0);
+		expect(report.warnings.join('\n')).toMatch(/orphan_gc_purge_failed/);
+		expect(report.orphan_files_purged).toBe(0);
+		expect(report.status).not.toBe('failed');
+		// the cache points of the files this pass wrote are there
+		for (const rel of LIVE) expect(fake.points.has(wsWriterCachePointId(rel))).toBe(true);
+		// the orphan's points were NOT deleted by the failed purge
+		for (const id of orphanIds) expect(fake.points.has(id)).toBe(true);
+	});
+
+	test('THE PLAN IS NOT THE FACT — a planned file with no point found is not counted as purged', async () => {
+		const ws = makeGitWorkspace();
+		const fake = new FakeQdrant();
+		const { orphanIds } = seedCorpus(fake);
+		// A second orphan whose content point was stored in the forward-slash
+		// form: the plan sees it (toPosixPath) but the purge reads the native form.
+		const posixOrphan = 'docs/posix-orphan.md';
+		const posixIds = seedPointsStoredAs(fake, posixOrphan, SMALL);
+		process.env.WS_WRITER_ORPHAN_GC = '1';
+		process.env.WS_WRITER_ORPHAN_GC_SHARE = '0.5'; // 2 of 8 files = 25 % > the default 20 %
+
+		const report = await runWsIndexWriter({ ...depsFor(fake, ws.root, ws.listFiles), dryRun: false });
+
+		expect(report.orphan_files_detected).toBe(2);
+		expect(report.orphan_files_purged).toBe(1);
+		expect(report.warnings.join('\n')).toMatch(/orphan_gc_no_points/);
+		for (const id of orphanIds) expect(fake.points.has(id)).toBe(false);
+		for (const id of posixIds) expect(fake.points.has(id)).toBe(true);
 	});
 });

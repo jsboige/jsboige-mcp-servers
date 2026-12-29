@@ -1580,26 +1580,6 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	await deleteIds(deps.client, collection, collectIds);
 	for (const id of collectIds) collectedIds.add(id);
 	await deleteIds(deps.client, collection, removed.map((filePath) => wsWriterCachePointId(filePath)));
-	// 10c. The ORPHAN purge (#5885) — the content points of the files the writer
-	// never indexed, absent from the disk AND from the default branch.
-	//
-	// Ordered AFTER the claim (step 8) — the collection is the writer's by now
-	// — and AFTER the write: a file this run rewrote is never a candidate. The
-	// kill-switch decides whether it happens at all: the first real pass waits
-	// for the `[REPAIRED]` of myia-ai-01:qdrant (the qdrant degradation of
-	// 27/12) — nothing is deleted by default.
-	if (orphanPlan && orphanEnabled && orphanPlan.purge.length > 0) {
-		const orphanIds: string[] = [];
-		for (const relPath of orphanPlan.purge) {
-			const stored = await contentPointsForFile(deps.client, collection, toNativeRel(relPath), false, sleep);
-			for (const id of stored.keys()) orphanIds.push(id);
-		}
-		await deleteIds(deps.client, collection, orphanIds);
-		for (const id of orphanIds) collectedIds.add(id);
-		report.orphan_files_purged = orphanPlan.purge.length;
-	}
-	report.points_deleted = collectedIds.size;
-
 	// 11. Cache points for every file whose blocks ALL landed — the incremental
 	// skip key for the next run. A file spanning several batches that lost one
 	// of them is NEVER cached (#4736 P3 review CRITICAL: it used to be, and the
@@ -1607,6 +1587,56 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// the files already complete during the run were flushed in step 10; this
 	// last flush writes the remaining ones and is a no-op when all are done.
 	await flushCachePoints();
+
+	// 12. The ORPHAN purge (#5885) — the content points of the files the writer
+	// never indexed, absent from the disk AND from the default branch.
+	//
+	// Ordered AFTER the claim (step 8) — the collection is the writer's by now
+	// — AFTER the write (a file this run rewrote is never a candidate) and
+	// AFTER the final cache flush (step 11): the purge reads the collection once
+	// per file (up to 2 000) and `contentPointsForFile` throws at the first
+	// unreadable one — a failed purge must not cost the cache points this pass
+	// just wrote, so it is a WARNING of the report, never the failure of the
+	// pass (#5885 review). The kill-switch decides whether it happens at all:
+	// the first real pass waits for the `[REPAIRED]` of myia-ai-01:qdrant (the
+	// qdrant degradation of 27/12) — nothing is deleted by default.
+	if (orphanPlan && orphanEnabled && orphanPlan.purge.length > 0) {
+		try {
+			const orphanIds: string[] = [];
+			const empty: string[] = [];
+			let purgedFiles = 0;
+			for (const relPath of orphanPlan.purge) {
+				const stored = await contentPointsForFile(deps.client, collection, toNativeRel(relPath), false, sleep);
+				if (stored.size === 0) {
+					// The plan counts FILES that are provably gone; this counter
+					// counts what was actually deleted. A file whose points were
+					// stored in another path form (a `/` where the native separator
+					// is expected) finds none here — it is NOT counted as purged,
+					// and the report says so.
+					empty.push(relPath);
+					continue;
+				}
+				for (const id of stored.keys()) orphanIds.push(id);
+				purgedFiles++;
+			}
+			await deleteIds(deps.client, collection, orphanIds);
+			for (const id of orphanIds) collectedIds.add(id);
+			report.orphan_files_purged = purgedFiles;
+			if (empty.length > 0) {
+				warnings.push(
+					`orphan_gc_no_points: ${empty.length} planned file(s) had no content point under the native ` +
+					`path form and were NOT counted as purged (sample: ${empty.slice(0, 3).join(', ')}) (#5885).`
+				);
+			}
+		} catch (error) {
+			warnings.push(
+				`orphan_gc_purge_failed: the orphan purge stopped on a read of ${collection} ` +
+				`(${describeErrorWithCause(error)}) — nothing more was deleted by it; the cache points this ` +
+				`pass wrote stand and the purge is replanned on the next pass (#5885).`
+			);
+		}
+	}
+	report.points_deleted = collectedIds.size;
 
 	if (report.batches_failed > 0) {
 		// #5671 — a file whose blocks were all reused is done and cached without a
