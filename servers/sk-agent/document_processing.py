@@ -746,6 +746,34 @@ def calculate_max_pages_for_tokens(
     return max(1, available // tokens_per_page)
 
 
+def _auto_mode_for(document_path: str) -> str:
+    """The mode ``auto`` resolves to for this document (#3389, #5938).
+
+    A PDF with a text layer is read as text (cheap, accurate, no vision
+    round-trip); a .docx without LibreOffice is read as text (python-docx
+    reads it directly, visual mode can only fail there, #5928); every other
+    document is read visually. Kept as the single decision point so the
+    extractor and the pre-resolution probe cannot drift.
+    """
+    suffix = Path(document_path).suffix.lower()
+    if suffix == ".pdf" and _pdf_has_text_layer(document_path):
+        return "text"
+    if suffix == ".docx" and _find_libreoffice() is None:
+        return "text"
+    return "visual"
+
+
+def document_auto_needs_vision(document_path: str) -> bool:
+    """Does auto mode read this document visually (#5938)?
+
+    Same decision as ``extract_document_pages`` in auto mode, but taken
+    BEFORE the agent is resolved: a textual document needs no vision, so it
+    must not be routed to a (possibly disabled) vision agent; a scanned one
+    must not land on an agent without vision (#3389).
+    """
+    return _auto_mode_for(document_path) == "visual"
+
+
 def extract_document_pages(
     document_path: str,
     mode: DocumentAnalysisMode = "auto",
@@ -784,12 +812,7 @@ def extract_document_pages(
     # except a .docx without LibreOffice (#5928): visual mode can only fail
     # there, python-docx reads the text directly.
     if mode == "auto":
-        if suffix == ".pdf" and _pdf_has_text_layer(document_path):
-            mode = "text"
-        elif suffix == ".docx" and _find_libreoffice() is None:
-            mode = "text"
-        else:
-            mode = "visual"
+        mode = _auto_mode_for(document_path)
 
     # Apply page range if specified
     if page_range:

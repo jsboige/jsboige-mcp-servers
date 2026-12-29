@@ -122,6 +122,7 @@ from semantic_kernel.contents import (
 from document_processing import (
     DocumentAnalysisMode,
     PageRange,
+    document_auto_needs_vision,
     extract_document_pages,
     set_libreoffice_path,
     _find_libreoffice,
@@ -745,6 +746,11 @@ def _sanitize_agent_name(name: str) -> str:
     return sanitized.strip("-")
 
 
+def _base_agent_id(agent_id: str) -> str:
+    """Strip the "[model]" suffix the spec and override paths bake into ids."""
+    return agent_id.split("[")[0] if "[" in agent_id else agent_id
+
+
 # ---------------------------------------------------------------------------
 # Attachment Classification
 # ---------------------------------------------------------------------------
@@ -1141,6 +1147,29 @@ _IMAGE_EXTENSIONS = {
 }
 _VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".wmv"}
 _DOCUMENT_EXTENSIONS = {".pdf", ".ppt", ".pptx", ".doc", ".docx", ".xls", ".xlsx"}
+# #5938: an http(s) URL whose path carries no known extension is typed by
+# the server's Content-Type — ``https://arxiv.org/pdf/1706.03762`` ends in
+# ".03762", which is a path segment, not an extension. A type outside these
+# maps keeps the refusal.
+_CONTENT_TYPE_ATTACHMENT_TYPES: dict[str, str] = {
+    "application/pdf": "document",
+    "application/msword": "document",
+    "application/vnd.ms-excel": "document",
+    "application/vnd.ms-powerpoint": "document",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "document",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "document",
+}
+# The suffix the extractor routes on, for a URL that has no known extension.
+_CONTENT_TYPE_DOCUMENT_SUFFIXES: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
 # Text source channel (vllm#205 gesture b): local text files whose content is
 # injected verbatim into the prompt — a corpus channel for callers who would
 # otherwise re-type kilobytes of log/code inline. Not a media attachment.
@@ -1227,16 +1256,12 @@ def validate_attachment(path: str) -> tuple[bool, str]:
     # Convert file:/// URI to local path
     local_path = file_uri_to_path(path)
 
-    # URL: can't validate existence, only extension
+    # URL: existence cannot be checked here, and the path's last segment
+    # can look like an extension without being one (#5938: arxiv's
+    # /pdf/1706.03762 reads as ".03762"). The type is decided later — by
+    # the extension when it is known, by the server's Content-Type
+    # otherwise; an unknown type keeps the refusal there.
     if local_path.startswith(("http://", "https://")):
-        from urllib.parse import urlparse
-
-        url_path = urlparse(local_path).path
-        ext = Path(url_path).suffix.lower()
-        all_extensions = _IMAGE_EXTENSIONS | _VIDEO_EXTENSIONS | _DOCUMENT_EXTENSIONS
-        if ext not in all_extensions:
-            supported = ", ".join(sorted(all_extensions))
-            return False, f"Unsupported attachment extension '{ext}'. Supported: {supported}"
         return True, ""
 
     # Local file: check existence and extension
@@ -1252,6 +1277,20 @@ def validate_attachment(path: str) -> tuple[bool, str]:
         return False, f"Attachment file not found: {local_path}"
 
     return True, ""
+
+
+def attachment_type_from_content_type(content_type: str) -> str | None:
+    """Map a server Content-Type to an attachment type (#5938).
+
+    Returns "image", "video", "document" or None (unknown type — the
+    caller keeps the refusal).
+    """
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct.startswith("image/"):
+        return "image"
+    if ct.startswith("video/"):
+        return "video"
+    return _CONTENT_TYPE_ATTACHMENT_TYPES.get(ct)
 
 
 def prepare_source_file(
@@ -1387,7 +1426,9 @@ async def _local_document_source(source: str):
 
     Local paths are yielded unchanged. A URL is streamed into a temporary
     directory (extension preserved) and the directory is removed on exit,
-    whether extraction succeeded or failed.
+    whether extraction succeeded or failed. A URL whose path carries no
+    known extension takes the suffix the server's Content-Type announces
+    (#5938), so the extractor routes on the real format.
     """
     if not source.startswith(("http://", "https://")):
         yield source
@@ -1404,6 +1445,12 @@ async def _local_document_source(source: str):
         ) as client:
             async with client.stream("GET", source) as resp:
                 resp.raise_for_status()
+                if suffix not in _DOCUMENT_EXTENSIONS:
+                    content_type = resp.headers.get("content-type", "")
+                    suffix = _CONTENT_TYPE_DOCUMENT_SUFFIXES.get(
+                        content_type.split(";")[0].strip().lower(), suffix
+                    )
+                    tmp_path = os.path.join(tmp_dir, f"document{suffix}")
                 size = 0
                 with open(tmp_path, "wb") as fh:
                     async for chunk in resp.aiter_bytes():
@@ -1422,6 +1469,98 @@ async def _local_document_source(source: str):
         # after a failed extraction.
         gc.collect()
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def probe_document_needs_vision(source: str) -> tuple[bool | None, str | None]:
+    """Does an auto-mode document need vision? (#5938)
+
+    Returns ``(needs_vision, error_message)``. ``None`` means the probe
+    could not decide — the caller keeps its historical routing. The probe
+    mirrors the auto-mode routing of the extractor (a PDF with a text layer
+    is read as text, a .docx without LibreOffice is read as text, the rest
+    is read visually), so the document decides its agent BEFORE the
+    resolution: a textual document must not be routed to a disabled vision
+    agent, and a scanned one must not land on an agent without vision
+    (#3389).
+
+    A document given by URL is fetched once here and once by the handler
+    (each fetch bounded as the handler's, ms#2529).
+    """
+    local = file_uri_to_path(source)
+    if not local.startswith(("http://", "https://")):
+        try:
+            return document_auto_needs_vision(local), None
+        except Exception as e:
+            log.info("Document probe failed for '%s': %s", local, e)
+            return None, None
+    try:
+        async with _local_document_source(local) as path:
+            return document_auto_needs_vision(path), None
+    except Exception as e:
+        return None, f"Failed to download document: {e}"
+
+
+async def probe_url_content_type(url: str) -> str | None:
+    """Read the Content-Type an http(s) URL is served with (#5938).
+
+    Bounded like the document download (ms#2529) on time; a HEAD carries no
+    body, so the size bound cannot be reached. A server that refuses HEAD
+    (405) is asked with a GET stream whose headers are read and whose body
+    is dropped. Returns None when the type cannot be read — the caller
+    keeps the refusal.
+    """
+    content_type = ""
+    try:
+        async with httpx.AsyncClient(
+            timeout=DOCUMENT_DOWNLOAD_TIMEOUT_S, follow_redirects=True
+        ) as client:
+            try:
+                resp = await client.head(url)
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type", "")
+            except Exception:
+                async with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    content_type = resp.headers.get("content-type", "")
+    except Exception as e:
+        log.info("Content-Type probe failed for '%s': %s", url, e)
+        return None
+    ct = content_type.split(";")[0].strip().lower()
+    return ct or None
+
+
+async def classify_attachment_for_call(source: str) -> tuple[str | None, str | None]:
+    """Classify an attachment for routing (#5938).
+
+    Returns ``(attachment_type, error_message)``; a non-empty error is a
+    refusal the caller must surface. The extension decides as before; an
+    http(s) URL whose path carries no known extension is decided by the
+    server's Content-Type (a bounded probe). An unknown type keeps the
+    refusal.
+    """
+    attachment_type = classify_attachment(source)
+    if attachment_type is not None:
+        return attachment_type, None
+
+    local = file_uri_to_path(source)
+    if not local.startswith(("http://", "https://")):
+        # A local file: validate_attachment already refused it upstream;
+        # the manager keeps its historical routing.
+        return None, None
+
+    content_type = await probe_url_content_type(local)
+    if content_type is None:
+        return None, (
+            f"Unsupported attachment '{local}': the type could not be "
+            f"determined (no known extension, Content-Type probe failed)"
+        )
+    attachment_type = attachment_type_from_content_type(content_type)
+    if attachment_type is None:
+        return None, (
+            f"Unsupported attachment '{local}': Content-Type '{content_type}' "
+            f"is not a supported attachment type"
+        )
+    return attachment_type, None
 
 
 # ---------------------------------------------------------------------------
@@ -1472,7 +1611,7 @@ def build_call_agent_description(config: SKAgentConfig) -> str:
             "Parameters:",
             "  prompt: The question or instruction",
             "  agent: Agent ID (default: auto-select based on attachment type)",
-            "  attachment: File path or URL (image, video, PDF, PPTX, DOCX, XLSX)",
+            "  attachment: File path or URL (image, video, PDF, PPTX, DOCX, XLSX; a URL whose path carries no known extension is typed by the server's Content-Type)",
             "  source_file: Local text file (log, md, py, ps1, json, ...) injected verbatim into the prompt between <source_file> delimiters — the large-corpus channel. STDIO TRANSPORT ONLY (refused over streamable-http: a remote caller has no host filesystem access); the agent configuration file and files above the size ceiling are refused; cap via options {\"source_max_chars\": N} (default 100000, ceiling 2000000), response echoes {path, chars, truncated}",
             "  options: JSON string with type-specific params: region ({\"x\":0,\"y\":0,\"width\":100,\"height\":100}), mode (auto/visual/text/hybrid), max_pages, page_range, num_frames, source_max_chars",
             "  conversation_id: Continue previous conversation",
@@ -3109,17 +3248,34 @@ class SKAgentManager:
             if attachment_type == "document" and opts.get("mode") == "text":
                 needs_vision = False
 
+            vision_model = None
             if needs_vision:
                 vision_cfg = self.config.get_default_vision_agent()
                 if vision_cfg is not None:
-                    m = _model_of(vision_cfg.model)
-                    if m is not None:
-                        return m
+                    vision_model = _model_of(vision_cfg.model)
+            default_model = None
             default_cfg = self.config.get_default_agent()
             if default_cfg is not None:
-                m = _model_of(default_cfg.model)
-                if m is not None:
-                    return m
+                default_model = _model_of(default_cfg.model)
+
+            if attachment_type == "document" and opts.get("mode", "auto") == "auto":
+                # #5938: in auto mode the DOCUMENT decides the agent (the
+                # probe runs in _execute — it downloads, it cannot run
+                # here). Either the vision default or the default agent
+                # may answer, so the ceiling follows the LARGER budget: a
+                # lower one would cut the model that actually runs.
+                candidates = [
+                    m for m in (vision_model, default_model) if m is not None
+                ]
+                if candidates:
+                    return max(
+                        candidates, key=lambda m: m.request_timeout_s or 0
+                    )
+
+            if vision_model is not None:
+                return vision_model
+            if default_model is not None:
+                return default_model
             if self.config.agents:
                 m = _model_of(self.config.agents[0].model)
                 if m is not None:
@@ -3339,18 +3495,41 @@ class SKAgentManager:
                 else:
                     attachments_list = attachment
 
-            # Classify based on first attachment
+            # Classify based on first attachment. #5938: an http(s) URL whose
+            # path carries no known extension is typed by its Content-Type.
             first_attachment = attachments_list[0] if attachments_list else None
-            attachment_type = classify_attachment(first_attachment) if first_attachment else None
+            attachment_type: str | None = None
+            if first_attachment:
+                attachment_type, type_error = await classify_attachment_for_call(
+                    first_attachment
+                )
+                if type_error is not None:
+                    return {"error": type_error}
             needs_vision = attachment_type in ("image", "video", "document")
 
             # Only mode=text lifts the vision requirement: the caller explicitly
-            # wants text extraction. mode=auto must NOT lift here — the text-layer
-            # probe runs later (_handle_document), and a scanned PDF probed to
-            # "visual" would otherwise hit the vision-capability guard with a
-            # text-only agent already resolved (#3389 review F1).
-            if attachment_type == "document" and options.get("mode") == "text":
-                needs_vision = False
+            # wants text extraction. mode=auto is decided by the DOCUMENT —
+            # probed here, BEFORE the agent is resolved (#5938): a textual
+            # document needs no vision and must not be routed to a (possibly
+            # disabled) vision agent, while a scanned one keeps the vision
+            # requirement so it never lands on an agent without vision
+            # (#3389 review F1). The handler probes again when it extracts.
+            if attachment_type == "document":
+                mode_opt = options.get("mode", "auto")
+                if mode_opt == "text":
+                    needs_vision = False
+                elif mode_opt == "auto" and (not agent_id or spec_active):
+                    # The probe decides the ROUTING, so it runs only when the
+                    # routing is open: an explicit agent (without a spec)
+                    # already names the agent that answers, and the download
+                    # it costs would buy nothing.
+                    probe, probe_error = await probe_document_needs_vision(
+                        first_attachment
+                    )
+                    if probe_error is not None:
+                        return {"error": probe_error}
+                    if probe is not None:
+                        needs_vision = probe
 
             # --- Resolve agent / agent_spec (#3407) --------------------------
             # Spec path composes à la carte (call override > spec > preset >
@@ -3644,6 +3823,19 @@ class SKAgentManager:
                 # system_prompt already baked into temp_instructions, don't double-inject
                 if system_prompt:
                     effective_prompt = prompt
+
+            # #5938: the image and video paths send images to the engine. A
+            # model configured without vision refuses HERE, typed, before any
+            # download or engine call — the document path already did; these
+            # two surfaced the engine's raw 400 ("At most 0 image(s) may be
+            # provided in one prompt").
+            if attachment_type in ("image", "video"):
+                _model_id, call_model_cfg = self._resolve_call_model(
+                    effective_id, handler_model_override
+                )
+                refusal = self._vision_refusal(effective_id, call_model_cfg, attachment_type)
+                if refusal is not None:
+                    return refusal
 
             # Route based on attachment type
             if attachment_type == "image":
@@ -4546,12 +4738,7 @@ class SKAgentManager:
         # a bare agent-id lookup missed those ids, silently disabling both
         # the vision gate below and the context-window auto-limit (security
         # review H1: suffix-blind model lookup).
-        if model_override:
-            model_id = model_override
-        else:
-            base_agent_id = agent_id.split("[")[0] if "[" in agent_id else agent_id
-            model_id = self._get_agent_model_id(base_agent_id)
-        model_cfg = self.config.get_model(model_id) if model_id else None
+        model_id, model_cfg = self._resolve_call_model(agent_id, model_override)
         context_window = (
             model_cfg.context_window if (auto_limit_tokens and model_cfg) else None
         )
@@ -4597,6 +4784,10 @@ class SKAgentManager:
         needs_vision = has_images or mode == "visual"
 
         if needs_vision and model_cfg and not model_cfg.vision:
+            # #5938: same typed refusal as the image and video paths.
+            refusal = self._vision_refusal(agent_id, model_cfg, "document")
+            if refusal is not None:
+                return refusal
             return {
                 "error": "Agent's model does not support vision (required for this document's visual content; use a vision-capable agent or mode=text)"
             }
@@ -4702,6 +4893,52 @@ class SKAgentManager:
         """Get the model ID for an agent."""
         agent_cfg = self.config.get_agent(agent_id)
         return agent_cfg.model if agent_cfg else ""
+
+    def _resolve_call_model(
+        self, agent_id: str, model_override: str | None
+    ) -> tuple[str, ModelConfig | None]:
+        """The model an attachment call will run on.
+
+        The explicit override wins, else the agent's own model — the spec
+        path bakes the model into the agent id, so the "[model]" suffix is
+        stripped, as ``_handle_document`` does.
+        """
+        if model_override:
+            model_id = model_override
+        else:
+            model_id = self._get_agent_model_id(_base_agent_id(agent_id))
+        return model_id, (self.config.get_model(model_id) if model_id else None)
+
+    def _vision_refusal(
+        self,
+        agent_id: str,
+        model_cfg: ModelConfig | None,
+        attachment_type: str,
+    ) -> dict[str, Any] | None:
+        """Typed refusal when the model cannot receive images (#5938).
+
+        ``None`` when the model may take images (or is unknown). The
+        document path refused before the engine call; the image and video
+        paths sent the images anyway and surfaced the engine's raw 400. The
+        refusal names the model and carries its ``disabled_reason`` when one
+        is declared — same typed-refusal contract as ``model_disabled``
+        (ms#2327). Raised before any LLM call, so there is nothing to roll
+        back.
+        """
+        if model_cfg is None or model_cfg.vision:
+            return None
+        reason = (
+            f"model '{model_cfg.id}' is configured without vision and cannot "
+            f"receive this {attachment_type}"
+        )
+        if model_cfg.disabled_reason:
+            reason = f"{reason} — {model_cfg.disabled_reason}"
+        return {
+            "error": "model_no_vision",
+            "agent_id": _base_agent_id(agent_id),
+            "model_id": model_cfg.id,
+            "reason": reason,
+        }
 
     def list_agents(self) -> list[dict]:
         """Return list of configured agents with capabilities."""
