@@ -81,6 +81,12 @@ export interface WsRefreshRunRecord {
 	files_removed: number;
 	points_written: number;
 	points_deleted: number;
+	/**
+	 * #5671 — blocks already stored under the same id with the same content:
+	 * neither embedded nor upserted. Absent on a run written before the field
+	 * existed, so a reader must not take its absence for a count of zero.
+	 */
+	chunks_reused?: number;
 	elapsed_ms: number;
 	/** The per-pass block cap left files out: the next tick goes on. */
 	truncated?: boolean;
@@ -366,6 +372,8 @@ export interface RefreshPassReport {
 	files_removed?: number;
 	points_written?: number;
 	points_deleted?: number;
+	/** #5671 — blocks reused instead of embedded; the writer reports the count. */
+	chunks_reused?: number;
 	elapsed_ms?: number;
 	truncated?: boolean;
 	files_failed?: { path: string; error: string }[];
@@ -553,6 +561,9 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			files_removed: report.files_removed ?? 0,
 			points_written: report.points_written ?? 0,
 			points_deleted: report.points_deleted ?? 0,
+			// #5671 — the state file carries the reused blocks too: the caller
+			// reads how much of the corpus was left alone, not only what was written.
+			chunks_reused: report.chunks_reused ?? 0,
 			elapsed_ms: report.elapsed_ms ?? 0,
 			...(truncated ? { truncated: true } : {}),
 		};
