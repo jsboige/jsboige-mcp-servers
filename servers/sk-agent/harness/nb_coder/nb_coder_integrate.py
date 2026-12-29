@@ -5242,25 +5242,82 @@ def build_conformance_entry(worktree: Path, nb_rel: str, source_rel: str,
     source_rel = source_rel.replace("\\", "/")
     base, _ = split_port_name(nb_rel)
     cs_rel = (Path(nb_rel).parent / f"{base}-CSharp.ipynb").as_posix()
+    cs_is_source = Path(source_rel) == Path(cs_rel)
     core = _conformance_core(worktree / source_rel, worktree / nb_rel,
                              worktree / cs_rel if (worktree / cs_rel).is_file() else None,
                              spec_body=spec_body, spec_ref=spec_ref)
     measures = core["measures"]
-    entry = {"name": base,
-             "family": Path(nb_rel).parent.as_posix().replace("MyIA.AI.Notebooks/", "", 1),
-             "python": source_rel}
-    if core["has_csharp"]:
-        entry["csharp"] = cs_rel
+    family = Path(nb_rel).parent.as_posix().replace("MyIA.AI.Notebooks/", "", 1)
+    if cs_is_source:
+        # The SOURCE of this port IS the C# twin (no Python twin in the series): the
+        # generator read that notebook as its `python` side, so the entry named the SAME
+        # file twice -- `python:` and `csharp:`. check_twin_execution_heritage takes every
+        # notebook a family declares, so it compared the C# notebook with itself and
+        # reported its own executed blocks as inherited (CoursIA#35281, 29/12: red gate on
+        # a PR that only had to ship a Rust port). The notebook is named once, under
+        # `csharp`, and every measure is anchored on it.
+        measures = [_csharp_source_measure(m) for m in measures]
+        entry = {"name": base, "family": family, "csharp": cs_rel}
+    else:
+        entry = {"name": base, "family": family, "python": source_rel}
+        if core["has_csharp"]:
+            entry["csharp"] = cs_rel
     entry["rust"] = nb_rel
     entry["measures"] = measures
-    three = sum(1 for m in measures if "cell" in (m["sides"].get("csharp") or {}))
+    # The core read the source notebook under both names: the shift map speaks of a
+    # `python` side this family does not carry, and a C#-source measure is two-sided.
+    three = 0 if cs_is_source else sum(
+        1 for m in measures if "cell" in (m["sides"].get("csharp") or {}))
+    shift = {k: v for k, v in core["shift"].items() if not (cs_is_source and k == "python")}
+    wording = _csharp_source_wording if cs_is_source else (lambda s: s)
     return {"file": conformance_file(nb_rel).as_posix(), "entry": entry,
             "measures": len(measures), "three_sided": three,
             "csharp": cs_rel if core["has_csharp"] else None,
-            "divergences": core["divergences"], "skipped": core["skipped"],
-            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"],
-            "shift": core["shift"],
+            "csharp_source": cs_is_source,
+            "divergences": _csharp_source_notes(core["divergences"], wording),
+            "skipped": [wording(s) for s in core["skipped"]],
+            "spec_absent": _csharp_source_notes(core["spec_absent"], wording),
+            "spec_masked": _csharp_source_notes(core["spec_masked"], wording),
+            "shift": shift,
             "spec_hash": None if spec_body is None else _spec_fingerprint(spec_body)}
+
+
+def _csharp_source_wording(text: str) -> str:
+    """The Python-side wording of the generated notes, read on the C# twin: a family whose
+    source is the C# notebook has no Python side to name."""
+    return (text.replace("côté Python", "côté C#").replace("jumeau Python", "jumeau C#")
+                .replace("Côté Python", "Côté C#").replace("Jumeau Python", "Jumeau C#"))
+
+
+def _csharp_source_measure(m: dict) -> dict:
+    """Re-anchor one measure on the C# twin when that notebook is the source: the `python`
+    side of `_conformance_core` and its `csharp` side are the same file, so only `csharp`
+    stays (reference and side), and the note speaks of the C# twin."""
+    out = json.loads(json.dumps(m, ensure_ascii=False))
+    sides = out.get("sides") or {}
+    if "csharp" in sides:
+        sides.pop("python", None)
+    elif "python" in sides:
+        sides["csharp"] = sides.pop("python")
+    if out.get("reference") == "python":
+        out["reference"] = "csharp"
+    if isinstance(out.get("description"), str):
+        out["description"] = _csharp_source_wording(out["description"])
+    return out
+
+
+def _csharp_source_notes(notes: list, wording) -> list:
+    """Every note of the built record (divergences, spec rows) with the source-side wording
+    applied to its text fields; the structure of each note is kept as emitted."""
+    out = []
+    for n in notes:
+        if isinstance(n, dict):
+            out.append({k: (wording(v) if isinstance(v, str) and k != "id" else v) for k, v in n.items()})
+        elif isinstance(n, str):
+            out.append(wording(n))
+        else:
+            out.append(n)
+    return out
 
 
 SPEC_RECORD_RE = re.compile(
@@ -5285,13 +5342,16 @@ def render_conformance_yaml(built: dict) -> str:
     """Stdlib YAML of one registry entry (the module stays import-free; the
     tests load it back with PyYAML)."""
     e = built["entry"]
+    # When the C# notebook IS the source of the port (no Python twin in the series), the
+    # header names that twin instead of a Python side the family does not carry.
+    src = "C#" if built.get("csharp_source") else "Python"
     head = [
         f"# Conformité différentielle de {e['name']} (portage Rust nb_coder).",
         "#",
         "# Écrite à la livraison par nb_coder_integrate depuis les sorties COMMITÉES",
         "# des carnets : correspondance par index de cellule (le portage garde la",
-        "# structure de cellules du jumeau Python, scellée par twin-parity), une",
-        "# mesure par cellule qui imprime côté Python, égalité stricte du texte ;",
+        f"# structure de cellules du jumeau {src}, scellée par twin-parity), une",
+        f"# mesure par cellule qui imprime côté {src}, égalité stricte du texte ;",
         "# les lignes de durée murale sont des ancres en présence seule. Le côté",
         "# C# est comparé où sa cellule alignée imprime le même texte, sinon",
         "# déclaré absent avec l'écart mesuré. À corriger À LA MAIN si une",
@@ -5334,8 +5394,9 @@ def render_conformance_yaml(built: dict) -> str:
         head += [f"#   - {m.get('id')} : "
                  f"{said[str(m.get('id'))] or ' '.join(str(m.get('reason') or '').split())}"
                  for m in spec_masked]
-    lines = head + [f"- name: {_yq(e['name'])}", f"  family: {_yq(e['family'])}",
-                    f"  python: {e['python']}"]
+    lines = head + [f"- name: {_yq(e['name'])}", f"  family: {_yq(e['family'])}"]
+    if e.get("python"):
+        lines.append(f"  python: {e['python']}")
     if e.get("csharp"):
         lines.append(f"  csharp: {e['csharp']}")
     lines += [f"  rust: {e['rust']}", "  measures:"]

@@ -165,6 +165,43 @@ def test_csharp_other_structure_and_text_gaps(tmp_path):
     assert "diffère du texte Python" in gap["absent"] and "true" in gap["absent"]
 
 
+def test_a_port_whose_source_is_the_csharp_twin_names_it_once(tmp_path):
+    """CoursIA#35281 (29/12): a series with no Python twin has the -CSharp notebook
+    as its SOURCE; the entry named that file twice (`python:` and `csharp:`), so
+    check_twin_execution_heritage compared the C# notebook with itself and the
+    gate went red on a PR that only had to ship a Rust port. It is named once,
+    under `csharp`, and every measure is anchored on it (sides {csharp, rust})."""
+    cs = [_code([_stream("Sortie C# : 42\n")]), _code([_stream("fin\n")])]
+    # a Python-named notebook exists with OTHER text: it must not be read as a side
+    py = [_code([_stream("Sortie Python : 99\n")]), _code([_stream("autre python\n")])]
+    wt = _repo(tmp_path, py, [_code([_stream("Sortie C# : 42\n")]), _code([_stream("autre\n")])], cs)
+    b = nbci.build_conformance_entry(wt, RS, CS)
+    e = b["entry"]
+    assert "python" not in e and e["csharp"] == CS and e["rust"] == RS
+    assert b["csharp_source"] is True and b["three_sided"] == 0
+    assert b["entry"]["measures"] and all(
+        set(m["sides"]) <= {"csharp", "rust"} and m["reference"] == "csharp"
+        and "python" not in json.dumps(m, ensure_ascii=False).lower()
+        for m in e["measures"])
+    # a divergence is worded against the C# twin, whatever its id
+    assert any("côté C#" in d["text"] for d in b["divergences"])
+    assert not any("Python" in d["text"] for d in b["divergences"])
+    text = nbci.render_conformance_yaml(b)
+    assert "  python:" not in text and "reference: python" not in text
+    assert "        python:" not in text
+    assert "jumeau C#" in text and "côté C#" in text
+    yaml = pytest.importorskip("yaml")
+    doc = yaml.safe_load(text)
+    assert doc[0]["csharp"] == CS and "python" not in doc[0]
+    # the conforming measure reads back on both sides that remain
+    first = e["measures"][0]
+    ref = first["sides"]["csharp"]
+    want = _checker_read(nbci.notebook_outputs(wt / CS)[ref["cell"]], ref["pattern"])
+    assert want is not None, first["id"]
+    rs_spec = first["sides"]["rust"]
+    assert _checker_read(nbci.notebook_outputs(wt / RS)[rs_spec["cell"]], rs_spec["pattern"]) == want
+
+
 def test_first_diff_excerpt_shows_the_differing_columns():
     """ChoixSocial-02 c2: the lines part after column 60, so a `[:60]` excerpt
     showed two identical prefixes and the absent motif read as nonsense."""
