@@ -293,10 +293,11 @@ async function rereadLocalClaudeWindow(
  */
 function buildCutNotice(count: number, reason: string): string {
     return [
-        `⚠️ ${count} message(s) de cette fenêtre sont tronquées (${SKELETON_CONTENT_BOUND} caractères — la borne du squelette).`,
+        `⚠️ ${count} message(s) de cette fenêtre sont tronqués (${SKELETON_CONTENT_BOUND} caractères — la borne du squelette).`,
         `   Le texte intégral n'a pas pu être relu ici : ${reason}.`,
-        `   Pour le lire : re-appeler view sur cette session depuis la machine qui l'a écrite`,
-        `   (le fichier JSONL de la session), ou paginer la fenêtre (messageStart/messageEnd) pour en sortir.`,
+        `   Pour le lire : sur la machine qui a écrit la session, le fichier JSONL de la session`,
+        `   (projects/<projet>/<session>.jsonl) porte le texte entier ; là, un view en detail_level "full"`,
+        `   relit la fenêtre sans la borne.`,
     ].join('\n');
 }
 

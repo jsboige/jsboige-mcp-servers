@@ -188,7 +188,8 @@ describe('#5925 — view en detail_level full relit la fenetre sans la borne de 
 		expect(text).toContain('END-OF-THE-3000-CHAR-MESSAGE'.substring(0, 40));
 		// The cut is announced, with the way to read the rest.
 		expect(text).toMatch(/tronqu/i);
-		expect(text).toMatch(/messageStart|messageEnd|fenêtre|fenetre/i);
+		expect(text).toMatch(/fenêtre|fenetre/i);
+		expect(text).toMatch(/jsonl/i);
 	});
 
 	test('un message sans texte mais flaggue tronque n\'est pas une coupe', async () => {
