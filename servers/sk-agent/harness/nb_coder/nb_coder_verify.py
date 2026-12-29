@@ -606,6 +606,13 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "petit cas, écrit dans `detail`, où le code et la définition rendent deux valeurs "
         "différentes. Sans ce cas, c'est un `minor`.\n\n")
         + "## Périmètre — ce qui ne justifie PAS un rejet\n"
+        # ICT-15h (844d09d6) and MIMO-04 (7bf02bea), 29/12: « ne compile pas » on two cells the
+        # kernel had just run, `{:6}/{ }` and `(s > 0.0) as usize`.
+        "- **« Cette cellule ne compile pas »** : le champ `execution` des faits mécaniques est "
+        "écrit par le noyau, jamais par le producteur. Une cellule à `ok: true` a compilé et "
+        "tourné telle qu'elle est livrée, et ses sorties viennent de ce code : n'écris ni qu'elle "
+        "ne compile pas, ni que ses sorties viennent d'ailleurs. Une ligne commentée, un indice "
+        "d'exercice ou une cellule à `ok: false` restent à juger.\n"
         "- Un défaut de convention **déjà présent à l'identique dans la SOURCE**, hors des "
         "cellules que le livrable édite : signale-le en `minor` seulement (le grain ne répare "
         "pas la série ; un balayage dédié s'en charge).\n"

@@ -208,3 +208,13 @@ def test_the_prompt_asks_for_a_case_before_calling_an_algorithm_wrong():
     p = V.verify_prompt({"title": "t", "body": "b"}, "SRC", "BUILT", {}, "", [], [], [])
     assert "un petit cas, écrit dans `detail`" in p
     assert "la comparaison au jumeau est leur seconde voie" in p
+
+
+def test_the_prompt_says_that_the_kernel_has_run_the_page():
+    """MIMO-04 (7bf02bea): « `(s > 0.0) as usize` est interdit en Rust » on an executed cell."""
+    pytest.importorskip("mcp")
+    V = load("nb_coder_verify")
+    issue = {"title": "t", "body": "b"}
+    for p in (V.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], []),
+              V.verify_prompt(issue, "SRC", "BUILT", {}, "", mode="spec", built_outputs={"cells": []})):
+        assert "Une cellule à `ok: true` a compilé" in p
