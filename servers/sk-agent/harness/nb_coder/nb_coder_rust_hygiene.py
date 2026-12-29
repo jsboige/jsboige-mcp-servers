@@ -26,6 +26,9 @@ sometimes rewards -- the defects below:
 - `fake-video`        a video file written by the standard library, which encodes none (same page:
                       `sac-parking-step-0-to-step-500.mp4` held the text `frames=500 seed=42`);
 - `assert-no-abs`     `a - b < 1e-9` without `.abs()` holds for every b above a;
+- `argmax-last`       `enumerate().max_by(…)` keeps the LAST of equal maxima, `np.argmax` the first: a
+                      uniform start then gives another index (29/12, CoursIA#35257, ICT-15c: the
+                      dominant strategy never changed in the port, and its prose said so);
 - `parity-talk`       the notebook speaks of its own conformance check, or cites a cell number
                       of the source; read in the Rust direction AND in the C# one
                       (`split_csharp`): a port that says « conforme au registre de
@@ -38,7 +41,8 @@ sometimes rewards -- the defects below:
                       that this notebook does not have;
 - `docstring-lost`    an exercise function lost the docstring that said what to return;
 - `svg-out-of-frame`  a figure draws outside its own `viewBox`;
-- `tracker-line`      « Carnet issu de l'EPIC #… » copied from the twin;
+- `tracker-line`      « Carnet issu de l'EPIC #… » copied from the twin, or a ticket (`Epic #N`,
+                      `See #N`) before the first code cell;
 - `paragraph-lost`    a paragraph of the twin's prose is nowhere in the port.
 
 Pure functions on two parsed notebooks: no git, no network, no kernel. Every finding is
@@ -49,6 +53,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 PY_LIBS = (r"numpy|matplotlib|networkx|scipy|pandas|pulp|nashpy|seaborn|scikit-learn|sklearn|"
@@ -137,7 +142,10 @@ _PARITY_CODE_RE_CS = re.compile(r"(?i)twin_pairs|twin-parity-changed|" + _PARITY
 _PARITY_MD_RE_CS = re.compile(r"(?i)twin_pairs|twin-parity-changed|" + _PARITY_MD_CORE)
 _CELL_REF_RE = re.compile(r"(?i)\bcellules?\s+(?:n[o°]\s*)?\d+")
 _EPIC_RE = re.compile(r"(?i)carnet (?:issu|n[ée]) de l['’ ]epic\b")
+_TICKET_RE = re.compile(r"(?i)\b(?:epic|see|part\s+of|refs?|closes?|issue)\b[\s:*\[(]*#\d+")
 _IDENT_IN_TICKS_RE = re.compile(r"(?<!`)`([A-Za-z_]\w{2,})(?:\([^`]*\)|\[[^`]*\])?`(?!`)")
+_MAX_BY_RE = re.compile(r"\.(max_by(?:_key)?)\s*\(")
+_PY_ARGMAX_RE = re.compile(r"\bargmax\s*\(|\bidxmax\s*\(|\bmax\s*\([^\n]*\bkey\s*=|\.index\(\s*max\(")
 _SMALL_TOL_RE = re.compile(r"<=?\s*(?:\d+(?:\.\d+)?[eE]-\d+|0\.0\d*)\s*$")
 _SVG_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
 SVG_SLACK = 1.0              # a stroke may touch the edge
@@ -656,12 +664,52 @@ def asserts_without_abs(rs_cells: list) -> list[dict]:
                     first = k
                     break
             cond = " ".join(body[:first].split())
-            if ("&&" in cond or "||" in cond or "abs" in cond or " - " not in cond
-                    or not _SMALL_TOL_RE.search(cond)):
+            # The subtraction itself, not one inside a call: `(w * w - z).module()` is a distance.
+            if ("&&" in cond or "||" in cond or "abs" in cond or not _SMALL_TOL_RE.search(cond)
+                    or not _split_points(_unwrapped(cond[:cond.rfind("<")]), " - ")):
                 continue
             out.append({"cell": i, "rule": "assert-no-abs", "text": (
                 f"cellule {i} : « {cond[:90]} » est vrai pour tout écart négatif ; écris "
                 "`(a - b).abs() < tolérance`")})
+    return out
+
+
+def _unwrapped(expr: str) -> str:
+    """The expression without the parentheses that hold all of it."""
+    expr = expr.strip()
+    while expr.startswith("(") and _balanced(expr, 1) == len(expr):
+        expr = expr[1:-1].strip()
+    return expr
+
+
+def _split_points(expr: str, sep: str) -> list[int]:
+    """Where `sep` stands in `expr` outside every bracket."""
+    depth, out = 0, []
+    for k, ch in enumerate(expr):
+        depth += (ch in "([{") - (ch in ")]}")
+        if depth == 0 and expr.startswith(sep, k):
+            out.append(k)
+    return out
+
+
+def last_of_equal_maxima(rs_cells: list, py_cells: list) -> list[dict]:
+    if not any(_PY_ARGMAX_RE.search(_source(c)) for c in py_cells if c.get("cell_type") == "code"):
+        return []
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        code = split_rust(_source(c))[0]
+        for m in _MAX_BY_RE.finditer(code):
+            before = code[:m.start()].rsplit(";", 1)[-1].rsplit("{", 1)[-1]
+            order = code[m.end():_balanced(code, m.end()) - 1]
+            if ".then" in order or not re.search(r"enumerate\(\)|\d\.\.", before):
+                continue
+            out.append({"cell": i, "rule": "argmax-last", "text": (
+                f"cellule {i} : `{m.group(1)}` garde le dernier des maxima à égalité, `argmax` le premier ; "
+                "si deux valeurs peuvent être égales (départ uniforme, valeurs répétées), départage par "
+                "l'indice : `.then(b.0.cmp(&a.0))`")})
+            break
     return out
 
 
@@ -943,23 +991,47 @@ def failing_macros(rs_cells: list) -> list[dict]:
 
 
 def tracker_lines(rs_cells: list) -> list[dict]:
-    return [{"cell": i, "rule": "tracker-line",
-             "text": f"cellule {i} : supprime la ligne « Carnet issu de l'EPIC… », sans objet pour le lecteur"}
-            for i, c in enumerate(rs_cells)
-            if c.get("cell_type") == "markdown" and _EPIC_RE.search(_source(c))]
+    out = []
+    head = True                 # the markdown a learner reads before the first code cell
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "markdown":
+            head = False
+            continue
+        src = _source(c)
+        if _EPIC_RE.search(src):
+            out.append({"cell": i, "rule": "tracker-line", "text": (
+                f"cellule {i} : supprime la ligne « Carnet issu de l'EPIC… », sans objet pour le lecteur")})
+        elif head and (m := _TICKET_RE.search(src)):
+            out.append({"cell": i, "rule": "tracker-line", "text": (
+                f"cellule {i} : « {m.group(0)} » est une référence de coordination, sans objet dans "
+                "l'en-tête ; retire la référence et garde ce que la phrase explique")})
+    return out
 
 
 def _long_words(text: str) -> set[str]:
     text = re.sub(r"\]\([^)]*\)|<!--.*?-->|https?://\S+|`[^`]*`", " ", text, flags=re.DOTALL)
+    # Accents folded: a port that writes « chiffrée » keeps the word the twin wrote « chiffree ».
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
     return {w.lower() for w in re.findall(r"[^\W\d_]{5,}", text)}
+
+
+def _bold_lead(paragraph: str) -> set[str]:
+    """Words of the bold title a paragraph opens with, empty when it says too little to
+    recognise the paragraph (`**Indice**`)."""
+    m = re.match(r"\s*(?:[-*>]\s+|\d+\.\s+)?\*\*(.+?)\*\*", paragraph, flags=re.DOTALL)
+    words = _long_words(m.group(1)) if m else set()
+    return words if len(words) >= 3 else set()
 
 
 def lost_paragraphs(rs_cells: list, py_cells: list) -> list[dict]:
     """Paragraphs of the twin whose words are mostly nowhere in the port's prose. Said only of
     a port that otherwise keeps the twin's prose (`PROSE_KEPT_SHARE`): one that rewrites it
-    throughout made a choice, not an omission."""
-    port = [_long_words(p) for c in rs_cells if c.get("cell_type") == "markdown"
-            for p in re.split(r"\n\s*\n", _source(c))]
+    throughout made a choice, not an omission. A paragraph rewritten under its own bold title is
+    kept too: a reading of the port's numbers shares few words with the twin's."""
+    prose = [p for c in rs_cells if c.get("cell_type") == "markdown"
+             for p in re.split(r"\n\s*\n", _source(c))]
+    port = [_long_words(p) for p in prose]
+    leads = [w for w in map(_bold_lead, prose) if w]
     lost, judged = [], 0
     for i, c in enumerate(py_cells):
         if c.get("cell_type") != "markdown":
@@ -972,13 +1044,28 @@ def lost_paragraphs(rs_cells: list, py_cells: list) -> list[dict]:
             if len(words) < PARAGRAPH_MIN_WORDS:
                 continue
             judged += 1
+            lead = _bold_lead(par)
+            if lead and any(len(lead & q) >= PARAGRAPH_FOUND_SHARE * len(lead) for q in leads):
+                continue
             if max((len(words & q) / len(words) for q in port), default=0.0) < PARAGRAPH_FOUND_SHARE:
                 lost.append((i, " ".join(par.split())[:110]))
     if judged - len(lost) < PROSE_KEPT_SHARE * judged:
         return []
     return [{"cell": i, "rule": "paragraph-lost", "text": (
         f"cellule {i} : le paragraphe de la source « {head}… » n'est repris nulle part ; "
-        "rétablis-le (sans son renvoi à un ticket)")} for i, head in lost]
+        "rétablis-le (sans son renvoi à un ticket), sauf s'il décrit une mesure ou un outil que ce "
+        "carnet n'a pas")} for i, head in lost]
+
+
+# What stops a delivery. `copied-result` and `aimed-result` (29/12, CoursIA#35258) read nothing on
+# the 432 Rust ports merged that day, and both ports that passed the twin's scores off as their own.
+BLOCKING_RULES = frozenset({"python-banner", "failing-macro", "copied-result", "aimed-result",
+                            "library-log", "fake-video"})
+# What the reviser is told in a round it pays anyway, and the PR body publishes. The verifier used
+# to name these defects a few at a time, a round each. `twin-literal` stays out (its matches include
+# budgets and arithmetic constants), `svg-out-of-frame` too: `nb_coder_figures` blocks on it.
+READING_RULES = frozenset({"assert-no-abs", "argmax-last", "parity-talk", "fn-redefined", "python-name",
+                           "docstring-lost", "tracker-line", "paragraph-lost"})
 
 
 def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) -> list[dict]:
@@ -992,6 +1079,7 @@ def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) ->
         "library-log": lambda: library_logs(rs),
         "fake-video": lambda: fake_videos(rs),
         "assert-no-abs": lambda: asserts_without_abs(rs),
+        "argmax-last": lambda: last_of_equal_maxima(rs, py),
         "parity-talk": lambda: parity_talk(rs, py),
         "fn-redefined": lambda: redefined_functions(rs),
         "python-name": lambda: python_names(rs, py),
