@@ -189,6 +189,30 @@ describe('#5016 (d) — [REPAIRED] sans portée lisible', () => {
     expect(checkRepairedScope(['REPAIRED'], '[REPAIRED] fait\n   scope: #4746')?.readable).toBe(true);
   });
 
+  test('#5874 : mêmes portées immédiates que le lecteur', () => {
+    const accepted = [
+      '[REPAIRED] scope: #32245',
+      '[REPAIRED] scope: #32245 (cf. aussi #31574)',
+      '[REPAIRED] **portée:** 00:13Z',
+      '[REPAIRED] - scope: #32245',
+      '[REPAIRED] scope: msg-12345678',
+    ];
+    const rejected = [
+      '[REPAIRED] fixed, scope: #32245',
+      '[REPAIRED] scope: invalid',
+      '[REPAIRED] scope: 25:42Z',
+      '[REPAIRED] scope: 2026-12-28T20:00:00Z',
+      '[REPAIRED] scope: the migration2026 is complete',
+      '[REPAIRED] scope: migration2026',
+      '[REPAIRED] scope: v2.2026abc',
+      '[REPAIRED] fixed\n```\n[REPAIRED] scope: #32245\n```',
+    ];
+    for (const body of accepted) expect(checkRepairedScope(['REPAIRED'], body)?.readable, body).toBe(true);
+    for (const body of rejected) expect(checkRepairedScope(['REPAIRED'], body)?.scoped, body).toBe(false);
+    expect(checkRepairedScope(['REPAIRED'], '[REPAIRED] scope: #32245\nscope: #31574')?.values).toEqual(['#31574']);
+    expect(checkRepairedScope(['REPAIRED'], '[REPAIRED] scope: #32245\nscope: invalid')?.readable).toBe(false);
+  });
+
   test('classifyScopeValue : forme par forme', () => {
     expect(classifyScopeValue('#4746')).toBe('issue');
     expect(classifyScopeValue('12:30Z')).toBe('time');
