@@ -19,7 +19,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import * as os from 'os';
-import { mkdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 
 const { listKeysSpy, pgReadSpy, listRetiredSpy, getRetirementSpy, factsSpy } = vi.hoisted(() => ({
   listKeysSpy: vi.fn(),
@@ -117,7 +117,7 @@ function seedGdriveFile(filename: string, type: 'machine' | 'workspace', lastMod
 }
 
 beforeEach(() => {
-  testDir = path.join(os.tmpdir(), `roosync-list-facts-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}`);
+  testDir = mkdtempSync(path.join(os.tmpdir(), 'roosync-list-facts-'));
   dashboardsDir = path.join(testDir, 'dashboards');
   mkdirSync(dashboardsDir, { recursive: true });
   process.env.ROOSYNC_SHARED_PATH = testDir;
