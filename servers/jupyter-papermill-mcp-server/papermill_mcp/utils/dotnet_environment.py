@@ -62,16 +62,15 @@ class DotNetEnvironmentInjector:
                                 paths["DOTNET_ROOT"] = str(dotnet_root)
                                 break
 
-            # 2. Detecter la version SDK actuelle
-            sdk_version = self._detect_current_sdk_version()
-            if sdk_version and paths.get("DOTNET_ROOT"):
-                dotnet_root = Path(paths["DOTNET_ROOT"])
-                sdk_path = dotnet_root / "sdk" / sdk_version
-
-                if sdk_path.exists():
-                    paths["MSBuildExtensionsPath"] = str(sdk_path)
-                    paths["MSBuildSDKsPath"] = str(sdk_path / "Sdks")
-                    paths["MSBuildToolsPath"] = str(sdk_path)
+            # 2. Detecter le SDK installe (version active, sinon la plus haute
+            #    version presente sur le disque) -- ms#2517 : une version de
+            #    SDK ecrite en dur n'existe pas sur tous les sieges, et
+            #    MSBuild echoue alors sur "OutputPath" manquant.
+            sdk_path = self._resolve_installed_sdk_path(paths.get("DOTNET_ROOT"))
+            if sdk_path is not None:
+                paths["MSBuildExtensionsPath"] = str(sdk_path)
+                paths["MSBuildSDKsPath"] = str(sdk_path / "Sdks")
+                paths["MSBuildToolsPath"] = str(sdk_path)
 
             # 3. NUGET_PACKAGES - Cache des packages NuGet
             user_profile = os.path.expanduser("~")
@@ -123,6 +122,54 @@ class DotNetEnvironmentInjector:
             logger.debug(f"Could not detect SDK version: {e}")
 
         return None
+
+    def _resolve_installed_sdk_path(self, dotnet_root: Optional[str]) -> Optional[Path]:
+        """Dossier du SDK .NET installe, ou None.
+
+        Version active d'abord (`dotnet --version`) ; a defaut, la plus haute
+        version presente sous <DOTNET_ROOT>/sdk. Un dossier qui n'existe pas
+        n'est jamais retourne : MSBuildExtensionsPath / MSBuildSDKsPath /
+        MSBuildToolsPath pointent le SDK de MSBuild, et un chemin mort fait
+        echouer la construction .NET ("OutputPath" manquant) -- ms#2517.
+        """
+        if not dotnet_root:
+            return None
+
+        sdk_root = Path(dotnet_root) / "sdk"
+
+        sdk_version = self._detect_current_sdk_version()
+        if sdk_version:
+            active = sdk_root / sdk_version
+            if active.is_dir():
+                return active
+
+        versions = []
+        try:
+            for entry in sdk_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                parts = entry.name.split(".")
+                if len(parts) >= 2 and all(part.isdigit() for part in parts):
+                    versions.append((tuple(int(part) for part in parts), entry))
+        except OSError as e:
+            logger.debug(f"Could not list the SDK folders under {sdk_root}: {e}")
+            return None
+
+        if not versions:
+            return None
+
+        versions.sort(key=lambda item: item[0])
+        chosen = versions[-1][1]
+        logger.debug(f"No active SDK version reported; using the installed SDK {chosen}")
+        return chosen
+
+    def detect_paths(self) -> Dict[str, str]:
+        """Chemins .NET detectes, sans toucher os.environ.
+
+        Point d'entree pour les consommateurs qui construisent l'environnement
+        d'un enfant (async_job_service) au lieu d'injecter en place.
+        """
+        return dict(self._detect_dotnet_paths())
 
     @contextmanager
     def inject_dotnet_environment(self) -> ContextManager[Dict[str, str]]:

@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 
+from ..utils.dotnet_environment import get_dotnet_injector
 from ..utils.papermill_meta import normalize_papermill_metadata_paths
 
 logger = logging.getLogger(__name__)
@@ -1836,21 +1837,28 @@ class AsyncJobService:
             conda_vars["CONDA_EXE"] = conda_exe.as_posix()
 
         # Variables critiques pour .NET
-        # GRAIN SUIVANT (hors périmètre du fix async, review ai-01 ms#1716) :
-        # NUGET_PACKAGES / MSBuildUserExtensionsPath / versions du SDK restent des
-        # littéraux machine — grain « papermill-dotnet-env » à livrer séparément.
+        # ms#2517 : les trois chemins MSBuild ne sont plus ecrits en dur. Une
+        # version de SDK ecrite en dur pointe un dossier absent sur les sieges
+        # qui ne l'ont pas (SDK installes ici : 8.0.428, 9.0.321, 10.0.116) —
+        # la construction .NET echouait alors en cellule 1 ("OutputPath"
+        # manquant). Le SDK installe est deduit par le detecteur existant
+        # (utils/dotnet_environment) et ces variables ne sont posees que si
+        # leur dossier existe.
+        # GRAIN SUIVANT (hors périmètre de ce correctif, review ai-01 ms#1716) :
+        # NUGET_PACKAGES / MSBuildUserExtensionsPath restent des littéraux
+        # machine — grain « papermill-dotnet-env » à livrer séparément.
         dotnet_vars = {
             "DOTNET_ROOT": "C:\\Program Files\\dotnet",
             "DOTNET_HOST_PATH": "C:\\Program Files\\dotnet\\dotnet.exe",
             "NUGET_PACKAGES": "C:\\Users\\jsboi\\.nuget\\packages",
-            "MSBuildExtensionsPath": "C:\\Program Files\\dotnet\\sdk\\9.0.305",
-            "MSBuildSDKsPath": "C:\\Program Files\\dotnet\\sdk\\9.0.305\\Sdks",
-            "MSBuildToolsPath": "C:\\Program Files\\dotnet\\sdk\\9.0.305",
             "MSBuildUserExtensionsPath": "C:\\Users\\jsboi\\AppData\\Local\\Microsoft\\MSBuild",
             "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
             "DOTNET_NOLOGO": "1",
             "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
         }
+        # Le detecteur prime sur les litteraux : il ne renvoie que des chemins
+        # qui existent (racine, SDK, cache NuGet).
+        dotnet_vars.update(get_dotnet_injector().detect_paths())
 
         # Variables pour Jupyter et Python (chemins dérivés, plus de littéral machine)
         # JUPYTER_DATA_DIR / JUPYTER_CONFIG_DIR : jamais épinglés ici (#1939) —
