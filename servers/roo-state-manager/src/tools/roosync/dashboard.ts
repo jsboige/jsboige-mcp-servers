@@ -1239,7 +1239,7 @@ export async function cloudCondenseWithRetry(
     provenance?: string;
   },
 ): Promise<
-  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number }
+  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number; viaLightTrim?: boolean }
   | { error: string; attempts: number; usage?: LLMTokenUsage; candidates?: { content: string; model: string; cut: boolean }[] }
   | null
 > {
@@ -1323,6 +1323,36 @@ export async function cloudCondenseWithRetry(
           // Decision 2: the answer is weighed as a candidate — the caller decides
           // (it must be smaller than what the caller already has).
           candidates.push({ content: answerText, model: result.model, cut: !result.ok });
+        }
+      }
+
+      // #5930 (2): a COMPLETE, guard-valid answer that overshoots the cap by a
+      // LIGHT margin (isLightCapOvershoot — measured on 180 real answers) is
+      // brought under it here by dropping whole bullets: no corrective pass, no
+      // tighter pass, no new model call. When whole bullets cannot get under the
+      // cap (prose answer, protected blocks alone over the cap) this does
+      // nothing and the historical passes below keep their turn.
+      if (result.ok && overCap && opts.maxSizeBytes !== undefined
+        && isLightCapOvershoot(Buffer.byteLength(result.content, 'utf8'), opts.maxSizeBytes)) {
+        const lightReason = (opts.tightenedPass !== undefined || opts.corrective !== undefined)
+          ? null // the guard block above already validated this answer
+          : (opts.validate ? opts.validate(result.content) : null);
+        if (lightReason === null) {
+          const trimmed = trimBulletsToCap(result.content, opts.maxSizeBytes);
+          if (trimmed !== null) {
+            logger.info(`#5930 light overshoot — whole bullets removed, no new model call${opts.provenance ? ' ' + opts.provenance : ''}`, {
+              model: result.model,
+              beforeKB: `${(Buffer.byteLength(result.content, 'utf8') / 1024).toFixed(1)}KB`,
+              afterKB: `${(Buffer.byteLength(trimmed, 'utf8') / 1024).toFixed(1)}KB`,
+              capKB: `${(opts.maxSizeBytes / 1024).toFixed(1)}KB`,
+              ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            const usage = result.usage ? addTokenUsage(answeredUsageTotal, result.usage) : answeredUsageTotal;
+            return {
+              content: trimmed, elapsedMs: result.elapsedMs, model: result.model,
+              ...(usage ? { usage } : {}), viaLightTrim: true,
+            };
+          }
         }
       }
 
@@ -7353,7 +7383,7 @@ export async function condenseTextIfTooLarge(
       if (cfSize <= maxSizeBytes) {
         // #4872 (decision 1): the answer may come from the TIGHTER pass — the line
         // says which, the closure measurement reads them.
-        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
+        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : cfCloud.viaLightTrim ? 'light bullet trim condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
       keepCandidate(cfCloud.content, cfSize, false);
@@ -7492,6 +7522,21 @@ RÈGLES :
 
       if (newSize <= maxSizeBytes) return condensed;  // converged under cap — done
 
+      // #5930 (2): a primary answer that only slightly overshoots the cap is
+      // brought under it by whole bullets — no second, tighter attempt. Same
+      // threshold and same helper as the cloud chain.
+      if (isLightCapOvershoot(newSize, maxSizeBytes)) {
+        const lightTrimmed = trimBulletsToCap(condensed, maxSizeBytes);
+        if (lightTrimmed !== null) {
+          logger.info(`#5930 light overshoot — whole bullets removed from ${label} (attempt ${attempt}), no retry ${prov}`, {
+            beforeKB: `${(newSize / 1024).toFixed(1)}KB`,
+            afterKB: `${(Buffer.byteLength(lightTrimmed, 'utf8') / 1024).toFixed(1)}KB`,
+            capKB: `${capKb}KB`,
+          });
+          return lightTrimmed;
+        }
+      }
+
       // Still over cap: keep the smallest candidate seen, then retry tighter (or fall through).
       keepCandidate(condensed, newSize, false);
       logger.warn(`Auto-condense ${label} attempt ${attempt} still over cap`, {
@@ -7522,7 +7567,7 @@ RÈGLES :
     if (fbCloud && 'content' in fbCloud) {
       const fbSize = Buffer.byteLength(fbCloud.content, 'utf8');
       if (fbSize <= maxSizeBytes) {
-        logger.info(`#2719 cloud fallback condensed ${label} under cap`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
+        logger.info(`#2719 cloud fallback condensed ${label} under cap${fbCloud.viaLightTrim ? ' (light bullet trim)' : ''}`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
         return fbCloud.content;
       }
       keepCandidate(fbCloud.content, fbSize, false);
@@ -8788,6 +8833,153 @@ export function truncateToMaxSize(text: string, maxSizeBytes: number, label: str
   });
 
   return truncated;
+}
+
+/**
+ * #5930 (2) — light overshoot: how far above its cap a COMPLETE answer may sit
+ * and still be brought under it by dropping whole bullets — no corrective or
+ * tighter pass, no new model call. Measured on po-2026's RSM logs (180 over-cap
+ * answers, 22-29/12, all on the 5 KB summary cap: 70 primary + 110 corrective):
+ * ratio quantiles p10 1.04, p20 1.10, p25 1.14, p50 1.32, p75 1.68, max 3.04.
+ * 37 answers (21 %) sit at or below 1.10 — the issue's own case (5.2 KB for a
+ * 5 KB cap = 1.04) included, with its 5.1-5.5 KB neighbours. Above 1.10 the
+ * excess is >= 0.5 KB at that cap and whole-bullet removal starts to cut real
+ * content: there the corrective / tighter passes keep their turn.
+ */
+export const LIGHT_OVERSHOOT_MAX_RATIO = 1.10;
+
+/** True when `sizeBytes` overshoots `maxSizeBytes` by at most the light margin. */
+export function isLightCapOvershoot(sizeBytes: number, maxSizeBytes: number): boolean {
+  return sizeBytes > maxSizeBytes && sizeBytes <= Math.floor(maxSizeBytes * LIGHT_OVERSHOOT_MAX_RATIO);
+}
+
+/**
+ * #5930 (2) — bring a slightly over-cap text under its cap by dropping WHOLE
+ * bullets, section headings intact, with NO LLM call. Returns the trimmed text
+ * (prefixed by the floor's own `... N lignes omises` head marker, its bytes
+ * budgeted inside the cap — same contract as truncateWithOmissionMarker), or
+ * null when whole bullets cannot bring the text under the cap: the caller then
+ * keeps its historical path (corrective/tighter pass, then the floor).
+ *
+ * Rules, each pinned by a test:
+ * - A BLOCK is a top-level bullet (`- `/`* `) plus its continuation lines
+ *   (plain text or indented sub-bullets): a block leaves whole, a sub-bullet is
+ *   never orphaned.
+ * - Headings never leave; a section never loses its LAST block; the document
+ *   keeps its last non-blank line (the recency anchor the floor protects).
+ * - The blockers section (findBlocagesSection) is not a trim source: it is the
+ *   operational core the floor already protects.
+ * - The largest section pays first (ties: the later section); within a section,
+ *   dated blocks go before undated ones, oldest stamp first (oldestStampRank),
+ *   then undated blocks from the tail — the ordering enforceStatusBudget uses.
+ * - Nothing removable (prose, or protected blocks alone over the cap) returns
+ *   null rather than a partial or a truncated line.
+ */
+export function trimBulletsToCap(text: string, maxSizeBytes: number, now: Date = new Date()): string | null {
+  if (Buffer.byteLength(text, 'utf8') <= maxSizeBytes) return text;
+  const lines = text.split('\n');
+  // The marker's own width grows with the digit count: rerun until the count
+  // stabilises, like truncateWithOmissionMarker (a wider count only shrinks
+  // the body budget).
+  let removed = 0;
+  let body: string | null = null;
+  for (let pass = 0; pass < 4; pass++) {
+    const reserve = removed > 0 ? Buffer.byteLength(`… ${removed} lignes omises\n`, 'utf8') : 0;
+    body = dropWholeBulletBlocks(lines, Math.max(0, maxSizeBytes - reserve), now);
+    if (body === null) return null;
+    const nextRemoved = lines.length - body.split('\n').length;
+    if (nextRemoved === removed) break;
+    removed = nextRemoved;
+  }
+  if (body === null || removed === 0) return null;
+  const out = `… ${removed} lignes omises\n${body}`;
+  return Buffer.byteLength(out, 'utf8') <= maxSizeBytes ? out : null;
+}
+
+/** One bullet block: a top-level bullet line plus its continuation lines. */
+interface BulletBlock {
+  first: number;
+  last: number;
+}
+
+/**
+ * #5930 (2) — the deterministic core of trimBulletsToCap: drop whole blocks (in
+ * the documented order) until `lines` fits `budget` bytes. Null when the budget
+ * cannot be met by dropping blocks.
+ */
+function dropWholeBulletBlocks(lines: string[], budget: number, now: Date): string | null {
+  let size = Buffer.byteLength(lines.join('\n'), 'utf8');
+  if (size <= budget) return lines.join('\n');
+  const isHeading = (line: string): boolean => /^#{1,6}\s/.test(line);
+
+  // Sections: a heading opens one (it runs to the next heading); a preamble
+  // before the first heading is a section of its own.
+  const headingIdx: number[] = [];
+  for (let i = 0; i < lines.length; i++) if (isHeading(lines[i])) headingIdx.push(i);
+  const sections: Array<{ first: number; last: number }> = [];
+  if (headingIdx.length === 0) sections.push({ first: 0, last: lines.length });
+  else {
+    if (headingIdx[0] > 0) sections.push({ first: 0, last: headingIdx[0] });
+    headingIdx.forEach((h, k) => sections.push({ first: h, last: k + 1 < headingIdx.length ? headingIdx[k + 1] : lines.length }));
+  }
+
+  // Recency anchor: the last non-blank line of the document stays.
+  let lastNonBlank = lines.length - 1;
+  while (lastNonBlank > 0 && lines[lastNonBlank].trim() === '') lastNonBlank--;
+  const blocages = findBlocagesSection(lines);
+
+  const blocksOf = (s: number): BulletBlock[] => {
+    const { first, last } = sections[s];
+    if (blocages && first === blocages.start) return [];
+    const blocks: BulletBlock[] = [];
+    let i = isHeading(lines[first]) ? first + 1 : first;
+    for (; i < last; i++) {
+      if (!TOP_LEVEL_BULLET_RE.test(lines[i])) continue;
+      let end = i;
+      while (end + 1 < last) {
+        const next = lines[end + 1];
+        if (next.trim() === '' || isHeading(next) || TOP_LEVEL_BULLET_RE.test(next)) break;
+        end++;
+      }
+      blocks.push({ first: i, last: end });
+      i = end;
+    }
+    return blocks;
+  };
+
+  // Largest section first (ties: the later one).
+  const sectionBytes = sections.map(s => Buffer.byteLength(lines.slice(s.first, s.last).join('\n'), 'utf8'));
+  const order = sections.map((_, s) => s).sort((a, b) => sectionBytes[b] - sectionBytes[a] || b - a);
+
+  const dropped = new Set<number>();
+  for (const s of order) {
+    if (size <= budget) break;
+    const blocks = blocksOf(s);
+    if (blocks.length < 2) continue; // a section never loses its last block
+    const anchors = blocks.filter(b => b.last >= lastNonBlank).length;
+    let maxDrops = blocks.length - Math.max(1, anchors);
+    if (maxDrops <= 0) continue;
+    const candidates = blocks.filter(b => b.last < lastNonBlank);
+    const rankOf = (b: BulletBlock): number => oldestStampRank(lines[b.first], now);
+    candidates.sort((a, b) => {
+      const ra = rankOf(a); const rb = rankOf(b);
+      const aDated = ra !== Number.MIN_SAFE_INTEGER;
+      const bDated = rb !== Number.MIN_SAFE_INTEGER;
+      if (aDated !== bDated) return aDated ? -1 : 1;
+      return aDated ? ra - rb : b.first - a.first;
+    });
+    for (const b of candidates) {
+      if (size <= budget || maxDrops <= 0) break;
+      for (let i = b.first; i <= b.last; i++) {
+        if (dropped.has(i)) continue;
+        dropped.add(i);
+        size -= Buffer.byteLength(lines[i], 'utf8') + 1; // its line + the newline after it
+      }
+      maxDrops--;
+    }
+  }
+  if (size > budget || dropped.size === 0) return null;
+  return lines.filter((_, i) => !dropped.has(i)).join('\n');
 }
 
 /**
