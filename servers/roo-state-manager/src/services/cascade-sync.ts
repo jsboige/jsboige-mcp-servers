@@ -29,7 +29,8 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
+import { applySourceRestriction } from './file-acl.js';
 import {
     CASCADE_ROLE_NAMES,
     CascadePayload,
@@ -783,8 +784,22 @@ export class CascadeBackupStore {
         return `${this.dir}/${backupId}.json`;
     }
 
-    /** Crée une sauvegarde de l'état précédent (les clés du plan uniquement). */
-    async backup(plan: CascadeApplyPlan, seat: string, now: string): Promise<CascadeBackupRecord> {
+    /**
+     * Crée une sauvegarde de l'état précédent (les clés du plan uniquement).
+     *
+     * #5876 : cette sauvegarde porte les VALEURS D'AVANT des clés écrites —
+     * c'est donc un fichier de secrets. Quand le chemin de la cible est donné
+     * (le `.env` du siège), la sauvegarde est créée VIDE, restreinte comme la
+     * cible, puis remplie : son contenu ne passe jamais par un fichier aux
+     * droits du dossier. Si la restriction ne peut pas être posée, la
+     * sauvegarde échoue — l'`apply` qui la demandera n'ira pas plus loin.
+     */
+    async backup(
+        plan: CascadeApplyPlan,
+        seat: string,
+        now: string,
+        aclSourcePath?: string,
+    ): Promise<CascadeBackupRecord> {
         const backupId = `cascade-${now.replace(/[:.]/g, '-')}-${hashEnv({ seed: seat + now }).slice(0, 8)}`;
         const record: CascadeBackupRecord = {
             backupId,
@@ -794,7 +809,25 @@ export class CascadeBackupStore {
             previous: plan.writes.map((w) => ({ key: w.key, value: w.before })),
         };
         mkdirSync(this.dir, { recursive: true });
-        writeFileSync(this.pathFor(backupId), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+        const target = this.pathFor(backupId);
+        const payload = `${JSON.stringify(record, null, 2)}\n`;
+        if (!aclSourcePath) {
+            writeFileSync(target, payload, 'utf8');
+            return record;
+        }
+        writeFileSync(target, '', 'utf8');
+        const acl = applySourceRestriction(aclSourcePath, target);
+        if (acl === 'error') {
+            try {
+                unlinkSync(target);
+            } catch {
+                /* le fichier vide ne doit pas rester : il ferait croire à une sauvegarde */
+            }
+            throw new Error(
+                `Droits de la cible non reportés sur la sauvegarde — la sauvegarde n'est pas écrite (${target})`,
+            );
+        }
+        writeFileSync(target, payload, 'utf8');
         return record;
     }
 

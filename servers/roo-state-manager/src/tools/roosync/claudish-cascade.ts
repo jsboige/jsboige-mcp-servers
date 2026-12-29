@@ -444,7 +444,7 @@ export async function roosyncClaudishCascade(rawArgs: unknown): Promise<Record<s
         if (wantsBackup) {
             ensureStoreSubdir(storeRoot, 'backups');
             const store = new CascadeBackupStore(join(storeRoot, 'backups'));
-            const record = await store.backup(plan, seat, now);
+            const record = await store.backup(plan, seat, now, seatEnv.path as string);
             backupId = record.backupId;
         }
         // Écriture ATOMIQUE + relecture comparée : `applied: true` n'est rendu
@@ -460,6 +460,10 @@ export async function roosyncClaudishCascade(rawArgs: unknown): Promise<Record<s
                 dry_run: false,
                 reason: fileWrite.error ?? 'relecture après écriture ≠ texte attendu',
                 reread_matches: false,
+                // #5876 : le sort des DROITS du fichier final — `error` signifie
+                // que les droits n'ont pas pu être reposés, donc que la cible
+                // n'a PAS été remplacée.
+                acl: fileWrite.acl,
                 coverage: plan.coverage,
                 written: outcome.written,
                 appended: outcome.appended,
@@ -487,6 +491,8 @@ export async function roosyncClaudishCascade(rawArgs: unknown): Promise<Record<s
             applied: true,
             dry_run: false,
             reread_matches: true,
+            // #5876 : les DROITS de la cible ont-ils survécu au remplacement ?
+            acl: fileWrite.acl,
             coverage: plan.coverage,
             written: outcome.written,
             appended: outcome.appended,

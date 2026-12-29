@@ -33,7 +33,7 @@ npm run build && npx vitest run --config vitest.config.ci.ts
 | Config | Who uses it | Selection |
 |--------|-------------|-----------|
 | `vitest.config.ts` | Local dev default (`npx vitest run`) | `tests/unit`, `tests/integration`, `tests/performance`, `src/**/__tests__` + the 2 named e2e files |
-| `vitest.config.ci.ts` | Linux CI job (`/.github/workflows/ci.yml`, `roo-state-manager`) | the unit selection, plus 2 e2e files, minus 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
+| `vitest.config.ci.ts` | Linux CI job (`/.github/workflows/ci.yml`, `roo-state-manager`) | the unit selection, plus 2 e2e files, minus 9 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
 | `vitest.config.unit.ts` | Base of the CI config (`mergeConfig`), `npm run test:unit:config` | `tests/unit` + `src/**/__tests__` |
 | `vitest.config.ci.windows.ts` | Windows CI job (`roo-state-manager-windows`, `windows-latest`) | the 6 Windows-only files, CI exclusions of those files lifted |
 | `vitest.config.integration.ts` | `npm run test:integration:config` | `tests/integration` + `tests/performance`: 7 files, 3 of them archived (local only, not run by CI) |

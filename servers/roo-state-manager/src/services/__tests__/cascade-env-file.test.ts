@@ -21,6 +21,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { writeSeatEnvAtomically } from '../cascade-env-file.js';
+import type { FileAclIo } from '../file-acl.js';
 
 const mockFsState = vi.hoisted(() => ({
     failRename: false,
@@ -194,6 +195,55 @@ describe('writeSeatEnvAtomically — le .env ne passe jamais par un état tronqu
         if (process.platform !== 'win32') {
             expect(fs.statSync(envPath).mode & 0o777).toBe(0o600);
         }
+        expect(tempResidue(dir)).toEqual([]);
+    });
+
+    // #5876 — l'ACL de la cible est lue AVANT l'écriture et reportée sur le
+    // temporaire. Quand elle ne peut pas être lue ou reproduite, l'écriture
+    // ÉCHOUE — et la cible n'est PAS remplacée : c'est la seule réponse qui ne
+    // perd pas les droits en silence.
+    test('#5876 : ACL illisible → la cible n est PAS remplacée, applied:false, acl:error', () => {
+        const { dir, envPath } = tempEnvDir();
+        const original = fs.readFileSync(envPath, 'utf8');
+        const failingAcl: FileAclIo = {
+            supported: true,
+            read: () => ({ status: 'denied' }), // les droits ne peuvent pas être lus
+            apply: () => false,
+        };
+
+        const out = writeSeatEnvAtomically(envPath, 'NEW=1\n', failingAcl);
+
+        expect(out.applied).toBe(false);
+        expect(out.replaced).toBe(false);
+        expect(out.acl).toBe('error');
+        expect(out.error).toContain('ACL');
+        // Le `.env` d'origine n'a pas bougé — la cible n'est remplacée que
+        // quand les droits ont pu être reposés.
+        expect(fs.readFileSync(envPath, 'utf8')).toBe(original);
+        expect(tempResidue(dir)).toEqual([]);
+    });
+
+    test('#5876 : ACL non reproductible → la cible n est PAS remplacée non plus', () => {
+        const { dir, envPath } = tempEnvDir();
+        const original = fs.readFileSync(envPath, 'utf8');
+        // Les droits sont lus, mais la reproduction échoue (un `SetAccessControl`
+        // qui ne passe pas, une DACL exotique) : le verdict doit être `error`,
+        // et la cible doit rester ce qu'elle était.
+        const uncooperativeAcl: FileAclIo = {
+            supported: true,
+            read: () => ({
+                status: 'ok',
+                sddl: 'D:(A;;FA;;;S-1-5-21-1-2-3-1001)',
+            }),
+            apply: () => false,
+        };
+
+        const out = writeSeatEnvAtomically(envPath, 'NEW=1\n', uncooperativeAcl);
+
+        expect(out.applied).toBe(false);
+        expect(out.replaced).toBe(false);
+        expect(out.acl).toBe('error');
+        expect(fs.readFileSync(envPath, 'utf8')).toBe(original);
         expect(tempResidue(dir)).toEqual([]);
     });
 });
