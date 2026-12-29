@@ -599,16 +599,9 @@ Each agent has its own collection: `{prefix}-{collection}` (e.g., `sk-agent-anal
 ## Requirements
 
 - Python 3.11+
-- `semantic-kernel[mcp]>=1.39`
-- `mcp>=1.26,<2`
-- `openai>=1.109`
-- `Pillow>=10.0`
-- `httpx>=0.27`
-- `qdrant-client>=1.9` (for persistent vector memory)
+- **`requirements.txt` is the list** — semantic-kernel, mcp, uvicorn, openai, Pillow, httpx, qdrant-client, PyMuPDF (PDF to images/text), python-docx (DOCX text extraction) and pydantic. `deploy-sk-agent.ps1` installs it at every run and fails when the environment does not satisfy it, so the declared set and the installed set cannot drift apart (#5689). A list written here, or inside a script, is a third list — and it is the one that was wrong: it held six of the ten, and PyMuPDF was missing from it while the docs called it optional.
 
-**Optional:**
-- `PyMuPDF` - PDF to images/text
-- `python-docx` - DOCX text extraction
+**Optional** (not declared in `requirements.txt`):
 - `pandas` + `openpyxl` - Excel to CSV
 - `ffmpeg` - Video frame extraction
 

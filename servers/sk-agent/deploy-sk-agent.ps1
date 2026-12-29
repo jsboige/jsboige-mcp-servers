@@ -201,7 +201,7 @@ if (-not $SkipConfig) {
         Write-Host "  ⚠ Config created (inline fallback) - PLEASE EDIT API KEYS: $ConfigFile" -ForegroundColor Yellow
     }
 } else {
-    Write-Host "[4/5] Skipping config creation (-SkipConfig)" -ForegroundColor Gray
+    Write-Host "[5/6] Skipping config creation (-SkipConfig)" -ForegroundColor Gray
 }
 
 # 5. Créer le wrapper PowerShell si nécessaire
