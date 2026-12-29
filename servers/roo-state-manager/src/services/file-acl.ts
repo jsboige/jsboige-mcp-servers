@@ -392,16 +392,14 @@ export function preserveFileAcl(
 /**
  * Les droits de `destination` n'ouvrent-ils le fichier à PERSONNE de plus que ceux de `source` ?
  *
- * La question est « QUI », pas « combien » : un volume sans liste de droits
- * annonce toujours un accès complet.
- *
  * Le compte du processus (`self`) n'est jamais « quelqu'un de plus » : il vient
- * de lire la source. Il faut le connaître, parce qu'une source peut lui donner
+ * de lire la source, et un volume sans liste de droits lui annonce toujours un
+ * accès complet. Il faut le connaître, parce qu'une source peut lui donner
  * accès par un GROUPE sans jamais le nommer — c'est le cas d'un `.env` posé sur
  * un disque de données.
  *
  * Trois refus : une destination SANS entrée (une DACL nulle ouvre à tous) ; un
- * autre compte que la source n'autorise pas ; un autre compte quand la source
+ * autre compte que la source n'autorise pas avec les MÊMES droits ; un autre compte quand la source
  * porte un REFUS (rien ne dit que le compte refusé n'en est pas membre).
  */
 function opensToNobodyNew(
@@ -413,8 +411,8 @@ function opensToNobodyNew(
     const others = destination.aces.filter((ace) => ace.type === 'allow' && ace.sid !== self);
     if (others.length === 0) return true;
     if (source.aces.some((ace) => ace.type === 'deny')) return false;
-    const allowed = new Set(source.aces.map((ace) => ace.sid));
-    return others.every((ace) => allowed.has(ace.sid));
+    const allowed = new Set(source.aces.map((ace) => `${ace.rights}|${ace.sid}`));
+    return others.every((ace) => allowed.has(`${ace.rights}|${ace.sid}`));
 }
 
 /**

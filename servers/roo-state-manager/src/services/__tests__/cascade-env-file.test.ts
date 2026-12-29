@@ -270,7 +270,7 @@ describe('applySourceRestriction — un volume qui refuse les listes de droits',
         ['la source nomme le compte du siège', `D:PAI(A;;FA;;;SY)(A;;0x1301bf;;;${USER})`, DRIVE, USER],
         ['la source ne l autorise que par un groupe', BY_GROUP, DRIVE, USER],
         ['la source porte un refus, mais le volume n ouvre qu au compte du siège', `${BY_GROUP}(D;;FA;;;BG)`, DRIVE, USER],
-        ['un autre compte, que la source autorise aussi', BY_GROUP, `${DRIVE}(A;;FA;;;BA)`, USER],
+        ['un autre compte, que la source autorise avec les mêmes droits', BY_GROUP, `${DRIVE}(A;;FA;;;BA)`, USER],
         ['le compte du siège est inconnu, mais la source le nomme', `D:PAI(A;;FA;;;${USER})`, DRIVE, null],
     ])('%s : la sauvegarde est acceptée', (_name, source, destination, self) => {
         expect(applySourceRestriction('source', 'backup', volume(source, destination, self))).toBe('inherited');
@@ -278,6 +278,7 @@ describe('applySourceRestriction — un volume qui refuse les listes de droits',
 
     test.each([
         ['un compte que la source n autorise pas', BY_GROUP, `${DRIVE}(A;;FA;;;WD)`, USER],
+        ['un autre compte, avec plus de droits que sur la source', BY_GROUP, `${DRIVE}(A;;FA;;;AU)`, USER],
         ['une DACL nulle, donc ouverte à tous', BY_GROUP, 'D:NO_ACCESS_CONTROL', USER],
         ['un autre compte, quand la source porte un refus', `${BY_GROUP}(D;;FA;;;BG)`, `${DRIVE}(A;;FA;;;BA)`, USER],
         ['le compte du siège est inconnu et la source ne le nomme pas', BY_GROUP, DRIVE, null],
