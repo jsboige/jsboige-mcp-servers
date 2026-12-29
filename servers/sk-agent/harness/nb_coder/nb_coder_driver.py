@@ -13475,6 +13475,27 @@ def source_view(src_nb: Path, view: Path) -> Path:
     return view
 
 
+def _without_front_matter(path: Path) -> Path:
+    """`path` rewritten without the Quarto front-matter cell, when it carries one.
+
+    The RUN path reads its source through `source_view`: the front-matter cell is not a
+    cell of the port. The ADMISSION path (ms#2208, `_operator_notebook_gap`) read the same
+    source RAW, from origin/main -- so a source that opens with that cell was measured
+    with one cell more than the run would count, and the two gates asked for structures
+    that cannot both hold (the operator's notebook had to carry N cells to be admitted
+    and N-1 to be accepted). Measured 29/12 on CoursIA: 56 of the 1612 `-Python.ipynb`
+    pages carry that cell, and the campaign puts it there series by series (22/12,
+    CoursIA#33150). One rule, one place: this helper applies the same count the run
+    applies, in place, on the temporary copy the admission reads."""
+    front = _load_front_matter_module()
+    nb = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not front.front_matter_count(nb):
+        return path
+    path.write_text(json.dumps(front.without_front_matter(nb), ensure_ascii=False, indent=1)
+                    + "\n", encoding="utf-8")
+    return path
+
+
 def source_origin(rec: dict, wt_path: Path, src_nb: Path) -> Path:
     """Where the source LIVES: `src_nb` may be a view in the run folder (`source_view`),
     the C# twin and the local modules sit beside the notebook of the worktree."""
@@ -15001,7 +15022,10 @@ async def run(args, rec: dict) -> dict:
         # ms#2208: a whole notebook built by the lane operator replaces the coder. Admitted
         # only when verify_structure_create answers ok against the source twin at the
         # worktree's head; anything else is refused before any model turn. (_preflight
-        # asks the same question before the reservation when the driver runs through main.)
+        # asks the same question before the reservation when the driver runs through main.
+        # Both read the source through the same rule: the front-matter cell a Python
+        # notebook may open with is not a cell of the port -- `_without_front_matter`
+        # for the admission, `source_view` for the run.)
         if not create_mode:
             rec["verdict"] = "refused-operator-notebook-not-creation"
             return rec
@@ -15716,6 +15740,8 @@ def _operator_notebook_gap(args) -> dict | None:
     before the reservation: an unadmitted notebook must never lock the grain or reach the
     engine. No ok answer (missing or unreadable notebook, unreadable twin, git failure), no
     admission.
+    The twin is read through `_without_front_matter`: the run counts the source without
+    the Quarto front-matter cell, so the admission must count it the same way (29/12).
     """
     rel = getattr(args, "operator_notebook", None)
     if not rel or args.revise_from or args.verify_from:
@@ -15752,7 +15778,7 @@ def _operator_notebook_gap(args) -> dict | None:
             with tempfile.NamedTemporaryFile(suffix=".ipynb", delete=False) as fh:
                 fh.write(twin.stdout)
                 tmp = Path(fh.name)
-            structure = verify_structure_create(tmp, op)
+            structure = verify_structure_create(_without_front_matter(tmp), op)
         except Exception as e:
             return {"reason": "operator-notebook-unreadable", "operator_notebook": norm,
                     "error": f"{type(e).__name__}: {e}"[:200], "origin_main": rev[:10]}
