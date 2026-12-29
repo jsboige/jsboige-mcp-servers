@@ -448,6 +448,38 @@ def gh_app_configured() -> bool:
     return bool(os.environ.get("NBCODER_GH_APP_ID") and os.environ.get("NBCODER_GH_KEY"))
 
 
+# An installation token lives 1 hour and stage 0 mints it once: a run that needs longer
+# reached its late reservation with a dead one. Three approved builds were lost that way
+# (CoursIA#33744 23/12 after 71 min, #34985 26/12 after 79 min, #35258 29/12 after 69 min):
+# the claim guard answered « HTTP 401: Bad credentials », read as
+# `late-claim-refused:refused-claim-check-not-scoped`, while nobody held the notebook.
+# Stage 5 re-mints for itself, but the reservation comes before it.
+GH_TOKEN_RENEW_AFTER_S = 2700.0
+
+
+def renew_gh_token(repo_dir: Path, *, force: bool = False) -> dict | None:
+    """Re-mint the App token when it is due (or `force`); the mint's record, None if not due.
+
+    Without an App there is nothing to renew: the logged-in account's token does not expire
+    within a run. A failed mint keeps the token in place -- the guard that follows stays
+    fail-closed and says so."""
+    if not gh_app_configured():
+        return None
+    if not force:
+        try:
+            age = (datetime.now(timezone.utc)
+                   - datetime.fromisoformat(str(TOKEN_MINT.get("at")))).total_seconds()
+        except (ValueError, TypeError):
+            age = GH_TOKEN_RENEW_AFTER_S          # no readable mint: treated as due
+        if age < GH_TOKEN_RENEW_AFTER_S:
+            return None
+    try:
+        refresh_gh_token(repo_dir)
+    except (subprocess.TimeoutExpired, OSError):
+        pass                                      # app_token noted the failed mint
+    return token_mint_record()
+
+
 _CONTENT_VERDICTS = ("verify-reject", "verify-approved", "verify-same-served-model",
                      "gates-ok", "built-executed-ok", "built-executed-counts-broken")
 
@@ -1486,10 +1518,14 @@ def late_reservation(args, rec: dict) -> bool:
     lane took the notebook while we built it: the verdict becomes late-claim-refused:<v>
     and nothing is posted -- the built notebook and its worktree stay on disk. A guard
     timeout is retried once before it counts as a refusal; a drained GitHub bucket is
-    waited out (wait_github_refill)."""
+    waited out (wait_github_refill). The App token is re-minted first: the build that ends
+    here may have outlived the one stage 0 minted."""
     cr = rec["stages"].get("claim_reservation") or {}
     if cr.get("deferred") != "late":
         return True
+    minted = renew_gh_token(Path(args.repo), force=True)
+    if minted:
+        rec["stages"]["claim_token_remint"] = minted
     attempts, tries = [], 0
     while tries < LATE_CLAIM_ATTEMPTS:
         with issue_claim_lock(Path(args.out_dir).parent / CLAIM_LOCK_DIRNAME,
@@ -1572,6 +1608,7 @@ def midrun_claim_abort(args, rec: dict, stage: str) -> bool:
     times out, is broken, or answers a disjoint occupation never stops the run."""
     if not midrun_armed(rec):
         return False
+    renew_gh_token(Path(args.repo))      # a dead token reads as « no holder » below
     holder = last_foreign_marker(args.issue, args.lane)
     probe: dict = {"stage": stage, "at": utcnow(), "holder": holder}
     rec.setdefault("midrun_claim_probes", []).append(probe)
