@@ -18,8 +18,8 @@
  *
  * 2. #5016 (d) — a `[REPAIRED]` post without a readable `scope:` / `portée:`
  *    line. The reader (`scripts/diagnostic/check-degraded-escalations.py`,
- *    #4746/#4779) reads the scope ONLY from a dedicated marker line (at most
- *    3 leading spaces, outside fenced code blocks) and names an escalation by
+ *    #4746/#4779) reads a dedicated marker line or a recognized immediate
+ *    scope after the token (#5874), outside fenced code blocks, and names by
  *    a `messageId`, an issue reference `#NNNN` or its POSE time `HH:MMZ`.
  *    Measured 05/12: 57 of 66 `WARN portee sans cible` came from a marker form
  *    the writer could refuse to repeat (#5016). No marker = lane declaration:
@@ -180,6 +180,19 @@ const META_LINE = /^\[(?:msg|reply-to|ack|tags):[^\]]*\]$/;
 const SCOPE_MARKER_RE = /^\s{0,3}(?:scope|port(?:ée|ee))\s*:\s*(.+?)\s*$/i;
 /** Fence opener/closer (#4779): a `scope:` inside a fenced block is an example. */
 const FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+/** #5874: immediate scope, only when its value is recognized by the reader. */
+const INLINE_SCOPE_RE = /\[REPAIRED\](?![A-Za-z0-9_-])[ \t.,;:!?*_—–-]*(?:scope|port(?:ée|ee))[ \t*_]*:[ \t*_]*([^\n]+)/gi;
+
+function recognizedInlineScope(raw: string): boolean {
+  const value = raw.trim();
+  if (ISSUE_REF_ANY.test(value) || SCOPE_TIME_ANY.test(value)) return true;
+  const id = value.replace(/^[*_` \t]+|[*_` \t]+$/g, '');
+  return /^[A-Za-z0-9_:.-]{8,}$/.test(id) && /[A-Za-z]/.test(id) && /[0-9]/.test(id) && /[-_]/.test(id)
+    && !/(?<![0-9:])(?:2[4-9]|[3-9][0-9]):[0-5][0-9]Z(?![0-9A-Za-z_:])/.test(id)
+    && !/(?<![0-9:])(?:[01][0-9]|2[0-3]):[0-5][0-9](?![0-9A-Za-z_:])/.test(id)
+    && !/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z/.test(id)
+    && !/(?<![0-9:])[0-2][0-9]:[0-5][0-9]:[0-5][0-9]/.test(id);
+}
 
 /**
  * The reader scans the marker VALUE with `findall` (#4746): ANY issue ref,
@@ -267,16 +280,20 @@ export function classifyScopeValue(raw: string): 'messageId' | 'issue' | 'time' 
  */
 export function checkRepairedScope(tags: readonly string[] | undefined, content: string): RepairedScopeCheck | null {
   if (!isRepairedDeclaration(tags, content)) return null;
+  const lines = linesOutsideFences(content);
   const values: string[] = [];
-  for (const line of linesOutsideFences(content)) {
+  for (const line of lines) {
     const m = SCOPE_MARKER_RE.exec(line);
     if (m) values.push(m[1].trim());
   }
-  return {
-    scoped: values.length > 0,
-    readable: values.some((v) => classifyScopeValue(v) !== 'none'),
-    values,
-  };
+  if (values.length > 0) {
+    return { scoped: true, readable: values.some((v) => classifyScopeValue(v) !== 'none'), values };
+  }
+  for (const match of lines.join('\n').matchAll(INLINE_SCOPE_RE)) {
+    const value = match[1].trim();
+    if (recognizedInlineScope(value)) return { scoped: true, readable: true, values: [value] };
+  }
+  return { scoped: false, readable: false, values: [] };
 }
 
 /** The advisory the append answers with, `undefined` when the scope is readable. */
