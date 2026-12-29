@@ -21,7 +21,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { writeSeatEnvAtomically } from '../cascade-env-file.js';
-import type { FileAclIo } from '../file-acl.js';
+import { applySourceRestriction, type FileAclIo } from '../file-acl.js';
 
 const mockFsState = vi.hoisted(() => ({
     failRename: false,
@@ -245,5 +245,49 @@ describe('writeSeatEnvAtomically — le .env ne passe jamais par un état tronqu
         expect(out.acl).toBe('error');
         expect(fs.readFileSync(envPath, 'utf8')).toBe(original);
         expect(tempResidue(dir)).toEqual([]);
+    });
+});
+
+// #5876 — les sauvegardes de cascade vivent sur le partage RooSync : un Google
+// Drive, vu par Windows en FAT32, qui REFUSE toute liste de droits (mesuré le
+// 29/12 sur ai-01). Refuser la sauvegarde dans tous les cas bloquait chaque
+// `apply` ; l'accepter dans tous les cas rouvrirait le fichier de clés.
+describe('applySourceRestriction — un volume qui refuse les listes de droits', () => {
+    const USER = 'S-1-5-21-1-2-3-1001';
+    // Le `.env` d'un disque de données : le compte du siège n'y est pas nommé, il
+    // y accède par « Utilisateurs authentifiés » (AU).
+    const BY_GROUP = 'D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)';
+    // Le SDDL que Google Drive rend, relevé sur ai-01 : le compte de la session, seul.
+    const DRIVE = `D:(A;;FA;;;${USER})`;
+    const volume = (source: string, destination: string, self: string | null = USER): FileAclIo => ({
+        supported: true,
+        read: (p) => ({ status: 'ok', sddl: p === 'source' ? source : destination }),
+        apply: () => false,
+        self: () => self,
+    });
+
+    test.each([
+        ['la source nomme le compte du siège', `D:PAI(A;;FA;;;SY)(A;;0x1301bf;;;${USER})`, DRIVE, USER],
+        ['la source ne l autorise que par un groupe', BY_GROUP, DRIVE, USER],
+        ['la source porte un refus, mais le volume n ouvre qu au compte du siège', `${BY_GROUP}(D;;FA;;;BG)`, DRIVE, USER],
+        ['un autre compte, que la source autorise avec les mêmes droits', BY_GROUP, `${DRIVE}(A;;FA;;;BA)`, USER],
+        ['le compte du siège est inconnu, mais la source le nomme', `D:PAI(A;;FA;;;${USER})`, DRIVE, null],
+    ])('%s : la sauvegarde est acceptée', (_name, source, destination, self) => {
+        expect(applySourceRestriction('source', 'backup', volume(source, destination, self))).toBe('inherited');
+    });
+
+    test.each([
+        ['un compte que la source n autorise pas', BY_GROUP, `${DRIVE}(A;;FA;;;WD)`, USER],
+        ['un autre compte, avec plus de droits que sur la source', BY_GROUP, `${DRIVE}(A;;FA;;;AU)`, USER],
+        ['une DACL nulle, donc ouverte à tous', BY_GROUP, 'D:NO_ACCESS_CONTROL', USER],
+        ['un autre compte, quand la source porte un refus', `${BY_GROUP}(D;;FA;;;BG)`, `${DRIVE}(A;;FA;;;BA)`, USER],
+        ['le compte du siège est inconnu et la source ne le nomme pas', BY_GROUP, DRIVE, null],
+    ])('%s : la sauvegarde est refusée', (_name, source, destination, self) => {
+        expect(applySourceRestriction('source', 'backup', volume(source, destination, self))).toBe('error');
+    });
+
+    test('la pose réussit mais les droits relus diffèrent : toujours refusée', () => {
+        const io: FileAclIo = { ...volume(BY_GROUP, DRIVE), apply: () => true };
+        expect(applySourceRestriction('source', 'backup', io)).toBe('error');
     });
 });
