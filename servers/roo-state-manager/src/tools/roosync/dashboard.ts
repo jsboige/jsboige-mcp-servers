@@ -168,6 +168,12 @@ import {
   checkRepairedScope,
   formatRepairedScopeAdvisory,
 } from '../../services/roosync/dashboard-append-guards.js';
+// #5965 — les parts d'un même message voyagent ensemble : la frontière
+// d'archivage ne coupe plus un groupe (une part partie à l'archive pendant que
+// sa jumelle reste en surface vive, c'est une question perdue pour l'user).
+import {
+  groupAwareArchiveSplit,
+} from '../../services/roosync/message-part-groups.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -3796,9 +3802,10 @@ export async function verifyCondenseLanding(
  * passes dans l'autre.
  */
 function condensePayloadHashOf(dashboard: Dashboard, effectiveKeep: number): string {
-  const toArchiveCount = dashboard.intercom.messages.length - effectiveKeep;
-  const condensePayload = dashboard.intercom.messages
-    .slice(0, toArchiveCount)
+  // #5965 — même frontière que `condenseIntercom` (par groupes) : une empreinte
+  // calculée sur un autre ensemble ne prouve plus ce que la passe saute.
+  const { toArchive } = groupAwareArchiveSplit(dashboard.intercom.messages, effectiveKeep);
+  const condensePayload = toArchive
     .map(m => `${m.timestamp || ''}|${m.content || ''}`)
     .join('\n')
     + '\n[STATUS]\n'
@@ -10021,8 +10028,23 @@ async function condenseIntercom(
   const safeMessages = redactMessagesForPublication(key, messages);
   const previousStatus = maskSecretText(dashboard.status.markdown);
 
-  const toArchive = safeMessages.slice(0, safeMessages.length - keepCount);
-  const toKeep = safeMessages.slice(safeMessages.length - keepCount);
+  // #5965 — la frontière d'archivage est PAR GROUPE : un message coupé en
+  // parts ne se sépare jamais (une part à l'archive pendant que sa jumelle
+  // reste en surface vive = la moitié du message perdue pour l'user ; mesuré
+  // le 28/12 sur myia-po-2027:Maintenance, 6 questions sur 9 hors surface vive
+  // pendant ~40 h). Un groupe coupé reste ENTIER en surface vive : il sera
+  // archivé d'un bloc à la passe suivante, dont la frontière est plus loin.
+  const split = groupAwareArchiveSplit(safeMessages, keepCount);
+  const toArchive = split.toArchive;
+  const toKeep = split.toKeep;
+  if (split.splitGroupsKept > 0) {
+    logger.info('Archive boundary kept a split message whole (#5965)', {
+      key,
+      groupKept: split.splitGroupsKept,
+      archived: toArchive.length,
+      kept: toKeep.length
+    });
+  }
 
   // #1792: If circuit breaker is open, skip the PRIMARY LLM calls.
   // #2719 (22/09): ...but not the cloud tier. The breaker measures the primary; skipping
