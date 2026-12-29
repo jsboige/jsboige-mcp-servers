@@ -39,10 +39,11 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import * as os from 'os';
 import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as yaml from 'js-yaml';
 import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isSharedPathAccessible } from '../../utils/shared-state-path.js';
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
-import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
+import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId, resolveWorkspaceIdentity, type WorkspaceIdentitySource } from '../../utils/message-helpers.js';
 import { knownFleetMachines } from '../../utils/fleet-machines.js';
 import { resolveMainCloneOf, type GitAncestorRelation } from '../../utils/git-ancestry.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
@@ -2593,6 +2594,107 @@ function nonCanonicalWorkspaceMessage(verdict: NonCanonicalWorkspaceVerdict): st
   }
   return `⛔ REFUSÉ (#5140): ${received} replié sur '${verdict.refusedKey}', qui ne diffère d'une clé existante que par la casse, les accents ou un séparateur — écrire sur la clé existante ${expected}.`;
 }
+
+// ---------------------------------------------------------------------------
+// #5870 — le défaut « workspace » ne doit jamais être le dossier du serveur.
+//
+// Le serveur est lancé par `mcp-wrapper.cjs`, qui transmet `WORKSPACE_PATH`
+// au process enfant. Quand l'hôte ne pose pas cette variable, le wrapper
+// transmet son PROPRE cwd — le dossier du paquet serveur (`roo-state-manager`)
+// — et le défaut de `workspace` devient ce dossier : l'écriture part alors sur
+// la clé `workspace-roo-state-manager`, qui n'est le dashboard d'aucun
+// workspace (mesuré le 27/12 : sept messages écrits là-bas, sans filet).
+//
+// La garde refuse l'écriture SANS `workspace` explicite, et seulement dans
+// ce cas : un `workspace` donné passe toujours. Elle est fail-closed — c'est
+// la règle, pas une alerte — et son message nomme la clé attendue, comme le
+// refus #5140.
+// ---------------------------------------------------------------------------
+
+/** Marqueur du dossier du paquet serveur : son wrapper d'entrée. */
+const SERVER_PACKAGE_MARKER = 'mcp-wrapper.cjs';
+
+/**
+ * Racine du paquet serveur (le dossier qui porte son wrapper), ou `null`.
+ * Remontée depuis le module courant : `src/tools/roosync/dashboard.ts` en
+ * développement, `build-out/tools/roosync/dashboard.js` en publication.
+ */
+function serverPackageRoot(): string | null {
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 6; depth++) {
+    try {
+      if (fsSync.existsSync(path.join(dir, SERVER_PACKAGE_MARKER))) return dir;
+    } catch {
+      return null;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+/** Vrai si `candidate` est le dossier du paquet serveur ou l'un de ses fils. */
+function isInsideServerPackage(candidate: string): boolean {
+  const root = serverPackageRoot();
+  if (!root) return false;
+  const rel = path.relative(path.resolve(root), path.resolve(candidate));
+  if (!rel) return true; // le dossier du paquet lui-même
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+interface ServerDirWorkspaceRefusal {
+  /** Provenance du défaut résolu. */
+  source: WorkspaceIdentitySource;
+  /** Chemin brut qui a produit le nom. */
+  sourcePath: string;
+  /** Clé qui aurait été écrite. */
+  refusedKey: string;
+  /** Clé attendue, quand l'appelant nomme son workspace dans `author`. */
+  expectedKey?: string;
+  /** Message du refus. */
+  message: string;
+}
+
+/**
+ * #5870 — refus quand le défaut résolu est le dossier du serveur lui-même et
+ * qu'aucun `workspace` n'a été fourni. `null` sinon : un `workspace`
+ * explicite passe toujours, une source d'identité assertionnée
+ * (`request-context`, `ROOSYNC_WORKSPACE_ID`) est un choix d'opérateur et
+ * passe aussi.
+ */
+function serverDirWorkspaceRefusal(authorWorkspace?: unknown): ServerDirWorkspaceRefusal | null {
+  const identity = resolveWorkspaceIdentity();
+  if (identity.source !== 'WORKSPACE_PATH' && identity.source !== 'cwd') return null;
+  const sourcePath = identity.sourcePath;
+  if (!sourcePath) return null;
+  if (!isInsideServerPackage(sourcePath)) return null;
+
+  const refusedKey = `${WORKSPACE_KEY_PREFIX}${foldedWorkspaceName(identity.workspaceId)}`;
+  const author = typeof authorWorkspace === 'string' ? authorWorkspace.trim() : '';
+  const authorName = author ? foldedWorkspaceName(author) : '';
+  const expectedKey =
+    authorName && authorName !== foldedWorkspaceName(identity.workspaceId)
+      ? `${WORKSPACE_KEY_PREFIX}${authorName}`
+      : undefined;
+
+  const target = expectedKey
+    ? `Clé attendue : '${expectedKey}' (workspace '${authorName}').`
+    : `Passer workspace: '<nom du workspace>' explicitement.`;
+  const message =
+    `⛔ REFUSÉ (#5870): aucun 'workspace' fourni et le défaut résout sur le dossier du ` +
+    `serveur lui-même ('${identity.workspaceId}') — l'écriture irait sur la clé ` +
+    `'${refusedKey}', qui n'est le dashboard d'aucun workspace. ${target}`;
+
+  return {
+    source: identity.source,
+    sourcePath,
+    refusedKey,
+    expectedKey,
+    message,
+  };
+}
+
 
 /**
  * #5140 — phrase qui nomme la clé écrite quand la valeur reçue diffère du
@@ -11269,6 +11371,38 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
         type: 'machine',
         request: requestEcho,
         message: machineKeyRefusalMessage(refusal),
+      };
+    }
+  }
+
+  // #5870 — le défaut « workspace » ne doit pas être le dossier du serveur.
+  // Un `append`/`write`/`update` de type `workspace` SANS `workspace`
+  // explicite, dont le défaut résout sur le dossier du paquet serveur
+  // (`roo-state-manager`), écrirait sur une clé qui n'est le dashboard
+  // d'aucun workspace. Refus fail-closed, avant le gate du stamp et avant
+  // `buildDashboardKey` : rien n'est écrit, donc aucun stamp à attester.
+  // Un `workspace` donné explicitement passe toujours.
+  if (
+    (args.action === 'append' || args.action === 'write' || args.action === 'update') &&
+    args.type === 'workspace' &&
+    args.workspace === undefined
+  ) {
+    const refusal = serverDirWorkspaceRefusal(args.author?.workspace);
+    if (refusal) {
+      logger.warn('[#5870] écriture refusée — le défaut workspace est le dossier du serveur', {
+        action: args.action,
+        source: refusal.source,
+        sourcePath: refusal.sourcePath,
+        refusedKey: refusal.refusedKey,
+        expectedKey: refusal.expectedKey,
+      });
+      return {
+        success: false,
+        action: args.action,
+        key: refusal.expectedKey ?? refusal.refusedKey,
+        type: 'workspace',
+        request: requestEcho,
+        message: refusal.message,
       };
     }
   }

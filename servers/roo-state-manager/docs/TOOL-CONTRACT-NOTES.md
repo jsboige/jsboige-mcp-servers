@@ -164,6 +164,17 @@ Paths are relative to `servers/roo-state-manager/`.
   differs from the key's name. A genuinely new key stays allowed; existing twins are
   not merged; `read` is unchanged; the guard fails open when the store or the dates
   do not answer.
+- The default workspace is checked too (#5870): an `append`, `write` or `update` on
+  a `workspace` dashboard is refused, the expected key named, when no `workspace` is
+  given AND the default resolves INSIDE the server's own package folder
+  (`roo-state-manager`) — the case where the launcher transmits its own `cwd` as
+  `WORKSPACE_PATH` and the write would land on `workspace-roo-state-manager`, a
+  dashboard that belongs to no workspace (seven messages written there on 27/12).
+  An explicit `workspace` always passes, and so does an asserted identity
+  (`request-context`, `ROOSYNC_WORKSPACE_ID`) — a `WORKSPACE_PATH` pointing at a
+  real workspace passes. The expected key is the caller's own `author.workspace`
+  when it has one, otherwise the message asks for an explicit `workspace`. `read` is
+  unchanged: the faulty key stays readable for diagnosis.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
