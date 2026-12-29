@@ -131,6 +131,16 @@ const LEADING_TOKEN_INDEX = 'idx_roosync_dash_msgs_leading_token';
 /** A negative answer is asked again after this delay; a positive one stands. */
 const CENSUS_INDEX_PROBE_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * #5969 — the pinned tag predicate, in its two spellings. With the tags GIN
+ * index of migration 014 VALID the predicate is written on the indexed
+ * expression (`@> '{pinned}'::text[]` is the operator leg the GIN index
+ * serves); the predicate of before is the exact-case JSONB containment that
+ * needs nothing from the migration.
+ */
+const PINNED_TAG_INDEXED = `roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]`;
+const PINNED_TAG_BEFORE = `tags @> '["PINNED"]'::jsonb`;
+
 /** The head of a `[msg:/reply-to:/ack:/tags:]` meta line. */
 const META_LINE_HEAD = /^(msg|reply-to|ack|tags):/i;
 
@@ -214,6 +224,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   /** #5382 — the last answer of isTagCensusIndexed(), and when it was asked. */
   private tagCensusIndexed = false;
   private tagCensusIndexedAt: number | null = null;
+  /** #5969 — the last answer of isTagsLowerIndexed(), and when it was asked. */
+  private tagsLowerIndexed = false;
+  private tagsLowerIndexedAt: number | null = null;
   /** Clients the pool opened and no read has taken yet: the first taker did not reuse a connection. */
   private readonly unusedClients = new WeakSet<pg.PoolClient>();
   private lastMailboxQueryTiming: MailboxQueryTiming | null = null;
@@ -976,13 +989,14 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // recognised by the SAME identity as the head queries (tag AND `:pinned-`
     // id): before #5148 `PINNED` was a free-form tag any lane could put on an
     // ordinary message, and that archived message must stay readable here.
+    // #5969: the exclusion is served by the tags GIN index when it is VALID.
+    const exclusion = await this.pinnedTagExclusion();
     const result = await this.pool.query(
       `SELECT date_trunc('second', archived_at) AS batch_at,
               COUNT(*)::int AS message_count
        FROM roosync_dashboard_messages
        WHERE dashboard_key = $1 AND archived_at IS NOT NULL
-         AND NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false)
-                  AND COALESCE(message_id, '') LIKE '%:pinned-%')
+         ${exclusion}
        GROUP BY 1
        ORDER BY 1 DESC`,
       [key],
@@ -1004,12 +1018,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
+    const exclusion = await this.pinnedTagExclusion();
     const result = await this.pool.query(
       `SELECT * FROM roosync_dashboard_messages
        WHERE dashboard_key = $1 AND archived_at IS NOT NULL
          AND date_trunc('second', archived_at) = $2::timestamptz
-         AND NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false)
-                  AND COALESCE(message_id, '') LIKE '%:pinned-%')
+         ${exclusion}
        ORDER BY created_at ASC, id ASC`,
       [key, batchSecondIso],
     );
@@ -1023,18 +1037,28 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * or feed on a block) and the census can still read the whole history.
    * `DISTINCT ON` + `id DESC` picks each lane's head; an empty `content` head
    * is the lane's removal of its block.
+   *
+   * #5969 — the tag leg is written on the expression of the tags GIN index
+   * when that index is VALID (migration 014): the indexed expression folds
+   * the case (the function lowercases every tag), so a row tagged `pinned` in
+   * another spelling is served where the exact containment of before ignored
+   * it. The server writes `PINNED` only — the pinned writer inserts the
+   * literal and `append` refuses every case spelling of the reserved tag — so
+   * the row set for the tag as written today is unchanged; a store without
+   * the index keeps the predicate of before.
    */
   async getRooSyncPinnedHeads(key: string): Promise<RooSyncPinnedHeadRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
+    const pinnedTag = (await this.isTagsLowerIndexed()) ? PINNED_TAG_INDEXED : PINNED_TAG_BEFORE;
     const result = await this.pool.query(
       `SELECT DISTINCT ON (author_machine, author_workspace)
               id, message_id, author_machine, author_workspace, content, tags, created_at
        FROM roosync_dashboard_messages
        WHERE dashboard_key = $1
          AND archived_at IS NOT NULL
-         AND tags @> '["PINNED"]'::jsonb
+         AND ${pinnedTag}
          AND message_id LIKE '%:pinned-%'
        ORDER BY author_machine ASC, author_workspace ASC, id DESC`,
       [key],
@@ -1109,6 +1133,65 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       this.tagCensusIndexed = false;
     }
     return this.tagCensusIndexed;
+  }
+
+  /**
+   * #5969 — is the tags GIN index of migration 014 VALID? The pinned reads
+   * ask that index alone. Measured 29/12 by myia-ai-01:postgres on the
+   * production `global`: the pinned heads query read 10 325 blocks with the
+   * predicate of before; written on the indexed expression it takes the GIN
+   * index and reads 427 blocks. Without the index — or before the migration
+   * — the SQL function would be evaluated on every archived row of the key
+   * (and may not exist at all: the statement would error), so the reader
+   * keeps the predicate of before, word for word, like the census. A VALID
+   * index implies the function exists: the index expression depends on it.
+   * Same lifecycle as the census probe: a positive answer stands for the
+   * reader's life, a negative one is asked again after the census delay.
+   */
+  private async isTagsLowerIndexed(): Promise<boolean> {
+    if (this.tagsLowerIndexed) return true;
+    const now = Date.now();
+    if (this.tagsLowerIndexedAt !== null && now - this.tagsLowerIndexedAt < CENSUS_INDEX_PROBE_TTL_MS) {
+      return false;
+    }
+    this.tagsLowerIndexedAt = now;
+    const pool = this.pool;
+    if (!pool) return false;
+    try {
+      const result = await pool.query(
+        `SELECT count(*) = 1 AND bool_and(indisvalid) AS indexed
+         FROM pg_index
+         WHERE indexrelid = to_regclass('${TAGS_LOWER_INDEX}')`,
+      );
+      this.tagsLowerIndexed = result.rows[0]?.indexed === true;
+    } catch {
+      this.tagsLowerIndexed = false;
+    }
+    return this.tagsLowerIndexed;
+  }
+
+  /**
+   * #5969 — the WHERE fragment excluding the pinned trace rows from the two
+   * archive listings. With the tags GIN index VALID it is an anti-list on the
+   * indexed expression: `NOT (expr AND id LIKE …)` is negated, so the planner
+   * cannot take the GIN index and evaluates the SQL function on every
+   * archived row of the key (measured on a synthetic 60 000-row key: 116 ms
+   * against 22 ms before, and 198 ms without parallelism); `id NOT IN
+   * (SELECT id … WHERE <indexed expression>)` reads the pinned rows through
+   * the GIN index (23 blocks, 469 rows) and the outer scan keeps its old cost
+   * (25 ms). `$1` is the dashboard key in both statements. Without the index
+   * the predicate of before, word for word.
+   */
+  private async pinnedTagExclusion(): Promise<string> {
+    if (await this.isTagsLowerIndexed()) {
+      return `AND id NOT IN (
+          SELECT id FROM roosync_dashboard_messages
+          WHERE dashboard_key = $1 AND archived_at IS NOT NULL
+            AND ${PINNED_TAG_INDEXED}
+            AND COALESCE(message_id, '') LIKE '%:pinned-%')`;
+    }
+    return `AND NOT (COALESCE(${PINNED_TAG_BEFORE}, false)
+                AND COALESCE(message_id, '') LIKE '%:pinned-%')`;
   }
 
   /**

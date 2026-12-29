@@ -866,6 +866,10 @@ describe('fetchArchivedDashboardBatches / fetchArchivedDashboardBatch (#4131 res
     resetArchiveReaderForTests();
     mockQuery.mockReset();
     mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] });
+    // #5969 — la sonde de l'index des tags répond AVANT la lecture demandée.
+    // Négative ici : ces tests mesurent le SQL des archives, pas le prédicat
+    // épinglé (couvert par roosync-dashboard-pinned.test.ts).
+    mockQuery.mockResolvedValueOnce({ rows: [{ indexed: false }] });
     for (const response of responses) {
       if (response === 'hang') {
         mockQuery.mockImplementationOnce(() => new Promise(() => { /* never resolves */ }));
@@ -1020,8 +1024,9 @@ describe('PgUnifiedStoreReader — SQL shape des lectures de lots (#4131 residua
 
   test('lots : groupés par date_trunc(second, archived_at), archived_at IS NOT NULL, clé paramétrée, plus récent d\'abord', async () => {
     mockQuery.mockClear();
-    // Premier appel = self-init SELECT 1.
+    // Premier appel = self-init SELECT 1 ; puis la sonde de l'index des tags (#5969).
     mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+      .mockResolvedValueOnce({ rows: [{ indexed: true }] })
       .mockResolvedValueOnce({
         rows: [
           { batch_at: new Date('2026-11-26T00:07:21.400Z'), message_count: 19 },
@@ -1041,6 +1046,8 @@ describe('PgUnifiedStoreReader — SQL shape des lectures de lots (#4131 residua
     expect(sql).toContain('FROM roosync_dashboard_messages');
     expect(sql).toContain('dashboard_key = $1');
     expect(sql).toContain('archived_at IS NOT NULL');
+    expect(sql).toContain(`roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]`);
+    expect(sql).toContain('AND id NOT IN (');
     expect(sql).toContain('GROUP BY 1');
     expect(sql).toContain('ORDER BY 1 DESC');
     expect(call![1]).toEqual(['workspace-roo-extensions']);
