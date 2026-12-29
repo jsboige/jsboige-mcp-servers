@@ -459,8 +459,9 @@ function looksLikeRenderedTable(content: string): boolean {
 }
 
 export function classifyMachineOutput(chunkType: unknown, content: string): MachineOutputKind | null {
-    if (chunkType === 'tool_interaction') return 'tool_call';
+    // #5853: 'tool_interaction' covers the calls AND the outputs; the marker tells them apart.
     if (TOOL_RESULT_MARKER.test(content)) return 'tool_result';
+    if (chunkType === 'tool_interaction') return 'tool_call';
     if (ENV_DETAILS_MARKER.test(content)) return 'env_details';
     // Before the JSON-density rules: a serialized mode block carries escaped
     // quotes too, and `mode_prompt` is the more specific of the two.
