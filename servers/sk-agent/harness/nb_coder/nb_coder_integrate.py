@@ -4142,6 +4142,34 @@ def _declared_side_reasons(py_txt: str, rs_txt: str, rows: list[dict]) -> list[s
     return reasons
 
 
+def stale_declared_rows(spec_body: str | None, py_nb: Path) -> list[str]:
+    """The `absent_rust` / `rust_only` rows no port can satisfy, read on the Python twin
+    ALONE -- so before a port is built. The conformance gate refuses such a row whatever the
+    port prints: an `absent_rust` literal the twin does not print, a `rust_only` one it
+    prints, a row that names no literal. Measured 29/12 on CoursIA#35257 (ICT-01): the twin
+    had moved a folder, the row still named the old path, and the gate said so 2 h 52 after
+    the launch, on two outputs that were identical. The cells the gate does not measure are
+    not judged here either."""
+    rows = parse_spec_tolerance_rows(spec_body)
+    if not rows:
+        return []
+    py_out, rich = notebook_outputs(py_nb), rich_output_cells(py_nb)
+    found: list[str] = []
+    for cell in sorted(rows):
+        txt = py_out.get(cell) or ""
+        if (not txt.strip() or cell in rich or NONDETERMINISTIC_RE.search(txt)
+                or is_env_banner(txt)):
+            continue
+        for row in rows[cell]:
+            kind = _spec_one_row_kind(row)
+            if kind not in _DECLARED_SIDE_KINDS:
+                continue
+            # the Rust side is not written yet: what depends on it is not read
+            found += [f"cellule {cell} : {why}" for why in _declared_side_reasons(txt, "", [row])
+                      if not why.endswith("est absent côté Rust")]
+    return found
+
+
 def _declared_line_numbers(row: dict) -> list[int]:
     """The 1-based line numbers a `line_gap` row lists (`les deux lignes 5 et 7`,
     `lines 5 and 7`, `ligne 6`), in citation order, deduplicated. A count written

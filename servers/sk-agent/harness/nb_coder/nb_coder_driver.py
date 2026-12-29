@@ -9630,6 +9630,24 @@ def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
     return result
 
 
+STALE_TOLERANCE_VERDICT = "refused-spec-stale-tolerance-row"
+
+
+def stale_tolerance_rows(spec_body: str | None, src_nb: Path, notebook: str) -> list[str]:
+    """`nb_coder_integrate.stale_declared_rows` for the Rust port of a Python twin -- the only
+    port `rust_conformance_gate` reads. A reading that fails refuses nothing: the gate judges
+    the built notebook in any case."""
+    if (not _norm_rel(notebook).endswith("-Rust.ipynb")
+            or (_kernel_language(src_nb) or "").lower() != "python"):
+        return []
+    try:
+        return _load_integrate_module().stale_declared_rows(spec_body, src_nb)
+    except Exception as e:
+        print(f"[stale tolerance rows] unread: {type(e).__name__}: {e}"[:300],
+              file=sys.stderr, flush=True)
+        return []
+
+
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
                           spec_ref: str | None = None) -> dict | None:
     """Stage-3 gate for a Rust port of a Python twin (CoursIA c0018, 21/11): the
@@ -14709,6 +14727,14 @@ async def run(args, rec: dict) -> dict:
             create_mode = True
             rec["create_mode"] = {"source": args.source_nb, "target": args.notebook}
             src_nb = source_view(src_nb, out_dir / f"src-view-{args.issue}.ipynb")
+            stale = stale_tolerance_rows(issue.get("body"), src_nb, args.notebook)
+            if stale:
+                # The conformance gate refuses these rows whatever the port prints: said
+                # here, before any token, instead of after the whole build.
+                rec["verdict"] = STALE_TOLERANCE_VERDICT
+                rec["refusal"] = (" ; ".join(stale) + " -- corriger ces lignes de la table "
+                                  "Tolerances de la fiche, puis remettre le carnet en file")
+                return rec
             if meta_rel:
                 rec["create_mode"]["meta_from"] = meta_rel
         else:

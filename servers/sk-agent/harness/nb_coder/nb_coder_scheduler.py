@@ -586,6 +586,9 @@ ADMISSION_FAILURE_PREFIXES = (
     # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
     # spec's, never the engine's, so it judges nothing about the capacity either.
     "refused-revise-spec-without-tolerances",
+    # 29/12 (CoursIA#35257): a tolerance row of the spec that no port can satisfy, read on the
+    # Python twin before any model call. Same remedy as above: the spec's.
+    "refused-spec-stale-tolerance-row",
     # ms#2294 (21/12, review NanoClaw P2): the notebook refusals of a post-delivery
     # revision. What no round can change -- an unreadable delivered notebook, a cell count
     # that does not line up, a revised index out of range -- is refused by the driver at

@@ -206,9 +206,9 @@ DRAFT_REFERENCE = {
     },
     # Re-measured 2026-12-28 from myia-po-2027 (Python 3.13.15): the composer moved in
     # #2154 (page 1e5649ac...) then #2457 (this page) while the pin stayed at #2128.
-    # Again from myia-ai-01 after #2511: same page, the composer alone moved.
+    # Again from myia-ai-01 after #2511, then after #2533: same page, the composer alone moved.
     'page_sha256': '9d3fd319ff0c383ac5ca3169f98d066444c034bf84cfe015d6aa8d8ad3c3bb43',
-    'composer_sha256': '7e813679bb2336bc808d939e7eac5f658f3d4d2158ab8600d4b5abd6c74382db',
+    'composer_sha256': '1c2e228b07bb7607bb882af8ac7458fb3fb95fc01c3fedcdc7b4052a5750d209',
 }
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.
