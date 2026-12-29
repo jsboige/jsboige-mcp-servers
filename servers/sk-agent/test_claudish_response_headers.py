@@ -306,5 +306,34 @@ class TestFoldSemantics(unittest.TestCase):
         self.assertEqual(out, {"model_used": MODEL_ID})
 
 
+class TestConversationCaptureScope(unittest.TestCase):
+    """#5514: the conversation-side scope is the call_agent per-call scope's
+    counterpart; under an active scope it reuses that capture (the owner
+    resets it), so review_pr keeps the headers of a timed-out conversation."""
+
+    def test_open_reuses_an_active_capture(self):
+        import sk_agent
+
+        outer = ClaudishHeaderCapture()
+        token = sk_agent._claudish_capture_ctx.set(outer)
+        try:
+            cap, inner_token = sk_agent._open_conversation_capture()
+            self.assertIs(cap, outer)
+            self.assertIsNone(inner_token)
+            sk_agent._close_conversation_capture(inner_token)  # no-op
+            self.assertIs(sk_agent._claudish_capture_ctx.get(), outer)
+        finally:
+            sk_agent._claudish_capture_ctx.reset(token)
+
+    def test_open_sets_and_close_resets_without_an_outer_scope(self):
+        import sk_agent
+
+        cap, token = sk_agent._open_conversation_capture()
+        self.assertIs(sk_agent._claudish_capture_ctx.get(), cap)
+        self.assertIsNotNone(token)
+        sk_agent._close_conversation_capture(token)
+        self.assertIsNone(sk_agent._claudish_capture_ctx.get())
+
+
 if __name__ == "__main__":
     unittest.main()

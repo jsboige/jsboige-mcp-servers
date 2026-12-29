@@ -6,8 +6,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { SmartCleanerService, CleaningConfig } from '../SmartCleanerService.js';
-import { ClassifiedContent } from '../../types/enhanced-conversation.js';
+import { SmartCleanerService, CleaningConfig } from '../../_archives/SmartCleanerService.js';
+import { ClassifiedContent } from '../../../types/enhanced-conversation.js';
 
 function makeContent(content: string, overrides?: Partial<ClassifiedContent>): ClassifiedContent {
 	return {

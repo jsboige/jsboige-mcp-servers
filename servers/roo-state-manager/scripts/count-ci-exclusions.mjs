@@ -15,6 +15,9 @@
  *                              a directory, under tests/ as well as under src/
  *   - "structural entries"   : build-artifact/dir hygiene globs (node_modules, build,
  *                              dist, backups) — NOT test exclusions
+ *   - "inherited entries"    : the declared entries of vitest.config.unit.ts — the CI
+ *                              config extends it (mergeConfig), so they are in force in
+ *                              CI and need their registry row like the others
  *
  * Only the hygiene allowlist (HYGIENE_SEGMENT_RE) is exempt: a glob or a
  * directory entry that drops collected files needs its registry row like a
@@ -27,6 +30,9 @@
  *   node scripts/count-ci-exclusions.mjs --json    # machine-readable (same exit codes)
  *   node scripts/count-ci-exclusions.mjs --collect # + effective measure (vitest list diff;
  *                                                   # slow, requires node_modules installed)
+ *
+ * The header counts cover the exclude array of the CI config alone; the
+ * justification covers that array AND the unit config's declared entries.
  *
  * CI twins (both parse with this script):
  *   - tests/unit/ci-exclusion-drift-guard.test.ts — FAILS when the header counts
@@ -43,6 +49,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const WORKSPACE_ROOT = path.resolve(ROOT, '..', '..');
 const CONFIG = path.join(ROOT, 'vitest.config.ci.ts');
+const UNIT_CONFIG = path.join(ROOT, 'vitest.config.unit.ts');
 const CENSUS = path.join(ROOT, 'docs', 'CI-EXCLUSIONS-CENSUS.md');
 
 /**
@@ -96,9 +103,9 @@ const MIN_CONDITION_WORDS = 4;
  * character class like `foo[0-9]*.test.ts` would close early; strings and
  * comments carrying `]` or `//` would do the same).
  */
-export function extractExcludeBody(src) {
+export function extractExcludeBody(src, configName = 'vitest.config.ci.ts') {
   const start = src.search(/exclude:\s*\[/);
-  if (start === -1) throw new Error('exclude array not found in vitest.config.ci.ts');
+  if (start === -1) throw new Error(`exclude array not found in ${configName}`);
   const open = src.indexOf('[', start);
   let depth = 0;
   let quote = null;
@@ -122,7 +129,7 @@ export function extractExcludeBody(src) {
       if (depth === 0) return src.slice(open + 1, i);
     }
   }
-  throw new Error('unbalanced brackets in the exclude array of vitest.config.ci.ts');
+  throw new Error(`unbalanced brackets in the exclude array of ${configName}`);
 }
 
 /**
@@ -131,8 +138,8 @@ export function extractExcludeBody(src) {
  * per-line match silently dropped entries written on a shared line, with a
  * leading comma, or in double quotes).
  */
-export function parseExcludeSrc(src) {
-  const body = extractExcludeBody(src);
+export function parseExcludeSrc(src, configName = 'vitest.config.ci.ts') {
+  const body = extractExcludeBody(src, configName);
   const active = [];
   let quote = null;
   let current = '';
@@ -164,7 +171,7 @@ export function parseExcludeSrc(src) {
   }
   if (other.includes('...')) {
     throw new Error(
-      'spread element (...) in the exclude array of vitest.config.ci.ts — the census cannot see what it adds; list the entries explicitly'
+      `spread element (...) in the exclude array of ${configName} — the census cannot see what it adds; list the entries explicitly`
     );
   }
   return active;
@@ -194,7 +201,21 @@ export function classifyEntries(active) {
 }
 
 /**
- * Parse the exclude array of vitest.config.ci.ts.
+ * Declared entries of the unit config's exclude array, test files first then
+ * globs and directories, same classifier as the CI config. They are in force
+ * in CI: vitest.config.ci.ts extends this config (mergeConfig). Hygiene
+ * entries are not test exclusions and stay out, as in the canonical count.
+ */
+export function parseUnitExclusions(src = fs.readFileSync(UNIT_CONFIG, 'utf8')) {
+  const { testFileEntries, dirGlobEntries } = classifyEntries(
+    parseExcludeSrc(src, 'vitest.config.unit.ts')
+  );
+  return [...testFileEntries, ...dirGlobEntries];
+}
+
+/**
+ * Parse the exclude array of vitest.config.ci.ts, and the declared entries it
+ * inherits from vitest.config.unit.ts.
  */
 export function parseCiExclusions(configPath = CONFIG) {
   const src = fs.readFileSync(configPath, 'utf8');
@@ -211,6 +232,7 @@ export function parseCiExclusions(configPath = CONFIG) {
     structuralEntries,
     ghostEntries,
     headerCounts,
+    inheritedEntries: parseUnitExclusions(),
   };
 }
 
@@ -290,15 +312,23 @@ const hasReturnCondition = (cell) => {
 };
 
 /**
- * Cross the exclude array with the registry: which declared exclusions are
- * justified, and what is wrong with the others. Structural entries are not
- * test exclusions and need no row, as in the canonical count.
+ * Cross the exclude arrays with the registry: which declared exclusions are
+ * justified, and what is wrong with the others. Declared = the CI config's
+ * test files and globs/directories, plus the unit config's declared entries
+ * (inherited through mergeConfig), each counted once. Structural entries are
+ * not test exclusions and need no row, as in the canonical count.
  */
 export function auditJustifications(
   exclusions = parseCiExclusions(),
   registry = parseJustificationRegistry()
 ) {
-  const declared = [...exclusions.testFileEntries, ...exclusions.dirGlobEntries];
+  const declared = [
+    ...new Set([
+      ...exclusions.testFileEntries,
+      ...exclusions.dirGlobEntries,
+      ...(exclusions.inheritedEntries ?? []),
+    ]),
+  ];
   const justified = [];
   const missingRow = [];
   const duplicateRow = [];
@@ -382,6 +412,7 @@ function report({ json = false, collect = false } = {}) {
       JSON.stringify(
         {
           declared,
+          inheritedEntries: c.inheritedEntries,
           structuralEntries: c.structuralEntries.length,
           totalActiveEntries: c.totalActive,
           headerCounts: c.headerCounts,
@@ -404,6 +435,7 @@ function report({ json = false, collect = false } = {}) {
     console.log(`CI exclusion census — vitest.config.ci.ts`);
     console.log(`  test-file entries      : ${declared.testFiles}`);
     console.log(`  glob-and-directory ent. : ${declared.dirGlobs}`);
+    console.log(`  inherited from unit    : ${c.inheritedEntries.length} declared (mergeConfig; audited with the rest)`);
     console.log(`  structural entries     : ${c.structuralEntries.length} (hygiene, not test exclusions)`);
     console.log(`  header declares        : ${c.headerCounts ? `${c.headerCounts.testFiles} + ${c.headerCounts.dirGlobs}` : 'NOT FOUND'}`);
     console.log(`  header drift           : ${drift ? 'YES — update the header' : 'none'}`);

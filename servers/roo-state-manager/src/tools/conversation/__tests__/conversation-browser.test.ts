@@ -212,6 +212,77 @@ describe('conversation_browser', () => {
 			expect(mockViewHandler).not.toHaveBeenCalled();
 		});
 
+		// jsboige-mcp-servers#2235 — startIndex/endIndex (vocabulaire summarize, 1-based)
+		// ignorés en silence sur view : l'appelant croyait borner sa lecture et recevait le
+		// fil ENTIER depuis le premier message, sans avertissement. Même règle que
+		// #3173/#3174 : un paramètre fourni est honoré ou refusé, jamais ignoré.
+		test('#2235 view + startIndex (summarize) fails explicitly naming messageStart', async () => {
+			const result = await handleConversationBrowser(
+				{ action: 'view', task_id: 'task-target', startIndex: 5 } as ConversationBrowserArgs,
+				mockCache,
+				mockEnsureCache
+			);
+			expect(result.isError).toBe(true);
+			expect(getTextContent(result)).toContain('startIndex');
+			expect(getTextContent(result)).toContain('messageStart');
+			// Le handler délégué ne doit JAMAIS être appelé (pas de rendu du fil entier)
+			expect(mockViewHandler).not.toHaveBeenCalled();
+		});
+
+		test('#2235 view + endIndex (summarize) fails explicitly naming messageEnd', async () => {
+			const result = await handleConversationBrowser(
+				{ action: 'view', task_id: 'task-target', endIndex: 9 } as ConversationBrowserArgs,
+				mockCache,
+				mockEnsureCache
+			);
+			expect(result.isError).toBe(true);
+			expect(getTextContent(result)).toContain('endIndex');
+			expect(getTextContent(result)).toContain('messageEnd');
+			expect(mockViewHandler).not.toHaveBeenCalled();
+		});
+
+		test('#2235 view + startIndex et endIndex (les deux fournis) nomme les deux bornes', async () => {
+			// Cas dangereux : les deux bornes fournies -> une seule erreur qui nomme
+			// les deux refusées ET les deux attendues, sinon l'appelant corrige une
+			// borne et retombe sur le refus de l'autre
+			const result = await handleConversationBrowser(
+				{ action: 'view', task_id: 'task-target', startIndex: 5, endIndex: 9 } as ConversationBrowserArgs,
+				mockCache,
+				mockEnsureCache
+			);
+			expect(result.isError).toBe(true);
+			const text = getTextContent(result);
+			expect(text).toContain('startIndex');
+			expect(text).toContain('endIndex');
+			expect(text).toContain('messageStart');
+			expect(text).toContain('messageEnd');
+			expect(mockViewHandler).not.toHaveBeenCalled();
+		});
+
+		test('#2235 view + startIndex: 0 (fourni, hors domaine 1-based) est refusé, pas ignoré', async () => {
+			const result = await handleConversationBrowser(
+				{ action: 'view', task_id: 'task-target', startIndex: 0 } as ConversationBrowserArgs,
+				mockCache,
+				mockEnsureCache
+			);
+			expect(result.isError).toBe(true);
+			expect(getTextContent(result)).toContain('startIndex');
+			expect(mockViewHandler).not.toHaveBeenCalled();
+		});
+
+		test('#2235 view avec messageStart/messageEnd (paramètres corrects) n\'est pas rejeté', async () => {
+			const result = await handleConversationBrowser(
+				{ action: 'view', task_id: 'task-target', messageStart: 4, messageEnd: 9 } as ConversationBrowserArgs,
+				mockCache,
+				mockEnsureCache
+			);
+			expect(result.isError).toBeFalsy();
+			expect(mockViewHandler).toHaveBeenCalledWith(
+				expect.objectContaining({ messageStart: 4, messageEnd: 9 }),
+				mockCache
+			);
+		});
+
 		test('summarize requires summarize_type', async () => {
 			const result = await handleConversationBrowser(
 				{ action: 'summarize', taskId: 'task-1' } as ConversationBrowserArgs,

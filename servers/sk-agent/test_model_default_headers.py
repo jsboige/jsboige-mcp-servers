@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from sk_agent_config import ModelConfig, SKAgentConfig, parse_default_headers
+from sk_agent_config import AgentConfig, ModelConfig, SKAgentConfig, parse_default_headers
 
 LANE = {"x-claudish-lane": "nb-coder", "X-Claudish-Machine": "myia-ai-01"}
 
@@ -82,6 +82,7 @@ class _CaptureHandler(BaseHTTPRequestHandler):
             "model": "x",
             "choices": [{"index": 0, "finish_reason": "stop",
                          "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -144,6 +145,124 @@ class TestPoolClientHeaders(unittest.TestCase):
         self.assertNotIn("rejected", manager._openai_clients)
         self.assertIn("declared", manager._openai_clients)
         self.assertIn("undeclared", manager._openai_clients)
+
+
+class _LocalEndpoint(unittest.TestCase):
+    """One fake OpenAI endpoint per test; every wire header is captured."""
+
+    def setUp(self):
+        _CaptureHandler.seen = []
+        self.server = HTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestThinkingOffNoFailoverHeader(_LocalEndpoint):
+    """roo-extensions#5531 remainder: x-claudish-no-failover: 1 on thinking-off calls.
+
+    claudish#1867/#1839: a thinking-off request the hub failed over to a model
+    that reasons anyway came back HTTP 200 with output_tokens: 0 (38 of 66,
+    hub log 21/12 22:48Z -> 22/12 20:26Z). The header pins the nominal: it
+    serves the request or the hub refuses it (429), and sk-agent's own
+    fallback applies. Asserted on the sent header — no real call.
+    """
+
+    def _seen(self, **model_kwargs):
+        from sk_agent import SKAgentManager
+        cfg = SKAgentConfig(models=[
+            ModelConfig(id="m", base_url=self.base, model_id="x", **model_kwargs),
+        ])
+        manager = SKAgentManager(cfg)
+        asyncio.run(manager._init_model_pool())
+        client = manager._openai_clients["m"]
+
+        async def go():
+            await client.chat.completions.create(
+                model="x", messages=[{"role": "user", "content": "hi"}])
+
+        asyncio.run(go())
+        return _CaptureHandler.seen[-1]
+
+    def test_thinking_off_model_pins_the_nominal(self):
+        seen = self._seen(thinking=False)
+        self.assertEqual(seen.get("x-claudish-no-failover"), "1")
+
+    def test_thinking_model_sends_no_pin(self):
+        seen = self._seen(thinking=True)
+        self.assertNotIn("x-claudish-no-failover", seen)
+
+    def test_absent_thinking_is_the_thinking_off_default(self):
+        # ModelConfig.thinking defaults to False — the same predicate that
+        # injects enable_thinking=false on the request, so the pin follows.
+        seen = self._seen()
+        self.assertEqual(seen.get("x-claudish-no-failover"), "1")
+
+    def test_declared_headers_survive_the_pin(self):
+        seen = self._seen(thinking=False, default_headers=dict(LANE))
+        self.assertEqual(seen.get("x-claudish-lane"), "nb-coder")
+        self.assertEqual(seen.get("x-claudish-machine"), "myia-ai-01")
+        self.assertEqual(seen.get("x-claudish-no-failover"), "1")
+
+    def test_operator_declared_no_failover_wins(self):
+        seen = self._seen(thinking=False,
+                          default_headers={"X-Claudish-No-Failover": "0"})
+        self.assertEqual(seen.get("x-claudish-no-failover"), "0")
+
+    def test_the_pin_is_not_written_into_the_config(self):
+        from sk_agent import SKAgentManager
+        cfg = SKAgentConfig(models=[
+            ModelConfig(id="m", base_url=self.base, model_id="x", thinking=False),
+        ])
+        manager = SKAgentManager(cfg)
+        asyncio.run(manager._init_model_pool())
+        model_cfg = manager.config.get_model("m")
+        self.assertIsNone(model_cfg.default_headers)
+        self.assertNotIn("default_headers", model_cfg.to_dict())
+
+
+class TestThinkingOffPinOnTheWire(_LocalEndpoint):
+    """The real path: manager.call_agent -> pooled client -> HTTP request."""
+
+    def _manager(self):
+        from sk_agent import SKAgentManager
+        cfg = SKAgentConfig(
+            models=[
+                ModelConfig(id="off", base_url=self.base, model_id="x",
+                            api_key="dummy-key-fake", thinking=False),
+                ModelConfig(id="on", base_url=self.base, model_id="x",
+                            api_key="dummy-key-fake", thinking=True),
+            ],
+            agents=[
+                AgentConfig(id="agent-off", model="off", system_prompt="x"),
+                AgentConfig(id="agent-on", model="on", system_prompt="x"),
+            ],
+            default_agent="agent-off",
+        )
+        manager = SKAgentManager(cfg)
+        asyncio.run(manager._init_model_pool())
+        return manager
+
+    def _call(self, manager, agent_id):
+        result = asyncio.run(manager.call_agent(
+            prompt="answer plainly", agent_id=agent_id,
+            conversation_id=f"conv-{agent_id}",
+        ))
+        self.assertIn("response", result, f"call must succeed: {result!r}")
+        return _CaptureHandler.seen[-1]
+
+    def test_thinking_off_call_agent_sends_the_pin(self):
+        seen = self._call(self._manager(), "agent-off")
+        self.assertEqual(seen.get("x-claudish-no-failover"), "1")
+
+    def test_thinking_call_agent_sends_no_pin(self):
+        seen = self._call(self._manager(), "agent-on")
+        self.assertNotIn("x-claudish-no-failover", seen)
 
 
 if __name__ == "__main__":

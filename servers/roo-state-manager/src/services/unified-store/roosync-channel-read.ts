@@ -38,6 +38,7 @@ import { parseMachineWorkspace, matchesRecipient, perReaderStatus, canonicalMach
 import { applyReadTracking } from '../../utils/read-tracking.js';
 import { updateRooSyncMessagePrimary } from './roosync-channel-write.js';
 import { mapMessageToRow } from './roosync-channel-dual-write.js';
+import { startEventLoopLagMonitor, type EventLoopLagMonitor } from '../../utils/event-loop-lag.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 
 const logger = createLogger('roosync-channel-read');
@@ -136,7 +137,7 @@ export function mapRowToMessage(row: RooSyncMessageRow): Message {
 
 /** Condensed list-item view of a row (parity with the GDrive cache build). */
 export function mapRowToListItem(row: RooSyncMessageRow): MessageListItem {
-  return {
+  const item: MessageListItem = {
     id: row.id,
     from: row.from_workspace ? `${row.from_machine}:${row.from_workspace}` : row.from_machine,
     to: row.to_workspace ? `${row.to_machine}:${row.to_workspace}` : row.to_machine,
@@ -146,6 +147,12 @@ export function mapRowToListItem(row: RooSyncMessageRow): MessageListItem {
     status: row.status,
     preview: row.body.substring(0, 100) + (row.body.length > 100 ? '...' : ''),
   };
+  // #5819 : mêmes marques que la projection GDrive (`toInboxListItem`) — le
+  // list item PG porte `auto_destruct` (dans `options`) et `destroyed_at`.
+  const autoDestruct = row.options?.auto_destruct;
+  if (autoDestruct !== undefined) item.auto_destruct = autoDestruct;
+  if (row.destroyed_at) item.destroyed_at = row.destroyed_at;
+  return item;
 }
 
 /**
@@ -186,6 +193,30 @@ function filterMailboxRows(
 }
 
 /**
+ * One line per mailbox read, read apart: the pool connect, the query, the
+ * whole read (a cold-pool retry included), the JS filter, the pool state at
+ * connect and the longest event-loop stall over the read.
+ */
+function logMailboxReadDetail(
+  kind: 'list' | 'page',
+  reader: IUnifiedStoreReader,
+  readStartedAt: number,
+  filterStartedAt: number,
+  rowCount: number,
+  lagMonitor: EventLoopLagMonitor,
+): void {
+  const timing = reader.takeLastMailboxQueryTiming?.() ?? null;
+  const connection = timing
+    ? `${timing.reused ? 'warm' : 'new'} pool(total=${timing.totalCount} idle=${timing.idleCount} waiting=${timing.waitingCount})`
+    : '?';
+  logger.info(
+    `[channel-pg] inbox ${kind} read detail: connect=${timing?.connectMs ?? '?'}ms query=${timing?.queryMs ?? '?'}ms conn=${connection}`
+    + ` read=${Math.round(filterStartedAt - readStartedAt)}ms filter=${Math.round(performance.now() - filterStartedAt)}ms`
+    + ` rows=${rowCount} loopLagMax=${lagMonitor.read()}ms`,
+  );
+}
+
+/**
  * Read the mailbox from PG.
  *
  * @returns The filtered list items (newest first), or **null** when PG is
@@ -198,6 +229,8 @@ export async function readChannelInboxFromPg(
   status?: 'unread' | 'read' | 'all',
   workspaceId?: string
 ): Promise<MessageListItem[] | null> {
+  const readStartedAt = performance.now();
+  const lagMonitor = startEventLoopLagMonitor();
   try {
     // #4131 B15 — 101 body chars: filterMailboxRows builds the list preview
     // from substring(0,100) + length>100 ellipsis, exact parity on the first
@@ -206,10 +239,18 @@ export async function readChannelInboxFromPg(
       () => reader.getRooSyncMailbox(parseMachineWorkspace(machineId).machineId, { bodyChars: 101 }),
       'channel:mailbox'
     );
-    return filterMailboxRows(rows, machineId, status, workspaceId);
+    const filterStartedAt = performance.now();
+    const items = filterMailboxRows(rows, machineId, status, workspaceId);
+    logMailboxReadDetail('list', reader, readStartedAt, filterStartedAt, rows.length, lagMonitor);
+    return items;
   } catch (error) {
     reportChannelPgReadError(reader, error);
-    logger.warn('[channel-pg] mailbox read failed — caller should fall back to GDrive', { error: String(error) });
+    logger.warn('[channel-pg] mailbox read failed — caller should fall back to GDrive', {
+      error: String(error),
+      readMs: Math.round(performance.now() - readStartedAt),
+      timing: reader.takeLastMailboxQueryTiming?.() ?? null,
+      loopLagMax: `${lagMonitor.read()}ms`,
+    });
     return null;
   }
 }
@@ -290,6 +331,8 @@ export async function readChannelInboxPageFromPg(
 ): Promise<MessageListItem[] | null> {
   const pageMethod = reader.getRooSyncMailboxPage;
   if (typeof pageMethod !== 'function') return null;
+  const readStartedAt = performance.now();
+  const lagMonitor = startEventLoopLagMonitor();
   try {
     // 101 body chars, exactly as the full read: the preview is
     // substring(0,100) + length>100 ellipsis — parity on the first 101 chars
@@ -304,6 +347,7 @@ export async function readChannelInboxPageFromPg(
       }),
       'channel:mailbox'
     );
+    const filterStartedAt = performance.now();
     // The verdict stays the JS one: the rows go through the SAME
     // `filterMailboxRows` the full read uses, so the item status is
     // `perReaderStatus` — the single source of truth. The SQL already
@@ -316,10 +360,16 @@ export async function readChannelInboxPageFromPg(
         kept: items.length,
       });
     }
+    logMailboxReadDetail('page', reader, readStartedAt, filterStartedAt, rows.length, lagMonitor);
     return items;
   } catch (error) {
     reportChannelPgReadError(reader, error);
-    logger.warn('[channel-pg] paged mailbox read failed — caller should fall back to GDrive', { error: String(error) });
+    logger.warn('[channel-pg] paged mailbox read failed — caller should fall back to GDrive', {
+      error: String(error),
+      readMs: Math.round(performance.now() - readStartedAt),
+      timing: reader.takeLastMailboxQueryTiming?.() ?? null,
+      loopLagMax: `${lagMonitor.read()}ms`,
+    });
     return null;
   }
 }
@@ -473,6 +523,77 @@ export async function countChannelInboxFromPg(
 }
 
 /**
+ * #5431 volet 2 (a) — the UNREAD priority breakdown of the mailbox, in ONE
+ * aggregate row.
+ *
+ * The notification footer needs three numbers every minute: how many messages
+ * are unread, how many of those are URGENT, how many are HIGH. Reading a page
+ * of 1,000 unread rows to count them made the tick's cost proportional to the
+ * backlog, and above 1,000 unread the counts were a LOWER bound rather than
+ * the truth. The aggregate answers all three from the same candidate clause
+ * and the same verdict as the count above, so the footer and the list agree.
+ *
+ * @returns `{ unread, urgent, high }`, or null when PG is unavailable (the
+ *   caller falls back to the cache, then to the page's own numbers).
+ */
+export async function countChannelUnreadPrioritiesFromPg(
+  reader: IUnifiedStoreReader,
+  machineId: string,
+  workspaceId?: string
+): Promise<{ unread: number; urgent: number; high: number } | null> {
+  try {
+    // Same eligibility rule as countChannelInboxFromPg: a BARE machine id for
+    // the aggregate, the raw id for the row comparison — a count must agree
+    // with the list the same reader gets.
+    const parsedMachineId = parseMachineWorkspace(machineId).machineId;
+    const aggregateEligible = canonicalMachineId(machineId) === parsedMachineId
+      && parsedMachineId !== 'all' && parsedMachineId !== 'All';
+    if (typeof reader.countRooSyncMailbox === 'function' && aggregateEligible) {
+      const counts = await withColdPoolResume(
+        () => reader.countRooSyncMailbox(parsedMachineId, workspaceId, { withPriority: true }),
+        'channel:count'
+      );
+      // A double that predates the breakdown (the method is on the interface,
+      // but several doubles are cast, not typed) answers the legacy shape:
+      // an undefined priority count means "unknown", never "zero" — the
+      // row-counting path below says it instead.
+      if (counts && counts.urgent !== undefined && counts.high !== undefined) {
+        return { unread: counts.unread, urgent: counts.urgent, high: counts.high };
+      }
+    }
+
+    const rows = await withColdPoolResume(
+      () => reader.getRooSyncMailbox(parsedMachineId, { bodyChars: 0 }),
+      'channel:count'
+    );
+    let unread = 0;
+    let urgent = 0;
+    let high = 0;
+
+    for (const row of rows) {
+      const to = row.to_workspace ? `${row.to_machine}:${row.to_workspace}` : row.to_machine;
+      if (!matchesRecipient(to, machineId, workspaceId)) continue;
+
+      // Same verdict source as the count above (perReaderStatus): a row is
+      // unread for THIS reader or it is not counted at all.
+      const effectiveStatus =
+        perReaderStatus(mapRowToMessage(row), machineId, workspaceId) ?? row.status;
+      if (effectiveStatus !== 'unread') continue;
+
+      unread++;
+      if (row.priority === 'URGENT') urgent++;
+      else if (row.priority === 'HIGH') high++;
+    }
+
+    return { unread, urgent, high };
+  } catch (error) {
+    reportChannelPgReadError(reader, error);
+    logger.warn('[channel-pg] mailbox priority count failed — caller should fall back to GDrive', { error: String(error) });
+    return null;
+  }
+}
+
+/**
  * Rows for the pre-listing maintenance sweeps (#4301): auto-archive, expired
  * auto-destruct cleanup, expiry reminders.
  *
@@ -515,17 +636,29 @@ export async function getChannelMessageFromPg(
   reader: IUnifiedStoreReader,
   messageId: string
 ): Promise<Message | null> {
+  const lookup = await lookupChannelMessageInPg(reader, messageId);
+  return lookup.status === 'found' ? lookup.message : null;
+}
+
+/**
+ * Same lookup, keeping apart the two cases `null` merges: PG answered and does
+ * not hold the id (`absent`), or PG did not answer (`unavailable`)
+ * (roo-extensions#5782).
+ */
+export async function lookupChannelMessageInPg(
+  reader: IUnifiedStoreReader,
+  messageId: string
+): Promise<{ status: 'found'; message: Message } | { status: 'absent' } | { status: 'unavailable' }> {
   try {
     const row = await withColdPoolResume(
       () => reader.getRooSyncMessageById(messageId),
       `channel:message:${messageId}`
     );
-    if (!row) return null;
-    return mapRowToMessage(row);
+    return row ? { status: 'found', message: mapRowToMessage(row) } : { status: 'absent' };
   } catch (error) {
     reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] message fetch failed — caller should fall back to GDrive', { error: String(error) });
-    return null;
+    return { status: 'unavailable' };
   }
 }
 

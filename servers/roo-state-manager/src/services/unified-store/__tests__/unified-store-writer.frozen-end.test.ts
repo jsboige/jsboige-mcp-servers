@@ -395,13 +395,15 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     warn.mockRestore();
   });
 
-  test('two rows matching the stored top are AMBIGUOUS — the batch is HELD, not guessed', async () => {
+  test('#5266 follow-up: one stored copy, two matching batch rows — the FIRST anchors, the second is appended', async () => {
     const writer = createWriter();
     await writer.init();
     // 58 % of the transcript rows carry an empty content: two rows of the batch
-    // claim the identity of the stored top. Taking the last one would silently
-    // drop the rows between the two — and the store has no UPDATE/DELETE to
-    // repair that. The batch is held; the heal writes at absolute positions.
+    // claim the identity of the stored top. The store holds ONE copy of that
+    // identity (the top itself), so the first match IS that copy and the second
+    // is a new row — a sibling block of the same response (#5266 follow-up: the
+    // twinned stored top that froze 8 sessions). Held, the batch was never
+    // written and the store stayed frozen for good.
     const topTs = '2026-06-01T10:02:00Z';
     mockStored(
       [{
@@ -416,7 +418,6 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
         row(2, '', topTs),
       ]
     );
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     // No row at the stored mark (seq 2): the batch straddles the stored range
     // and goes through the anchored path.
@@ -426,11 +427,146 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
       row(3, 'would-be-appended', '2026-06-01T10:03:00Z'),
     ]);
 
+    expect(insertedSeqs()).toEqual([3, 4]);
+    expect(insertedContents()).toEqual(['', 'would-be-appended']);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 0,
+      messageAppendsAmbiguous: 0,
+      messageAppendsAnchored: 1,
+    });
+  });
+
+  // ─── #5266 follow-up: the twinned stored top ──────────────────────────
+
+  /**
+   * A multi-block assistant response yields twin rows: same role, same
+   * millisecond, empty content (`thinking` / `tool_use`). A refresh that lands
+   * on that response stores the twins; the stored top is the LAST of them. The
+   * next batch carries the twins again plus what followed — anchoring on the
+   * n-th strong match (n = the copies the store holds) places the boundary
+   * after the stored top, and the new rows are written.
+   */
+  test('#5266 follow-up: a twinned stored top (2 stored copies) anchors on the SECOND strong match — the new rows are appended', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const twinTs = '2026-06-01T10:02:00Z';
+    const storedAll = [
+      row(0, 'stored-0', '2026-06-01T10:00:00Z', 'assistant'),
+      row(1, 'stored-1', '2026-06-01T10:01:00Z', 'assistant'),
+      row(2, 'stored-2', '2026-06-01T10:02:00Z', 'assistant'),
+      row(3, '', twinTs, 'assistant'),
+      row(4, '', twinTs, 'assistant'),
+    ];
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 4,
+        n: 5,
+        top: { role: 'assistant', content: '', ts: twinTs },
+      }],
+      // The lookback only reaches the top twin: the count must not depend on it.
+      [row(4, '', twinTs, 'assistant')],
+      storedAll
+    );
+
+    // A windowed batch: the two twins, then three new rows. Its seq 4 carries
+    // a new row, not the stored top, so it goes through the anchored path.
+    await writer.upsertMessages([
+      row(0, '', twinTs, 'assistant'),
+      row(1, '', twinTs, 'assistant'),
+      row(2, 'new-1', '2026-06-01T10:03:00Z', 'assistant'),
+      row(3, 'new-2', '2026-06-01T10:04:00Z', 'user'),
+      row(4, 'new-3', '2026-06-01T10:05:00Z', 'assistant'),
+    ]);
+
+    expect(insertedSeqs()).toEqual([5, 6, 7]);
+    expect(insertedContents()).toEqual(['new-1', 'new-2', 'new-3']);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 0,
+      messageAppendsAmbiguous: 0,
+      messageAppendsAnchored: 1,
+    });
+  });
+
+  test('#5266 follow-up: a batch carrying FEWER strong copies than the store holds is still HELD as ambiguous', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const twinTs = '2026-06-01T10:02:00Z';
+    const storedAll = [
+      row(0, 'stored-0', '2026-06-01T10:00:00Z', 'assistant'),
+      row(1, '', twinTs, 'assistant'),
+      row(2, '', twinTs, 'assistant'),
+      row(3, '', twinTs, 'assistant'),
+    ];
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 3,
+        n: 4,
+        top: { role: 'assistant', content: '', ts: twinTs },
+      }],
+      storedAll,
+      storedAll
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The store holds THREE twins; the batch carries two and a new row — the
+    // missing stored twin may sit between them: the boundary cannot be placed.
+    await writer.upsertMessages([
+      row(0, '', twinTs, 'assistant'),
+      row(1, '', twinTs, 'assistant'),
+      row(2, 'new-1', '2026-06-01T10:03:00Z', 'assistant'),
+    ]);
+
     expect(insertCalls()).toHaveLength(0);
-    expect(writer.getMetrics().messageAppendsHeld).toBe(1);
-    expect(writer.getMetrics().messageAppendsAmbiguous).toBe(1);
-    expect(writer.getMetrics().messageAppendsAnchored).toBe(0);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 1,
+      messageAppendsAmbiguous: 1,
+      messageAppendsAnchored: 0,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('stored top');
     warn.mockRestore();
+  });
+
+  test('#5266 follow-up: a strong match past the stored copies is a NEW row — appended, not dropped', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const twinTs = '2026-06-01T10:02:00Z';
+    const storedAll = [
+      row(0, 'stored-0', '2026-06-01T10:00:00Z', 'assistant'),
+      row(1, 'stored-1', '2026-06-01T10:01:00Z', 'assistant'),
+      row(2, '', twinTs, 'assistant'),
+      row(3, '', twinTs, 'assistant'),
+    ];
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 3,
+        n: 4,
+        top: { role: 'assistant', content: '', ts: twinTs },
+      }],
+      storedAll,
+      storedAll
+    );
+
+    // The store holds two twins. The batch carries three matching rows: the
+    // third is a new sibling of the response — the stored copies are spent up
+    // to the anchor, so it is appended like the row after it.
+    await writer.upsertMessages([
+      row(0, '', twinTs, 'assistant'),
+      row(1, '', twinTs, 'assistant'),
+      row(2, '', twinTs, 'assistant'),
+      row(3, 'new-1', '2026-06-01T10:03:00Z', 'assistant'),
+    ]);
+
+    expect(insertedSeqs()).toEqual([4, 5]);
+    expect(insertedContents()).toEqual(['', 'new-1']);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 0,
+      messageAppendsAmbiguous: 0,
+      messageAppendsAnchored: 1,
+    });
   });
 
   test('two rows matching the stored top by role and ts alone are AMBIGUOUS too — HELD', async () => {

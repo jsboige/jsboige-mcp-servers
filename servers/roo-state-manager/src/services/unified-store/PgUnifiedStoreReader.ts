@@ -28,11 +28,14 @@ import type {
   DashboardTagCensusRow,
   RooSyncPinnedHeadRow,
   DashboardRetirementMark,
+  DashboardEntryRead,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
 import type {
+  DashboardMachineLastSeenRow,
   IUnifiedStoreReader,
+  MailboxQueryTiming,
   UnifiedStoreReaderConfig,
   RooSyncMailboxReadOptions,
   RooSyncMailboxPageOptions,
@@ -48,6 +51,7 @@ import {
 } from './roosync-mailbox-predicates.js';
 import { canonicalMachineId, normalizeWorkspaceId, parseMachineWorkspace } from '../../utils/message-helpers.js';
 import { pgApplicationName } from './pg-application-name.js';
+import { guardCheckedOutClients } from './pg-loan-error-guard.js';
 
 /**
  * Normalise a `pg` timestamp to ISO 8601 (strings in, strings out).
@@ -62,6 +66,30 @@ function toIsoString(value: unknown): string | null {
   if (value instanceof Date) return value.toISOString();
   const parsed = new Date(String(value));
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
+}
+
+/**
+ * #5896 — a `timestamptz` comes back from the driver as a `Date`, but the
+ * typed rows declare an ISO 8601 `string` (`MessageRow.ts`, `ConversationRow`).
+ * A `Date` becomes its ISO string; a string is left ALONE — it may carry the
+ * microseconds a `Date` cannot hold, and the value must not lose precision on
+ * the way out (nor be used as an equality key: the driver has already cut
+ * what a `Date` holds).
+ *
+ * The reader is the boundary where that normalisation belongs: a consumer that
+ * treats `ts` as a string (`startsWith`, a comparison against an ISO literal)
+ * threw a `TypeError`, and `JSON.stringify` hid it — a `Date` serializes as
+ * its ISO string, so the JSON/MCP surfaces looked fine and only the in-process
+ * consumers saw it.
+ *
+ * NOT `toIsoString` (#3544): that one re-parses a string through `Date`, which
+ * cuts the microseconds the column can carry. Here a string is already the
+ * declared type — it is passed through untouched.
+ */
+function isoTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
 }
 
 /**
@@ -81,24 +109,93 @@ export function leadingTokenPattern(tokens: string[]): string {
 }
 
 /**
+ * #5382 — the pattern above with the asked tokens replaced by `[^]]+`: it
+ * captures WHATEVER token opens the body. It is the expression of the
+ * `idx_roosync_dash_msgs_leading_token` index (migration 014, which carries
+ * the same literal — `roosync-dashboard-census.test.ts` pins both), so the
+ * asked tags stay a bind parameter and one index serves every census.
+ */
+export const LEADING_TOKEN_CAPTURE = String.raw`^(\s*\[(msg|reply-to|ack|tags):[^]]*\])*\s*\[([^\]]+)\]`;
+
+/**
+ * #5382 — the two index names of migration 014. The reader emits the
+ * index-served predicate only when PG reports both of them VALID: without the
+ * indexes that predicate reads the same rows but costs more than the former
+ * one (measured 15/12 on a 32 712-row key, indexes dropped and the function
+ * still present: 173-210 ms against 100-149 ms for the predicate of before).
+ * So a store without the indexes keeps the predicate of before, word for word.
+ */
+const TAGS_LOWER_INDEX = 'idx_roosync_dash_msgs_tags_lower';
+const LEADING_TOKEN_INDEX = 'idx_roosync_dash_msgs_leading_token';
+
+/** A negative answer is asked again after this delay; a positive one stands. */
+const CENSUS_INDEX_PROBE_TTL_MS = 10 * 60 * 1000;
+
+/** The head of a `[msg:/reply-to:/ack:/tags:]` meta line. */
+const META_LINE_HEAD = /^(msg|reply-to|ack|tags):/i;
+
+/**
+ * #5382 — can the leading-token index stand in for `content ~* $2`? The
+ * capture is the same regex up to group 3, where `[^]]+` replaces the asked
+ * tokens; the two read the same token on every row the pattern accepts, and
+ * a later path can only hand the capture a META LINE HEAD as token. So a
+ * token that could itself be that head, a token carrying `]` (the capture
+ * stops at the first one), or a blank one keeps the regex leg verbatim. So
+ * does one edged with whitespace: the pattern folds it (`trim`), `$1` keeps
+ * it as written.
+ */
+function tokensServableByCapture(lowered: string[]): boolean {
+  return lowered.length > 0 && lowered.every(
+    t => t.trim() !== '' && t === t.trim() && !t.includes(']') && !META_LINE_HEAD.test(t),
+  );
+}
+
+/**
  * #5002/#5042 — the census WHERE clause, shared by the full and the aggregate
- * census so both select exactly the same rows. `$1` = the folded tags, `$2` =
- * the leading-token pattern (the aggregate read captures its token from it);
- * the optional bounds are plain predicates, never `OR $n IS NULL`.
+ * census so both select exactly the same rows. `$1` = the folded tags; the
+ * leading-token pattern is the next parameter whenever the statement reads it
+ * (the regex leg, or the aggregate read's SELECT list); the optional bounds
+ * follow, as plain predicates, never `OR $n IS NULL`.
+ *
+ * #5382 — `indexed` selects between two predicates that read the same rows:
+ *   * `false` (migration 014 not applied): the original one, unchanged (SQL
+ *     and parameters);
+ *   * `true`: each leg written on the expression of its index — the lowercased
+ *     tags (`&&` is the same test as `lower(t.tag) = ANY($1)`), and the
+ *     captured token compared folded to the same `$1`.
+ *
+ * A parameter nothing reads is not sent: PostgreSQL cannot type a bind
+ * parameter that appears nowhere in the statement (`could not determine data
+ * type of parameter $2`, measured 14/12 on the e2e). When the capture serves
+ * the body leg, the full census therefore drops the pattern and the aggregate
+ * keeps it — `readsPattern` says which.
  */
 function tagCensusWhere(
   tags: string[],
   sinceIso: string | null,
   key: string | null,
+  indexed: boolean,
+  readsPattern: boolean,
 ): { where: string; params: unknown[] } {
   const lowered = tags.map(t => String(t).toLowerCase());
+  const tagsLeg = indexed
+    ? 'roosync_dashboard_tags_lower(tags) && $1::text[]'
+    : `EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))`;
+  const params: unknown[] = [lowered];
+  let bodyLeg: string;
+  if (indexed && tokensServableByCapture(lowered)) {
+    bodyLeg = `lower((regexp_match(content, '${LEADING_TOKEN_CAPTURE}', 'i'))[3]) = ANY($1::text[])`;
+    if (readsPattern) params.push(leadingTokenPattern(lowered));
+  } else {
+    params.push(leadingTokenPattern(lowered));
+    bodyLeg = `content ~* $${params.length}::text`;
+  }
   const clauses = [
     'archived_at IS NOT NULL',
-    `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
-                WHERE lower(t.tag) = ANY($1::text[]))
-        OR content ~* $2::text)`,
+    `(${tagsLeg}
+        OR ${bodyLeg})`,
   ];
-  const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
   if (sinceIso !== null) {
     params.push(sinceIso);
     clauses.push(`created_at >= $${params.length}::timestamptz`);
@@ -114,6 +211,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   private pool: pg.Pool | null = null;
   private readonly config: UnifiedStoreReaderConfig;
   private initialized = false;
+  /** #5382 — the last answer of isTagCensusIndexed(), and when it was asked. */
+  private tagCensusIndexed = false;
+  private tagCensusIndexedAt: number | null = null;
+  /** Clients the pool opened and no read has taken yet: the first taker did not reuse a connection. */
+  private readonly unusedClients = new WeakSet<pg.PoolClient>();
+  private lastMailboxQueryTiming: MailboxQueryTiming | null = null;
 
   constructor(config: UnifiedStoreReaderConfig) {
     this.config = config;
@@ -152,6 +255,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     pool.on('error', err => {
       console.warn('[PgUnifiedStoreReader] Idle pool client error — pool stays usable', err?.message ?? err);
     });
+    pool.on('connect', client => this.unusedClients.add(client));
+    // #5611: the checked-out half of the same protection. Placed HERE, in
+    // createPool(), so a pool rebuilt by recyclePool() gets it too — covering
+    // init()'s verification connect, ping() and timedMailboxQuery(), which
+    // left the protected pool.query() path with ms#2219.
+    guardCheckedOutClients(pool, 'PgUnifiedStoreReader');
     return pool;
   }
 
@@ -334,9 +443,64 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
   // ─── RooSync channel reads (#3151 Phase B) ─────────────────────
 
+  takeLastMailboxQueryTiming(): MailboxQueryTiming | null {
+    const timing = this.lastMailboxQueryTiming;
+    this.lastMailboxQueryTiming = null;
+    return timing;
+  }
+
+  /**
+   * One mailbox query, timed in its two halves. Same sequence as `pool.query`
+   * — connect, query, release, the client dropped on a failed query — with the
+   * timing and the pool state kept for `takeLastMailboxQueryTiming`.
+   */
+  private async timedMailboxQuery(pool: pg.Pool, text: string, values: unknown[]): Promise<pg.QueryResult> {
+    const connectStartedAt = performance.now();
+    let client: pg.PoolClient;
+    try {
+      client = await pool.connect();
+    } catch (error) {
+      this.lastMailboxQueryTiming = {
+        connectMs: Math.round(performance.now() - connectStartedAt),
+        queryMs: 0,
+        reused: false,
+        totalCount: pool.totalCount,
+        idleCount: pool.idleCount,
+        waitingCount: pool.waitingCount,
+        failed: true,
+      };
+      throw error;
+    }
+    const timing: MailboxQueryTiming = {
+      connectMs: Math.round(performance.now() - connectStartedAt),
+      queryMs: 0,
+      reused: !this.unusedClients.has(client),
+      totalCount: pool.totalCount,
+      idleCount: pool.idleCount,
+      waitingCount: pool.waitingCount,
+      failed: false,
+    };
+    this.unusedClients.delete(client);
+    const queryStartedAt = performance.now();
+    try {
+      const result = await client.query(text, values);
+      timing.queryMs = Math.round(performance.now() - queryStartedAt);
+      this.lastMailboxQueryTiming = timing;
+      client.release();
+      return result;
+    } catch (error) {
+      timing.queryMs = Math.round(performance.now() - queryStartedAt);
+      timing.failed = true;
+      this.lastMailboxQueryTiming = timing;
+      client.release(error instanceof Error ? error : true);
+      throw error;
+    }
+  }
+
   async getRooSyncMailbox(machineId: string, opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    const pool = this.pool;
 
     // #4131 B15 — array-shaped recipient clause + explicit columns so the
     // partial index idx_roosync_messages_mailbox_live (to_machine,
@@ -352,7 +516,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const params: Array<string | number | string[]> = [[machineId, 'all', 'All']];
     if (bodyChars !== undefined && bodyChars > 0) params.push(bodyChars);
 
-    const result = await this.pool.query(
+    const result = await this.timedMailboxQuery(
+      pool,
       `SELECT ${mailboxColumnsSql(bodyExpr)}
        FROM roosync_messages
        WHERE status <> 'archived'
@@ -409,10 +574,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    */
   async countRooSyncMailbox(
     machineId: string,
-    workspaceId?: string
-  ): Promise<{ total: number; unread: number; read: number }> {
+    workspaceId?: string,
+    opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number; urgent?: number; high?: number }> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    const pool = this.pool;
 
     const params: Array<string | string[]> = [[machineId, 'all', 'All']];
     // $1 = [machineId, 'all', 'All'] (the mailbox candidate clause, index
@@ -440,7 +607,53 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const effectiveUnread = mailboxEffectiveUnreadSql();
     const recipientVisible = mailboxRecipientVisibleSql();
 
-    const result = await this.pool.query(
+    // #5431 volet 2 (a) — the UNREAD-scoped URGENT/HIGH breakdown, in ONE
+    // aggregate row. The notification footer needs those two numbers every
+    // minute; it used to read 1,000 rows per tick to count them, and above
+    // 1,000 unread the counts it derived were a LOWER bound, not the truth.
+    //
+    // The verdict is written ONCE, in a MATERIALIZED CTE. A CTE referenced
+    // once is merged into the parent query by default (PostgreSQL >= 12), and
+    // a merged expression is evaluated once per reference — five here.
+    // MATERIALIZED forces the separate calculation: one evaluation of the
+    // verdict per candidate row. (Documented behaviour, not a measurement:
+    // read the plan with EXPLAIN on a seat that carries the traffic.)
+    //
+    // The candidate clause, the recipient predicate and the verdict are the
+    // SAME text as the legacy count below — the numbers must agree with the
+    // list the same reader gets, or the footer contradicts the inbox.
+    if (opts?.withPriority) {
+      const priorityResult = await this.timedMailboxQuery(
+        pool,
+        `WITH mailbox AS MATERIALIZED (
+           SELECT priority, (${effectiveUnread}) AS unread
+           FROM roosync_messages
+           WHERE status <> 'archived'
+             AND destroyed_at IS NULL
+             AND to_machine = ANY($1::text[])
+             AND ${recipientVisible}
+         )
+         SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE unread)::int AS unread,
+                COUNT(*) FILTER (WHERE NOT unread)::int AS read,
+                COUNT(*) FILTER (WHERE unread AND priority = 'URGENT')::int AS urgent,
+                COUNT(*) FILTER (WHERE unread AND priority = 'HIGH')::int AS high
+         FROM mailbox`,
+        params,
+      );
+
+      const priorityRow = priorityResult.rows[0] ?? { total: 0, unread: 0, read: 0, urgent: 0, high: 0 };
+      return {
+        total: Number(priorityRow.total) || 0,
+        unread: Number(priorityRow.unread) || 0,
+        read: Number(priorityRow.read) || 0,
+        urgent: Number(priorityRow.urgent) || 0,
+        high: Number(priorityRow.high) || 0,
+      };
+    }
+
+    const result = await this.timedMailboxQuery(
+      pool,
       `SELECT COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE ${effectiveUnread})::int AS unread,
               COUNT(*) FILTER (WHERE NOT (${effectiveUnread}))::int AS read
@@ -489,6 +702,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   ): Promise<RooSyncMessageRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    const pool = this.pool;
 
     const limit = opts.limit;
     const offset = opts.offset;
@@ -545,7 +759,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const limitPh = bind(limit);
     const offsetPh = bind(offset);
 
-    const result = await this.pool.query(
+    const result = await this.timedMailboxQuery(
+      pool,
       `SELECT ${mailboxColumnsSql(bodyExpr)}
        FROM roosync_messages
        WHERE status <> 'archived'
@@ -836,6 +1051,67 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   }
 
   /**
+   * #2431 (jsboige-mcp-servers) — the latest dashboard append of every author
+   * machine, in ONE aggregate over the whole journal (every key, archived rows
+   * included: the journal is the permanent record). No per-dashboard read, no
+   * body column — `author_machine` and `created_at` only. The key is returned
+   * RAW; the caller applies the shared normalization
+   * (`normalizeDashboardMachineId`), the same rule the mirror parser uses.
+   */
+  async getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const result = await this.pool.query(
+      `SELECT author_machine, MAX(created_at) AS last_seen
+       FROM roosync_dashboard_messages
+       GROUP BY author_machine`,
+    );
+    return result.rows.map((row: Record<string, unknown>) => ({
+      author_machine: String(row.author_machine),
+      last_seen: toIsoString(row.last_seen) ?? String(row.last_seen),
+    }));
+  }
+
+  /**
+   * #5382 — are both census indexes of migration 014 VALID on this store?
+   *
+   * Asked on the pool, once per reader: a positive answer stands for the life
+   * of the reader, a negative one is asked again after
+   * CENSUS_INDEX_PROBE_TTL_MS (the migration may land under a running host).
+   * `to_regclass` answers NULL for an index that does not exist, so the same
+   * question serves a store before and after the migration; a probe that
+   * fails is a negative answer — the census then runs on the predicate of
+   * before, which needs nothing from migration 014.
+   *
+   * The lifetime of a positive answer is what makes rolling the migration BACK
+   * a two-step operation: the hosts must be restarted before the objects go,
+   * otherwise this reader keeps sending the index-served predicate to a store
+   * that no longer holds the function. See the rollback note in migration 014.
+   */
+  private async isTagCensusIndexed(): Promise<boolean> {
+    if (this.tagCensusIndexed) return true;
+    const now = Date.now();
+    if (this.tagCensusIndexedAt !== null && now - this.tagCensusIndexedAt < CENSUS_INDEX_PROBE_TTL_MS) {
+      return false;
+    }
+    this.tagCensusIndexedAt = now;
+    const pool = this.pool;
+    if (!pool) return false;
+    try {
+      const result = await pool.query(
+        `SELECT count(*) = 2 AND bool_and(indisvalid) AS indexed
+         FROM pg_index
+         WHERE indexrelid IN (to_regclass('${TAGS_LOWER_INDEX}'), to_regclass('${LEADING_TOKEN_INDEX}'))`,
+      );
+      this.tagCensusIndexed = result.rows[0]?.indexed === true;
+    } catch {
+      this.tagCensusIndexed = false;
+    }
+    return this.tagCensusIndexed;
+  }
+
+  /**
    * #5002 — the archived journal rows carrying at least one of `tags`, case
    * folded (the live 25/11 declaration is stored `['DEGRADED', 'WARN']`), oldest
    * first — in the JSONB array OR as the leading `[TAG]` token of the body.
@@ -859,7 +1135,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const { where, params } = tagCensusWhere(tags, sinceIso, key);
+    const { where, params } = tagCensusWhere(tags, sinceIso, key, await this.isTagCensusIndexed(), false);
     const result = await this.pool.query(
       `SELECT * FROM roosync_dashboard_messages
        WHERE ${where}
@@ -887,7 +1163,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const { where, params } = tagCensusWhere(tags, sinceIso, key);
+    // the SELECT list reads the pattern (the token of every served row)
+    const { where, params } = tagCensusWhere(tags, sinceIso, key, await this.isTagCensusIndexed(), true);
     const result = await this.pool.query(
       `SELECT dashboard_key, author_machine, author_workspace, tags, created_at,
               (regexp_match(content, $2::text, 'i'))[3] AS leading_token
@@ -906,6 +1183,50 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
         ? row.created_at.toISOString()
         : String(row.created_at),
     }));
+  }
+
+  /**
+   * #5295 volet 2 — the `msg:` death probe's entry read on the journal of ONE
+   * key, archived rows included (the journal is the permanent record: a reply
+   * since condensed still answers).
+   *
+   * Two statements. The entry row is served by the unique
+   * `(dashboard_key, message_id)` index. The reply is an `EXISTS` over the
+   * key's LATER rows of the same lane whose `reply_to` names the entry — the
+   * column the dashboard `append` sets when its `mentions` carry a
+   * `messageId`. A row that only NAMES the id in its body does not count
+   * (structural review of ms#2268): a re-post of the entry names the id it
+   * replaces without answering any of its questions, and a false `CADUQUE` is
+   * the unsafe direction. The caller bounds both statements (the dedicated
+   * archive reader's statement timeout); nothing is decided in JS, and no
+   * body crosses the wire.
+   */
+  async getRooSyncDashboardEntryRead(key: string, entryId: string): Promise<DashboardEntryRead> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const entry = await this.pool.query(
+      `SELECT id, author_machine, author_workspace, created_at
+       FROM roosync_dashboard_messages
+       WHERE dashboard_key = $1 AND message_id = $2
+       LIMIT 1`,
+      [key, entryId],
+    );
+    const row = entry.rows[0];
+    if (!row) return { found: false };
+    const reply = await this.pool.query(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM roosync_dashboard_messages
+         WHERE dashboard_key = $1
+           AND author_machine = $2
+           AND author_workspace = $3
+           AND (created_at, id) > ($4::timestamptz, $5::bigint)
+           AND reply_to = $6
+       ) AS replied`,
+      [key, row.author_machine, row.author_workspace, row.created_at, row.id, entryId],
+    );
+    return { found: true, replied: reply.rows[0]?.replied === true };
   }
 
   async getRooSyncDashboardRetirement(key: string): Promise<DashboardRetirementMark | null> {
@@ -1060,6 +1381,12 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // window.
     const startDate = filters?.startDate ?? null;
     const endDate = filters?.endDate ?? null;
+    // roo-extensions#5830 — the harness allow-list rides the WHERE for the same
+    // reason as the window: the list tool's `source` argument was never handed
+    // to this tier, so a `source: 'roo'` list rendered Claude rows on a PG seat.
+    // node-pg serializes a JS array as a PG array literal; null (absent or
+    // empty) means "no harness filter", so unknown-harness rows stay visible.
+    const harness = filters?.harness?.length ? filters.harness : null;
 
     const result = await this.pool.query(
       `WITH c AS (
@@ -1067,6 +1394,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
          WHERE ($1::text IS NULL OR LOWER(machine_id) = LOWER($1))
            AND ($3::timestamptz IS NULL OR COALESCE(last_ts, first_ts, ingested_at) >= $3::timestamptz)
            AND ($4::timestamptz IS NULL OR COALESCE(last_ts, first_ts, ingested_at) <= $4::timestamptz)
+           AND ($5::text[] IS NULL OR harness = ANY($5::text[]))
          ORDER BY last_ts DESC NULLS LAST
          LIMIT $2
        )
@@ -1080,7 +1408,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
          ORDER BY messages.seq ASC
          LIMIT 1
        ) m ON TRUE`,
-      [machineId, limit, startDate, endDate],
+      [machineId, limit, startDate, endDate, harness],
     );
 
     return result.rows.map(row => ({
@@ -1223,11 +1551,13 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       workspace: row.workspace ?? null,
       parent_task_id: row.parent_task_id ?? null,
       title: row.title ?? null,
-      first_ts: row.first_ts ?? null,
-      last_ts: row.last_ts ?? null,
+      // #5896 — the driver hands the `timestamptz` columns back as `Date`s;
+      // the type declares ISO strings.
+      first_ts: isoTimestamp(row.first_ts),
+      last_ts: isoTimestamp(row.last_ts),
       msg_count: row.msg_count ?? 0,
       metadata: row.metadata ?? null,
-      ingested_at: row.ingested_at,
+      ingested_at: isoTimestamp(row.ingested_at) ?? undefined,
     };
   }
 
@@ -1240,7 +1570,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       role: row.role,
       content: row.content ?? null,
       tool_calls: row.tool_calls ?? null,
-      ts: row.ts,
+      // `messages.ts` is NOT NULL: the column always carries an instant, so the
+      // cast is the type's, not the value's.
+      ts: isoTimestamp(row.ts) as string,
     };
   }
 }

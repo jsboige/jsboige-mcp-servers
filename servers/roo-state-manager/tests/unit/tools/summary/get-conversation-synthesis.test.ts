@@ -346,13 +346,22 @@ describe('get_conversation_synthesis', () => {
 
         it('devrait prioriser filePath sur outputFormat pour le type de retour', async () => {
             // Avec filePath, le retour devrait être un message de confirmation (string)
-            const result = await handleGetConversationSynthesis(
-                { taskId: 'test-123', filePath: '/tmp/test.json', outputFormat: 'json' },
-                getConversationSkeletonMock
-            );
+            // #5789 — ce fichier est réellement écrit : un '/tmp/...' littéral atterrit
+            // à la racine du lecteur sous Windows. `fs` et `os` sont mockés globalement.
+            const realFs = await vi.importActual<typeof import('fs')>('fs');
+            const realOs = await vi.importActual<typeof import('os')>('os');
+            const exportDir = realFs.mkdtempSync(path.join(realOs.tmpdir(), 'rsm-test-export-'));
+            try {
+                const result = await handleGetConversationSynthesis(
+                    { taskId: 'test-123', filePath: path.join(exportDir, 'test.json'), outputFormat: 'json' },
+                    getConversationSkeletonMock
+                );
 
-            expect(typeof result).toBe('string');
-            expect(result).toContain('exportée');
+                expect(typeof result).toBe('string');
+                expect(result).toContain('exportée');
+            } finally {
+                realFs.rmSync(exportDir, { recursive: true, force: true });
+            }
         });
     });
 

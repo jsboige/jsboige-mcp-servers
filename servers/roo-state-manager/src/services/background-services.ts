@@ -18,7 +18,7 @@ import { REBUILD_BACKOFF_MIN_MS_DEFAULT, REBUILD_BACKOFF_MAX_MS_DEFAULT, Indexin
 import { matchesPattern } from '../utils/matches-pattern.js';
 import { SkeletonCacheService } from './skeleton-cache.service.js';
 import { isLocallyIndexable } from './task-partition.js';
-import { dualWriteConversationToStore } from './unified-store/dual-write.js';
+import { dualWriteConversationToStore, type DualWriteResult } from './unified-store/dual-write.js';
 import { isMeteredConnection } from './metered-connection.js';
 // #3661: Worker A election lives in its own dependency-free module so the
 // N-process acceptance test can spawn contenders that run the PRODUCTION
@@ -688,7 +688,9 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
             // #2427 defect B: collect the Claude dual-write promises so the tick can decide
             // whether the Claude cursor is safe to advance. Roo writes stay fire-and-forget
             // (their cursor semantics are unchanged and out of this defect's scope).
-            const claudeWrites: Promise<unknown>[] = [];
+            // #5616: each write carries its taskId — a refusal is named in the log
+            // and, for `deterministic`, in the Worker A status.
+            const claudeWrites: Array<{ taskId: string; result: Promise<DualWriteResult> }> = [];
             let claudeScannedCount = 0;
             let updatedCount = 0;
             let newCount = 0;
@@ -821,7 +823,10 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
                                         // #2427 defect B: collect the promise (result-read) instead of pure
                                         // fire-and-forget, so a failed write freezes the Claude cursor and the
                                         // session is retried next tick instead of being permanently lost.
-                                        claudeWrites.push(dualWriteConversationToStore(taskId, skeleton).catch(() => ({ ok: false })));
+                                        claudeWrites.push({
+                                            taskId,
+                                            result: dualWriteConversationToStore(taskId, skeleton).catch(() => ({ ok: false })),
+                                        });
                                         // #2227: Use newHeader (not skeleton) — skeleton doesn't carry indexingState
                                         const lastIndexed = newHeader.metadata?.indexingState?.lastIndexedAt;
                                         const indexStatus = newHeader.metadata?.indexingState?.indexStatus;
@@ -868,13 +873,53 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
             // failure freezes it so the failed session(s) re-scan (and retry the write)
             // on the next tick. This replaces the unconditional cursor advance that
             // permanently lost every session scanned during a PG outage / misconfig.
-            const claudeResults = await Promise.all(claudeWrites);
-            const claudeFailed = claudeResults.filter(
-                (r) => r && typeof r === 'object' && (r as { ok?: boolean }).ok === false
-            ).length;
+            const claudeResults = await Promise.all(claudeWrites.map((w) => w.result));
+            // #5616: three outcomes, three treatments.
+            //  - written (or a legacy `undefined`): done.
+            //  - `deterministic`: PostgreSQL refused the payload itself (class 22
+            //    data error); the same rows would be refused at every tick. Freezing
+            //    the cursor for it would hold back every other Claude session
+            //    forever, so it is NOT a freeze: the session is named in the log and
+            //    in the Worker A status, the cursor advances, and the session is
+            //    retried only when its transcript changes (new mtime past the cursor).
+            //  - any other `ok:false` — `exhausted`, `breaker-skip`, a reasonless
+            //    failure or a thrown call: the store is away. Freeze and retry next tick.
+            const claudeFailed: Array<{ taskId: string; reason?: string; error?: string }> = [];
+            const claudeDeterministic: string[] = [];
+            const deterministicNow: Record<string, string> = { ...(state.deterministicRefusedClaudeSessions ?? {}) };
+            // #5616 review: a fourth, distinct record — `ok:true` with `held > 0` means the
+            // #5312 split held some message rows (statement budget spent, nothing refused).
+            // The write succeeded: the cursor advances, and the session is named on its own
+            // held line + in the Worker A status so it cannot be mistaken for a refusal.
+            const claudeHeld: string[] = [];
+            const heldNow: Record<string, string> = { ...(state.heldClaudeSessions ?? {}) };
+            claudeResults.forEach((r, index) => {
+                const taskId = claudeWrites[index].taskId;
+                if (!(r && typeof r === 'object' && r.ok === false)) {
+                    delete deterministicNow[taskId];
+                    const held = r && typeof r === 'object' && typeof (r as { held?: unknown }).held === 'number'
+                        ? (r as { held: number }).held : 0;
+                    if (held > 0) {
+                        claudeHeld.push(taskId);
+                        heldNow[taskId] = new Date().toISOString();
+                    } else {
+                        delete heldNow[taskId];
+                    }
+                    return;
+                }
+                delete heldNow[taskId];
+                if (r.reason === 'deterministic') {
+                    claudeDeterministic.push(taskId);
+                    deterministicNow[taskId] = new Date().toISOString();
+                    return;
+                }
+                claudeFailed.push({ taskId, reason: r.reason, error: r.error });
+            });
+            state.deterministicRefusedClaudeSessions = deterministicNow;
+            state.heldClaudeSessions = heldNow;
 
             state.lastSkeletonRefreshAt = startTime;
-            if (claudeFailed === 0) {
+            if (claudeFailed.length === 0) {
                 state.lastClaudeRefreshAt = startTime;
                 persistIndexerCursor(startTime, startTime);
             } else {
@@ -883,8 +928,21 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
                 // frozen point and retries the failed write(s).
                 persistIndexerCursor(startTime, state.lastClaudeRefreshAt ?? 0);
                 console.warn(
-                    `[Skeleton-Worker] ${claudeFailed}/${claudeWrites.length} Claude dual-write(s) failed — ` +
-                    `Claude cursor frozen at ${state.lastClaudeRefreshAt ?? 0} (will retry next tick)`
+                    `[Skeleton-Worker] ${claudeFailed.length}/${claudeWrites.length} Claude dual-write(s) failed — ` +
+                    `Claude cursor frozen at ${state.lastClaudeRefreshAt ?? 0} (will retry next tick): ` +
+                    claudeFailed.map((f) => `${f.taskId} (${f.reason ?? `error: ${f.error ?? 'unknown'}`})`).join(', ')
+                );
+            }
+            if (claudeDeterministic.length > 0) {
+                console.warn(
+                    `[Skeleton-Worker] ${claudeDeterministic.length} Claude dual-write(s) refused for good (deterministic) — ` +
+                    `Claude cursor NOT frozen; retried only when the transcript changes: ${claudeDeterministic.join(', ')}`
+                );
+            }
+            if (claudeHeld.length > 0) {
+                console.warn(
+                    `[Skeleton-Worker] ${claudeHeld.length} Claude dual-write(s) left message rows held (statement budget spent; not refused) — ` +
+                    `Claude cursor NOT frozen; heal with --task: ${claudeHeld.join(', ')}`
                 );
             }
             const elapsed = Date.now() - startTime;
@@ -905,7 +963,7 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
             // stepped-down leader return above and must never overwrite the leader's
             // counts with their own.
             if (state.isWorkerALeader) {
-                await writeWorkerAStatus(state.machineId);
+                await writeWorkerAStatus(state.machineId, state.deterministicRefusedClaudeSessions ?? {}, state.heldClaudeSessions ?? {});
             }
         }
     }, SKELETON_REFRESH_INTERVAL_MS);

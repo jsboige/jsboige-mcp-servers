@@ -16,7 +16,11 @@ silent degradation detectable by callers).
 
 Strategy:
 - Models: Take from template, inject api_key from local (same id first, then
-  base_url patterns); local-only agents carry their template-absent models over
+  base_url patterns, then a local entry bound to the same api_key_env); a
+  same-id local entry that serves another model_id never lends its endpoint
+  or its env binding (#3401), nor does a re-pointed alias lend its route to a
+  declared successor; local-only agents carry their template-absent
+  models over
 - Agents: Take from template, plus every local-only agent (dropped only via
   --prune-local, together with their template-absent dependencies)
 - Conversations: Take from template
@@ -26,10 +30,14 @@ Strategy:
 """
 
 import json
+import os
+import re
 import sys
 import argparse
 from pathlib import Path
 from copy import deepcopy
+
+from sk_agent_dotenv import dotenv_path_for, read_dotenv
 
 SCRIPT_DIR = Path(__file__).parent
 TEMPLATE_PATH = SCRIPT_DIR / "sk_agent_config.template.json"
@@ -146,20 +154,209 @@ def match_api_key(model_id: str, model_config: dict, local_keys: dict) -> str:
     return "REPLACE_ME"
 
 
+def _same_wire_model(template_model: dict, local_model: dict) -> bool:
+    """True when the template entry and the local entry of the same id talk
+    to the SAME served model.
+
+    ``model_id`` is what goes on the wire (sk_agent_config.py defaults it to
+    the entry id). Since #3401 option B a seat may keep the template entry id
+    — ``swift-1.5-27b`` — while re-pointing ``model_id`` to the hub role
+    alias ``local-coding``: same id, another served model. The local endpoint,
+    key and env binding are then that OTHER route's, not the template
+    entry's. An entry that declares no ``model_id`` sends its own id and
+    cannot disagree.
+    """
+    template_wire = template_model.get("model_id")
+    local_wire = local_model.get("model_id")
+    if not template_wire or not local_wire:
+        return True
+    return template_wire == local_wire
+
+
+# #5673: a migrated seat carries no literal key (migrate_secrets_to_dotenv.py
+# moved it to the .env beside the config) and NAMES the variable instead.
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BRACE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _is_template_placeholder(value) -> bool:
+    """True for a value that is not a usable literal key (absent, empty, decoy)."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    return value == "" or value.startswith("YOUR_") or value == "REPLACE_ME"
+
+
+def _resolved_env_value(name: str, dotenv_values: dict[str, str]) -> str:
+    """The value a runtime resolves for env var ``name`` (#5673).
+
+    Mirror of ``os.environ.get(name, literal)``: an exported variable wins,
+    even when empty; the seat .env only fills the names the environment does
+    not carry (sk_agent_dotenv.load_config_dotenv).
+    """
+    if name in os.environ:
+        return os.environ[name]
+    return dotenv_values.get(name, "")
+
+
+def bind_env_resolved_keys(
+    config: dict, local_config: dict, dotenv_values: dict[str, str]
+) -> list[str]:
+    """Bind to their variable the entries a migrated seat keys through .env (#5673).
+
+    A migrated seat (migrate_secrets_to_dotenv.py) carries no literal key:
+    models, embeddings and qdrant name the variable in ``api_key_env`` and
+    MCP env values are ``${VAR}`` placeholders, the .env beside the config
+    holding the value. A template rebuild used to re-inject the template's
+    ``YOUR_*`` decoy into every entry no literal matched, and the missing-keys
+    guard then exited 1.
+
+    For an entry whose rebuilt ``api_key`` is still a template placeholder (or
+    absent), the variable is resolved the way the runtime does -- exported
+    environment first (even when empty), then the seat .env:
+
+    - the entry's own ``api_key_env`` (carried from the local seat by the
+      rebuild);
+    - embeddings / qdrant: the local section's ``api_key_env``, carried over;
+    - a model with none: the binding of the local same-id entry (same served
+      model only, #3401), of its declared ``succeeds`` alias, or of a local
+      entry on the same base_url;
+    - an MCP env value: the seat's ``${VAR}`` placeholder beats a template
+      literal when VAR resolves (a template placeholder stays canonical, #4758).
+
+    When the variable resolves, the placeholder is dropped -- no decoy is
+    written -- and the binding stays. A variable that does not resolve leaves
+    the entry as it was: the missing-keys guard names it. Without a .env and
+    without exported variables, nothing changes.
+
+    Returns notes naming ids and variables only, never a value.
+    """
+    notes: list[str] = []
+    if not isinstance(config, dict):
+        return notes
+    local_models = [
+        m for m in (local_config.get("models") or []) if isinstance(m, dict)
+    ]
+    local_by_id = {m["id"]: m for m in local_models if m.get("id")}
+    local_env_by_url: dict[str, str] = {}
+    for m in local_models:
+        var = (m.get("api_key_env") or "").strip()
+        if (
+            var
+            and _ENV_NAME_RE.match(var)
+            and m.get("base_url")
+            and _resolved_env_value(var, dotenv_values)
+        ):
+            local_env_by_url.setdefault(m["base_url"], var)
+
+    def _resolves(name: str) -> bool:
+        return bool(_ENV_NAME_RE.match(name)) and bool(
+            _resolved_env_value(name, dotenv_values)
+        )
+
+    for model in config.get("models") or []:
+        if not isinstance(model, dict) or not model.get("id"):
+            continue
+        mid = model["id"]
+        if not _is_template_placeholder(model.get("api_key")):
+            continue  # a real literal was injected by the rebuild: unchanged
+        declared = (model.get("api_key_env") or "").strip()
+        candidates: list[str] = [declared] if declared else []
+        local_same = local_by_id.get(mid)
+        if local_same is not None and _same_wire_model(model, local_same):
+            cand = (local_same.get("api_key_env") or "").strip()
+            if cand:
+                candidates.append(cand)
+        if model.get("succeeds"):
+            alias = local_by_id.get(model["succeeds"])
+            if alias and alias.get("api_key_env"):
+                candidates.append(alias["api_key_env"].strip())
+        url_var = local_env_by_url.get(model.get("base_url", ""))
+        if url_var:
+            candidates.append(url_var)
+        chosen = next((c for c in candidates if _resolves(c)), None)
+        if chosen is None:
+            continue
+        if "api_key" in model:
+            model.pop("api_key")
+            notes.append(f"model {mid}: api_key dropped, bound to {chosen}")
+        elif declared != chosen:
+            notes.append(f"model {mid}: bound to {chosen}")
+        model["api_key_env"] = chosen
+
+    for section_name in ("embeddings", "qdrant"):
+        section = config.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        local_section = local_config.get(section_name) or {}
+        carried = (
+            (local_section.get("api_key_env") or "").strip()
+            if isinstance(local_section, dict)
+            else ""
+        )
+        declared = (section.get("api_key_env") or "").strip()
+        var = declared or carried
+        if carried and not declared:
+            section["api_key_env"] = carried
+        if (
+            _is_template_placeholder(section.get("api_key"))
+            and var
+            and _resolves(var)
+        ):
+            if "api_key" in section:
+                section.pop("api_key")
+                notes.append(f"{section_name}: api_key dropped, bound to {var}")
+            elif not declared:
+                notes.append(f"{section_name}: bound to {var}")
+
+    local_mcp_env: dict[tuple[str, str], str] = {}
+    for mcp in local_config.get("mcps") or []:
+        if isinstance(mcp, dict):
+            for k, v in (mcp.get("env") or {}).items():
+                local_mcp_env[(str(mcp.get("id", "")), k)] = v
+    for mcp in config.get("mcps") or []:
+        if not isinstance(mcp, dict):
+            continue
+        mid = str(mcp.get("id", ""))
+        env = mcp.get("env")
+        if not isinstance(env, dict):
+            continue
+        for env_key, tpl_val in list(env.items()):
+            local_val = local_mcp_env.get((mid, env_key))
+            if not isinstance(local_val, str) or "${" not in local_val:
+                continue
+            if isinstance(tpl_val, str) and "${" in tpl_val:
+                continue  # template placeholder is already canonical (#4758)
+            referenced = _BRACE_VAR_RE.search(local_val)
+            if not referenced or not _resolves(referenced.group(1)):
+                continue
+            env[env_key] = local_val
+            notes.append(
+                f"mcp {mid}: env {env_key} bound to seat placeholder "
+                f"${{{referenced.group(1)}}}"
+            )
+
+    return notes
+
+
 def inject_keys_into_template(
     template: dict, local_keys: dict, local_config: dict
 ) -> tuple[dict, list[str]]:
     """Inject API keys from local config into template structure.
 
-    Returns (config, preserved_endpoint_notes, restored_placeholder_notes) —
-    endpoint notes name a model whose local base_url was kept over the
-    template's (same-id off-LAN seats, #3411 web2; or a declared successor
-    inheriting its alias's endpoint, ms#1421); placeholder notes name an MCP
-    env entry whose template `${VAR:-default}` was kept over a local literal
-    (#4758).
+    Returns (config, preserved_endpoint_notes, restored_placeholder_notes,
+    template_disable_notes) — endpoint notes name a model whose local
+    base_url was kept over the template's (same-id off-LAN seats, #3411
+    web2; or a declared successor inheriting its alias's endpoint,
+    ms#1421); placeholder notes name an MCP env entry whose template
+    `${VAR:-default}` was kept over a local literal (#4758); disable notes
+    name a template entry disabled WITH a ``disabled_reason`` whose local
+    enabled=true was ignored (ms#2327).
     """
     result = deepcopy(template)
     preserved_endpoint_notes: list[str] = []
+    template_disable_notes: list[str] = []
 
     # Build a local model lookup by base_url pattern for better matching
     local_models_by_url = {}
@@ -182,6 +379,35 @@ def inject_keys_into_template(
         if mid and api_key and not api_key.startswith("YOUR_"):
             local_models_by_id[mid] = model
 
+    # Every local entry by id, with or without a real key: the wire-model
+    # comparison below must also see env-first entries (placeholder literal).
+    local_models_any_id = {
+        m["id"]: m for m in local_config.get("models", []) if m.get("id")
+    }
+
+    def _serves_another_model(model: dict) -> bool:
+        """True when the seat's entry of the same id serves another
+        model_id than the template entry (#3401 option B)."""
+        local_model = local_models_any_id.get(model.get("id", ""))
+        return local_model is not None and not _same_wire_model(
+            model, local_model
+        )
+
+    # api_key_env donors (#3401): a local entry bound to an env var WITH a
+    # real literal key holds that credential by the seat's own declaration.
+    local_models_by_env: dict[str, dict] = {}
+    for model in local_config.get("models", []):
+        env_var = model.get("api_key_env", "")
+        api_key = model.get("api_key", "")
+        if env_var and api_key and not api_key.startswith("YOUR_"):
+            local_models_by_env.setdefault(env_var, model)
+
+    # The template's own entries by id: step 4 compares what the TEMPLATE
+    # says an alias serves with what the seat's entry of that id serves.
+    template_models_by_id = {
+        m["id"]: m for m in template.get("models", []) if m.get("id")
+    }
+
     # Seat-local api_key_env bindings survive the template rebuild (#1748,
     # po-2028, 10/11 14:49Z): the template does not declare api_key_env on
     # every id, and env-first seats (ms#1723) carry their ONLY key material
@@ -199,7 +425,9 @@ def inject_keys_into_template(
     }
     for model in result.get("models", []):
         env_binding = local_env_bindings.get(model.get("id", ""))
-        if env_binding:
+        # #3401: a binding that belongs to another served model is another
+        # route's credential — the template entry is never pointed at it.
+        if env_binding and not _serves_another_model(model):
             model["api_key_env"] = env_binding
 
     # Inject model API keys
@@ -207,9 +435,12 @@ def inject_keys_into_template(
         mid = model.get("id", "")
         base_url = model.get("base_url", "")
 
-        # 0. Same model id with a real local key: local endpoint wins
+        # 0. Same model id with a real local key: local endpoint wins —
+        # unless the seat's entry of that id serves ANOTHER model_id
+        # (#3401 option B). Then it is another route: the template entry
+        # keeps its own endpoint and takes a key from the steps below.
         local_same_id = local_models_by_id.get(mid)
-        if local_same_id is not None:
+        if local_same_id is not None and not _serves_another_model(model):
             model["api_key"] = local_same_id["api_key"]
             if local_same_id.get("base_url") and local_same_id["base_url"] != base_url:
                 model["base_url"] = local_same_id["base_url"]
@@ -217,7 +448,17 @@ def inject_keys_into_template(
                     f"{mid}: base_url kept from local (diverges from template)"
                 )
             if "enabled" in local_same_id:
-                model["enabled"] = local_same_id["enabled"]
+                if model.get("disabled_reason") and local_same_id["enabled"]:
+                    # ms#2327: a template disable WITH a reason states a fleet
+                    # fact (the engine behind the route), not this seat's
+                    # network reality — a local enabled=true does not
+                    # re-enable it. Reported below, never silent.
+                    template_disable_notes.append(
+                        f"{mid}: disabled by template (reason declared), "
+                        "local enabled=true ignored"
+                    )
+                else:
+                    model["enabled"] = local_same_id["enabled"]
             continue
 
         # Try exact base_url match first
@@ -254,6 +495,19 @@ def inject_keys_into_template(
         succeeds = model.get("succeeds", "")
         if succeeds and model.get("api_key", "").startswith("YOUR_"):
             alias_local = local_models_by_id.get(succeeds)
+            # #3401: the seat may have RE-POINTED the alias entry onto another
+            # served model (option-B seat: the id swift-1.5-27b serves the hub
+            # alias local-coding). That route is not the one the successor
+            # declares — nothing is inherited from it, and the missing-key
+            # guard below says so. An alias the template no longer declares
+            # (a retired id) has nothing to compare and lends as before.
+            alias_template = template_models_by_id.get(succeeds)
+            if (
+                alias_local is not None
+                and alias_template is not None
+                and not _same_wire_model(alias_template, alias_local)
+            ):
+                alias_local = None
             if alias_local is not None:
                 model["api_key"] = alias_local["api_key"]
                 if alias_local.get("base_url") and alias_local["base_url"] != base_url:
@@ -262,6 +516,21 @@ def inject_keys_into_template(
                         f"{mid}: key+base_url inherited from local alias "
                         f"'{succeeds}' (diverges from template)"
                     )
+
+        # 5. Shared key binding (template field "api_key_env"): the entry
+        # names the env var of its credential, so a local entry bound to the
+        # SAME var with a real key is that credential on this seat (#3401).
+        # Reached when steps 0-4 all missed — a hub-route entry the seat
+        # does not carry yet (role alias, mini twin, new seat model) while
+        # the same hub client key sits on its glm-* entries. Same-var
+        # equality is the whole rule: no key value is compared and no
+        # endpoint is touched. At runtime the env var still wins over the
+        # literal (sk_agent_config.py: os.environ.get(api_key_env, api_key)).
+        env_var = model.get("api_key_env", "")
+        if env_var and model.get("api_key", "").startswith("YOUR_"):
+            donor = local_models_by_env.get(env_var)
+            if donor is not None:
+                model["api_key"] = donor["api_key"]
 
     # Inject embeddings key
     if "embeddings" in result and "embeddings" in local_keys:
@@ -299,7 +568,12 @@ def inject_keys_into_template(
             if mcp_key in local_keys:
                 env[env_key] = local_keys[mcp_key]
 
-    return result, preserved_endpoint_notes, restored_placeholder_notes
+    return (
+        result,
+        preserved_endpoint_notes,
+        restored_placeholder_notes,
+        template_disable_notes,
+    )
 
 
 def add_oracle_additions(config: dict, local_config: dict) -> dict:
@@ -520,6 +794,8 @@ def main():
 
     template = load_json(TEMPLATE_PATH)
     local = load_json(LOCAL_PATH)
+    # #5673: the values a migrated seat keeps in the .env beside its config.
+    dotenv_values = read_dotenv(dotenv_path_for(LOCAL_PATH))
 
     # Extract secrets from local
     local_keys = extract_api_keys(local)
@@ -529,6 +805,7 @@ def main():
         new_config,
         preserved_endpoint_notes,
         restored_placeholder_notes,
+        template_disable_notes,
     ) = inject_keys_into_template(template, local_keys, local)
 
     # Local-only agents survive the sync (#3411): preserve them and their
@@ -578,6 +855,17 @@ def main():
             print(f"  - {note}", file=sys.stderr)
         print("=" * 62, file=sys.stderr)
 
+    # ms#2327: a template disable WITH a reason is a fleet fact (the engine
+    # behind the route) — the seat's enabled=true does not re-enable it, and
+    # the operator sees that the local flag was ignored.
+    if template_disable_notes:
+        print("", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
+        print("TEMPLATE-DISABLED ENTRIES (disabled_reason declared; local enabled=true ignored):", file=sys.stderr)
+        for note in template_disable_notes:
+            print(f"  - {note}", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
+
     # Optionally add local-only additions
     if args.local_additions:
         new_config = add_oracle_additions(new_config, local)
@@ -591,6 +879,18 @@ def main():
             "agent(s): " + str(ORACLE_RATE_LIMIT_DEFAULT),
             file=sys.stderr,
         )
+
+    # #5673: a migrated seat names its variables (api_key_env, ${VAR}) and holds
+    # the values in the .env beside the config: keep those bindings instead of
+    # writing the template's YOUR_* decoys. Nothing changes without a .env.
+    env_bound_notes = bind_env_resolved_keys(new_config, local, dotenv_values)
+    if env_bound_notes:
+        print("", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
+        print("ENV-BOUND KEYS (read from the seat .env/environment; names only):", file=sys.stderr)
+        for note in env_bound_notes:
+            print(f"  - {note}", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
 
     # MCP install-path cure (#4085): runs over the FINAL config (template +
     # preserved-local + additions) so seats synced before the fix heal too.

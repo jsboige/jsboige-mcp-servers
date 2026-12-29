@@ -162,6 +162,101 @@ def test_late_reservation_gives_up_after_two_timeouts(monkeypatch, tmp_path):
     assert rec["verdict"] == f"late-claim-refused:{t}"
 
 
+def test_late_reservation_waits_out_a_drained_bucket(monkeypatch, tmp_path):
+    """22/12, CoursIA#33743: the approved build was dropped on a bucket 15 min from its
+    refill. The wait holds no lock, and does not spend the guard's one retry."""
+    limited = f"{D.GITHUB_LIMIT_VERDICT}:reset=1797941353"
+    calls = _reserve_seq(monkeypatch, [limited, f"{D.CLAIM_TIMEOUT_VERDICT}:check", None])
+    waited = []
+    lock = (Path(_args(tmp_path).out_dir).parent / D.CLAIM_LOCK_DIRNAME / "issue-27133.lock")
+
+    def wait(text, token=None, reset=None):
+        waited.append((reset, lock.exists()))
+        return True
+    monkeypatch.setattr(D, "wait_github_refill", wait)
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is True and len(calls) == 3
+    assert waited == [(1797941353, False)]
+
+
+def test_late_reservation_ends_when_the_waits_are_spent(monkeypatch, tmp_path):
+    limited = f"{D.GITHUB_LIMIT_VERDICT}:reset=1797941353"
+    calls = _reserve_seq(monkeypatch, [limited])
+    monkeypatch.setattr(D, "wait_github_refill", lambda *a, **k: False)
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is False and len(calls) == 1
+    assert rec["verdict"] == f"late-claim-refused:{limited}"
+    # the next launch delivers this build as it is, and the scheduler asks for it
+    assert rec["verdict"].startswith(D.PR_REFUSED_VERDICTS)
+    assert rec["verdict"].startswith(S.DELIVERY_REFUSED_VERDICTS)
+    assert not f"late-claim-refused:{HELD}".startswith(D.PR_REFUSED_VERDICTS)
+
+
+# ------------------------------------------- the 1-hour App token (29/12, CoursIA#35258)
+def _app(monkeypatch, mint):
+    """A configured App whose mint is `mint()`; the token lands in GH_TOKEN as in a run."""
+    monkeypatch.setenv("NBCODER_GH_APP_ID", "1")
+    monkeypatch.setenv("NBCODER_GH_KEY", "key.pem")
+    monkeypatch.setenv("GH_TOKEN", "stage-0")
+    monkeypatch.setattr(D, "TOKEN_MINT", {})
+
+    def app_token(repo):
+        tok = mint()
+        D._note_token_mint(bool(tok), 0 if tok else 1, None, None)
+        return tok
+
+    monkeypatch.setattr(D, "app_token", app_token)
+
+
+def test_late_reservation_renews_the_token_before_the_guard(monkeypatch, tmp_path):
+    """Witness: without the renewal the guard runs under the token of stage 0, dead after
+    an hour, and an approved build is refused although nobody holds the notebook."""
+    _app(monkeypatch, lambda: "fresh")
+    seen = []
+
+    def reserve(repo, n, lane, intention, nb):
+        seen.append(D.os.environ["GH_TOKEN"])
+        return {"before": None, "posted": None, "verified": None, "verdict": None}
+
+    monkeypatch.setattr(D, "reserve_claim", reserve)
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is True
+    assert seen == ["fresh"]
+    assert rec["stages"]["claim_token_remint"]["ok"] is True
+
+
+def test_a_failed_renewal_keeps_the_guard_in_charge(monkeypatch, tmp_path):
+    def mint():
+        raise D.subprocess.TimeoutExpired("mint", 60)
+
+    _app(monkeypatch, mint)
+    _reserve_seq(monkeypatch, ["refused-claim-check-not-scoped"])
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is False
+    assert rec["verdict"] == "late-claim-refused:refused-claim-check-not-scoped"
+    assert D.os.environ["GH_TOKEN"] == "stage-0"
+
+
+def test_midrun_probe_renews_only_an_aging_token(monkeypatch, tmp_path):
+    minted = []
+    _app(monkeypatch, lambda: minted.append(1) or "fresh")
+    monkeypatch.setattr(D, "last_foreign_marker", lambda n, lane: None)
+    now = D.datetime.now(D.timezone.utc)
+    D.TOKEN_MINT["at"] = now.isoformat(timespec="seconds")
+    assert D.midrun_claim_abort(_args(tmp_path), _deferred_rec(), "build") is False
+    assert minted == []                                    # young token: no mint
+    D.TOKEN_MINT["at"] = now.replace(year=now.year - 1).isoformat(timespec="seconds")
+    assert D.midrun_claim_abort(_args(tmp_path), _deferred_rec(), "build") is False
+    assert minted == [1] and D.os.environ["GH_TOKEN"] == "fresh"
+
+
+def test_without_an_app_nothing_is_minted(monkeypatch, tmp_path):
+    monkeypatch.delenv("NBCODER_GH_APP_ID", raising=False)
+    monkeypatch.delenv("NBCODER_GH_KEY", raising=False)
+    monkeypatch.setattr(D, "app_token", lambda repo: (_ for _ in ()).throw(AssertionError))
+    assert D.renew_gh_token(tmp_path, force=True) is None
+
+
 def test_every_stage5_site_goes_through_late_reservation():
     """The main path, the revision path and the stage-5-only resume (23/11) each open a
     PR; none may skip the gate. Read per call site: the `if` it sits under names the gate."""
@@ -211,17 +306,42 @@ def test_resume_late_refusal_opens_no_pr(monkeypatch, tmp_path):
     assert seen["loop"] == 1 and seen["pr"] == 0
 
 
+def _taken_stages(tmp_path):
+    return {"worktree": {"path": str(tmp_path / "wt"), "ok": True},
+            "claim_reservation": {**D.LATE_CLAIM_DEFERRED,
+                                  "deferred": D.LATE_CLAIM_TAKEN}}
+
+
 def test_resume_of_a_taken_late_claim_is_attested(monkeypatch, tmp_path):
-    """A trace whose late claim WAS taken (stage 5 then failed) holds a reservation:
-    the resume neither re-checks live nor re-posts."""
-    seen = _stub_resume(monkeypatch)
+    """A trace whose late claim WAS taken (stage 5 then failed) and whose claim still
+    covers this notebook holds its reservation: the resume live-checks and does NOT
+    re-post."""
+    import datetime
+    mine = {"my_claim": {"marker": "CLAIMED", "locked": False, "pr_ref": None,
+                         "claimed_at": datetime.datetime.now(
+                             datetime.timezone.utc).isoformat(),
+                         "paths": ["Series/New-08.ipynb"]}}
+    seen = _stub_resume(monkeypatch, claim=mine)
     calls = _reserve_seq(monkeypatch, [])
-    stages = {"worktree": {"path": str(tmp_path / "wt"), "ok": True},
-              "claim_reservation": {**D.LATE_CLAIM_DEFERRED,
-                                    "deferred": D.LATE_CLAIM_TAKEN}}
+    stages = _taken_stages(tmp_path)
     got = _resume(_rev_args(tmp_path, _trace(tmp_path, stages=stages),
                             intention="witness"))
     assert got["verdict"] == "pr-created" and seen["pr"] == 1 and calls == []
+
+
+def test_resume_of_a_missing_late_claim_retakes_it(monkeypatch, tmp_path):
+    """14/12 (CoursIA#32119): the prior run took its late claim and the live re-check
+    is CLEAR because our claim is gone at resume (why it was lost is not established,
+    ms#2192 review). The resume must re-post before stage 5, never open a PR with no
+    [CLAIMED] standing (CoursIA rule 21/11)."""
+    seen = _stub_resume(monkeypatch)                      # check_claim: CLEAR, no my_claim
+    calls = _reserve_seq(monkeypatch, [None])
+    stages = _taken_stages(tmp_path)
+    got = _resume(_rev_args(tmp_path, _trace(tmp_path, stages=stages),
+                            intention="witness"))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1
+    assert calls == ["Series/New-08.ipynb"]
+    assert got["stages"]["claim_reservation"]["deferred"] == D.LATE_CLAIM_TAKEN
 
 
 # ---------------------------------------------------------------- CLI

@@ -10,7 +10,8 @@
  *   - mapRowToSkeleton: marker dataSource, harness -> source, empty sequence,
  *     and NO fabricated per-role counts
  *   - loadPgConversationTier: dedup against the tiers already loaded, the
- *     `truncated` flag when the cap is reached, and graceful degradation
+ *     `truncated` flag when the cap is reached, the harness allow-list handed
+ *     down unchanged (roo-extensions#5830), and graceful degradation
  *     (a throwing reader yields status 'failed', never an exception)
  *   - loadPgConversationBody (#2191, the `view` body load): same gate, the
  *     cold-pool init, paging, user/assistant mapping, and null on every
@@ -332,6 +333,14 @@ describe('loadPgConversationTier', () => {
     });
   });
 
+  test('roo-extensions#5830 — hands the harness allow-list down to the reader', async () => {
+    await loadPgConversationTier({ harness: ['roo', 'zoo'] }, new Set());
+    expect(mockListConversations).toHaveBeenCalledWith({
+      harness: ['roo', 'zoo'],
+      limit: DEFAULT_PG_LIST_LIMIT,
+    });
+  });
+
   test('drops rows an earlier tier already produced (local skeleton wins)', async () => {
     mockListConversations.mockResolvedValue([
       row({ task_id: 'already-local' }),
@@ -556,6 +565,63 @@ describe('loadPgConversationBody', () => {
     expect(await loadPgConversationBody('t')).toBeNull();
     expect(mockLoggerWarn).toHaveBeenCalled();
   });
+
+  // #5233 — summarize lit le corps PG avec un budget de contenu (2000/5000,
+  // le même que la source claude locale) pour ne pas charger une session de
+  // 5 Mo en entier dans le résumé.
+  test('clips message content to maxContentLength and flags isTruncated (#5233)', async () => {
+    mockGetConversation.mockResolvedValue(convRow());
+    mockGetMessages.mockResolvedValue([
+      msg(0, { content: 'abcdefghij' }),
+      msg(1, { content: 'ok' }),
+    ]);
+
+    const skeleton = await loadPgConversationBody('t', { maxContentLength: 4 });
+
+    expect(skeleton!.sequence).toEqual([
+      { role: 'user', content: 'abcd', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: true },
+      { role: 'assistant', content: 'ok', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: false },
+    ]);
+  });
+
+  test('content at or under the budget is left untouched (#5233)', async () => {
+    mockGetConversation.mockResolvedValue(convRow());
+    mockGetMessages.mockResolvedValue([msg(0, { content: 'abcd' })]);
+
+    const skeleton = await loadPgConversationBody('t', { maxContentLength: 4 });
+
+    expect(skeleton!.sequence).toEqual([
+      { role: 'user', content: 'abcd', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: false },
+    ]);
+  });
+
+  // Revue ai-01 c0374 — le budget de contenu borne aussi les feuilles texte des
+  // `tool_calls.parameters` dépliés (même coupe tête...queue que
+  // ClaudeStorageDetector.boundToolInput) ; `view`, sans budget, reste intact.
+  test('bounds unfolded tool_calls parameters with the same budget; unbounded without one (#5233 review)', async () => {
+    mockGetConversation.mockResolvedValue(convRow());
+    const long = 'x'.repeat(20);
+    mockGetMessages.mockResolvedValue([
+      msg(1, {
+        content: 'ok',
+        tool_calls: [
+          {
+            type: 'tool', name: 'Write', status: 'success', timestamp: '2026-09-05T12:15:01.000Z',
+            parameters: { file_path: '/a', content: long, nested: { text: long }, list: [long] },
+          },
+        ] as unknown as NonNullable<MessageRow['tool_calls']>,
+      }),
+    ]);
+
+    const bounded = await loadPgConversationBody('t', { maxContentLength: 4 });
+    const action = bounded!.sequence.find((s: any) => s.type === 'tool') as any;
+    // budget 4 → 2 + '...' + 2 ; clés, structure et feuilles courtes conservées.
+    expect(action.parameters).toEqual({ file_path: '/a', content: 'xx...xx', nested: { text: 'xx...xx' }, list: ['xx...xx'] });
+
+    const full = await loadPgConversationBody('t');
+    const fullAction = full!.sequence.find((s: any) => s.type === 'tool') as any;
+    expect(fullAction.parameters.content).toBe(long);
+  });
 });
 
 // ─── SQL shape (mock-backed: shape, NOT acceptance) ─────────────────
@@ -641,6 +707,38 @@ describe('PgUnifiedStoreReader.listConversations — SQL shape', () => {
     await reader.listConversations({});
     call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
     expect((call[1] as unknown[])[0]).toBeNull();
+  });
+
+  test('roo-extensions#5830 — the harness allow-list rides the WHERE, parameterized, BEFORE the cap', async () => {
+    mockQuery.mockResolvedValue({ rows: [] });
+    await makeReader().listConversations({ harness: ['roo', 'zoo'] });
+
+    const call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
+    const sql = String(call[0]);
+    // Bound parameter, never a literal — the harness values are data, not SQL.
+    expect(sql).toMatch(/\$5::text\[\] IS NULL OR harness = ANY\(\$5::text\[\]\)/);
+    expect(sql).not.toMatch(/'roo'/);
+    expect(sql).not.toMatch(/'claude'/);
+    // Inside the CTE's WHERE, i.e. before the LIMIT that spends the cap: a row
+    // of another harness must not consume the budget (the tier reads at most
+    // 5 000 rows, so a filter applied afterwards could answer 0 while the store
+    // holds matching rows — the #2428 reason, applied to the source filter).
+    expect(sql.indexOf('harness = ANY($5::text[])')).toBeLessThan(sql.indexOf('LIMIT $2'));
+    expect((call[1] as unknown[])[4]).toEqual(['roo', 'zoo']);
+  });
+
+  test('control roo-extensions#5830 — an absent or empty allow-list means NO harness filter', async () => {
+    mockQuery.mockResolvedValue({ rows: [] });
+    const reader = makeReader();
+
+    await reader.listConversations({});
+    let call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
+    expect((call[1] as unknown[])[4]).toBeNull();
+
+    mockQuery.mockClear();
+    await reader.listConversations({ harness: [] });
+    call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
+    expect((call[1] as unknown[])[4]).toBeNull();
   });
 
   test('a null pool THROWS rather than rendering a silently empty tier', async () => {

@@ -853,6 +853,10 @@ describe('listConversationsTool.handler', () => {
   // #666: Claude session metadata enrichment
   // ============================================================
 
+  // roo-extensions#5830 — the fixtures below are `claude-*` cache entries. Since
+  // #5830 the local cache block serves them only when Claude is requested
+  // (`source: 'all'` or the Claude scan): these calls ask for everything, which
+  // is what a caller reading Claude metadata from the shared cache does.
   describe('Claude session metadata enrichment (#666)', () => {
     test('Claude sessions with _claudeFirstUserMessage appear in firstUserMessage', async () => {
       const claudeSession = {
@@ -874,7 +878,7 @@ describe('listConversationsTool.handler', () => {
       };
 
       const cache = makeCache(claudeSession as any);
-      const result = await listConversationsTool.handler({}, cache);
+      const result = await listConversationsTool.handler({ source: 'all' }, cache);
       const parsed = JSON.parse((result.content[0] as any).text);
       const conversations = parsed.conversations ?? parsed;
 
@@ -922,7 +926,7 @@ describe('listConversationsTool.handler', () => {
       });
 
       const cache = makeCache(plainClaude);
-      const result = await listConversationsTool.handler({}, cache);
+      const result = await listConversationsTool.handler({ source: 'all' }, cache);
       const parsed = JSON.parse((result.content[0] as any).text);
       const conversations = parsed.conversations ?? parsed;
 
@@ -947,7 +951,7 @@ describe('listConversationsTool.handler', () => {
       });
 
       const cache = makeCache(claudeSession);
-      const result = await listConversationsTool.handler({}, cache);
+      const result = await listConversationsTool.handler({ source: 'all' }, cache);
       const parsed = JSON.parse((result.content[0] as any).text);
       const conversations = parsed.conversations ?? parsed;
 

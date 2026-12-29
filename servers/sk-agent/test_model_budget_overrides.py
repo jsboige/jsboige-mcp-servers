@@ -11,7 +11,8 @@ Acceptance mapping (issue roo-extensions#3797):
 - the ``call_agent`` wait_for ceiling for a model declaring
   ``request_timeout_s=600`` must be >= 600 (the coupling).
 - ``run_conversation`` agents must carry the model's max_tokens /
-  extra_body too, without mutating the shared agents ``call_agent`` reuses.
+  extra_body / ``thinking: false`` too, without mutating the shared agents
+  ``call_agent`` reuses.
 """
 
 import asyncio
@@ -258,6 +259,41 @@ class TestExtraBodyPassthrough:
         assert s.extra_body["top_k"] == 50
         assert s.extra_body["chat_template_kwargs"] == {"thinking_budget": 2048}
 
+    def test_per_call_thinking_budget_rides_in_extra_body(self):
+        manager = _manager()
+        s = _settings(
+            manager._get_invoke_kwargs(
+                "a-std", sampling_override={"thinking_token_budget": 16384}
+            )
+        )
+        assert s.extra_body["thinking_token_budget"] == 16384
+
+    def test_call_budget_wins_over_a_model_key_and_keeps_the_rest(self):
+        manager = SKAgentManager(
+            SKAgentConfig(
+                models=[
+                    _model("m-ttb", model_id="ttb",
+                           extra_body={"thinking_token_budget": 4096})
+                ],
+                agents=[AgentConfig(id="a-ttb", model="m-ttb")],
+                sampling=SamplingConfig(top_k=20),
+            )
+        )
+        own = _settings(manager._get_invoke_kwargs("a-ttb"))
+        assert own.extra_body["thinking_token_budget"] == 4096       # the model's, no call
+        call = _settings(
+            manager._get_invoke_kwargs("a-ttb", sampling_override={"thinking_token_budget": 16384})
+        )
+        assert call.extra_body["thinking_token_budget"] == 16384    # call > model
+        assert call.extra_body["top_k"] == 20                       # sampling-derived kept
+
+    def test_no_call_budget_no_new_key(self):
+        manager = _manager()
+        s = _settings(
+            manager._get_invoke_kwargs("a-std", sampling_override={"temperature": 0.3})
+        )
+        assert "thinking_token_budget" not in (s.extra_body or {})
+
 
 # ---------------------------------------------------------------------------
 # (e) wait_for ceiling coupling
@@ -359,8 +395,8 @@ class TestConversationBudget:
     """run_conversation invokes agents without call-time settings, so the
     model budget must ride on a conversation-scoped copy of each agent."""
 
-    def _resolve(self, agent_ids):
-        manager = _manager()
+    def _resolve(self, agent_ids, config=None):
+        manager = SKAgentManager(config or _config())
         _run(manager._init_model_pool())
         runner = ConversationRunner(
             manager.config, manager._sk_agents, manager._get_or_create_agent
@@ -384,10 +420,45 @@ class TestConversationBudget:
             "chat_template_kwargs": {"thinking_budget": 2048},
         }
 
-    def test_undeclared_model_keeps_the_shared_agent(self):
-        manager, (agent,) = self._resolve(["a-std"])
+    def test_thinking_model_without_fields_keeps_the_shared_agent(self):
+        config = _config()
+        config.get_model("m-std").thinking = True
+        manager, (agent,) = self._resolve(["a-std"], config)
         assert agent is manager._sk_agents["a-std"]
         assert agent.arguments is None
+
+    def test_non_thinking_model_sends_the_flag(self):
+        """roo-extensions#5514: `thinking: false` was honoured by call_agent
+        only. A conversation turn went out without the flag, the model reasoned
+        up to its output ceiling and answered nothing."""
+        manager, (agent,) = self._resolve(["a-std"])
+        service, s = _run(
+            agent._get_chat_completion_service_and_settings(
+                agent.kernel, agent._merge_arguments(None)
+            )
+        )
+        assert service.service_id == "m-std"
+        assert s.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+        assert s.max_tokens is None  # no ceiling the model did not declare
+        shared = manager._sk_agents["a-std"]
+        assert agent is not shared
+        assert shared.arguments is None
+
+    def test_flag_is_merged_with_the_declared_kwargs(self):
+        config = _config()
+        config.get_model("m-budget").thinking = False
+        manager, (agent,) = self._resolve(["a-budget"], config)
+        (s,) = agent.arguments.execution_settings.values()
+        assert s.max_tokens == 8000
+        assert s.extra_body == {
+            "top_k": 50,
+            "chat_template_kwargs": {
+                "thinking_budget": 2048,
+                "enable_thinking": False,
+            },
+        }
+        declared = manager.config.get_model("m-budget").extra_body
+        assert "enable_thinking" not in declared["chat_template_kwargs"]
 
     def test_shared_agent_is_not_mutated(self):
         manager, (agent,) = self._resolve(["a-budget"])

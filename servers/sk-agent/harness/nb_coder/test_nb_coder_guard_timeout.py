@@ -277,3 +277,35 @@ def test_a_prefix_eats_the_head_of_the_output_never_its_verdict():
     assert nbci._tail_with_prefix("", "abc") == "abc"
     assert nbci._tail_with_prefix(prefix, "") == prefix
     assert len(nbci._tail_with_prefix("x" * 500, out)) == 400      # never raises, never overflows
+
+
+def test_the_guards_run_side_by_side_and_keep_their_order(monkeypatch, tmp_path):
+    """22/12: nine drivers of fourteen sat in stage 5. Each guard waits here for the other
+    two to have started: one after the other, the first one would never finish."""
+    code = ("import pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "end = time.monotonic() + 60\n"
+            "while len(list(pathlib.Path('.').glob('g?'))) < 3:\n"
+            "    assert time.monotonic() < end, 'alone'\n"
+            "    time.sleep(0.05)\n"
+            "print(sys.argv[1]); sys.exit(int(sys.argv[2]))\n")
+    monkeypatch.setattr(nbci, "GUARDS", tuple(
+        (f"n{i}", ["-c", code, f"g{i}", str(i)]) for i in range(3)))
+    rows = nbci.replay_guards(tmp_path)
+    assert [(r["guard"], r["rc"], r["tail"].strip()) for r in rows] == [
+        ("n0", 0, "g0"), ("n1", 1, "g1"), ("n2", 2, "g2")]
+    assert nbci.red_guards(rows) == ["n1", "n2"]
+    assert all(r["elapsed_s"] >= 0 for r in rows)
+
+
+def test_the_warm_up_reads_what_the_organs_open_and_changes_nothing(tmp_path):
+    wanted = ("scripts/notebook_tools/twin_pairs.d/a/0001.yaml", "MyIA.AI.Notebooks/x/A.ipynb",
+              "MyIA.AI.Notebooks/x/README.md", "translations/t.csv")
+    for rel in (*wanted, "MyIA.AI.Notebooks/x/figure.png", "other/B.ipynb"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+    assert nbci.warm_worktree(tmp_path)["files"] == len(wanted)
+    assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before
+    assert nbci.warm_worktree(tmp_path / "absent")["files"] == 0

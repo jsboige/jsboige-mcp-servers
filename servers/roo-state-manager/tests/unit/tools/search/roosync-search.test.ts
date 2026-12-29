@@ -7,7 +7,7 @@
  * Framework: Vitest
  */
 
-import { roosyncSearchTool, handleRooSyncSearch } from '../../../../src/tools/search/roosync-search.tool.js';
+import { roosyncSearchTool, handleRooSyncSearch, maskSearchResult } from '../../../../src/tools/search/roosync-search.tool.js';
 import { _resetEmbeddingCircuitBreaker, INFRASTRUCTURE_ERROR_MODES } from '../../../../src/tools/search/search-semantic.tool.js';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -523,6 +523,78 @@ describe('roosync_search - CONS-11', () => {
             const searchCall = mockQdrantClient.query.mock.calls[0][1];
             // #3043: diversify-by-task over-fetches by 3 → effectiveLimit = 50*3
             expect(searchCall.limit).toBe(50 * 3);
+        });
+    });
+
+    describe('secrets are masked at the exit (roo-extensions#5699)', () => {
+        // Built at runtime: a literal would be a finding for the secret scan.
+        const fakeToken = `gh${'p'}_${'a1B2'.repeat(10)}`;
+
+        it('semantic: the hit and its neighbouring turns come out masked, the JSON stays valid', async () => {
+            const turn = (index: number, content: string) => ({
+                payload: { task_id: 'task-1', message_index: index, chunk_index: 1, role: 'user', content }
+            });
+            mockQdrantClient.query.mockResolvedValue([{
+                id: 'chunk-1',
+                score: 0.95,
+                payload: {
+                    ...turn(5, `the hit carries "${fakeToken}" between quotes`).payload,
+                    chunk_type: 'message_exchange',
+                    workspace: 'test-workspace',
+                    task_title: 'Test Task',
+                    host_os: 'test-host-os'
+                }
+            }]);
+            const scroll = vi.fn().mockResolvedValue({
+                points: [turn(4, `before: ${fakeToken}`), turn(6, `{"api_key": "${fakeToken}"}`)]
+            });
+            (mockQdrantClient as any).scroll = scroll;
+            try {
+                const result = await handleRooSyncSearch(
+                    { action: 'semantic', search_query: 'hello', workspace: 'test-workspace' },
+                    conversationCache, ensureCacheFreshCallback, fallbackHandler
+                );
+                const text = (result.content[0] as any).text;
+                expect(text).not.toContain(fakeToken);
+                const [hit] = JSON.parse(text).results;
+                expect(JSON.stringify(hit.conversation_context.before_turn)).toContain('<redacted');
+                expect(JSON.stringify(hit.conversation_context.after_turn)).toContain('<redacted');
+                expect(text.match(/<redacted/g)!.length).toBeGreaterThanOrEqual(3);
+            } finally {
+                delete (mockQdrantClient as any).scroll;
+            }
+        });
+
+        it('text: a plain block and a JSON block are masked; the flags of the result are kept', async () => {
+            mockTextFallback.mockResolvedValue({
+                isError: false,
+                content: [
+                    { type: 'text', text: `plain ${fakeToken}` },
+                    // The value ends the string: on the serialized text, the pattern
+                    // would take the closing quote with it.
+                    { type: 'text', text: JSON.stringify({ total: 1, results: [{ snippet: `API_KEY=${'zz91'.repeat(4)}` }] }) }
+                ]
+            });
+            const result = await handleRooSyncSearch(
+                { action: 'text', search_query: 'hello' },
+                conversationCache, ensureCacheFreshCallback, fallbackHandler
+            );
+            expect(result.isError).toBe(false);
+            expect(JSON.stringify(result)).not.toContain(fakeToken);
+            expect((result.content[0] as any).text).toBe('plain <redacted-gh>');
+            const parsed = JSON.parse((result.content[1] as any).text);
+            expect(parsed.total).toBe(1);
+            expect(parsed.results[0].snippet).toBe('API_KEY=<redacted>');
+        });
+
+        it('nothing to mask, or already masked: the result is returned as it is', () => {
+            const clean: CallToolResult = {
+                content: [
+                    { type: 'text', text: JSON.stringify({ snippet: 'commit a9f085545aeef814bce42c37205be228c41b97cd', tokens: 12345678 }) },
+                    { type: 'text', text: 'Bearer <redacted> and <redacted-gh>' }
+                ]
+            };
+            expect(maskSearchResult(clean)).toBe(clean);
         });
     });
 });

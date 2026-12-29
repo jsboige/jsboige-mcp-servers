@@ -54,7 +54,8 @@ vi.mock('../../../src/utils/shared-state-path.js', () => ({
 }));
 
 // message-helpers
-vi.mock('../../../src/utils/message-helpers.js', () => ({
+vi.mock('../../../src/utils/message-helpers.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/utils/message-helpers.js')>()),
   getLocalMachineId: () => mockGetLocalMachineId(),
 }));
 
@@ -453,8 +454,10 @@ describe('sendStructuredMentionNotificationsAsync', () => {
 
   it('should log at debug level for self-block errors (Auto-message interdit)', async () => {
     mockSendMessage.mockRejectedValue(new Error('Auto-message interdit: blocked'));
+    // #5411 — the author's own workspace is now skipped before the send, so the
+    // refusal can only come back for a target that still reaches MessageManager.
     const targets: UserId[] = [
-      { machineId: 'myia-ai-01', workspace: 'roo-extensions' },
+      { machineId: 'myia-ai-01', workspace: 'nanoclaw' },
     ];
     await sendStructuredMentionNotificationsAsync(
       fromUserId, 'msg-s6', targets, 'workspace-roo-extensions', 'Self test'

@@ -12,9 +12,10 @@
 import { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
 
 // Import des handlers existants
-import { searchTasksByContentTool, SearchTasksByContentArgs, extractSemanticErrorMode, INFRASTRUCTURE_ERROR_MODES } from './search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, extractSemanticErrorMode, INFRASTRUCTURE_ERROR_MODES, TEXT_FALLBACK_NOT_ABSENCE } from './search-semantic.tool.js';
 import { handleSearchTasksSemanticFallback, SearchFallbackArgs } from './search-fallback.tool.js';
 import { failureComponent } from './search-error-classifier.js';
 
@@ -86,7 +87,7 @@ export const roosyncSearchTool: Tool = {
             action: {
                 type: 'string',
                 enum: ['semantic', 'text', 'diagnose'],
-                description: 'Action: semantic (Qdrant vector search over message content), text (cache search: titles and first instructions; message content only for tasks loaded in full, so 0 results is not absence), diagnose (index health)'
+                description: 'Action: semantic (Qdrant vector search over message content; when the embedding or vector backend is down the call degrades to text and the response LEADS with a "⚠️ SEMANTIC DEGRADED" banner, payload fallback_used: true), text (cache search: titles and first instructions; message content only for tasks loaded in full, so 0 results is not absence), diagnose (index health)'
             },
             search_query: {
                 type: 'string',
@@ -161,10 +162,54 @@ export const roosyncSearchTool: Tool = {
 };
 
 /**
- * Handler unifié pour roosync_search
- * Dispatche vers le handler approprié selon l'action
+ * Masks secrets in a search result, at the one exit of the tool.
+ *
+ * The write side masks what it indexes (`sanitizePayload`, ms#822), but a chunk
+ * indexed before that still carries its original text, and the text fallback
+ * never goes through the index. Same masker as the dashboards and the messages;
+ * text that was masked when it was indexed comes out unchanged.
+ *
+ * A JSON block is masked value by value: on the serialized text, a pattern that
+ * accepts an optional quote would take the closing one and break the JSON.
+ */
+export function maskSearchResult(result: CallToolResult): CallToolResult {
+    if (!Array.isArray(result?.content)) return result;
+    const mask = createPublicationMasker();
+    let masked = false;
+    const content = result.content.map(item => {
+        if (item.type !== 'text' || typeof item.text !== 'string') return item;
+        let text: string;
+        try {
+            let changed = false;
+            const parsed = JSON.parse(item.text, (_key, value) => {
+                if (typeof value !== 'string') return value;
+                const out = mask(value);
+                if (out !== value) changed = true;
+                return out;
+            });
+            if (!changed) return item;
+            text = JSON.stringify(parsed, null, item.text.includes('\n') ? 2 : undefined);
+        } catch {
+            text = mask(item.text);
+            if (text === item.text) return item;
+        }
+        masked = true;
+        return { ...item, text };
+    });
+    return masked ? { ...result, content } : result;
+}
+
+/**
+ * Handler unifié pour roosync_search : dispatche, puis masque la sortie.
  */
 export async function handleRooSyncSearch(
+    ...params: Parameters<typeof dispatchRooSyncSearch>
+): Promise<CallToolResult> {
+    return maskSearchResult(await dispatchRooSyncSearch(...params));
+}
+
+/** Dispatche vers le handler approprié selon l'action. */
+async function dispatchRooSyncSearch(
     args: RooSyncSearchArgs,
     conversationCache: Map<string, StoredConversation>,
     ensureCacheFreshCallback: (args?: { workspace?: string }) => Promise<boolean>,
@@ -305,10 +350,12 @@ export async function handleRooSyncSearch(
             // failed — Qdrant is not the embeddings lane, and the banner must not send
             // the operator there. Same distinction `diagnose` draws through
             // `qdrant_connection` / `openai_connection`.
+            // #5823: the banner also says that an empty or off-topic text page is not
+            // absence — the text fallback matches titles and first instructions only.
             const isInfrastructureMode = semanticErrorMode !== null
                 && INFRASTRUCTURE_ERROR_MODES.has(semanticErrorMode);
             const failedComponent = failureComponent(semanticErrorMode);
-            const degradedWarning = isInfrastructureMode
+            const degradedWarning = (isInfrastructureMode
                 // #4880: a SLOW Qdrant is not an unreachable one — the banner said
                 // "unreachable" while diagnose measured qdrant_connection: success
                 // and /healthz answered in 20 ms (ai-01 23/11).
@@ -331,7 +378,8 @@ export async function handleRooSyncSearch(
                       'Run roosync_search(action: "diagnose") to inspect the backend state.')
                 : `⚠️ SEMANTIC DEGRADED — semantic search failed with an UNCLASSIFIED error (${semanticErrorMode ?? 'unknown mode'}): ` +
                   'results are TEXT search only and the failure is NOT attributable to a backend outage. ' +
-                  'Run roosync_search(action: "diagnose") and report the mode.';
+                  'Run roosync_search(action: "diagnose") and report the mode.')
+                + TEXT_FALLBACK_NOT_ABSENCE;
 
             // Enrich the structured block wherever a fallback warning placed it.
             const content = [...(textResult.content ?? [])];

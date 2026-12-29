@@ -484,6 +484,7 @@ def test_prose_anchor_excuses_the_twins_own_stock(tmp_path):
     g = nbcd.prose_anchor_gate(repo, src, built)
     assert g["ok"] is True and g["detail"]["flagged"] == 0
     assert g["detail"]["source_flagged"] == 1
+    assert len(g["detail"]["inherited"]) == 1 and "cellule 1" in g["detail"]["inherited"][0]     # said, not blocked
 
 
 def test_prose_anchor_excuses_the_same_sentence_moved(tmp_path):

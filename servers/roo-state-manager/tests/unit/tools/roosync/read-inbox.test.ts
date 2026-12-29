@@ -145,7 +145,9 @@ describe('roosync_read_inbox - Inbox vide', () => {
     }));
 
     // Inclure 'default' car read_inbox.ts utilise 'import os from "os"' (default import)
-    const osMock = { hostname: vi.fn().mockReturnValue('test-machine'), tmpdir: vi.fn().mockReturnValue('/tmp') };
+    // #5789 — le logger écrit sous tmpdir() : '/tmp' désigne <lecteur>:\tmp sous Windows.
+    const realTmp = (await vi.importActual<typeof import('os')>('os')).tmpdir();
+    const osMock = { hostname: vi.fn().mockReturnValue('test-machine'), tmpdir: vi.fn().mockReturnValue(realTmp) };
     vi.doMock('os', () => ({ default: osMock, ...osMock }));
 
     const module = await import('../../../../src/tools/roosync/read_inbox.js');
@@ -203,7 +205,9 @@ describe('roosync_read_inbox - Couverture icônes et troncature', () => {
     }));
 
     // Inclure 'default' car read_inbox.ts utilise 'import os from "os"' (default import)
-    const osMock = { hostname: vi.fn().mockReturnValue('test-machine'), tmpdir: vi.fn().mockReturnValue('/tmp') };
+    // #5789 — le logger écrit sous tmpdir() : '/tmp' désigne <lecteur>:\tmp sous Windows.
+    const realTmp = (await vi.importActual<typeof import('os')>('os')).tmpdir();
+    const osMock = { hostname: vi.fn().mockReturnValue('test-machine'), tmpdir: vi.fn().mockReturnValue(realTmp) };
     vi.doMock('os', () => ({ default: osMock, ...osMock }));
 
     const module = await import('../../../../src/tools/roosync/read_inbox.js');

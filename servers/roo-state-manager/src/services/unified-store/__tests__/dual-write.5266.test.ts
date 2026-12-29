@@ -95,7 +95,7 @@ describe('dualWriteConversationToStore — #5266 file order', () => {
     vi.unstubAllEnvs();
     clearUnifiedStoreEnv();
     vi.spyOn(console, 'info').mockImplementation(() => {});
-    rowsSpy = vi.spyOn(NullUnifiedStoreWriter.prototype, 'upsertMessages').mockResolvedValue(undefined);
+    rowsSpy = vi.spyOn(NullUnifiedStoreWriter.prototype, 'upsertMessages').mockResolvedValue({ ok: true, reason: 'written' });
   });
 
   afterEach(() => {

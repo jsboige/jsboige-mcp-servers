@@ -25,9 +25,9 @@
  *  - the LEASE stays fresh through a pass longer than the steal window
  *    (mid-run renewal), and a mid-run steal disarms the loop at pass settle.
  */
-import { describe, test, expect, afterAll, afterEach } from 'vitest';
+import { describe, test, expect, afterAll, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync } from 'fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import type { QdrantLike } from '../supplement-index.js';
@@ -37,12 +37,19 @@ import {
 	readWsRefreshState,
 	readGitHead,
 	startWsRefreshLoop,
+	startWsRefreshLoopWithRetry,
 	stopWsRefreshLoop,
 	isWsRefreshLoopRunning,
 	wsRefreshBackoffSeconds,
+	wsRefreshDegradedMessageId,
+	WS_REFRESH_DEGRADED_AFTER_FAILURES,
 	tryAcquireWsRefreshLease,
+	tryTakeOverWsRefreshLease,
 	releaseWsRefreshLeaseIfOurs,
+	isWsRefreshLeaseStale,
+	WS_REFRESH_LEASE_STALE_MS,
 	type WsRefreshCheckDeps,
+	type WsRefreshSignal,
 } from '../ws-refresh-loop.js';
 
 const PREFIX = 'd:\\test\\ws';
@@ -341,6 +348,45 @@ describe('checkWsRefreshOnce — bookkeeping', () => {
 		expect(result.state.last_error).toMatch(/doc\.md/);
 	});
 
+	// #5655: the writer says 'success' when every block it PLANNED landed, even
+	// when the per-pass cap left files out (984 files, 12 indexed, truncated).
+	test('a TRUNCATED pass does not advance indexed_head and goes on at the next tick', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const reports = [
+			syntheticReport({ truncated: true, files_indexed: 12 }),
+			syntheticReport({ truncated: true, files_indexed: 12 }),
+			syntheticReport({ files_indexed: 4 }),
+		];
+		const deps: WsRefreshCheckDeps = { ...fx.deps, runWriter: async () => reports.shift()! };
+		const first = await checkWsRefreshOnce(deps);
+		expect(first.reason).toBe('truncated');
+		expect(first.state.indexed_head).toBeNull();
+		expect(first.state.consecutive_failures).toBe(0);
+		expect(first.state.retry_not_before_ms).toBe(0);
+		expect(readWsRefreshState(fx.statePath)?.last_run).toMatchObject({ status: 'success', truncated: true });
+		const second = await checkWsRefreshOnce(deps);
+		expect(second.reason).toBe('truncated');
+		const third = await checkWsRefreshOnce(deps);
+		expect(third.reason).toBe('refreshed');
+		expect(third.state.indexed_head).toBe('a'.repeat(40));
+		expect(third.state.last_run?.truncated).toBeUndefined();
+		expect((await checkWsRefreshOnce(deps)).reason).toBe('unchanged');
+	});
+
+	test('a pass cut short with NO file indexed is a failure with a backoff, never an endless loop', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const deps: WsRefreshCheckDeps = {
+			...fx.deps,
+			runWriter: async () => syntheticReport({ truncated: true, files_indexed: 0, points_written: 0 }),
+		};
+		const result = await checkWsRefreshOnce(deps);
+		expect(result.reason).toBe('run-failed');
+		expect(result.state.indexed_head).toBeNull();
+		expect(result.state.last_run?.status).toBe('failed');
+		expect(result.state.last_error).toMatch(/more blocks than one pass allows/);
+		expect((await checkWsRefreshOnce(deps)).reason).toBe('backoff');
+	});
+
 	test('no HEAD (not a git workspace) stays idle and never calls the writer', async () => {
 		const fx = unitFixture({ head: null });
 		let calls = 0;
@@ -386,6 +432,205 @@ describe('wsRefreshBackoffSeconds', () => {
 		// The 1 h cap binds once 16× poll exceeds it.
 		expect(wsRefreshBackoffSeconds(4, 600)).toBe(3600);
 		expect(wsRefreshBackoffSeconds(9, 3600)).toBe(3600);
+	});
+
+	test('the degraded threshold sits past a blip: 11 failures back off for 4 h 44 min at poll 120 s', () => {
+		let total = 0;
+		for (let failures = 1; failures < WS_REFRESH_DEGRADED_AFTER_FAILURES; failures++) {
+			total += wsRefreshBackoffSeconds(failures, 120);
+		}
+		expect(total).toBe(4 * 3600 + 44 * 60);
+	});
+});
+
+// ── Unit: the degraded signal (roo-extensions#5443) ───────────────────────────
+
+describe('checkWsRefreshOnce — degraded signal (roo-extensions#5443)', () => {
+	const HEAD = 'a'.repeat(40);
+	const N = WS_REFRESH_DEGRADED_AFTER_FAILURES;
+
+	const failing: WsRefreshCheckDeps['runWriter'] = async () =>
+		syntheticReport({ status: 'failed', files_failed: [{ path: 'doc.md', error: 'embedding endpoint unreachable' }] });
+	const poisoning: WsRefreshCheckDeps['runWriter'] = async () =>
+		syntheticReport({ status: 'partial', files_failed: [{ path: 'doc.md', error: 'batch 1/2 failed (embedding timeout)' }] });
+
+	/** A controllable clock; every post is recorded with the state file AS READ at post time. */
+	function signalFixture(runWriter: WsRefreshCheckDeps['runWriter']) {
+		const fx = unitFixture({ head: HEAD });
+		let ms = Date.UTC(2026, 11, 17, 18, 0, 0);
+		let refusePosts = false;
+		const posted: Array<WsRefreshSignal & { onDisk: ReturnType<typeof readWsRefreshState> }> = [];
+		fx.deps.runWriter = runWriter;
+		fx.deps.now = () => ({ iso: new Date(ms).toISOString(), ms });
+		fx.deps.signal = async (signal) => {
+			posted.push({ ...signal, onDisk: readWsRefreshState(fx.statePath) });
+			if (refusePosts) throw new Error('dashboard store unreachable');
+		};
+		return {
+			...fx,
+			posted,
+			refuse: (on: boolean) => { refusePosts = on; },
+			advance: (seconds: number) => { ms += seconds * 1000; },
+		};
+	}
+
+	/** N failing checks, each past the previous backoff; the clock is NOT advanced after the last one. */
+	async function failNTimes(fx: ReturnType<typeof signalFixture>, times: number) {
+		for (let i = 0; i < times; i++) {
+			if (i > 0) fx.advance(2_000);
+			await checkWsRefreshOnce(fx.deps);
+		}
+	}
+
+	test('below the threshold nothing is posted and no escalation is recorded', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N - 1);
+		expect(fx.posted).toEqual([]);
+		const persisted = readWsRefreshState(fx.statePath)!;
+		expect(persisted.consecutive_failures).toBe(N - 1);
+		expect(persisted.degraded_escalation).toBeNull();
+	});
+
+	test('the Nth consecutive failure posts [DEGRADED], its id already on disk', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded']);
+		const degraded = fx.posted[0];
+		expect(degraded.state.consecutive_failures).toBe(N);
+		// Persisted BEFORE the post: a crash here retries under the same id.
+		expect(degraded.onDisk?.degraded_escalation).toEqual({
+			message_id: degraded.messageId,
+			degraded_posted_at: null,
+			repaired_posted_at: null,
+		});
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toEqual({
+			message_id: degraded.messageId,
+			degraded_posted_at: expect.any(String),
+			repaired_posted_at: null,
+		});
+	});
+
+	test("a 'partial' run counts: a poison file blocking every refresh escalates too", async () => {
+		const fx = signalFixture(poisoning);
+		await failNTimes(fx, N);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded']);
+	});
+
+	test('a refused post is retried on the next backoff tick under the same id, and never re-posted once landed', async () => {
+		const fx = signalFixture(failing);
+		fx.refuse(true);
+		await failNTimes(fx, N);
+		expect(fx.posted).toHaveLength(1);
+		const openedId = fx.posted[0].messageId;
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toMatchObject({ message_id: openedId, degraded_posted_at: null });
+		expect(fx.logs.at(-1)).toMatch(/degraded signal not posted/);
+		// Still failing, still inside the backoff: the next tick retries the post.
+		fx.refuse(false);
+		const retry = await checkWsRefreshOnce(fx.deps);
+		expect(retry.reason).toBe('backoff');
+		expect(fx.posted.map((p) => [p.kind, p.messageId])).toEqual([['degraded', openedId], ['degraded', openedId]]);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toMatchObject({ message_id: openedId, degraded_posted_at: expect.any(String) });
+		// Further failing ticks do not post again.
+		fx.advance(2_000);
+		await checkWsRefreshOnce(fx.deps);
+		expect(fx.posted).toHaveLength(2);
+	});
+
+	test('the first full success posts a [REPAIRED] carrying the same id, clears the escalation, and a later episode opens a new id', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N);
+		const degradedId = fx.posted[0].messageId;
+		fx.deps.runWriter = async () => syntheticReport();
+		fx.advance(2_000);
+		const repaired = await checkWsRefreshOnce(fx.deps);
+		expect(repaired.reason).toBe('refreshed');
+		expect(fx.posted.map((p) => [p.kind, p.messageId])).toEqual([['degraded', degradedId], ['repaired', degradedId]]);
+		expect(fx.posted[1].state.last_run?.status).toBe('success');
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+		// Next episode: a new commit fails again → a second [DEGRADED], under a NEW id.
+		fx.deps.runWriter = failing;
+		fx.setHead('b'.repeat(40));
+		await failNTimes(fx, N);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded', 'repaired', 'degraded']);
+		expect(fx.posted[2].messageId).not.toBe(degradedId);
+	});
+
+	test('a refused [REPAIRED] post is retried on the next (unchanged) tick', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N);
+		fx.deps.runWriter = async () => syntheticReport();
+		fx.refuse(true);
+		fx.advance(2_000);
+		await checkWsRefreshOnce(fx.deps);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded', 'repaired']);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toMatchObject({ repaired_posted_at: null });
+		expect(fx.logs.at(-1)).toMatch(/repaired signal not posted/);
+		fx.refuse(false);
+		const retry = await checkWsRefreshOnce(fx.deps);
+		expect(retry.reason).toBe('unchanged');
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded', 'repaired', 'repaired']);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+	});
+
+	test('recovered before the [DEGRADED] landed: closed silently, no orphan [REPAIRED]', async () => {
+		const fx = signalFixture(failing);
+		fx.refuse(true);
+		await failNTimes(fx, N);
+		fx.refuse(false);
+		fx.deps.runWriter = async () => syntheticReport();
+		fx.advance(2_000);
+		await checkWsRefreshOnce(fx.deps);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded']);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+	});
+
+	test('a state file left by an older build escalates on its very first tick, even in backoff', async () => {
+		// The 10-15/12 incident's shape: 99 failures, no escalation record, an hour of backoff left.
+		const fx = signalFixture(failing);
+		writeFileSync(fx.statePath, JSON.stringify({
+			workspace_root: fx.deps.workspaceRoot,
+			writer: fx.deps.writer,
+			poll_seconds: 120,
+			indexed_head: '0'.repeat(40),
+			last_run: null,
+			last_error: 'run failed: fetch failed',
+			consecutive_failures: 99,
+			// Half an hour after the fixture clock starts (18:00:00Z) — deterministic backoff.
+			retry_not_before_ms: Date.UTC(2026, 11, 17, 18, 30, 0),
+			announced_delay_s: null,
+			last_refresh_ms: null,
+			updated_at: '2026-12-10T23:59:18.000Z',
+		}));
+		const result = await checkWsRefreshOnce(fx.deps);
+		expect(result.reason).toBe('backoff');
+		expect(result.ran).toBe(false);
+		expect(fx.posted.map((p) => [p.kind, p.state.consecutive_failures])).toEqual([['degraded', 99]]);
+	});
+
+	test('without a signal sink no escalation is recorded', async () => {
+		const fx = unitFixture({ head: HEAD });
+		let ms = Date.UTC(2026, 11, 17, 18, 0, 0);
+		const deps: WsRefreshCheckDeps = { ...fx.deps, runWriter: failing, now: () => ({ iso: new Date(ms).toISOString(), ms }) };
+		for (let i = 0; i < N; i++) {
+			ms += 2_000_000;
+			await checkWsRefreshOnce(deps);
+		}
+		expect(readWsRefreshState(fx.statePath)!.consecutive_failures).toBe(N);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+	});
+});
+
+describe('wsRefreshDegradedMessageId', () => {
+	test('is dashboard-messageId safe, bounded, and unique per episode', () => {
+		const id = wsRefreshDegradedMessageId('myia-ai-01:2025-Epita-Intelligence-Symbolique', '2026-12-17T18:00:00.123Z');
+		expect(id).toBe('ws-refresh-degraded-myia-ai-01:2025-epita-intelligence-symbolique-20261217T180000Z');
+		expect(id.length).toBeLessThanOrEqual(128);
+		expect(wsRefreshDegradedMessageId('myia-ai-01:CoursIA', '2026-12-17T18:00:00.123Z')).not.toBe(
+			wsRefreshDegradedMessageId('myia-ai-01:CoursIA', '2026-12-18T18:00:00.123Z'));
+		// Spaces, accents and an over-long name still yield a safe, bounded slug.
+		const odd = wsRefreshDegradedMessageId('myia-po-2025:Mon Projet Été ' + 'x'.repeat(200), '2026-12-17T18:00:00.123Z');
+		expect(odd).toMatch(/^[A-Za-z0-9._:-]+$/);
+		expect(odd.length).toBeLessThanOrEqual(128);
 	});
 });
 
@@ -522,39 +767,186 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(existsSync(leasePath)).toBe(false);
 	});
 
+	test('failed renewal leaves the previous complete lease intact', () => {
+		const leasePath = tempLeasePath();
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(true);
+		const previous = readFileSync(leasePath, 'utf8');
+		mkdirSync(`${leasePath}.${process.pid}.tmp`); // a temporary-file write must fail
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
+		expect(readFileSync(leasePath, 'utf8')).toBe(previous);
+	});
+
 	test('a live foreign holder blocks the acquire — the second PROCESS does not start', () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
 	});
 
-	test('a DEAD holder is stolen before the stale threshold (PID probe accelerator)', () => {
+	test('retry waits with bounded jitter and stop cancels the pending retry', async () => {
 		const leasePath = tempLeasePath();
-		// 4194303 = pid_max-ish, nobody alive holds it; if the platform ever
-		// recycles it, the stale path below still covers the case.
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 42);
+		const retryCancel = vi.fn();
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), retrySchedule, retryCancel,
+		});
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
+		const delay = retrySchedule.mock.calls[0][1];
+		expect(delay).toBeGreaterThanOrEqual(15_000);
+		expect(delay).toBeLessThanOrEqual(30_000);
+		expect(isWsRefreshLoopRunning()).toBe(false);
+		expect(() => startWsRefreshLoop({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, runWriter: async () => syntheticReport(),
+		})).toThrow(/already active/);
+		controller.stop();
+		expect(retryCancel).toHaveBeenCalledWith(42);
+		retrySchedule.mock.calls[0][0](); // cancelled callback arriving late
+		await Promise.resolve();
+		expect(isWsRefreshLoopRunning()).toBe(false);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	test('retry starts exactly one loop when the foreign holder leaves', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 42);
+		const pollSchedule = vi.fn(() => 1);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), retrySchedule, schedule: pollSchedule,
+		});
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
 		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
+		retrySchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(isWsRefreshLoopRunning()).toBe(true));
+		expect(pollSchedule).toHaveBeenCalledOnce();
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
+		controller.stop();
+		expect(existsSync(leasePath)).toBe(false);
+	});
+
+	test('an armed loop retries after losing its lease', async () => {
+		const leasePath = tempLeasePath();
+		const pollSchedule = vi.fn((_fn: () => void, _ms: number) => 1);
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 2);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), schedule: pollSchedule, retrySchedule,
+		});
+		expect(isWsRefreshLoopRunning()).toBe(true);
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
+		pollSchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
+		expect(isWsRefreshLoopRunning()).toBe(false);
+		controller.stop();
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	test('stopping during takeover leaves no late loop or lease', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
+		const pollSchedule = vi.fn(() => 1);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), schedule: pollSchedule,
+		});
+		controller.stop();
+		expect(() => startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, runWriter: async () => syntheticReport(),
+		})).toThrow(/already active/);
+		await vi.waitFor(() => expect(existsSync(leasePath)).toBe(false));
+		expect(pollSchedule).not.toHaveBeenCalled();
+		expect(isWsRefreshLoopRunning()).toBe(false);
+	});
+
+	test('a dead holder is only taken over via the serialized path', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
+		const logs: string[] = [];
+		expect(await tryTakeOverWsRefreshLease({ leasePath, log: (m) => logs.push(m) })).toBe(true);
+		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
+		// The journal names the case with the probe's own word.
+		expect(logs.join('\n')).toContain('reason=dead-holder');
+	});
+
+	test('serialized takeover rechecks dead and living holders', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(false);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(true);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
 	});
 
-	test('a STALE holder (alive but silent past the threshold) is stolen, with read-back', () => {
+	test('a living foreign holder with a FRESH lease (under the stale threshold) is never stolen', () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
-		// The steal re-wrote the holder — it is ours now.
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
 		const holder = JSON.parse(readFileSync(leasePath, 'utf8'));
-		expect(holder.pid).toBe(process.pid);
+		expect(holder.pid).toBe(foreignLivePid());
 	});
 
-	test('an unparseable lease is abandoned only past the threshold (fail-closed under it)', () => {
+	/**
+	 * The PID probe alone cannot decide: `isProcessAlive` proves that SOME
+	 * process holds the PID, not that it wrote the lock, and PIDs are
+	 * recycled. A lease left by a crashed writer whose PID was later reused
+	 * wedged the loop FOREVER — the probe said "alive", the takeover refused,
+	 * and the retry controller retried every 15-30 s without a pass ever
+	 * running. The heartbeat age is the net the probe cannot replace.
+	 */
+	test('a RECYCLED pid whose lease is stale is taken over', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, {
+			pid: foreignLivePid(), // alive…
+			timestamp: Date.now() - (WS_REFRESH_LEASE_STALE_MS + 60_000), // …but not renewing
+		});
+		const logs: string[] = [];
+		expect(await tryTakeOverWsRefreshLease({ leasePath, log: (m) => logs.push(m) })).toBe(true);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
+		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
+		// A living holder whose lease expired is NOT the dead-holder case: the
+		// journal says so in the probe's own word.
+		expect(logs.join('\n')).toContain('reason=stale-live-holder');
+	});
+
+	test('a living holder just UNDER the stale threshold is still never stolen', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, {
+			pid: foreignLivePid(),
+			timestamp: Date.now() - (WS_REFRESH_LEASE_STALE_MS - 60_000),
+		});
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(false);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	test('isWsRefreshLeaseStale: a non-finite timestamp proves nothing (fail-closed)', () => {
+		expect(isWsRefreshLeaseStale(null)).toBe(false);
+		expect(isWsRefreshLeaseStale({ timestamp: Number.NaN })).toBe(false);
+		expect(isWsRefreshLeaseStale({ timestamp: 0 })).toBe(false);
+		expect(isWsRefreshLeaseStale({ timestamp: Date.now() - WS_REFRESH_LEASE_STALE_MS - 1 })).toBe(true);
+		expect(isWsRefreshLeaseStale({ timestamp: Date.now() })).toBe(false);
+	});
+
+	test('an unparseable lease is never stolen without proof the creator is dead', async () => {
 		const freshPath = tempLeasePath();
 		writeLease(freshPath, 'not json');
-		expect(tryAcquireWsRefreshLease({ leasePath: freshPath, staleMs: 60_000 })).toBe(false);
+		expect(tryAcquireWsRefreshLease({ leasePath: freshPath })).toBe(false);
 		expect(readFileSync(freshPath, 'utf8')).toBe('not json'); // untouched — fail-closed
 		const oldPath = tempLeasePath();
 		writeLease(oldPath, '');
 		utimesSync(oldPath, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
-		expect(tryAcquireWsRefreshLease({ leasePath: oldPath, staleMs: 60_000 })).toBe(true);
+		expect(tryAcquireWsRefreshLease({ leasePath: oldPath })).toBe(false);
+		expect(await tryTakeOverWsRefreshLease({ leasePath: oldPath })).toBe(false);
 	});
 
 	test('TWO LOOP INSTANCES sharing one lease: first runs, second PROCESS refused, release→third runs', () => {
@@ -744,7 +1136,7 @@ describe('host lease — mid-run renewal (ms#1782 review follow-up: a pass can o
 		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
 	});
 
-	test('stop() during a pass: a late-fired renewal never re-takes the released lease', async () => {
+	test('stop() during a pass keeps the lease and singleton until the writer settles', async () => {
 		const leasePath = tempLeasePath();
 		const pollQ: Array<() => void> = [];
 		const renewQ: Array<() => void> = [];
@@ -769,12 +1161,15 @@ describe('host lease — mid-run renewal (ms#1782 review follow-up: a pass can o
 		pollQ.shift()!(); // pass in flight, renewal armed
 		await new Promise((r) => setTimeout(r, 10));
 		loop.stop();
-		expect(existsSync(leasePath)).toBe(false); // released by stop
-		renewQ.shift()!(); // fires AFTER stop — must stay a no-op
+		expect(existsSync(leasePath)).toBe(true);
+		expect(isWsRefreshLoopRunning()).toBe(true);
+		renewQ.shift()!(); // heartbeat continues until the writer settles
 		await new Promise((r) => setTimeout(r, 5));
-		expect(existsSync(leasePath)).toBe(false); // NOT re-taken by a dead loop's ghost
+		expect(existsSync(leasePath)).toBe(true);
 		resolveWriter!();
 		await new Promise((r) => setTimeout(r, 5));
+		expect(existsSync(leasePath)).toBe(false);
+		expect(isWsRefreshLoopRunning()).toBe(false);
 	});
 });
 

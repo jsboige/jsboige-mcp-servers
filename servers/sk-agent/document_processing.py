@@ -216,7 +216,11 @@ def _pdf_has_text_layer(
         finally:
             doc.close()
     except Exception as e:
-        log.debug("PDF text-layer probe failed (%s); defaulting to non-textual", e)
+        # str(e), not e: a log record retaining the exception keeps the
+        # partially opened PyMuPDF document (and its file handle) alive.
+        log.debug(
+            "PDF text-layer probe failed (%s); defaulting to non-textual", str(e)
+        )
         return False
 
 
@@ -244,31 +248,41 @@ def _pdf_to_images(
     last_page = start_page + max_pages
 
     # Try PyMuPDF first (better quality control, matches GLM-V gradio implementation)
+    pymupdf_error: Exception | None = None
     try:
         import fitz  # PyMuPDF
 
         doc = fitz.open(pdf_path)
-        page_count = doc.page_count
+        try:
+            page_count = doc.page_count
 
-        # Clamp to actual pages
-        first_page = max(1, min(first_page, page_count))
-        last_page = min(last_page, page_count)
+            # Clamp to actual pages
+            first_page = max(1, min(first_page, page_count))
+            last_page = min(last_page, page_count)
 
-        for page_idx in range(first_page - 1, last_page):
-            page = doc[page_idx]
-            # Render page to image at DPI 180 (matches GLM-V gradio)
-            pix = page.get_pixmap(dpi=180)
-            img_data = pix.tobytes("png")  # PNG for lossless quality
-            images.append((img_data, "image/png"))
-            log.info("Converted PDF page %d to PNG (PyMuPDF, DPI=180)", page_idx + 1)
+            for page_idx in range(first_page - 1, last_page):
+                page = doc[page_idx]
+                # Render page to image at DPI 180 (matches GLM-V gradio)
+                pix = page.get_pixmap(dpi=180)
+                img_data = pix.tobytes("png")  # PNG for lossless quality
+                images.append((img_data, "image/png"))
+                log.info("Converted PDF page %d to PNG (PyMuPDF, DPI=180)", page_idx + 1)
 
-        doc.close()
-        log.info("Converted %d pages from PDF: %s", len(images), pdf_path)
-        return images
+            log.info("Converted %d pages from PDF: %s", len(images), pdf_path)
+            return images
+        finally:
+            # A PyMuPDF failure mid-render must not leak the open handle: on
+            # Windows it keeps the file locked, so the caller's temporary copy
+            # (#5928) could not be removed after the failing call.
+            doc.close()
     except ImportError:
         log.debug("PyMuPDF not available, trying pdf2image")
     except Exception as e:
-        log.warning("PyMuPDF failed: %s, trying pdf2image", e)
+        pymupdf_error = e
+        # str(e), not e: a log record retaining the exception keeps the
+        # partially opened PyMuPDF document (and its file handle) alive, so
+        # the caller's temporary copy (#5928) stays locked on Windows.
+        log.warning("PyMuPDF failed: %s, trying pdf2image", str(e))
 
     # Fallback to pdf2image
     try:
@@ -288,6 +302,14 @@ def _pdf_to_images(
         log.info("Converted %d pages from PDF: %s", len(images), pdf_path)
         return images
     except ImportError:
+        if pymupdf_error is not None:
+            # PyMuPDF is installed but failed on this file and pdf2image is not
+            # available as a fallback: surface the real PyMuPDF error instead
+            # of claiming both libraries are missing (#5928).
+            log.error(
+                "PyMuPDF failed and pdf2image unavailable: %s", str(pymupdf_error)
+            )
+            raise RuntimeError(f"PyMuPDF failed: {pymupdf_error}") from pymupdf_error
         log.error("Neither PyMuPDF nor pdf2image available for PDF conversion")
         raise RuntimeError(
             "PDF conversion requires PyMuPDF or pdf2image. "
@@ -724,6 +746,34 @@ def calculate_max_pages_for_tokens(
     return max(1, available // tokens_per_page)
 
 
+def _auto_mode_for(document_path: str) -> str:
+    """The mode ``auto`` resolves to for this document (#3389, #5938).
+
+    A PDF with a text layer is read as text (cheap, accurate, no vision
+    round-trip); a .docx without LibreOffice is read as text (python-docx
+    reads it directly, visual mode can only fail there, #5928); every other
+    document is read visually. Kept as the single decision point so the
+    extractor and the pre-resolution probe cannot drift.
+    """
+    suffix = Path(document_path).suffix.lower()
+    if suffix == ".pdf" and _pdf_has_text_layer(document_path):
+        return "text"
+    if suffix == ".docx" and _find_libreoffice() is None:
+        return "text"
+    return "visual"
+
+
+def document_auto_needs_vision(document_path: str) -> bool:
+    """Does auto mode read this document visually (#5938)?
+
+    Same decision as ``extract_document_pages`` in auto mode, but taken
+    BEFORE the agent is resolved: a textual document needs no vision, so it
+    must not be routed to a (possibly disabled) vision agent; a scanned one
+    must not land on an agent without vision (#3389).
+    """
+    return _auto_mode_for(document_path) == "visual"
+
+
 def extract_document_pages(
     document_path: str,
     mode: DocumentAnalysisMode = "auto",
@@ -758,12 +808,11 @@ def extract_document_pages(
     # Auto mode (#3389): for PDFs, probe for a text layer first; if found, use
     # text extraction (cheap, accurate, no vision round-trip); otherwise fall
     # back to visual so scanned PDFs still work. Other formats keep their
-    # historical default (visual) — auto-mode routing for them is out of scope.
+    # historical default (visual) — auto-mode routing for them is out of scope,
+    # except a .docx without LibreOffice (#5928): visual mode can only fail
+    # there, python-docx reads the text directly.
     if mode == "auto":
-        if suffix == ".pdf" and _pdf_has_text_layer(document_path):
-            mode = "text"
-        else:
-            mode = "visual"
+        mode = _auto_mode_for(document_path)
 
     # Apply page range if specified
     if page_range:

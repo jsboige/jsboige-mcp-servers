@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName } from '../dashboard.js';
+import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs, dashboardReadBackoffMs } from '../dashboard.js';
 import { resolveMentionTarget } from '@/utils/dashboard-helpers';
 import { resetChatOpenAIClient } from '@/services/openai';
 
@@ -49,6 +49,13 @@ describe('roosync_dashboard', () => {
   beforeEach(async () => {
     // #4527 - suite sur la SEMANTIQUE de la passe : chemin synchrone conserve.
     process.env.CONDENSE_DETACHED = '0';
+    // #5886 — the LLM retry backoff is read per call: a rejected summary retried
+    // for real at 2 s + 4 s per condensation (57 s across this file). A few ms
+    // keeps the retry path exercised without the wall-clock wait.
+    process.env.LLM_INITIAL_BACKOFF_MS = '5';
+    // #5894 — same for the dashboard read backoff (500 ms + 1500 ms per faulted
+    // read ladder): the ladder is still walked, the wait is not paid.
+    process.env.DASHBOARD_READ_BACKOFF_MS = '5,5';
     tmpDir = await mkdtemp(testTmpBase);
     process.env.ROOSYNC_SHARED_PATH = tmpDir;
     process.env.ROOSYNC_MACHINE_ID = 'test-machine';
@@ -79,6 +86,8 @@ describe('roosync_dashboard', () => {
     delete process.env.ROOSYNC_MACHINE_ID;
     delete process.env.ROOSYNC_WORKSPACE_ID;
     delete process.env.ROOSYNC_TRUSTED_CALLER_IDS; // #4135
+    delete process.env.LLM_INITIAL_BACKOFF_MS;
+    delete process.env.DASHBOARD_READ_BACKOFF_MS; // #5894
   });
 
   // === Test 1: Création dashboard global ===
@@ -347,9 +356,13 @@ describe('roosync_dashboard', () => {
 
       const result = await roosyncDashboard({ action: 'read', type: 'global', intercomLimit: 1 });
 
-      expect(result.markdownContent).toContain('Msg 3');
-      expect(result.markdownContent).not.toContain('Msg 1');
-      expect(result.markdownContent).not.toContain('Msg 2');
+      expect(result.data?.intercom?.messages.map(m => m.content)).toEqual(['Msg 3']);
+      // #5342 — the two others are named in the notice, one line each, not served.
+      const [notice, servedPart] = result.markdownContent!.split('\n### [');
+      expect(servedPart).toContain('Msg 3');
+      expect(servedPart).not.toMatch(/Msg [12]/);
+      expect(notice).toMatch(/- 2 · .*Msg 2/);
+      expect(notice).toMatch(/- 1 · .*Msg 1/);
     });
   });
 
@@ -836,7 +849,7 @@ describe('roosync_dashboard', () => {
       await roosyncDashboard({ action: 'append', type: 'global', content: `ok ${i}` });
     }
 
-    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' });
+    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom', maxChars: 0 });
     const messageCount = result.data?.intercom?.messages?.length ?? 0;
 
     // All 100 messages should be preserved — size is under 50KB
@@ -1023,6 +1036,72 @@ describe('roosync_dashboard', () => {
         readFileMock.mockImplementation((...args: unknown[]) => fsReal.readFile!(...args));
         if (setupLockDir === undefined) delete process.env.ROOSYNC_LOCK_DIR;
         else process.env.ROOSYNC_LOCK_DIR = setupLockDir;
+      }
+    });
+  });
+
+  describe('LLM retry backoff (#5886)', () => {
+    it('defaults to 2000 ms when unset and honours a per-call override', () => {
+      // Unset first: the suite runs on 5 ms (beforeEach) and a seat .env must not mask the default.
+      delete process.env.LLM_INITIAL_BACKOFF_MS;
+      expect(llmInitialBackoffMs()).toBe(2000);
+      process.env.LLM_INITIAL_BACKOFF_MS = '5';
+      expect(llmInitialBackoffMs()).toBe(5);
+      // Garbage and zero fall back to the default: the backoff cannot be switched off.
+      process.env.LLM_INITIAL_BACKOFF_MS = 'abc';
+      expect(llmInitialBackoffMs()).toBe(2000);
+      process.env.LLM_INITIAL_BACKOFF_MS = '0';
+      expect(llmInitialBackoffMs()).toBe(2000);
+    });
+
+    it('the summary leg asks for 2000 ms then 4000 ms when the variable is unset', async () => {
+      delete process.env.LLM_INITIAL_BACKOFF_MS;
+      const realSetTimeout = globalThis.setTimeout;
+      const requested: number[] = [];
+      // Recorded, not waited: the proof must not cost the 6 s it pins.
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        if (ms === 2000 || ms === 4000) {
+          requested.push(ms);
+          return realSetTimeout(fn, 0);
+        }
+        return realSetTimeout(fn, ms);
+      }) as unknown as typeof globalThis.setTimeout);
+      try {
+        mockGetChatClient.mockReturnValue({
+          chat: { completions: { create: mockChatCreate } }
+        });
+        // Rejected by the completeness guard (#4434): both retries fire.
+        mockChatCreate.mockResolvedValue({
+          choices: [{ message: { content: '## Summary\n\nArchived' } }]
+        });
+
+        await roosyncDashboard({ action: 'write', type: 'global', content: '# Init #5886-backoff' });
+        const filler = 'Z'.repeat(3000);
+        let condensed = false;
+        for (let i = 0; i < 16 && !condensed; i++) {
+          const result = await roosyncDashboard({ action: 'append', type: 'global', content: `${filler} bk-${i}` });
+          condensed = result.condensed === true;
+        }
+        expect(condensed).toBe(true);
+        expect(requested).toEqual([2000, 4000]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe('Dashboard read backoff (#5894)', () => {
+    it('defaults to [500, 1500] when unset and honours a per-call override', () => {
+      // Unset first: the suite runs on 5 ms (beforeEach) and a seat .env must not mask the default.
+      delete process.env.DASHBOARD_READ_BACKOFF_MS;
+      expect(dashboardReadBackoffMs()).toEqual([500, 1500]);
+      process.env.DASHBOARD_READ_BACKOFF_MS = '5,5';
+      expect(dashboardReadBackoffMs()).toEqual([5, 5]);
+      // A wrong count, zero, negative or garbage value keeps the default: a typo
+      // can neither remove a pause nor shift the ladder.
+      for (const bad of ['5', '5,5,5', 'abc,5', '0,5', '-1,5', ',5', '5,']) {
+        process.env.DASHBOARD_READ_BACKOFF_MS = bad;
+        expect(dashboardReadBackoffMs(), `input "${bad}"`).toEqual([500, 1500]);
       }
     });
   });
@@ -1232,7 +1311,7 @@ describe('roosync_dashboard', () => {
       expect(result.splitCount).toBeGreaterThan(1);
       expect(result.messageCount).toBe(result.splitCount);
       // Each part should be tagged with the PART marker for readers.
-      const dashboard = await roosyncDashboard({ action: 'read', type: 'global' });
+      const dashboard = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 0 });
       const firstMsg = dashboard.data?.intercom?.messages?.[0];
       expect(firstMsg?.content).toMatch(/^\*\*\[PART 1\//);
     });
@@ -2466,8 +2545,10 @@ describe('computeKeepCount (#2598 byte-budgeted keep window)', () => {
 });
 
 // #3205 résiduel — lectures transitoires du fichier dashboard GDrive partagé
-// (course write→rename entre machines, hydratation DriveFS). Le backoff réel
-// (500/1500 ms) s'applique : ces tests ajoutent ~4 s à la suite.
+// (course write→rename entre machines, hydratation DriveFS). L'échelle de retry
+// est toujours parcourue ; l'attente n'est plus payée : ce describe règle
+// DASHBOARD_READ_BACKOFF_MS=5,5 (#5894) — le défaut de production (500/1500 ms)
+// est épinglé par le test « sans variable » ci-dessous.
 describe('#3205 résiduel — retry borné readDashboardFromGdrive', () => {
   let dashReadCalls: number;
 
@@ -2502,6 +2583,9 @@ describe('#3205 résiduel — retry borné readDashboardFromGdrive', () => {
     process.env.ROOSYNC_SHARED_PATH = envTmpDir;
     process.env.ROOSYNC_MACHINE_ID = 'test-machine';
     process.env.ROOSYNC_WORKSPACE_ID = 'test-workspace';
+    // #5894 — même réglage que le describe voisin (ici non hérité) : 3 tentatives
+    // conservées, les deux pauses de 500 + 1500 ms ramenées à 5 ms.
+    process.env.DASHBOARD_READ_BACKOFF_MS = '5,5';
   });
 
   afterEach(async () => {
@@ -2513,6 +2597,40 @@ describe('#3205 résiduel — retry borné readDashboardFromGdrive', () => {
     delete process.env.ROOSYNC_SHARED_PATH;
     delete process.env.ROOSYNC_MACHINE_ID;
     delete process.env.ROOSYNC_WORKSPACE_ID;
+    delete process.env.DASHBOARD_READ_BACKOFF_MS; // #5894
+  });
+
+  it('#5894 : sans variable, la relecture demande 500 ms puis 1500 ms (3 tentatives)', async () => {
+    // Preuve du défaut de production, à l'endroit où il sert : la boucle de
+    // relecture elle-même. Les délais sont enregistrés, pas attendus — la preuve
+    // ne doit pas coûter les 2 s qu'elle épingle.
+    delete process.env.DASHBOARD_READ_BACKOFF_MS;
+    await roosyncDashboard({ action: 'write', type: 'global', content: '# Seed 5894' });
+
+    installReadFileHandler(async (p, n, realRead) => {
+      if (n <= 2) throw ebusy();
+      return (await realRead(p, 'utf8')) as string;
+    });
+
+    const realSetTimeout = globalThis.setTimeout;
+    const requested: number[] = [];
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      if (ms === 500 || ms === 1500) {
+        requested.push(ms);
+        return realSetTimeout(fn, 0);
+      }
+      return realSetTimeout(fn, ms);
+    }) as unknown as typeof globalThis.setTimeout);
+    try {
+      const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+
+      expect(result.success).toBe(true);
+      expect(result.data?.status?.markdown).toBe('# Seed 5894');
+      expect(dashReadCalls).toBe(3); // 2 échecs absorbés + 1 succès — le nombre de tentatives n'a pas bougé
+      expect(requested).toEqual([500, 1500]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('absorbe une erreur transitoire : EBUSY × 2 puis succès au 3e essai', async () => {
@@ -2847,7 +2965,6 @@ describe('#3205 write-side — append lock cross-process', () => {
 // prennent le verrou append (par clé) et RE- LISENT frais sous le verrou.
 describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sous verrou append', () => {
   let rlTmpDir: string;
-  const pendingTimers: NodeJS.Timeout[] = [];
   // Valeur posée par tests/setup-env.ts (isolation par worker #3782) — afterEach
   // y REVIENT au lieu de deleter.
   const setupLockDir = process.env.ROOSYNC_LOCK_DIR;
@@ -2879,7 +2996,6 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
   });
 
   afterEach(async () => {
-    for (const t of pendingTimers.splice(0)) clearTimeout(t);
     delete process.env.APPEND_LOCK_ACQUIRE_BUDGET_MS;
     delete process.env.ROOSYNC_SHARED_PATH;
     if (setupLockDir === undefined) delete process.env.ROOSYNC_LOCK_DIR;
@@ -2907,6 +3023,24 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     } else {
       await fsp.writeFile(filePathFor(k), `${raw.trimEnd()}\n\n---\n\n${block}\n`, 'utf8');
     }
+  };
+
+  // #2293 : attendre, SANS minuterie, qu'un appel SUT bloqué sur un verrou détenu
+  // par un tiers ait au moins échoué à le prendre. Preuve : la branche « détenu »
+  // d'acquireAppendLock lit le fichier de verrou après son EEXIST — or readFile
+  // est un vi.fn au niveau de la suite (mock module-level en tête de fichier).
+  // On laisse la boucle d'événements tourner (I/O réel) jusqu'à lire la preuve,
+  // ou jusqu'à ce que l'appel SUT ait rendu la main. Pas de plafond de tours :
+  // 2 000 `setImmediate` passent en quelques millisecondes, moins que les
+  // lectures disque du SUT sur un coureur chargé. La fin est garantie par le
+  // SUT, qui passe sans verrou au bout de son budget d'attente.
+  const waitForLockAttempt = async (lockPath: string, isSettled: () => boolean): Promise<boolean> => {
+    const calls = vi.mocked(fsp.readFile).mock.calls;
+    const seen = () => calls.some(call => call[0] === lockPath);
+    while (!seen() && !isSettled()) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return seen();
   };
 
   it('status-write : verrou pris puis relâché, status persisté, aucun résiduel', async () => {
@@ -2969,19 +3103,35 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     });
 
     // Un autre process détient le verrou : le read (et SON ack write-back)
-    // attend. Pendant l'attente, une "autre machine" append au fichier.
+    // attend. #2293 : plus de minuteries (150/250 ms) — sous charge du coureur,
+    // la re-lecture fraîche du read tombait dans la fenêtre « tronqué → écrit »
+    // de l'écriture concurrente et servait un état sans acquittement.
+    const lockPath = lockPathFor('global');
     const foreign = mkHolder('lock-holder');
-    await fsp.writeFile(lockPathFor('global'), JSON.stringify(foreign), 'utf8');
+    await fsp.writeFile(lockPath, JSON.stringify(foreign), 'utf8');
 
-    pendingTimers.push(setTimeout(() => { void injectMessageBlock('global', 'concurrent-m2', 'concurrent-machine', 'M2 append concurrent').catch(() => {}); }, 150));
-    pendingTimers.push(setTimeout(() => { void releaseAppendLock('global', foreign).catch(() => {}); }, 250));
+    vi.mocked(fsp.readFile).mockClear(); // les seeds ont lu ce verrou en le relâchant
+    let settled = false;
+    const pendingRead = roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' })
+      .finally(() => { settled = true; }); // un rejet aussi termine l'attente
+    void pendingRead.catch(() => {}); // un rejet est lu par le await ci-dessous, jamais « unhandled »
+    try {
+      // Le read n'a pas rendu la main ET il a déjà échoué à prendre le verrou :
+      // il attend, il n'est pas passé sans verrou.
+      expect(await waitForLockAttempt(lockPath, () => settled)).toBe(true);
+      expect(settled).toBe(false);
 
-    const start = Date.now();
-    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' });
-    const waited = Date.now() - start;
+      // Pendant l'attente, une « autre machine » append au fichier. L'écriture
+      // est POSÉE EN ENTIER (await) avant de relâcher le verrou : la re-lecture
+      // fraîche ne peut plus tomber dans la fenêtre d'une écriture en cours.
+      await injectMessageBlock('global', 'concurrent-m2', 'concurrent-machine', 'M2 append concurrent');
+    } finally {
+      await releaseAppendLock('global', foreign).catch(() => {});
+    }
+
+    const result = await pendingRead;
 
     expect(result.success).toBe(true);
-    expect(waited).toBeGreaterThanOrEqual(200); // le read a attendu le verrou, pas fail-open immédiat
 
     // L'ack est posé (le but de l'auto-ACK)…
     const r1 = result.data?.intercom?.messages.find(m => m.id === 'r1-seed');
@@ -3016,20 +3166,35 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     // Le verrou étranger est sur la CIBLE — le cross-post attend dessus
     // (le verrou source est déjà relâché : un seul verrou à la fois).
     const foreign = mkHolder('lock-holder');
-    await fsp.writeFile(lockPathFor('machine-other-machine'), JSON.stringify(foreign), 'utf8');
+    const lockPath = lockPathFor('machine-other-machine');
+    await fsp.writeFile(lockPath, JSON.stringify(foreign), 'utf8');
 
-    pendingTimers.push(setTimeout(() => { void injectMessageBlock('machine-other-machine', 'concurrent-t1', 'concurrent-machine', 'T1 append concurrent cible').catch(() => {}); }, 150));
-    pendingTimers.push(setTimeout(() => { void releaseAppendLock('machine-other-machine', foreign).catch(() => {}); }, 250));
-
-    const start = Date.now();
-    const result = await roosyncDashboard({
+    // #5828 : UNE chaîne (injecter, PUIS relâcher), pas deux minuteurs
+    // indépendants. L'écrivain concurrent est hors verrou et écrit en place
+    // (troncature puis écriture, non atomique) : son relâchement ne doit pas
+    // pouvoir le prendre de vitesse. Sous charge, l'écriture qui atterrit après
+    // le règlement du SUT fait lire à la lecture finale un fichier tronqué
+    // (« frontmatter manquant »), ou son snapshot pré-SUT qui écrase l'append.
+    vi.mocked(fsp.readFile).mockClear(); // les seeds ont lu ce verrou en le relâchant
+    let settled = false;
+    const pendingAppend = roosyncDashboard({
       action: 'append', type: 'global', content: 'Msg cross-posté race', messageId: 'xpost-race',
       crossPost: [{ type: 'machine', machineId: 'other-machine' }]
-    });
-    const waited = Date.now() - start;
+    }).finally(() => { settled = true; }); // un rejet aussi termine l'attente
+    void pendingAppend.catch(() => {}); // un rejet est lu par le await ci-dessous, jamais « unhandled »
+    try {
+      // Le SUT est bloqué sur le verrou cible (preuve : la branche « détenu »
+      // d'acquireAppendLock lit le fichier de verrou après son EEXIST).
+      expect(await waitForLockAttempt(lockPath, () => settled)).toBe(true);
+      expect(settled).toBe(false);
 
+      await injectMessageBlock('machine-other-machine', 'concurrent-t1', 'concurrent-machine', 'T1 append concurrent cible');
+    } finally {
+      await releaseAppendLock('machine-other-machine', foreign).catch(() => {});
+    }
+
+    const result = await pendingAppend;
     expect(result.success).toBe(true);
-    expect(waited).toBeGreaterThanOrEqual(200); // le cross-post a attendu le verrou cible
 
     const target = await roosyncDashboard({ action: 'read', type: 'machine', machineId: 'other-machine', section: 'intercom' });
     // Les DEUX : le message cross-posté…

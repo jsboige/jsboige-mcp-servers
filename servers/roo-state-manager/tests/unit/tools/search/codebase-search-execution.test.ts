@@ -217,22 +217,42 @@ describe('codebase_search - handleCodebaseSearch - Search success', () => {
 	});
 
 	it('devrait respecter le paramètre limit', async () => {
-		// tests-rank-reranking (po-2024 c.194, GO ai-01 c.197): the tool over-fetches a candidate pool (3× the requested limit, capped at
-		// MAX_LIMIT) so post-retrieval re-ranking has headroom. For limit:5 the qdrant query
-		// requests 15; the RESULT-level cap at the requested limit (5) is validated in the
-		// diversification tests in src/tools/search/__tests__/search-codebase.tool.test.ts.
+		// tests-rank-reranking (po-2024 c.194, GO ai-01 c.197): the tool over-fetches a candidate
+		// pool so post-retrieval re-ranking has headroom. #5820 PR 1: the pool is a FIXED lot of
+		// 150, whatever the page (it was 3× the requested limit, capped at MAX_LIMIT), so the
+		// qdrant query requests 150 for limit:5; the RESULT-level cap at the requested limit (5)
+		// is validated in the diversification tests in src/tools/search/__tests__/search-codebase.tool.test.ts.
 		await hcs({ query: 'test', workspace: '/test', limit: 5 });
 		expect(mockQuery).toHaveBeenCalledWith(
 			expect.anything(),
-			expect.objectContaining({ limit: 15 })
+			expect.objectContaining({ limit: 150 })
 		);
 	});
 
 	it('devrait plafonner le limit à MAX_LIMIT', async () => {
-		await hcs({ query: 'test', workspace: '/test', limit: 100 });
+		// #5820 PR 1: the lot no longer follows the page, so the cap of the PAGE at MAX_LIMIT
+		// (50) is read on the results: 60 candidates for limit:100 -> 50 results.
+		mockQuery.mockResolvedValue({
+			points: Array.from({ length: 60 }, (_, i) => ({
+				score: 0.9 - i * 0.001,
+				payload: {
+					filePath: `src/file${i}.ts`,
+					codeChunk: `export const value${i} = ${i};`,
+					startLine: 1,
+					endLine: 1,
+					pathSegments: ['src', `file${i}.ts`]
+				}
+			}))
+		});
+		const result = await hcs({ query: 'test', workspace: '/test', limit: 100 });
+		expect(result.isError).toBe(false);
+		const response = JSON.parse(result.content[0].text);
+		expect(response.status).toBe('success');
+		expect(response.results_count).toBe(50);
+		expect(response.results).toHaveLength(50);
 		expect(mockQuery).toHaveBeenCalledWith(
 			expect.anything(),
-			expect.objectContaining({ limit: 50 })
+			expect.objectContaining({ limit: 150 })
 		);
 	});
 
@@ -270,33 +290,26 @@ describe('codebase_search - handleCodebaseSearch - Directory filter', () => {
 		process.env = { ...originalEnv };
 	});
 
-	it('devrait construire un filtre pour directory_prefix', async () => {
+	it('ne pousse plus le préfixe en filtre pathSegments : sur-échantillonne puis post-filtre sur filePath (#5493)', async () => {
 		await hcs({ query: 'test', workspace: '/test', directory_prefix: 'src/services' });
-		expect(mockQuery).toHaveBeenCalledWith(
-			expect.anything(),
-			expect.objectContaining({
-				filter: expect.objectContaining({
-					must: expect.arrayContaining([
-						expect.objectContaining({ key: 'pathSegments.0', match: { value: 'src' } }),
-						expect.objectContaining({ key: 'pathSegments.1', match: { value: 'services' } })
-					])
-				})
-			})
-		);
+		// ws-* points carry no pathSegments: a `must: pathSegments.*` filter matches only
+		// residual legacy points and empties the result. The query goes out prefix-free
+		// and over-sampled; the prefix is enforced on filePath after retrieval.
+		const [, opts] = mockQuery.mock.calls[0];
+		expect(opts.filter.must).toBeUndefined();
+		expect(opts.filter.must_not).toEqual(expect.any(Array));
+		expect(opts.limit).toBeGreaterThan(15 * 3);
 	});
 
 	it('devrait normaliser les séparateurs', async () => {
-		await hcs({ query: 'test', workspace: '/test', directory_prefix: 'src\\services' });
-		expect(mockQuery).toHaveBeenCalledWith(
-			expect.anything(),
-			expect.objectContaining({
-				filter: expect.objectContaining({
-					must: expect.arrayContaining([
-						expect.objectContaining({ key: 'pathSegments.0', match: { value: 'src' } })
-					])
-				})
-			})
-		);
+		const result = await hcs({ query: 'test', workspace: '/test', directory_prefix: 'src\\services' });
+		const response = JSON.parse(result.content[0].text);
+		expect(response.directory_prefix_filter).toMatchObject({
+			prefix: 'src\\services',
+			segments: ['src', 'services'],
+			applied: 'filePath'
+		});
+		expect(mockQuery.mock.calls[0][1].filter.must).toBeUndefined();
 	});
 
 	it('devrait ignorer les segments vides', async () => {

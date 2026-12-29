@@ -1,7 +1,9 @@
 # Recensement des exclusions CI — `vitest.config.ci.ts`
 
-**Dernier audit :** 2026-12-12 (roo-extensions#5343 — les 17 entrées déclarées auditées une à une : 9 no-op retirées, 8 justifiées)
-**Dernière mesure :** 2026-12-12 (roo-extensions#5343 — registre des justifications, 9 entrées no-op retirées)
+**Dernier audit :** 2026-12-24 (jsboige/jsboige-mcp-servers#2276 — la dernière entrée déclarée du config unit, le glob `**/_archives/**`, sort après réparation de ses 8 fichiers : 249/249 verts sous `vitest.config.ci.ts` ; registre 8 / 8 justifiées)
+**Audit précédent :** 2026-12-19 (roo-extensions#5343, résidu — les 3 entrées déclarées du config unit, héritées par la CI, entrent au registre : 11 / 11 justifiées)
+**Audit précédent :** 2026-12-12 (roo-extensions#5343 — les 17 entrées déclarées du config CI auditées une à une : 9 no-op retirées, 8 justifiées)
+**Dernière mesure :** 2026-12-24 (jsboige/jsboige-mcp-servers#2276 — glob `**/_archives/**` levé du config unit, 8 fichiers de test archivés exécutés sous `vitest.config.ci.ts` : 249 tests, 249 verts, 0 rouge)
 **Jambe Windows :** 2026-12-13 (roo-extensions#5348 — job `roo-state-manager-windows` ; mesure : [§ POWERSHELL](#powershell--6-entrées-toutes-effectives-159-tests))
 **Mesure canonique :** `node scripts/count-ci-exclusions.mjs` (script, jamais à la main)
 **Drift-guard :** `tests/unit/ci-exclusion-drift-guard.test.ts` — échoue si le header du config dérive ou si une entrée ghost apparaît
@@ -15,7 +17,7 @@
 |---|---|---|
 | **Entrées fichiers de test déclarées** | **8** (2026-12-12) — 12 avant | parse du tableau `exclude` du config |
 | **Entrées glob/dossier déclarées** (toute racine : `tests/`, `src/`) | **0** (2026-12-12) — 5 avant | idem |
-| **Entrées justifiées** (ligne au registre : issue + condition de retour) | **8 / 8** (2026-12-12) — 0 / 17 avant | `node scripts/count-ci-exclusions.mjs --json`, champ `justification` |
+| **Entrées justifiées** (ligne au registre : issue + condition de retour) — config CI **et** entrées déclarées héritées du config unit | **8 / 8** (2026-12-24) — 9 / 9 le 2026-12-22, 11 / 11 le 2026-12-19, 8 / 8 le 2026-12-12, 0 / 17 avant | `node scripts/count-ci-exclusions.mjs --json`, champ `justification` |
 | **Entrées qui excluent quelque chose** (le reste est no-op) | **7 sur 8** — 165 tests (2026-12-12) | entrées levées une à une (2 LIVE) et par lot (6 POWERSHELL), `vitest list --config vitest.config.ci.ts` avant/après |
 | Entrées structurelles (node_modules/build/dist/backups) | 9 (2026-12-12) | idem — hygiène, pas des exclusions de tests |
 | Fichiers effectivement non collectés en CI (vs run local) | **7** (2026-10-20) | `node scripts/count-ci-exclusions.mjs --collect` (diff `vitest list` unit vs CI) |
@@ -40,7 +42,8 @@ sont inchangés ; le compte *déclaré* seul (8 + 0) est gardé par le drift-gua
 ## Registre des justifications
 
 **Lu par un test** (`tests/unit/ci-exclusion-justification.test.ts`, roo-extensions#5343) : chaque entrée déclarée
-du tableau `exclude` — **fichier de test, glob ou dossier, sous `tests/` comme sous `src/`** — a **exactement une
+du tableau `exclude` du config CI **et** du config unit (celles-ci sont héritées par `mergeConfig`, donc en vigueur
+en CI ; auditées depuis le 2026-12-19) — **fichier de test, glob ou dossier, sous `tests/` comme sous `src/`** — a **exactement une
 ligne**, et chaque ligne porte une **issue de traqueur qualifiée par son dépôt** (`jsboige/roo-extensions#N` ou
 `jsboige/jsboige-mcp-servers#N` : un numéro nu désigne deux objets différents selon le dépôt) et une **condition de
 retour** — ce qui doit être vrai pour que l'exclusion disparaisse. Une exclusion ajoutée sans ligne, un numéro nu,
@@ -50,7 +53,7 @@ qui retire des fichiers collectés en est donc **une entrée déclarée comme un
 
 L'issue citée doit rester **ouverte** tant que l'entrée existe, et se fermer quand la condition de retour est
 remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
-(`gh issue view N --repo jsboige/roo-extensions --json state`).
+(`gh issue view N --repo <dépôt qualifié par la ligne> --json state`).
 
 | Entrée | Issue de traqueur | Condition de retour |
 |---|---|---|
@@ -60,31 +63,49 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 | `tests/unit/services/InventoryCollector.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `tests/unit/services/InventoryCollectorWrapper.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `src/tools/roosync/__tests__/inventory.integration.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
-| `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté l'exécute avec `LLM_LIVE_INTEGRATION=1` et l'entrée devient inutile, ou le fichier est retiré avec preuve de préservation ; sinon la décision datée du traqueur remplace cette condition. |
-| `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté exécute ses 6 tests contre Qdrant et le service d'embeddings, et l'entrée devient inutile ; sinon la décision datée du traqueur remplace cette condition. |
+| `src/services/__tests__/cascade-env-file.windows-acl.test.ts` | jsboige/roo-extensions#5876 (jambe Windows : roo-extensions#5348) | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` — il pose une ACL Windows réelle (`icacls`) qu'un runner `ubuntu-22.04` ne peut ni poser ni relire ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services l'exécute avec `LLM_LIVE_INTEGRATION=1` (roo-extensions#5274), ou le fichier est retiré avec preuve de préservation. |
+| `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services exécute ses 6 tests contre Qdrant et le service d'embeddings (roo-extensions#5274). |
+
+**Plus aucune ligne du config unit** (dernière sortie le 2026-12-24, jsboige/jsboige-mcp-servers#2276) : le glob
+`**/_archives/**` — ajouté au registre le 2026-12-19 (roo-extensions#5343), quand il était la dernière entrée
+déclarée du tableau `exclude` de `vitest.config.unit.ts`, héritée par la CI à travers `mergeConfig` — a quitté ce
+tableau le 2026-12-24 après réparation des chemins d'import de ses 8 fichiers (249/249 verts sous
+`vitest.config.ci.ts`, mesure en section ARCHIVES) ; sa ligne part avec lui. Les deux autres lignes du config unit
+étaient sorties le 2026-12-22 (jsboige/jsboige-mcp-servers#2277) : `FileLockManager.simple` passe 14 sur 14
+après le correctif de l'updater async de `updateJsonWithLock`, et `PresenceManager.integration` est retiré, ses cinq
+scénarios étant couverts par `src/services/roosync/__tests__/PresenceManager.test.ts`. La garde continue de lire le
+tableau du config unit (`parseUnitExclusions`) : il ne contient plus que des entrées d'hygiène, exemptes de ligne.
+Le registre compte donc **8 lignes pour 8 entrées** (celles du config CI).
 
 **Décision datée du 2026-12-13 (roo-extensions#5349, option b) — `dashboard-llm-live` et `search-live` :**
-opt-in manuel uniquement. Aucun workflow ni script de tâche planifiée des deux dépôts ne les exécute (grep du même jour) ;
-les commandes et les variables requises sont au README du serveur (« Live integration tests »). Les deux lignes ci-dessus
-restent en vigueur ; leur condition de retour se lit désormais ainsi : un nightly sur un siège qui héberge les services
-(roo-extensions#5274, même remède, même siège) les exécute et les entrées deviennent inutiles, ou le fichier est retiré avec
-preuve de préservation.
+opt-in manuel uniquement ; les deux lignes ci-dessus portent la décision. Aucun workflow ni script de tâche planifiée des
+deux dépôts ne les exécute (grep du même jour) ; les commandes et les variables requises sont au README du serveur
+(« Live integration tests »). Le nightly qui les automatiserait reste porté par roo-extensions#5274 (même remède,
+même siège) : tant qu'il n'existe pas, les deux entrées restent.
 
 **Mesure du 2026-12-12, avant ce registre :** 17 entrées déclarées, 17 sans condition de retour ; 9 portaient un
 numéro d'issue, tous fermés à cette date et aucun qualifié par son dépôt. Neuf entrées étaient des **no-op**
 (hors `include` : lever l'exclusion ne collecte rien — `vitest list` identique sans elles) et ont été retirées.
 `dashboard-llm-live` collecte 0 test sans son opt-in mais reste dans `include`, d'où sa ligne.
 
-### Limites mesurées de la garde (2026-12-12)
+### Limites mesurées de la garde (2026-12-12 ; limite 1 levée le 2026-12-19)
 
-1. **Le tableau `exclude` du seul `vitest.config.ci.ts` est couvert.** Les `exclude` du `vitest.config.unit.ts` sont
-   fusionnés par `mergeConfig` et sont donc **en vigueur en CI**, sans ligne au registre : mesuré, **3 entrées** du
-   config unit (`**/_archives/**`, `tests/unit/services/roosync/FileLockManager.simple.test.ts`,
-   `tests/unit/services/roosync/PresenceManager.integration.test.ts`) retirent **10 fichiers** que l'`include` seul
+1. **Le tableau `exclude` de `vitest.config.ci.ts` est couvert ; celui de `vitest.config.unit.ts` l'est depuis le
+   2026-12-19** (roo-extensions#5343, résidu). Les `exclude` du config unit sont fusionnés par `mergeConfig` et sont
+   donc **en vigueur en CI**. Limite mesurée le 2026-12-12 : **3 entrées** du config unit (`**/_archives/**`,
+   `tests/unit/services/roosync/FileLockManager.simple.test.ts`,
+   `tests/unit/services/roosync/PresenceManager.integration.test.ts`) retiraient **10 fichiers** que l'`include` seul
    collecterait (`vitest list` : include-only = 1032 fichiers, CI = 1014 ; les 18 fichiers perdus se répartissent en
-   8 avec ligne — les entrées déclarées du config CI — et 10 sans ligne : 8 fichiers d'archives
-   (`src/services/__tests__/_archives/`, `tests/unit/services/_archives/`) + les 2 fichiers `#307`). Reste à faire :
-   lire aussi le tableau `exclude` du config unit et justifier ces 3 entrées (roo-extensions#5343, étape suivante).
+   8 avec ligne — les entrées déclarées du config CI — et 10 sans ligne), sans ligne au registre. Levée le
+   2026-12-19 : la garde lit aussi ce tableau (`parseUnitExclusions`) et compte ses entrées déclarées comme les
+   autres (union sans doublon) ; les 3 ont leur ligne (traqueurs `jsboige/jsboige-mcp-servers#2276` et
+   `jsboige/jsboige-mcp-servers#2277`), la mesure en les levant est dans chaque ligne. Les 3 lignes sont depuis
+   sorties (2 le 2026-12-22 #2277, la dernière — `**/_archives/**` — le 2026-12-24 #2276) : le config unit ne
+   déclare plus aucune entrée, la garde n'y trouve que de l'hygiène. Restent hors garde, par
+   construction : les entrées d'**hygiène** du config unit (exemptées comme côté CI) et le contrôle ghost de ses
+   entrées (le ghost lit le seul config CI : une entrée du config unit qui ne correspond à aucun fichier n'est pas
+   signalée).
 2. **La garde contrôle la FORME d'une ligne, pas la vérité de son fond.** Elle vérifie qu'une issue qualifiée est
    citée et qu'une condition de retour est écrite (ni placeholder, ni renvoi sans échéance, ni remplissage) ; elle ne
    lit ni GitHub, ni ne juge la condition elle-même.
@@ -247,10 +268,32 @@ changements W1**, stash posé pour la preuve ; déjà documentés hors-lot-2 au 
 Les 6 nouvelles entrées nominales conservent le **statu quo** pour les fichiers qu'elles couvrent
 (couverts par le blanket avant, nommés après) — leur réactivation est le sujet des rangs suivants
 de #2639.
+**2026-12-22 (jsboige/jsboige-mcp-servers#2277 — les 2 dernières entrées nommées du config unit sortent) :**
+`FileLockManager.simple.test.ts` réactivé — l'updater de `updateJsonWithLock` est typé
+`(data: T | undefined) => T | Promise<T>` et **awaité avant la rotation des backups** (avant, un updater
+`async` compilait avec `T` inféré comme `Promise` et le fichier était écrit `JSON.stringify(<Promise>)`,
+soit `{}` : contenu silencieusement détruit) ; un updater qui rejette laisse le fichier intact et retourne
+`{ success: false, error }`. Mesuré : **14/14 verts** sous `vitest.config.ci.ts` (le rouge
+`should handle concurrent operations with delays` passait un updater async). `PresenceManager.integration.test.ts`
+**retiré** avec son setup `tests/setup/presence.setup.js` (seul importateur) — PresenceManager n'écrit plus sur
+disque depuis roo-extensions#2121 phase 2.1 (délégation à `HeartbeatService`, en mémoire) ; ses 5 scénarios
+sont couverts par `src/services/roosync/__tests__/PresenceManager.test.ts`, qui reçoit les 2 assertions sans
+contrepartie (`conflictDetected === false` dans `updatePresence`, et « n'écrit rien sous sharedPath » sur un
+vrai répertoire temporaire). → **1 entrée héritée** du config unit (`**/_archives/**`), **9 lignes au registre
+pour 9 entrées** (8 du config CI + 1 héritée).
+
+**2026-12-24 (jsboige/jsboige-mcp-servers#2276 — la dernière entrée héritée sort) :** le glob `**/_archives/**`
+quitte le tableau `exclude` du config unit. Ses 8 fichiers de test archivés passent tous sous
+`vitest.config.ci.ts` après réparation des chemins d'import (détail : section ARCHIVES) : **8 fichiers, 249 tests,
+249 verts, 0 rouge**, aucune attente modifiée, aucun fichier supprimé, déplacé ou renommé. → **0 entrée héritée** du
+config unit, **8 lignes au registre pour 8 entrées** (celles du config CI). Les 8 fichiers sont collectés des deux
+côtés (unit et CI) ; les autres répertoires `_archives` restent hors `include`. Garde de justification et
+drift-guard verts (`node scripts/count-ci-exclusions.mjs` : 9 fichiers + 0 glob, 0 héritée, 9/9 justifiées, 0 ligne
+périmée).
 
 ---
 
-## Les 8 entrées fichiers de test
+## Les 9 entrées fichiers de test
 
 ### POWERSHELL — 6 entrées, toutes effectives (159 tests)
 
@@ -286,6 +329,16 @@ workflow — ce qui vaut tant que les runners ne sont pas le goulot, pas en gén
 | `tests/unit/services/InventoryCollector.test.ts` | 28 | non |
 | `tests/unit/services/InventoryCollectorWrapper.test.ts` | 3 | non |
 | `src/tools/roosync/__tests__/inventory.integration.test.ts` | 13 | non |
+
+### WINDOWS ACL — 1 entrée (#5876)
+
+`src/services/__tests__/cascade-env-file.windows-acl.test.ts` pose une ACL Windows RÉELLE (`icacls
+/inheritance:r` + `/grant:r`) sur un `.env` temporaire, écrit par le chemin atomique, et relit les
+droits du fichier final : ils doivent être inchangés. Un runner `ubuntu-22.04` ne peut ni poser
+une DACL ni la relire — l'entrée est donc levée sur la jambe Windows seule
+(`vitest.config.ci.windows.ts`), comme les 6 fichiers PowerShell. Le témoin du correctif est la
+contre-mesure : sur le code d'avant #5876, ce test est ROUGE (les droits de la cible sont
+remplacés par ceux du dossier).
 
 ### SMOKE — 0 entrée (toutes réactivées, #2639)
 
@@ -356,11 +409,42 @@ config unit ont été réactivées** — retrait du config unit aussi, verdict 1
 (voir historique 13e passe). `FileLockManager.simple` et `PresenceManager.integration` restent
 exclues au config unit, raison #307 proper-lockfile/threads documentée à cet endroit.)*
 
+**Sorties le 2026-12-22 (jsboige/jsboige-mcp-servers#2277)** — `FileLockManager.simple.test.ts` est réactivé,
+`PresenceManager.integration.test.ts` est retiré ; cause, correctif et couverture : entrée du 2026-12-22 de l'historique
+ci-dessus.
+
+**Mesure du 2026-12-19 (roo-extensions#5343, résidu)** — les 2 entrées levées sous `vitest.config.ci.ts` :
+`FileLockManager.simple.test.ts` 14 tests, 13 verts, 1 rouge (`should handle concurrent operations with delays`,
+`expected undefined to be 5`, l.248) ; `PresenceManager.integration.test.ts` 5 tests, 5 rouges (`Cannot read
+properties of undefined (reading 'registerHeartbeat')`, `src/services/roosync/PresenceManager.ts:100`). Les deux ont
+leur ligne au registre depuis cette date — traqueur : jsboige/jsboige-mcp-servers#2277.
+
 ### ARCHIVES — 0 entrée fichier (13e passe, #2639)
 
 *(L'entrée `BaselineService.ci-excluded.test.ts` était un doublon du glob `**/_archives/**` du
 config unit — retirée ; le fichier reste couvert par le glob, superseded par la version
 `src/services/__tests__` (#1143).)*
+
+**Mesure du 2026-12-19 (roo-extensions#5343, résidu)** — le glob `**/_archives/**` du config unit couvre 8 fichiers
+de test archivés : 4 sous `src/services/__tests__/_archives/`, 4 sous `tests/unit/services/_archives/`. Levé sous
+`vitest.config.ci.ts` : **7 ne se chargent pas** (`Cannot find module`) — les 4 de `src/services/__tests__/_archives/`
+importent le module à son ancien emplacement (`../X.js` : déplacé vers `src/services/_archives/` par `056a8db8b`) ;
+sous `tests/unit/services/_archives/`, `SmartCleanerService` et `TwoLevelProcessingOrchestrator` visent le mauvais
+dossier à une profondeur fausse, `BaselineService.ci-excluded` une profondeur trop courte — et **1 passe**
+(`EnrichContentClassifier.test.ts`, 90 tests). Le glob a sa ligne au registre depuis cette date — traqueur :
+jsboige/jsboige-mcp-servers#2276.
+
+**Mesure du 2026-12-24 (jsboige/jsboige-mcp-servers#2276) — glob levé, 8/8 fichiers verts.** Aucun fichier
+supprimé, déplacé ou renommé. Dans les tests : imports des modules déplacés vers `src/services/_archives/`
+(`../../_archives/X.js` depuis `src/services/__tests__/_archives/`, `../../../../src/services/_archives/X.js`
+depuis `tests/unit/services/_archives/`) et profondeurs fausses (`BaselineService.ci-excluded` :
+`../../../../src/...`). Dans une seule source archivée, `TwoLevelProcessingOrchestrator.ts` (hors `tsc`), les trois
+imports que le déplacement avait cassés sont corrigés ; ses deux fichiers de test chargent désormais les vrais
+modules et n'ont plus de doublure pour les énumérations ni pour `StateManagerError`. Exécutés sous
+`vitest.config.ci.ts` après `npm run build` : **8 fichiers, 249 tests, 249 verts, 0 rouge**
+(10 + 14 + 47 + 14 côté `src/services/__tests__/_archives/`, 16 + 90 + 23 + 35 côté
+`tests/unit/services/_archives/`). Les autres répertoires `_archives` (`tests/integration/`, `tests/performance/`,
+`_archives/` racine) restent hors `include`, jamais collectés. Aucune attente de test n'a été modifiée.
 
 ### PARENT_REPO — 0 entrée (dernière réactivée, #2639 12e)
 
@@ -403,6 +487,17 @@ Les 2 fichiers réparés du lot 2 (`roosync-error-handling`, 17 tests ; `roosync
 ne sont **plus exclus** et tournent désormais en CI (include nominal du config CI — voir historique W1).
 
 **Total déclaré : 6+0+1+0+0+0+1+0+0 = 8 fichiers (+0 glob/dossier) · qui excluent quelque chose : 7 fichiers / 165 tests (mesuré le 2026-12-12)**
+
+**Hors de ce total, héritées du `vitest.config.unit.ts` : 0 entrée** (depuis le 2026-12-24, #2276 — le glob
+`**/_archives/**`, dernière entrée héritée, est sorti après que ses 8 fichiers sont passés 249/249 sous
+`vitest.config.ci.ts` ; voir section ARCHIVES et registre). **Historique** — elle était en vigueur sur le job
+Linux par `mergeConfig`, au registre depuis le 2026-12-19 (section « Registre des justifications ») :
+`**/_archives/**` (8 fichiers archivés : 7 ne se chargent pas, 1 passe — 90 tests ; traqueur :
+jsboige/jsboige-mcp-servers#2276). **Mesure du 2026-12-19 (historique)** — les 3 entrées alors présentes, levées
+ensemble sous `vitest.config.ci.ts` : **10 fichiers, 109 tests — 103 verts, 6 rouges** ; les 3 excluaient donc
+quelque chose (`FileLockManager.simple` : 14 tests, 13 verts, 1 rouge ; `PresenceManager.integration` : 5 tests,
+5 rouges ; traqueur commun jsboige/jsboige-mcp-servers#2277). Ces deux dernières sont sorties du config unit le
+2026-12-22 (#2277) — voir le registre et la section « Inherited ».
 
 ---
 
@@ -477,7 +572,8 @@ c'est la reconduction qui avait laissé 3 exclusions périmées sous un label «
 
 ## Maintenance
 
-Après toute modification du tableau `exclude` :
+Après toute modification du tableau `exclude` — celui du config CI **ou** celui du config unit (ses entrées
+déclarées sont héritées par la CI et auditées comme les autres ; le compte de l'en-tête, lui, ne bouge pas) :
 
 ```bash
 node scripts/count-ci-exclusions.mjs          # vérifier le nouveau compte + ghosts + justifications

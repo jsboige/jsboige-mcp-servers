@@ -269,6 +269,11 @@ const CASES: ContractCase[] = [
     args: { action: 'read', ...WS, section: 'status', format: 'json' } },
   { name: 'read.intercom.limited.json', expect: 'ok', setup: (c) => c.seed(),
     args: { action: 'read', ...WS, section: 'intercom', intercomLimit: 2, format: 'json' } },
+  // #5342 — bounded read: `truncation` appears when something is left out, only then.
+  { name: 'read.intercom.maxChars.json', expect: 'ok', setup: (c) => c.seed(),
+    args: { action: 'read', ...WS, section: 'intercom', maxChars: 1, format: 'json' } },
+  { name: 'read.intercom.oldestPage.json', expect: 'ok', setup: (c) => c.seed(),
+    args: { action: 'read', ...WS, section: 'intercom', messageEnd: 1, format: 'json' } },
   { name: 'read.pinned.json', expect: 'ok',
     setup: async (c) => {
       await c.seed();

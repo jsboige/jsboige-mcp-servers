@@ -4,7 +4,7 @@
  */
 
 import { describe, test, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Logger, createLogger, getDefaultLogger, resetDefaultLogger } from '../src/utils/logger.js';
@@ -100,6 +100,25 @@ describe('logger', () => {
 			const logger = new Logger({ logDir: makeLogDir() });
 			const logFile = logger.getCurrentLogFile();
 			expect(logFile).toMatch(/roosync-\d{8}\.log/);
+		});
+	});
+
+	// ============================================================
+	// Line format
+	// ============================================================
+
+	describe('line format', () => {
+		test('names the writing process after the source, and keeps the header readers parse', () => {
+			const logger = new Logger({ source: 'Src', logDir: makeLogDir() });
+			logger.warn('the message');
+
+			const line = readFileSync(logger.getCurrentLogFile(), 'utf-8').split('\n').find((l) => l.includes('the message'))!;
+			// roo-extensions#5670: the day's file is shared by every server process.
+			expect(line).toContain(`[pid ${process.pid}]`);
+			// The header of the readers of roo-extensions (scripts/analysis/condensation-g8b/measure.py).
+			const header = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[(\w+)\] \[([^\]]+)\] (.*)$/.exec(line);
+			expect(header, line).not.toBeNull();
+			expect(header!.slice(2, 4)).toEqual(['WARN', 'Src']);
 		});
 	});
 

@@ -54,11 +54,11 @@ describe('NullUnifiedStoreWriter', () => {
     await expect(w.close()).resolves.toBeUndefined();
   });
 
-  it('absorbs all write calls without throwing', async () => {
+  it('absorbs all write calls without throwing (#5616: the outcome-returning ones answer disabled)', async () => {
     const w = new NullUnifiedStoreWriter();
     await expect(w.upsertConversation(dummyBundle)).resolves.toBeUndefined();
-    await expect(w.upsertConversationOnly(dummyConv)).resolves.toBeUndefined();
-    await expect(w.upsertMessages([dummyMsg])).resolves.toBeUndefined();
+    await expect(w.upsertConversationOnly(dummyConv)).resolves.toEqual({ ok: false, reason: 'disabled' });
+    await expect(w.upsertMessages([dummyMsg])).resolves.toEqual({ ok: false, reason: 'disabled' });
   });
 
   it('ping returns false (always unhealthy)', async () => {

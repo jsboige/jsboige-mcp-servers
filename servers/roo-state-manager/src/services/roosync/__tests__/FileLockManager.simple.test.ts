@@ -336,6 +336,53 @@ describe('FileLockManager', () => {
 			expect(result.success).toBe(true);
 			expect(result.data).toEqual({ count: 0 });
 		});
+
+		test('awaits an async updater and writes its resolved value', async () => {
+			mockWriteFile.mockResolvedValue(undefined);
+			mockUnlink.mockResolvedValue(undefined);
+			mockCopyFile.mockResolvedValue(undefined);
+			mockRename.mockResolvedValue(undefined);
+			mockReadFile.mockResolvedValue(JSON.stringify({ count: 1 }));
+
+			const manager = FileLockManager.getInstance();
+			const result = await manager.updateJsonWithLock<{ count: number }>(
+				'/test/data.json',
+				async (data) => ({ count: (data?.count ?? 0) + 1 })
+			);
+
+			expect(result.success).toBe(true);
+			expect(result.data).toEqual({ count: 2 });
+			expect(mockWriteFile).toHaveBeenCalledWith(
+				'/test/data.json',
+				JSON.stringify({ count: 2 }, null, 2),
+				'utf-8'
+			);
+		});
+
+		test('returns the error and never writes the data file when an async updater rejects', async () => {
+			mockWriteFile.mockResolvedValue(undefined);
+			mockUnlink.mockResolvedValue(undefined);
+			mockCopyFile.mockResolvedValue(undefined);
+			mockRename.mockResolvedValue(undefined);
+			mockReadFile.mockResolvedValue(JSON.stringify({ count: 1 }));
+
+			const manager = FileLockManager.getInstance();
+			const result = await manager.updateJsonWithLock<{ count: number }>(
+				'/test/data.json',
+				async () => {
+					throw new Error('updater rejected');
+				}
+			);
+
+			expect(result.success).toBe(false);
+			expect(result.error?.message).toBe('updater rejected');
+			expect(mockWriteFile).not.toHaveBeenCalledWith(
+				'/test/data.json',
+				expect.any(String),
+				'utf-8'
+			);
+			expect(mockCopyFile).not.toHaveBeenCalled();
+		});
 	});
 
 	// ============================================================

@@ -211,6 +211,18 @@ class GitHubPlugin:
             return json.dumps({"error": "repo is required for read_file"})
         output = self._run_gh(args, timeout=15)
         if output.startswith('{"error"'):
+            # roo-extensions#5514: a 404 on a path/ref is final for the model —
+            # the tier-2 measurement (19/12) spent two full completions
+            # retrying one. Say so in the payload it reads.
+            if "(HTTP 404)" in output:
+                return json.dumps({
+                    "error": (
+                        f"file not found: '{path}' at ref '{ref}' — the path "
+                        "or ref does not exist in this repository. Do not "
+                        "retry this call; continue with the context you have."
+                    ),
+                    "not_found": True,
+                })
             return output
         import base64
         try:
@@ -262,7 +274,15 @@ class GitHubPlugin:
             return output
 
     @kernel_function(
-        description="Search code in a repository using grep pattern. Returns matching file paths and line numbers.",
+        # roo-extensions#5650: this is GitHub code search, not grep. A model that
+        # read "grep pattern" passed a regex, got nothing, and could take that
+        # for "absent from the pull request".
+        description=(
+            "Search a repository with GitHub code search: keywords, not a regex, "
+            "and the default branch only. Returns matching file paths and text "
+            "fragments. No match does not mean the code is absent from a pull "
+            "request branch."
+        ),
         name="grep_code",
     )
     def grep_code(
@@ -274,7 +294,7 @@ class GitHubPlugin:
         """Search code in a repository.
 
         Args:
-            pattern: Search pattern (literal or regex)
+            pattern: Search keywords (GitHub code search, no regex)
             repo: Repository in owner/repo format
             path: Optional path prefix to limit search
         """

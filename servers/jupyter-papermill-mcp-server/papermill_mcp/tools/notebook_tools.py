@@ -286,6 +286,48 @@ def register_notebook_tools(app: FastMCP) -> None:
             return {"error": str(e), "path": path, "index": index, "success": False}
 
     @app.tool()
+    async def normalize_notebook_newlines(path: str) -> Dict[str, Any]:
+        """
+        Réécrit un notebook avec des fins de ligne LF, sans rien changer d'autre.
+
+        Un ``update_cell`` recopie à l'octet les cellules non touchées, donc un
+        notebook écrit en CRLF garde ses CR d'édition en édition. Cette
+        opération réécrit uniquement les fins de ligne (CRLF et CR seuls
+        deviennent LF) : cellules, sorties, métadonnées et mise en page sont
+        conservées à l'octet près. Le fichier n'est réécrit que s'il contient
+        au moins un CR ; un chemin qui n'est pas un notebook ``.ipynb``
+        lisible est refusé et laissé intact.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+
+        Returns:
+            Résultat de l'opération : ``rewritten`` (le fichier a été réécrit),
+            ``cr_before`` et ``cr_after`` (nombre d'octets CR avant et après)
+
+        Examples:
+            # Passer un carnet CRLF en LF
+            normalize_notebook_newlines("nb.ipynb")
+        """
+        try:
+            logger.info(f"Normalizing line endings of notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.normalize_newlines(path),
+                "normalize_notebook_newlines",
+            )
+            logger.info(f"Successfully normalized line endings of notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error normalizing line endings of notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
+    @app.tool()
     async def update_cell(
         path: str,
         index: Optional[int] = None,
@@ -361,7 +403,9 @@ def register_notebook_tools(app: FastMCP) -> None:
             mode: Mode de lecture
                 - "single": Une seule cellule (requiert index)
                 - "range": Plage de cellules (requiert start_index, end_index optionnel)
-                - "list": Liste avec preview de toutes les cellules (défaut)
+                - "list": Liste avec preview de toutes les cellules (défaut).
+                  Chaque cellule code porte "has_outputs": le FICHIER contient des
+                  sorties pour cette cellule (les sorties ne sont pas renvoyées)
                 - "all": Toutes les cellules complètes
             index: Index de la cellule pour mode="single" (0-based)
             start_index: Index de début pour mode="range" (0-based, inclus)
@@ -412,6 +456,238 @@ def register_notebook_tools(app: FastMCP) -> None:
                 "error_type": type(e).__name__,
                 "path": path,
                 "mode": mode,
+                "success": False,
+            }
+
+    @app.tool()
+    async def normalize_papermill_paths(path: str) -> Dict[str, Any]:
+        """
+        Réduit les chemins Papermill d'un notebook au nom du fichier.
+
+        Papermill écrit dans ``metadata.papermill.input_path`` et
+        ``metadata.papermill.output_path`` les chemins absolus de la machine
+        qui l'a exécuté. Cette opération remplace chacun par le nom du fichier,
+        et rien d'autre : les cellules, les sorties (base64 compris), les ``id``
+        de cellules et les fins de ligne du fichier sont réécrits à l'octet
+        près. Le fichier n'est réécrit que si au moins une valeur change.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``normalized`` (clé -> nouveau nom de fichier), ``skipped`` (clé ->
+            raison de ne pas y toucher) et ``reason`` quand rien n'a été réécrit
+
+        Examples:
+            # Réduire les deux chemins au nom du fichier
+            normalize_papermill_paths("nb.ipynb")
+        """
+        try:
+            logger.info(f"Normalizing papermill paths in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.normalize_papermill_paths(path),
+                "normalize_papermill_paths",
+            )
+            logger.info(f"Successfully normalized papermill paths in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(
+                f"Error normalizing papermill paths in notebook {path}: {e}"
+            )
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
+    @app.tool()
+    async def set_notebook_kernelspec(
+        path: str,
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Remplace le bloc metadata.kernelspec d'un notebook, et rien d'autre.
+
+        Le bloc devient exactement ``display_name``, ``language`` et ``name``
+        (comme ``create_notebook`` l'écrit) : un nom de kernel propre au siège
+        ou une clé ajoutée par le siège ne survit pas. ``display_name`` et
+        ``language`` omis sont gardés du bloc remplacé s'il nomme le même
+        kernel, et déduits de ``name`` sinon. Un notebook sans bloc
+        ``kernelspec`` en reçoit un, en tête de ``metadata``. Les cellules,
+        les sorties (base64 compris), les ``id`` de cellules, les autres
+        métadonnées et les fins de ligne sont réécrits à l'octet près. Le
+        fichier n'est réécrit que si le bloc diffère de celui demandé.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            name: Nom du kernel (``jupyter kernelspec list``), par exemple python3
+            display_name: Nom affiché du kernel (optionnel : gardé ou déduit)
+            language: Langage du kernel (optionnel : gardé ou déduit)
+            dry_run: Rendre le bloc avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (le bloc était absent : il est ajouté, ou le serait sans dry_run),
+            ``dry_run``, ``before`` et ``after`` (le bloc avant et après),
+            ``reason`` (pourquoi rien n'est réécrit : ``already this kernelspec``)
+
+        Examples:
+            # Rendre un carnet portable : kernel python3
+            set_notebook_kernelspec("nb.ipynb", name="python3")
+
+            # Voir le changement sans écrire
+            set_notebook_kernelspec("nb.ipynb", name="python3", dry_run=True)
+        """
+        try:
+            logger.info(f"Setting kernelspec in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_kernelspec(
+                    path,
+                    name,
+                    display_name=display_name,
+                    language=language,
+                    dry_run=dry_run,
+                ),
+                "set_notebook_kernelspec",
+            )
+            logger.info(f"Successfully set kernelspec in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting kernelspec in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
+    @app.tool()
+    async def set_notebook_coursia_id(
+        path: str,
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Remplace le seul membre metadata.coursia.id d'un notebook, et rien d'autre.
+
+        Le membre devient exactement ``id``. Un bloc ``metadata.coursia`` sans
+        ``id`` en reçoit un en tête ; un notebook sans bloc ``metadata.coursia``
+        en reçoit un, tenant seulement ``id``, en tête de ``metadata`` -- les
+        deux formes que frappe ``notebook_ids.py`` (CoursIA), qui tire
+        ``nb-`` suivi de dix chiffres hexadécimaux ; l'identifiant ne se tire
+        pas ici. Les cellules, les sorties (base64 compris), les ``id`` de
+        cellules, les autres métadonnées et les fins de ligne sont réécrits à
+        l'octet près. Le fichier n'est réécrit que si le membre diffère de
+        celui demandé.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            id: Valeur de metadata.coursia.id (chaîne non vide, sans blanc)
+            dry_run: Rendre le membre avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (le membre était absent : il est ajouté, ou le serait sans dry_run),
+            ``dry_run``, ``before`` et ``after`` (le membre avant et après),
+            ``reason`` (pourquoi rien n'est réécrit : ``already this coursia id``)
+
+        Examples:
+            # Frapper l'identifiant stable d'un carnet
+            set_notebook_coursia_id("nb.ipynb", id="nb-0123456789")
+
+            # Voir le changement sans écrire
+            set_notebook_coursia_id("nb.ipynb", id="nb-0123456789", dry_run=True)
+        """
+        try:
+            logger.info(f"Setting coursia id in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_coursia_id(path, id, dry_run=dry_run),
+                "set_notebook_coursia_id",
+            )
+            logger.info(f"Successfully set coursia id in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting coursia id in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
+    @app.tool()
+    async def set_notebook_metadata(
+        path: str,
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Écrire des membres de metadata d'un notebook, et rien d'autre.
+
+        Chaque clé de ``set`` est un chemin en points sous ``metadata`` (par
+        exemple ``cost`` ou ``papermill.output_path``) : la valeur remplace le
+        membre, ``null`` le retire. La valeur s'écrit telle quelle, sans être
+        calculée : ``execution_signature`` est celle que donne
+        ``check_execution_signature.py`` (CoursIA). Un membre absent s'ajoute en
+        tête de son objet, un objet parent absent est créé. Les cellules, les
+        sorties (base64 compris), les ``id`` de cellules, les autres
+        métadonnées et les fins de ligne sont réécrits à l'octet près. Refus
+        sans écriture : ``kernelspec`` et ``coursia.id`` (leurs outils propres
+        existent), un ``set`` vide, un chemin dont un parent n'est pas un
+        objet. Le fichier n'est réécrit que si un membre diffère.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            set: Chemin en points sous metadata -> valeur à écrire (null pour retirer)
+            dry_run: Rendre les membres avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (les clés dont le membre était absent : il est ajouté, ou le
+            serait sans dry_run), ``dry_run``, ``before`` et ``after`` (par
+            clé, le membre avant et après ; ``before`` vaut null pour un
+            membre absent), ``reason`` (pourquoi rien n'est réécrit)
+
+        Examples:
+            # Les trois membres demandés par CoursIA
+            set_notebook_metadata("nb.ipynb", set={
+                "cost": {"tokens": 1234},
+                "papermill.output_path": "D:/out/analysis.ipynb",
+                "execution_signature": "abc123",
+            })
+
+            # Retirer un membre
+            set_notebook_metadata("nb.ipynb", set={"cost": None})
+
+            # Voir le changement sans écrire
+            set_notebook_metadata("nb.ipynb", set={"cost": {"tokens": 1}}, dry_run=True)
+        """
+        try:
+            logger.info(f"Setting metadata in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_notebook_metadata(path, set, dry_run=dry_run),
+                "set_notebook_metadata",
+            )
+            logger.info(f"Successfully set metadata in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting metadata in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
                 "success": False,
             }
 

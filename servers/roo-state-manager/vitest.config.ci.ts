@@ -16,18 +16,26 @@
  * exclusion without its row turns CI red (ci-exclusion-justification.test.ts).
  * Every entry needs its row — a test file, a glob or a directory alike; only
  * the hygiene entries (node_modules, build, dist, backups) are exempt.
+ * The same holds for the exclude array of vitest.config.unit.ts: its declared
+ * entries are inherited here and are audited with the ones below (since
+ * 2026-12-19); they get their row in the same registry, and the header counts
+ * below do not change.
  *
  * Only list entries that exclude something: a file outside `include` needs no
  * entry (lifting an exclusion alone never collects it — see the include note
  * below), and the unit config's excludes are already in force here.
  *
- * Exclusion census: 8 test-file entries + 0 glob-and-directory entries
+ * Exclusion census: 9 test-file entries + 0 glob-and-directory entries
  * (canonical measure, script-extracted — per-entry reasons and effective
  * delta vs local run: docs/CI-EXCLUSIONS-CENSUS.md).
  *
- * Last audit: 2026-12-12 (#5343) — each of the 17 declared entries measured:
- * 9 no-op removed, 8 justified (one registry row each) — roo-extensions#5343
- * (drift-guard: tests/unit/ci-exclusion-drift-guard.test.ts)
+ * Last audit: 2026-12-29 (#5876) — 2026-12-12: each of the 17 declared entries
+ * measured, 9 no-op removed, 8 justified (one registry row each); 2026-12-19:
+ * the unit config's 3 declared entries (inherited here through mergeConfig)
+ * measured and registered too — roo-extensions#5343
+ * (drift-guard: tests/unit/ci-exclusion-drift-guard.test.ts); 2026-12-29:
+ * the Windows-ACL test of #5876 joins the Windows leg (9 declared entries,
+ * 9 justified) — roo-extensions#5876
  */
 import { defineConfig, mergeConfig } from 'vitest/config';
 import unitConfig from './vitest.config.unit.js';
@@ -92,6 +100,12 @@ export default mergeConfig(unitConfig, defineConfig({
       'tests/unit/services/InventoryCollector.test.ts',
       'tests/unit/services/InventoryCollectorWrapper.test.ts',
       'src/tools/roosync/__tests__/inventory.integration.test.ts',
+
+      // ===== CI-excluded: WINDOWS ACL (#5876) =====
+      // Linux job only: roo-state-manager-windows (windows-latest) runs this file
+      // under vitest.config.ci.windows.ts — it poses a real Windows ACL
+      // (`icacls`) and re-reads the rights of the `.env` after the write.
+      'src/services/__tests__/cascade-env-file.windows-acl.test.ts',
 
       // ===== CI-excluded: SMOKE (depends on real GDrive/RooSync state) =====
       // 2026-10-04 (#2639): send.smoke.test.ts RE-ENABLED in CI. The test was

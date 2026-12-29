@@ -60,6 +60,8 @@
  * served build.
  */
 
+import { hostname } from 'os';
+
 /** Name of the seat variable. Exported for log lines and restore hints. */
 export const MIRROR_WRITER_ENV = 'ROOSYNC_DASHBOARD_MIRROR_WRITER';
 
@@ -117,15 +119,28 @@ export function dashboardMirrorWriter(): string {
  * empty string is the WORST possible answer — every such host would compute
  * the same `…:<machine>` row (the empty suffix) and contend with every other
  * blank host on a lock row that names no machine at all. A blank variable is
- * therefore an ABSENT one: the chain falls through to `HOSTNAME`, and to
- * `unknown` when neither names anything.
+ * therefore an ABSENT one: the chain falls through to `HOSTNAME`, then to the
+ * name the OS gives.
+ *
+ * WHY the OS name comes before `unknown`. An MCP client may start its server
+ * with a reduced environment: the Python SDK, hence the HTTP gateway of a
+ * seat, inherits neither `COMPUTERNAME` nor `HOSTNAME`. Keyed on `unknown`,
+ * that host left the row of its own machine and ran a second series of
+ * complete passes (7-8 a day on ai-01 instead of 4, #4850), on a row shared
+ * with the gateways of every other machine. On Windows the OS name is brought
+ * to the spelling of `COMPUTERNAME`: upper case, 15 characters.
  */
-export function reconcileLockMachineId(): string {
+export function reconcileLockMachineId(
+  osHostname: string = hostname(),
+  platform: string = process.platform
+): string {
   const computer = (process.env.COMPUTERNAME ?? '').trim();
   if (computer !== '') return computer;
   const host = (process.env.HOSTNAME ?? '').trim();
   if (host !== '') return host;
-  return 'unknown';
+  const os = osHostname.trim();
+  if (os === '') return 'unknown';
+  return platform === 'win32' ? os.toUpperCase().slice(0, 15) : os;
 }
 
 /**

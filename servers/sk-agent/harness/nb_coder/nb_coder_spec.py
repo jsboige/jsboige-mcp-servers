@@ -55,8 +55,18 @@ import sys
 from pathlib import Path, PurePosixPath
 
 REGISTRY = "scripts/notebook_tools/twin_pairs.d/"
+# An attestation carries an ordinal and a date (`0001-2026-08-04-...`), a fiche never does. The
+# name is the only test that holds in both layouts of the registry, flat and filed by family
+# (CoursIA#31742), where fiches and attestations share folders.
+ATTESTATION_NAME_RE = re.compile(r"^\d{1,4}-20\d{2}-")
 EXPECTED = {"u0": 1106, "u2": 462, "u2_no_registry": 471,
             "partition": {"python": 1497, "csharp": 504, "lean": 72, "rust": 72, "unknown": 18}}
+
+
+def is_fiche(path: str) -> bool:
+    """Is this repository path a pair file of the twin registry, at any depth?"""
+    return (path.startswith(REGISTRY) and path.endswith((".yaml", ".yml"))
+            and not ATTESTATION_NAME_RE.match(path.rsplit("/", 1)[-1]))
 
 
 def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
@@ -66,7 +76,7 @@ def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
     if ref is None:
         return {p.relative_to(repo).as_posix(): p.read_bytes() for p in repo.rglob("*")
                 if not p.is_symlink() and p.is_file() and (p.suffix == ".ipynb" or
-                   (p.parent.relative_to(repo).as_posix() == REGISTRY.rstrip("/") and p.suffix in (".yaml", ".yml")))}
+                   is_fiche(p.relative_to(repo).as_posix()))}
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
     top = Path(git("rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve()
@@ -82,8 +92,7 @@ def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
         if kind != b"blob" or mode == b"120000":
             continue
         path = raw_path.decode("utf-8")
-        if path.endswith(".ipynb") or (path.startswith(REGISTRY) and
-                "/" not in path[len(REGISTRY):] and path.endswith((".yaml", ".yml"))):
+        if path.endswith(".ipynb") or is_fiche(path):
             selected.append((path, oid))
     # OIDs avoid revision/path quoting ambiguities and keep one batch process.
     proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
@@ -122,7 +131,7 @@ def notebook_language(nb):
 def registry_pairs(files):
     registry = {}
     for path, data in files.items():
-        if not path.startswith(REGISTRY) or "/" in path[len(REGISTRY):] or not path.endswith((".yaml", ".yml")):
+        if not is_fiche(path):
             continue
         # Deliberately limited YAML subset: top-level sequence mappings only;
         # flow mappings are ignored. Indented block scalars cannot supply fields.
@@ -178,6 +187,11 @@ def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
 # CoursIA 5b0c4b98dc, Python 3.13.16, RULE and INDEX below, measured 2026-12-07.
 # The control compares the FULLY-RESOLVED commit by equality, never by prefix: a
 # branch that points at this exact commit passes, any other object id is skipped.
+# page_sha256 is the page that the sources fingerprinted in composer_sha256 write at that
+# commit; the two move together (#2506). A composer change alters the page while the pin
+# stays, and no CI job holds a CoursIA checkout to run the control: the test compares the
+# fingerprint instead. Re-measure on a checkout that has the commit:
+#   python nb_coder_spec.py draft --repo <CoursIA> --reference
 CLASSIFY_REF = '5b0c4b98dcb1ece878bd0d060b56e64a4b11857a'
 DRAFT_REFERENCE = {
     'ref': CLASSIFY_REF,
@@ -190,7 +204,11 @@ DRAFT_REFERENCE = {
         'objet': "Cette entrée est la référence du contrôle d'intégration draft (jsboige-mcp-servers #1927), jamais publiée et non un grain.",
         'notes': [],
     },
-    'page_sha256': 'f8e3ce65127eea8db2193348947fb1e9dc2abc1271a450de7614d68ddf09c4b0',
+    # Re-measured 2026-12-28 from myia-po-2027 (Python 3.13.15): the composer moved in
+    # #2154 (page 1e5649ac...) then #2457 (this page) while the pin stayed at #2128.
+    # Again from myia-ai-01 after #2511, then after #2533: same page, the composer alone moved.
+    'page_sha256': '9d3fd319ff0c383ac5ca3169f98d066444c034bf84cfe015d6aa8d8ad3c3bb43',
+    'composer_sha256': '8b0a05fe4eb5fbfec4c6cd3e1ae60c7f715d31613f8dc6aa75883f2d573207bc',
 }
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.
@@ -353,7 +371,7 @@ def validate_draft(entry):
             elif isinstance(item, list):
                 pending.extend((v, item_key) for v in item)
     check_strings(entry, 'entry')
-    allowed = {'file', 'title', 'grain', 'parent', 'source', 'target', 'objet', 'lang', 'notes', 'readme', 'deps_clause', 'force_solved', 'force_exo', 'force_pre', 'date'}
+    allowed = {'file', 'title', 'grain', 'parent', 'source', 'target', 'objet', 'lang', 'notes', 'readme', 'deps_clause', 'force_solved', 'force_exo', 'force_pre', 'date', 'libraries', 'local_roots', 'from_scratch'}
     unknown = sorted(set(entry) - allowed)
     if unknown:
         raise bs.SpecError(f'unknown key {unknown[0]}')
@@ -384,6 +402,16 @@ def validate_draft(entry):
         raise bs.SpecError(f'lang must be csharp, got {shown} -- Rust is outside this grain (ms#1927)')
     if not isinstance(entry.get('notes', []), list):
         raise bs.SpecError('notes must be a list')
+    # CoursIA #34786: the qualified NuGet lines of a C# entry (`libraries`, `local_roots`, `from_scratch`).
+    # The shape of each line is checked by nb_coder_blank_spec.validate_libraries when the body is rendered.
+    if 'from_scratch' in entry and type(entry['from_scratch']) is not bool:
+        raise bs.SpecError('from_scratch must be a boolean')
+    if 'local_roots' in entry and (not isinstance(entry['local_roots'], list) or
+                                   any(not isinstance(x, str) for x in entry['local_roots'])):
+        raise bs.SpecError('local_roots must be a list of strings')
+    if 'libraries' in entry and (not isinstance(entry['libraries'], list) or
+                                 any(not isinstance(x, dict) for x in entry['libraries'])):
+        raise bs.SpecError('libraries must be a list of objects')
     for key in ('force_solved', 'force_exo', 'force_pre'):
         if key in entry and (not isinstance(entry[key], list) or any(type(x) is not int for x in entry[key])):
             raise bs.SpecError(f'{key} must be a list of integers')
@@ -476,16 +504,16 @@ def render_draft(repo: Path, resolved: str, entry: object):
     if not tree.exists(REGISTRY.rstrip('/')):
         names = []                                  # no registry directory at the commit: an empty registry
     else:
-        listing = tree._git('ls-tree', '-z', resolved + ':' + REGISTRY.rstrip('/'))
+        listing = tree._git('ls-tree', '-r', '-z', resolved + ':' + REGISTRY.rstrip('/'))
         names = []
         for item in listing.stdout.split(b'\0'):
             if not item:
                 continue
             metadata, raw_path = item.split(b'\t', 1)
             mode, kind, oid = metadata.split()
-            path = raw_path.decode('utf-8')
-            if kind == b'blob' and mode != b'120000' and path.endswith(('.yaml', '.yml')):
-                names.append((REGISTRY + path, oid))
+            path = REGISTRY + raw_path.decode('utf-8')
+            if kind == b'blob' and mode != b'120000' and is_fiche(path):
+                names.append((path, oid))
     registry_files = {}
     for path, text in tree.iter_blobs(names):
         if text is None:
@@ -570,6 +598,21 @@ def render_draft(repo: Path, resolved: str, entry: object):
     return body.encode('utf-8'), measure
 
 
+def composer_fingerprint(composer: Path | None = None) -> str:
+    """sha256 over the sources that write the page: the shared composer and render_draft.
+
+    The control hashes a page these sources write: a pin measured with other sources compares
+    a page nobody renders. CI holds no CoursIA checkout, so this fingerprint is what sees the
+    drift there, and it moves as soon as the composer changes."""
+    import hashlib
+    import inspect
+    if composer is None:
+        composer = Path(__file__).resolve().parent / 'nb_coder_blank_spec.py'
+    surface = composer.read_bytes().replace(b'\r\n', b'\n')
+    surface += b'\n' + inspect.getsource(render_draft).replace('\r\n', '\n').encode('utf-8')
+    return hashlib.sha256(surface).hexdigest()
+
+
 def git_operation(cmd) -> str:
     """The operation a failed Git read names in the exit-2 diagnostic.
 
@@ -625,7 +668,9 @@ def run_draft(args, resolved: str) -> int:
     if args.reference:
         expected = DRAFT_REFERENCE['page_sha256']
         ok = digest == expected
-        print(json.dumps({'reference_check': {'status': 'ok' if ok else 'mismatch', 'actual': digest, 'expected': expected}}))
+        print(json.dumps({'reference_check': {'status': 'ok' if ok else 'mismatch', 'actual': digest, 'expected': expected,
+                                              'composer_sha256': composer_fingerprint(),
+                                              'expected_composer_sha256': DRAFT_REFERENCE.get('composer_sha256')}}))
         return int(not ok)
     cells = measure.nb.get('cells', [])
     receipt = (f'draft ref={resolved} source_blob={measure.sha} cells={len(cells)} '

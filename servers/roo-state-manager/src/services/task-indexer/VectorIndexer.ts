@@ -21,6 +21,8 @@ function isSplitHead(chunk: { original_chunk_id?: string; chunk_index?: number }
 }
 
 type PointStruct = Schemas['PointStruct'];
+/** #5670: a point as reported after it was written — its vector is in Qdrant, not kept here. */
+export type IndexedPoint = Omit<PointStruct, 'vector'>;
 
 const COLLECTION_NAME = process.env.QDRANT_COLLECTION_NAME || 'roo_tasks_semantic_index';
 
@@ -34,6 +36,142 @@ const COLLECTION_NAME = process.env.QDRANT_COLLECTION_NAME || 'roo_tasks_semanti
  */
 export function loopLog(line: string): void {
     getDefaultLogger().info(line);
+}
+
+/**
+ * #5537 (point 1, decision issuecomment-7925567853): client abort budget for the
+ * final `wait=true` batch, in ms. Default 75 000 — above the engine's own wait
+ * horizon (measured 21/12: `wait_timeout` at ~60.04 s), so the client READS the
+ * engine's answer instead of abandoning the request at `QDRANT_TIMEOUT_MS`
+ * (15 s) and re-sending the same batch while the server still works on it.
+ * Read at call time so tests can set it per-test via env. `0` or an unparsable
+ * value falls back to the default. Reads are untouched (`getQdrantClient()`
+ * without options keeps its own 15 s default; the extended client is only
+ * handed out for a budget strictly above it, #4880).
+ */
+export function waitUpsertBudgetMs(): number {
+    const parsed = Number.parseInt(process.env.QDRANT_WAIT_UPSERT_TIMEOUT_MS ?? '75000', 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 75000;
+    return parsed;
+}
+
+/**
+ * #5537 (point 1): explicit engine-side `timeout` for the `wait=true` batch, in
+ * SECONDS (integer — the REST route parses `?timeout=` as
+ * `Option<DurationSeconds<String>>`, `src/common/update.rs:42-43` in v1.20.2).
+ * With a user-supplied timeout the engine answers `200 {status: "wait_timeout"}`
+ * when its wait horizon is reached, instead of the `Timeout` error path
+ * (`lib/collection/src/collection/point_ops.rs:269-283`: `is_user_timeout =
+ * timeout.is_some()`); `wait_timeout` is retryable, never permanent (point IDs
+ * are deterministic, so a re-upsert is harmless).
+ * Half the client budget, floored — 37 s at the 75 s default: below the
+ * engine's ~60 s horizon AND below the client abort, so the engine's own
+ * answer is the one that arrives first. Minimum 1 s (the route rejects 0).
+ */
+export function waitUpsertEngineTimeoutSeconds(): number {
+    return Math.max(1, Math.floor(waitUpsertBudgetMs() / 2000));
+}
+
+/** Class of a failed upsert batch, for the durable per-batch line (#5537 point 2). */
+export type UpsertBatchErrorClass =
+    | 'client_timeout'
+    | 'wait_timeout'
+    | 'connection_reset'
+    | 'http'
+    | 'unknown';
+
+/**
+ * #5537 (point 2): typed class for a rejected upsert. Structural signals first
+ * (`.name` of the client's own timeout wrapper, `.status` — the `ApiError` the
+ * client raises for 400/408/503 carries it, MEASURED 22/12 — socket codes),
+ * message substring LAST — a `QdrantClientTimeoutError` whose message is "This
+ * operation was aborted" must class `client_timeout`.
+ * `wait_timeout` is passed by its own call site (it arrives as a RESOLVED 200,
+ * not an error); this classifier only sees rejections.
+ */
+export function classifyUpsertError(error: any): UpsertBatchErrorClass {
+    const name = error?.name;
+    const code = error?.code ?? error?.cause?.code;
+    const status = upsertErrorHttpStatus(error);
+    if (name === 'QdrantClientTimeoutError') return 'client_timeout';
+    if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ETIMEDOUT') return 'connection_reset';
+    if (typeof status === 'number' && Number.isFinite(status)) return 'http';
+    const msg = String(error?.message ?? '').toLowerCase();
+    if (msg.includes('socket hang up') || msg.includes('connection reset')) return 'connection_reset';
+    if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('operation was aborted')) {
+        return 'client_timeout';
+    }
+    return 'unknown';
+}
+
+/**
+ * #5537 (point 2): ONE durable line per FAILED upsert batch — not per task.
+ * `console.*` goes to the MCP host's stderr, which Claude Code does NOT
+ * journal (measured 21/12 on po-2026: 0 `[safeQdrantUpsert]` line persisted),
+ * so the engine-side 400/408 bodies and the per-type failure counts were
+ * unreadable on every seat. `loopLog` writes `roosync-YYYYMMDD.log`.
+ *
+ * Fields: class / batch duration / points / attempt / HTTP status / the first
+ * ≤ 200 bytes of the response body when there is one. NO URL (the Qdrant URL
+ * can carry credentials) and no payload — the body snippet is bounded and the
+ * point dump is deliberately not repeated here.
+ */
+function upsertBatchFailureLine(args: {
+    cls: UpsertBatchErrorClass;
+    durationMs: number;
+    points: number;
+    attempt: number;
+    maxAttempts: number;
+    batchIndex: number;
+    totalBatches: number;
+    wait: boolean;
+    status?: number;
+    body?: string;
+}): string {
+    const statusField = typeof args.status === 'number' ? ` http_status=${args.status}` : '';
+    const bodyField = args.body ? ` body=${JSON.stringify(args.body.slice(0, 200))}` : '';
+    return `[#5537-upsert-fail] class=${args.cls} batch=${args.batchIndex + 1}/${args.totalBatches}`
+        + ` attempt=${args.attempt}/${args.maxAttempts} points=${args.points} wait=${args.wait}`
+        + ` duration_ms=${args.durationMs}${statusField}${bodyField}`;
+}
+
+/**
+ * HTTP status of a rejected upsert, whichever shape the client used. MEASURED
+ * 22/12 against `@qdrant/js-client-rest@1.20.0` with a fake HTTP server: a 400,
+ * a 408 and a 503 all reject with an `ApiError` carrying `.status` and `.data`
+ * (the response body — the 99-byte body of #5537); `.name` is a plain "Error".
+ * `QdrantClientUnexpectedResponseError` (status only in its message,
+ * `dist/esm/errors.js`) and the test doubles' `.response.status` are kept as
+ * fallbacks.
+ */
+export function upsertErrorHttpStatus(error: any): number | undefined {
+    const direct = error?.status ?? error?.response?.status;
+    if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+    if (typeof error?.message === 'string') {
+        const m = /^Unexpected Response:\s*(\d{3})/.exec(error.message);
+        if (m) return Number.parseInt(m[1], 10);
+    }
+    return undefined;
+}
+
+/** Bounded, credential-free body snippet of a rejected upsert (#5537 point 2). */
+function upsertErrorBodySnippet(error: any): string | undefined {
+    // MEASURED 22/12: the client's `ApiError` puts the raw response body in
+    // `.data` (object for a JSON response, string otherwise) — this is the
+    // 99-byte body that no side could capture before.
+    const data = error?.data ?? error?.response?.data;
+    if (data !== undefined && data !== null) {
+        try { return typeof data === 'string' ? data : JSON.stringify(data); } catch { return String(data); }
+    }
+    // Fallback shape: `QdrantClientUnexpectedResponseError` embeds the body in
+    // its message ("Unexpected Response: 400 (Bad Request)\nRaw response
+    // content:\n{…}", truncated by the client itself at MAX_CONTENT = 200).
+    if (typeof error?.message === 'string' && /^Unexpected Response:/.test(error.message)) {
+        const idx = error.message.indexOf('\n');
+        if (idx >= 0) return error.message.slice(idx + 1);
+        return error.message;
+    }
+    return undefined;
 }
 
 /** Configurable batch size for Qdrant upserts (was hardcoded to 1 for debug) */
@@ -670,6 +808,15 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
         // wait=true seulement sur le dernier batch pour garantir indexation
         const shouldWait = isLastBatch;
 
+        // #5537 (point 1): the final `wait=true` batch must OUTLAST the engine's
+        // own wait horizon, otherwise the client aborts at 15 s and re-sends the
+        // same batch while the server is still processing the previous one.
+        // The other batches keep the read budget (wait=false answers at once).
+        const batchBudgetMs = shouldWait ? waitUpsertBudgetMs() : undefined;
+        const batchClient = shouldWait
+            ? getQdrantClient({ timeoutMs: batchBudgetMs })
+            : getQdrantClient();
+
         let attempt = 0;
         let batchSuccess = false;
 
@@ -687,12 +834,47 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
                     console.log(`🔍 [safeQdrantUpsert] Sample Vector Length: ${Array.isArray(sample.vector) ? sample.vector.length : 'Not array'}`);
                 }
 
-                await getQdrantClient().upsert(COLLECTION_NAME, {
+                const upsertResult = await batchClient.upsert(COLLECTION_NAME, {
                     wait: shouldWait,
                     points: batch,
+                    // #5537: only the wait=true batch carries an explicit engine
+                    // timeout (seconds) — shorter than the client budget, so the
+                    // engine answers wait_timeout instead of leaving the client
+                    // to abort blindly.
+                    ...(shouldWait ? { timeout: waitUpsertEngineTimeoutSeconds() } : {}),
                 });
 
                 const attemptDuration = Date.now() - attemptStartTime;
+
+                // #5537 (point 1): `wait_timeout` is a RESOLVED 200, not an error
+                // — "queued, not acknowledged" (UpdateStatus in the client
+                // schema). Treating it as a success would silently record the
+                // window as indexed while the write is still pending; treat it
+                // as a RETRYABLE batch failure (point IDs are deterministic, so
+                // re-upserting is harmless). Permanent-failure handling (400)
+                // is unchanged.
+                if (shouldWait && (upsertResult as any)?.status === 'wait_timeout') {
+                    attempt++;
+                    loopLog(upsertBatchFailureLine({
+                        cls: 'wait_timeout',
+                        durationMs: attemptDuration,
+                        points: batch.length,
+                        attempt,
+                        maxAttempts: MAX_RETRY_ATTEMPTS,
+                        batchIndex: batchIdx,
+                        totalBatches,
+                        wait: shouldWait,
+                        status: 200,
+                        body: (() => { try { return JSON.stringify(upsertResult); } catch { return String(upsertResult); } })(),
+                    }));
+                    if (attempt >= MAX_RETRY_ATTEMPTS) {
+                        recordFailure();
+                        return false;
+                    }
+                    const delay = RETRY_DELAY_MS * Math.pow(2, attempt - 1);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    continue;
+                }
 
                 batchSuccess = true;
 
@@ -707,6 +889,21 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
                 attempt++;
                 const attemptDuration = Date.now() - attemptStartTime;
 
+                // #5537 (point 2): durable per-batch line BEFORE any return, so
+                // the failure is on disk whichever branch takes the batch out.
+                loopLog(upsertBatchFailureLine({
+                    cls: classifyUpsertError(error),
+                    durationMs: attemptDuration,
+                    points: batch.length,
+                    attempt,
+                    maxAttempts: MAX_RETRY_ATTEMPTS,
+                    batchIndex: batchIdx,
+                    totalBatches,
+                    wait: shouldWait,
+                    status: upsertErrorHttpStatus(error),
+                    body: upsertErrorBodySnippet(error),
+                }));
+
                 // 📊 LOGGING CRITIQUE - Erreurs détaillées
                 console.error(`❌ [safeQdrantUpsert] ÉCHEC batch ${batchIdx + 1}/${totalBatches}, tentative ${attempt}/${MAX_RETRY_ATTEMPTS} après ${attemptDuration}ms`);
                 console.error(`🔍 [safeQdrantUpsert] Type erreur: ${error?.constructor?.name || 'Unknown'}`);
@@ -720,7 +917,12 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
                 }
 
                 // 🚨 FIX CRITIQUE: Ne JAMAIS retry les erreurs HTTP 400 (Bad Request)
-                const httpStatus = error?.response?.status || error?.status;
+                // #5537: read the status through the same helper as the durable
+                // line, so a client shape that only carries it in the message
+                // (QdrantClientUnexpectedResponseError) is still classed 400 —
+                // previously such an error fell through to the 3 transient
+                // retries of a bad payload.
+                const httpStatus = upsertErrorHttpStatus(error);
                 if (httpStatus === 400) {
                     // #2209: HTTP 400 is a permanent error (bad payload), NOT a transient failure.
                     // Don't trip the circuit breaker — it would block all subsequent indexing.
@@ -1055,47 +1257,132 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
  * keeps its outcome — the next pass retries the same catch-up. The sweep
  * (`scripts/restamp-harness-turns.mjs`) reads that count to exit non-zero: a
  * swallow here made an `--apply` against a failing Qdrant look like a success.
+ *
+ * #5442 — that `count` must not read the whole task. `message_index` and
+ * `harness_turn_kind` carry no payload index, so Qdrant can only serve it point by
+ * point: the payload of EVERY point of the task is re-read, at every pass, even
+ * when nothing is pending. Measured read-only on the production collection
+ * (15/12, Qdrant 1.20.2, 25.8 M points), on the first read of a task: 382 ms at
+ * 1 590 points, 1.2 s at 2 192, 4.4 s at 3 518, 7.0 s at 6 198, 8.7 s at 10 006,
+ * 23 s at 29 729, 30 s at 50 347 — 0.5–1.25 ms per point — and the 60 s timeout
+ * (HTTP 500) from 152 591 points on, 4 reads out of 4. Read again within
+ * seconds, the same count costs 18–38 µs per point — consistent with a read that
+ * loads the task's payload pages the first time, not a fixed cost. Neither
+ * shortcut is an existence test there: `scroll(limit: 1)` took 12 s and
+ * `exact: false` answered 84 729 — an estimate is not a zero.
+ *
+ * So the size comes first, from the planner (`exact: false` on the indexed
+ * `task_id`: 5–36 ms). Up to {@link RESTAMP_WIDE_MAX_POINTS} points the gate is
+ * the #5367 request, unchanged. Above it the gate is INDEX-SERVED: `contentHash`
+ * is a keyword index and the twin of a skipped sub-chunk carries the sub-chunk's
+ * own hash (both dedups skip on it), so the count walks the group's hashes, not
+ * the task — 40–594 ms for 50 hashes on tasks of 2 192 to 338 920 points, 2.4 s
+ * for 2 000, hence batches of {@link RESTAMP_HASH_BATCH}. A point of the same
+ * message that an older build cut differently is no twin and is outside that
+ * scope; reaching it again on a wide task takes a payload index on
+ * `message_index` and `harness_turn_kind`, which this does not build.
+ *
+ * And a group that MEASURED ZERO — every request answered 0 — is not asked again
+ * for {@link RESTAMP_REVERIFY_MS}: the kind is stamped at extraction, so a point
+ * written meanwhile carries it; only a build without #5367 writing the same task
+ * can reopen one, which the delay bounds. A stamped or failed group arms nothing:
+ * the next pass asks again.
  */
+
+/**
+ * #5442: up to this many points a task is counted with the #5367 filter. First read measured
+ * 382 ms at 1 590 points and 1.2 s at 2 192; the limit sits between the two.
+ */
+export const RESTAMP_WIDE_MAX_POINTS = 2_000;
+
+/** #5442: hashes per index-served `count` above the wide limit (40–594 ms measured for 50, 2.4 s for 2 000). */
+export const RESTAMP_HASH_BATCH = 1_000;
+
+/** #5442: how long a group that measured zero is not asked again. */
+export const RESTAMP_REVERIFY_MS = 24 * 60 * 60 * 1000;
+
+/** #5442: bound of the measured-zero memory — expired entries are dropped before it grows past this. */
+const RESTAMP_MEASURED_ZERO_MAX_ENTRIES = 20_000;
+
+/** #5442: `<task>\0<kind>` → when that group last measured zero. Process memory: a restart asks again. */
+const restampMeasuredZeroAt = new Map<string, number>();
+
 export async function restampHarnessTurnKinds(
-    subChunks: ReadonlyArray<{ chunk: Chunk }>
+    subChunks: ReadonlyArray<{ chunk: Chunk; contentHash?: string }>
 ): Promise<{ messages: number; stamped: number; failed: number }> {
     type CarriedHarnessKind = NonNullable<Chunk['harness_turn_kind']>;
-    const wanted = new Map<string, Map<CarriedHarnessKind, Set<number>>>();
-    for (const { chunk } of subChunks) {
+    type Group = { indices: Set<number>; hashes: Set<string> };
+    const wanted = new Map<string, Map<CarriedHarnessKind, Group>>();
+    for (const { chunk, contentHash } of subChunks) {
         const kind = chunk.harness_turn_kind;
         if (!kind || typeof chunk.message_index !== 'number') continue;
-        const byKind = wanted.get(chunk.task_id) ?? new Map<CarriedHarnessKind, Set<number>>();
-        const indices = byKind.get(kind) ?? new Set<number>();
-        indices.add(chunk.message_index);
-        byKind.set(kind, indices);
+        const byKind = wanted.get(chunk.task_id) ?? new Map<CarriedHarnessKind, Group>();
+        const group = byKind.get(kind) ?? { indices: new Set<number>(), hashes: new Set<string>() };
+        group.indices.add(chunk.message_index);
+        // #5442: the sweep hands `{ chunk }` only — hash the content the way phase A stores it.
+        group.hashes.add(contentHash ?? crypto.createHash('sha256').update(chunk.content.replace(UNPAIRED_SURROGATES_RE, '')).digest('hex'));
+        byKind.set(kind, group);
         wanted.set(chunk.task_id, byKind);
     }
     if (wanted.size === 0) return { messages: 0, stamped: 0, failed: 0 };
 
     const qdrant: any = getQdrantClient();
+    const now = Date.now();
+    const sizes = new Map<string, number>(); // #5442: one planner answer per task and per call
     let messages = 0;
     let stamped = 0;
     let failed = 0;
     for (const [ownTaskId, byKind] of wanted) {
-        for (const [kind, indices] of byKind) {
-            messages += indices.size;
-            const filter = {
-                must: [
-                    { key: 'task_id', match: { value: ownTaskId } },
-                    { key: 'message_index', match: { any: [...indices] } },
-                ],
-                should: [{ key: 'harness_turn_kind', is_empty: true }],
-            };
+        for (const [kind, group] of byKind) {
+            messages += group.indices.size;
+            const measuredZeroAt = restampMeasuredZeroAt.get(`${ownTaskId}\u0000${kind}`);
+            if (measuredZeroAt !== undefined && now - measuredZeroAt < RESTAMP_REVERIFY_MS) continue;
+
+            const task = { key: 'task_id', match: { value: ownTaskId } };
             try {
-                const pending = await qdrant.count(COLLECTION_NAME, { filter, exact: true });
-                const n = Number(pending?.count ?? 0);
-                if (n > 0) {
-                    await qdrant.setPayload(COLLECTION_NAME, {
-                        payload: { harness_turn_kind: kind },
-                        filter,
-                        wait: true,
-                    });
-                    stamped += n;
+                if (!sizes.has(ownTaskId)) {
+                    const planned = await qdrant.count(COLLECTION_NAME, { filter: { must: [task] }, exact: false });
+                    sizes.set(ownTaskId, Number(planned?.count ?? 0));
+                }
+                const indices = [...group.indices];
+                const messageIndex = { key: 'message_index', match: { any: indices } };
+                const pendingKind = { key: 'harness_turn_kind', is_empty: true };
+                const hashes = [...group.hashes];
+                // One filter per `count`; the `setPayload` that follows writes exactly what it counted.
+                const filters = (sizes.get(ownTaskId) ?? 0) > RESTAMP_WIDE_MAX_POINTS
+                    ? Array.from(
+                        { length: Math.ceil(hashes.length / RESTAMP_HASH_BATCH) },
+                        (_, batch) => ({
+                            must: [
+                                task,
+                                { key: 'contentHash', match: { any: hashes.slice(batch * RESTAMP_HASH_BATCH, (batch + 1) * RESTAMP_HASH_BATCH) } },
+                                messageIndex,
+                            ],
+                            should: [pendingKind],
+                        })
+                    )
+                    : [{ must: [task, messageIndex], should: [pendingKind] }];
+                let pending = 0;
+                for (const filter of filters) {
+                    const counted = await qdrant.count(COLLECTION_NAME, { filter, exact: true });
+                    const n = Number(counted?.count ?? 0);
+                    if (n > 0) {
+                        await qdrant.setPayload(COLLECTION_NAME, {
+                            payload: { harness_turn_kind: kind },
+                            filter,
+                            wait: true,
+                        });
+                        pending += n;
+                    }
+                }
+                stamped += pending;
+                if (pending === 0) {
+                    if (restampMeasuredZeroAt.size >= RESTAMP_MEASURED_ZERO_MAX_ENTRIES) {
+                        for (const [key, at] of restampMeasuredZeroAt) {
+                            if (now - at >= RESTAMP_REVERIFY_MS) restampMeasuredZeroAt.delete(key);
+                        }
+                    }
+                    restampMeasuredZeroAt.set(`${ownTaskId}\u0000${kind}`, now);
                 }
             } catch (error: any) {
                 failed++;
@@ -1737,7 +2024,7 @@ export function throwIfIndexingAborted(options: IndexTaskProgressOptions | undef
     );
 }
 
-export async function indexTask(taskId: string, taskPath: string, source: 'roo' | 'claude-code' | 'zoo-code' = 'roo', metadata?: { workspace?: string; title?: string }, options?: IndexTaskProgressOptions): Promise<PointStruct[]> {
+export async function indexTask(taskId: string, taskPath: string, source: 'roo' | 'claude-code' | 'zoo-code' = 'roo', metadata?: { workspace?: string; title?: string }, options?: IndexTaskProgressOptions): Promise<IndexedPoint[]> {
     console.log(`Starting granular indexing for task: ${taskId} (source: ${source})`);
     // #4352 loop instrumentation (ai-01 queue 08/11): the leader-indexes-nothing
     // incident (0 point / 70× embedding_timeout, all last_attempt_written: 0)
@@ -1944,7 +2231,12 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
         // nothing, and every retry restarted from zero (39 sessions dead-lettered on ai-01,
         // 25/10). Now a timeout keeps what was written, and the pre-flight dedup above lets
         // the next attempt resume after it.
-        const indexedPoints: PointStruct[] = [];
+        // #5670: no vector is kept past its window. Holding them all until the end of the pass
+        // took the leader from 0.6 to 1.4 GB on a 29 015 sub-chunk session (ai-01, 24/12).
+        const indexedPoints: IndexedPoint[] = [];
+        // Identical contents share one vector: it is released after its LAST use.
+        const lastUse = new Map<string, number>();
+        subChunksToEmbed.forEach((entry, index) => lastUse.set(entry.contentHash, index));
         // #4352 (a4): sub-chunks left without a vector. They used to be skipped silently and
         // the task resolved — then marked indexed by the caller, holes included, never retried.
         // (`embedFailures` itself is declared at function scope — see the g5 follow-up note
@@ -2059,7 +2351,7 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
                         { taskId, pointsCount: pointsToIndex.length, alreadyWritten: indexedPoints.length, service: 'VectorIndexer.indexTask' }
                     );
                 }
-                indexedPoints.push(...pointsToIndex);
+                for (const { id, payload } of pointsToIndex) indexedPoints.push({ id, payload });
                 // #4861: record what was confirmed WRITTEN, per owning task_id
                 // (overflow child units keep their synthetic `taskId#unit-N` ids,
                 // matching B2's grouping). Ledger writes never throw — a skipped
@@ -2096,6 +2388,10 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
                 // the budget the fix must not charge.
                 stats.pointsIndexed = indexedPoints.length;
                 options?.onProgress?.(); // #4352 g5: one more acknowledged window
+            }
+
+            for (const { contentHash } of window) {
+                if (lastUse.get(contentHash)! < start + UPSERT_WINDOW_SUBCHUNKS) cachedResults.delete(contentHash);
             }
         }
 

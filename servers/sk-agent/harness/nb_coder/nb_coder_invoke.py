@@ -113,7 +113,7 @@ STEP_SPECS = {
 # wrapper stays importable without the scheduler's argparse side effects.
 _CODE_OK_SUFFIXES = (
     "built-executed-ok", "gates-ok", "stage0-only", "stage1-only",
-    "verify-approved", "pr-created", "built-notebook-ok",
+    "verify-approved", "pr-created", "branch-held", "built-notebook-ok",
 )
 
 

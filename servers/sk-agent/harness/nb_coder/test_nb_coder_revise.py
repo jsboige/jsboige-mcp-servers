@@ -278,6 +278,24 @@ def test_one_round_that_approves(monkeypatch, tmp_path):
     assert calls["kernels"] == 1 and calls["stops"] == 1
 
 
+def test_what_the_gates_read_rides_with_the_round_it_did_not_open(monkeypatch, tmp_path):
+    """29/12, CoursIA#35257: ten ports out of twenty-one spoke of their own conformance check, the
+    harness had read it at the first build and told nobody. The reviser receives it with the
+    verifier's findings; the verifier is not told it said so, and an approval still ends the loop."""
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    rec = _rejected_rec()
+    rec["gates"] = [{"gate": "rust-reading", "ok": True, "detail": {
+        "measured": True, "advisory": True, "total": 1, "cells": [2],
+        "findings": [{"cell": 2, "rule": "parity-talk", "text": "cellule 2 : « comme en Python »"}]}}]
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert "relevé automatique (parity-talk) — cellule 2 : « comme en Python »" in calls["sk"][0]["prompt"]
+    (r,) = rec["revisions"]
+    assert (r["findings_in"], r["majors_in"], r["reading_in"]) == (2, 1, 1)
+    assert calls["verify"][0]["findings"] == FINDINGS and rec["verdict"] == "verify-approved"
+    assert len(calls["sk"]) == 1
+
+
 def test_two_rounds_chain_their_findings(monkeypatch, tmp_path):
     built = _nb(tmp_path)
     second = [{"cell": 1, "severity": "major", "detail": "toujours 0.5"}]
@@ -622,6 +640,20 @@ def test_contested_only_is_a_verifiable_reply_not_an_unparsed_one(monkeypatch, t
     assert entry["contest"] == "maintained"
     assert calls["verify"][0]["contested"] == [
         {"cell": 1, "why": "Les corpus Ciqual et RecipeML sont absents."}]
+
+
+def test_contested_gate_without_patch_remains_red(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    answer = '```json\n{"cells":[],"contested":[{"cell":1,"why":"acceptable"}]}\n```'
+    calls = _fake_engine(monkeypatch, [answer], [("approve", [])])
+    rec = _rejected_rec()
+    rec["verify"]["source"] = "gates"
+    rec["gate_repair"] = {"from": "gates-failed:rust-hygiene"}
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert rec["verdict"] == "gates-failed:rust-hygiene"
+    assert built.read_bytes() == before and not calls["verify"]
+    assert rec["revisions"][0]["contested"]
 
 
 @pytest.mark.parametrize("contested, findings, want", [
@@ -993,11 +1025,11 @@ def _rev_args(tmp_path, trace, **kw):
     return SimpleNamespace(**base)
 
 
-def _stub_resume(monkeypatch, claim_rc=0, blocking=False):
+def _stub_resume(monkeypatch, claim_rc=0, blocking=False, claim=None):
     seen = {"loop": 0, "pr": 0}
     monkeypatch.setattr(D.subprocess, "run", lambda *a, **kw: SimpleNamespace(
         stdout="https://github.com/jsboige/CoursIA.git\n"))
-    monkeypatch.setattr(D, "check_claim", lambda *a: {"rc": claim_rc})
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"rc": claim_rc, **(claim or {})})
     monkeypatch.setattr(D, "app_token", lambda repo: "")
     monkeypatch.setattr(D, "read_conventions", lambda p: "")
     monkeypatch.setattr(D, "fetch_issue", lambda *a: {"title": "T", "body": "B",
@@ -1224,6 +1256,142 @@ def test_verify_from_refuses_a_delivered_reject(monkeypatch, tmp_path):
     assert got["verdict"] == "refused-verify-not-crashed:verify-reject" and seen["loop"] == 0
 
 
+def _put_off(tmp_path, trace, verdict="deferred-by-capacity-gate", resumed=None, calls=()):
+    """What a resume put off before any work leaves: the launch record renamed aside, and
+    under its name a record that says "retry later" (main() after run_revision). From the
+    second one on, the launch was already answering a record kept aside: `resumed`."""
+    old = json.loads(trace.read_text(encoding="utf-8"))
+    kept = tmp_path / f"issue-8.pre-verify-{len(list(tmp_path.glob('issue-8.pre-*')))}.json"
+    trace.rename(kept)
+    trace.write_text(json.dumps(
+        {"issue": 8, "notebook": NB_REL, "verdict": verdict, "stages": {}, "calls": list(calls),
+         "revised_from": {"trace": str(resumed or trace), "verdict": old["verdict"],
+                          "mode": "verify", "kept_as": str(kept)}}), encoding="utf-8")
+    return kept
+
+
+def _approving_gates(args, rec, *a, **kw):
+    rec["verdict"] = "gates-ok"
+    rec["verify"] = {"verdict": "approve"}
+
+
+@pytest.mark.parametrize("verdicts", [
+    ["deferred-by-capacity-gate"],
+    ["deferred-by-capacity-gate", "deferred-by-worktree-timeout",
+     "deferred-by-claim-guard-transient"],
+    # as claim_verdict writes them (review of ms#2368)
+    ["deferred-by-claim-timeout:check"],
+    ["deferred-by-claim-implicit-occupation:#27691,#27692"],
+    ["deferred-by-github-rate-limit:reset=1795237229", "deferred-by-capacity-gate"],
+])
+def test_a_crashed_verifier_is_still_resumed_after_launches_put_off(monkeypatch, tmp_path,
+                                                                    verdicts):
+    # 23/12, CoursIA#33897: verify-error, resumed, refused by the capacity gate, then
+    # refused-verify-not-crashed:deferred-by-capacity-gate -- the paid build was lost.
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _approving_gates)
+    trace = _trace(tmp_path, verdict="verify-error")
+    crashed = _put_off(tmp_path, trace, verdicts[0])
+    for v in verdicts[1:]:
+        _put_off(tmp_path, trace, v, resumed=crashed)
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and got["calls"] == []
+    assert got["revised_from"]["verdict"] == "verify-error"
+    assert got["revised_from"]["trace"] == str(crashed)
+
+
+def test_a_launch_put_off_does_not_admit_what_was_refused_before(monkeypatch, tmp_path):
+    # the record behind the refusal is judged as it would have been: a delivered reject
+    # stays a --revise-from job, a mid-run refusal or a broken chain is not read through
+    seen = _stub_resume(monkeypatch)
+    trace = _trace(tmp_path)
+    _put_off(tmp_path, trace)
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-verify-not-crashed:verify-reject"
+    for midrun, calls in (("deferred-by-capacity-gate: capacity gate refused dispatch", ()),
+                          ("deferred-by-github-rate-limit:reset=1795237229", ("4-verify",))):
+        trace = _trace(tmp_path, verdict="verify-error")
+        _put_off(tmp_path, trace, midrun, calls=calls)
+        assert _resume(_verify_args(tmp_path, trace))["verdict"] == (
+            f"refused-verify-not-crashed:{midrun}")
+    trace = _trace(tmp_path, verdict="verify-error")
+    _put_off(tmp_path, trace).unlink()
+    assert _resume(_verify_args(tmp_path, trace))["verdict"] == (
+        "refused-verify-not-crashed:deferred-by-capacity-gate")
+    assert seen["loop"] == 0
+
+
+# 23/12 (CoursIA#33898, #33922): two builds written, then two hours of host memory ROUGE.
+def _waiting_build(monkeypatch, tmp_path, responses=(), verdicts=(("approve", []),), **over):
+    loop = D.revise_loop
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "revise_loop", loop)          # the real loop reads the verdict
+    calls = _fake_engine(monkeypatch, list(responses), list(verdicts))
+    trace = _trace(tmp_path, verdict="kernel-start-failed", kernel_start_cause="host-memory",
+                   **{"verify": None, **over})
+    return seen, calls, _verify_args(tmp_path, trace, repair_rounds=2)
+
+
+def test_verify_from_runs_a_build_that_never_had_its_kernel(monkeypatch, tmp_path):
+    seen, calls, args = _waiting_build(monkeypatch, tmp_path)
+    got = _resume(args)
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1
+    assert calls["kernels"] == 1 and calls["stops"] == 1 and len(calls["verify"]) == 1
+    assert got["calls"] == []                            # no cell is written again
+    assert [e["cell"] for e in got["execution"]] == [1, 3] and got["c2"]["sequential"]
+    assert got["executed_kernel"]["name"] == "python3"
+    assert got["revised_from"] == {"trace": args.verify_from, "verdict": "kernel-start-failed",
+                                   "started": "2026-11-20T05:36:00Z", "mode": "execute"}
+
+
+def test_a_waiting_build_put_off_by_the_gate_still_runs(monkeypatch, tmp_path):
+    seen, calls, args = _waiting_build(monkeypatch, tmp_path)
+    kept = _put_off(tmp_path, Path(args.verify_from))
+    got = _resume(args)
+    assert got["verdict"] == "pr-created" and calls["kernels"] == 1
+    assert got["revised_from"]["mode"] == "execute" and got["revised_from"]["trace"] == str(kept)
+
+
+def test_a_waiting_build_gets_its_repair_rounds(monkeypatch, tmp_path):
+    fix = json.dumps({"cells": [{"idx": 1, "cell_type": "code", "source": "print(0.5)"}]})
+    _, calls, args = _waiting_build(monkeypatch, tmp_path, responses=[fix])
+    good, runs = D.execute_cells, []
+
+    async def first_run_fails(pm, nb_path, kid, idx):
+        runs.append(kid)
+        out = await good(pm, nb_path, kid, idx)
+        return out if len(runs) > 1 else [{**e, "ok": e["cell"] != 1} for e in out]
+
+    monkeypatch.setattr(D, "execute_cells", first_run_fails)
+    got = _resume(args)
+    assert got["verdict"] == "pr-created" and runs == ["k1", "k2"]
+    assert [c["stage"] for c in calls["sk"]] == ["2.5-repair+0"] and calls["sk"][0]["conv"] is None
+    assert got["repairs"][0]["replaced"] == [1]
+
+
+def test_a_waiting_build_refused_its_kernel_again_waits_again(monkeypatch, tmp_path):
+    seen, calls, args = _waiting_build(monkeypatch, tmp_path)
+
+    async def no_kernel(pm, kname, cwd):
+        D._kernel_refusal = "host-memory"
+
+    monkeypatch.setattr(D, "_kernel_refusal", "start")   # restored after the test
+    monkeypatch.setattr(D, "start_kernel", no_kernel)
+    got = _resume(args)
+    assert (got["verdict"], got["kernel_start_cause"]) == ("kernel-start-failed", "host-memory")
+    assert calls["verify"] == [] and seen["pr"] == 0
+    assert D.awaits_its_kernel(got)                      # its own record is resumable
+
+
+@pytest.mark.parametrize("over, verdict", [
+    ({"create_mode": None}, "refused-verify-not-crashed:kernel-start-failed"),
+    ({"built_notebook": None}, "refused-verify-not-crashed:kernel-start-failed"),
+    ({"stages": {"pr_revision": {"branch": "b"}}}, "refused-pr-revision-recovery-required")])
+def test_only_a_written_creation_awaits_its_kernel(monkeypatch, tmp_path, over, verdict):
+    _, calls, args = _waiting_build(monkeypatch, tmp_path, **over)
+    assert _resume(args)["verdict"] == verdict and calls["kernels"] == 0
+
+
 def test_verify_from_refuses_a_missing_trace(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
     got = _resume(_verify_args(tmp_path, tmp_path / "nope.json"))
@@ -1371,11 +1539,56 @@ def test_a_red_guard_delivery_is_recycled_without_a_model_turn(monkeypatch, tmp_
     assert got["stages"]["pr_resume"]["pushed_sha"] is None     # never pushed: no lease
 
 
+def test_an_approval_that_stopped_at_stage_4_is_delivered_without_a_model_turn(monkeypatch,
+                                                                              tmp_path):
+    """23/12 (CoursIA#33920, #33921, #33966..#33969): the queue was capped at stage 4, the
+    ports were approved, and no launch could deliver them."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _pr_trace(tmp_path, verdict="verify-approved")
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and seen["loop"] == 0
+    assert got["calls"] == [] and got["revised_from"]["mode"] == "pr"
+    assert got["stages"]["pr_resume"]["from"] == "verify-approved"
+
+
+def test_an_approval_that_stopped_at_stage_4_needs_a_stage_5_and_its_own_build(monkeypatch,
+                                                                             tmp_path):
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _pr_trace(tmp_path, verdict="verify-approved")
+    got = _resume(_verify_args(tmp_path, trace, max_stage=4))    # nothing left to do
+    assert got["verdict"] == "refused-verify-not-crashed:verify-approved" and seen["pr"] == 0
+    trace = _pr_trace(tmp_path, verdict="verify-approved", pr={"number": 7})   # delivered
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-verify-not-crashed:verify-approved" and seen["pr"] == 0
+    trace = _pr_trace(tmp_path, verdict="verify-approved")
+    (tmp_path / "nb_8_built.ipynb").write_text("{}", encoding="utf-8")         # edited since
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-pr-resume-build-changed:sha256" and seen["pr"] == 0
+
+
 def test_a_pr_resume_stops_below_stage_5(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
     monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
     got = _resume(_verify_args(tmp_path, _pr_trace(tmp_path), max_stage=4))
     assert got["verdict"] == "verify-approved" and seen["pr"] == 0
+
+
+def test_a_late_claim_the_guard_could_not_measure_is_a_pr_resume(monkeypatch, tmp_path):
+    """22/12, CoursIA#33743: nobody holds the notebook, the build is approved. It is
+    reserved and delivered as it is: no gate, no second verifier call."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    late = []
+    monkeypatch.setattr(D, "late_reservation", lambda args, rec: late.append(1) or True)
+    trace = _pr_trace(tmp_path, verdict="late-claim-refused:deferred-by-github-rate-limit"
+                                        ":reset=1797941353")
+    t = json.loads(trace.read_text(encoding="utf-8"))
+    t["stages"]["claim_reservation"] = dict(D.LATE_CLAIM_DEFERRED)
+    trace.write_text(json.dumps(t), encoding="utf-8")
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and late == [1]
 
 
 def test_a_pr_resume_needs_a_kernel_cwd_no_longer(monkeypatch, tmp_path):
@@ -1462,6 +1675,13 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     fn = src.split("def stage5_pr", 1)[1].split("\ndef ", 1)[0]
     written = set(re.findall(r'rec\["verdict"\], rec\["pr"\] = (\S+), entry', fn))
     names = {w.strip('",') for w in written if not w.startswith("f")}
+    # A revision failure must not enter the original PR-creation recovery gate.
+    revision = {"pr-revision-read-failed", "pr-revision-patch-failed",
+                "refused-pr-revision-pr-closed:unreadable",
+                "refused-pr-revision-worktree-mismatch",
+                "refused-pr-revision-local-branch-mismatch",
+                "refused-pr-revision-drift-unmeasured", "verdict"}
+    names -= revision
     assert names == {"pr-branch-failed", "pr-git-failed", "pr-push-failed",
                      "pr-auth-shadowed", "pr-repo-unresolved",
                      "pr-create-failed", "source-drifted:graft-failed",
@@ -1470,8 +1690,12 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     assert "source-drifted:" in prefixes          # the gate of every source-drifted:<class>
     assert all(n in prefixes or any(n.startswith(p) for p in prefixes) for n in names)
     # …and the f-string ones (source-drifted:<class>, pr-integration-red:<guards>) are
-    # covered by their prefix
-    assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:'))
+    # covered by their prefix. `refused-pr-revision-notebook:<reason>` (20/12; named
+    # `pr-revision-refused:` before ms#2294) is a revision's own refusal -- the delivered
+    # notebook could not be recomposed -- and, like every revision failure above, never a
+    # creation-gate verdict.
+    assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:',
+                             'f"refused-pr-revision-notebook:'))
                for w in written if w.startswith("f"))
     assert "pr-integration-red:" in prefixes      # a red-guard delivery is recyclable (ms#1912)
 
@@ -1510,8 +1734,10 @@ def test_restore_worktree_adds_a_detached_tree_at_the_trace_head(monkeypatch, tm
     got = D.restore_worktree(tmp_path / "repo", dest, "0df1b6ad8c7c")
     assert got["ok"] is True and got["head"] == "0df1b6ad8c7c"
     assert cmds[0][-2:] == ["worktree", "prune"]
-    assert cmds[1][-4:] == ["add", "--detach", str(dest), "0df1b6ad8c7c"]
-    assert "--force" not in cmds[1]
+    # the leftover registration of an interrupted add is dropped in between (22/12)
+    add = [c for c in cmds if "add" in c]
+    assert len(add) == 1 and add[0][-4:] == ["add", "--detach", str(dest), "0df1b6ad8c7c"]
+    assert "--force" not in add[0]
     assert D.restore_worktree(tmp_path / "repo", tmp_path / "x", None)["ok"] is False
 
 
@@ -2186,6 +2412,57 @@ def test_revise_loop_hands_the_twin_reference_to_the_reviser(monkeypatch, tmp_pa
     assert "VALEURS :" in p
 
 
+def _conformance_rejected_rec(python: str = "0.5\n", rust: str = "0.6\n",
+                              with_full: bool = True) -> dict:
+    """A gates-failed rust-conformance trace as the gate records it since 18/12: the
+    finding, and `detail.full` with the cell's complete outputs on both sides
+    (`with_full=False`: the same trace as a gate recorded before recorded it)."""
+    detail = {"measured": True, "spec_tolerances": 0, "cells": [1],
+              "findings": [{"cell": 1, "text": "cellule 1 (c1_text) : ligne 1 : « 0.6 » contre "
+                                              "« 0.5 » côté Python"}]}
+    if with_full:
+        detail["full"] = [{"cell": 1, "python": python, "rust": rust,
+                           "python_chars": len(python), "rust_chars": len(rust)}]
+    rec = _rejected_rec()
+    rec["gates"] = [{"gate": "rust-conformance", "ok": False, "detail": detail}]
+    rec["verify"] = {"verdict": "gate-reject", "findings": D.gate_repair_findings(rec),
+                     "source": "gates"}
+    return rec
+
+
+def test_revise_loop_hands_the_complete_outputs_of_a_failing_conformance_cell(monkeypatch, tmp_path):
+    """Wiring pin (18/12, CoursIA#32522): the reviser of a gates-failed
+    rust-conformance round sees the COMPLETE outputs of the failing cells under the
+    findings -- unit-testing revision_prompt alone would miss a call site that stops
+    passing them."""
+    _twin(tmp_path)
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    rec = _conformance_rejected_rec()
+    _loop(_loop_args(), rec, built, tmp_path)
+    p = calls["sk"][0]["prompt"]
+    title = "## " + D.CONFORMANCE_FULL_TITLE
+    assert p.index("## Constats du vérificateur") < p.index(title) < p.index("## Règles")
+    assert "### Cellule 1 — référence Python (4 caractères)\n\n````text\n0.5\n````" in p
+    assert "### Cellule 1 — sortie Rust actuelle (4 caractères)\n\n````text\n0.6\n````" in p
+    assert "section « Sorties complètes »" in p
+
+
+def test_revise_loop_shows_no_complete_outputs_without_a_gate_record(monkeypatch, tmp_path):
+    """A verifier reject (no gate failed) and a trace recorded before the complete
+    outputs were kept both render exactly the prompt of before."""
+    _twin(tmp_path)
+    built = _nb(tmp_path)
+    title = "## " + D.CONFORMANCE_FULL_TITLE
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    _loop(_loop_args(), _rejected_rec(), built, tmp_path)
+    assert title not in calls["sk"][0]["prompt"]
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    _loop(_loop_args(), _conformance_rejected_rec(with_full=False), built, tmp_path)
+    assert title not in calls["sk"][0]["prompt"]
+    assert "section « Sorties complètes »" not in calls["sk"][0]["prompt"]
+
+
 # ---------------------------------------------------------------- a markdown-only round
 REVISION_MD = ('```json\n{"cells":[{"idx":2,"cell_type":"markdown",'
                '"source":"Synthèse : le calcul affiche 0.5."}],'
@@ -2291,6 +2568,34 @@ def test_revise_from_refuses_a_spec_without_tolerances_before_any_turn(monkeypat
     assert seen["loop"] == 0 and seen["pr"] == 0
     assert "## Tolerances" in got["refusal"] and "#28072" in got["refusal"]
     assert D.EMPTY_TOLERANCES_CAUSE in got["refusal"]
+
+
+def test_operator_payload_passes_empty_tolerance_refusal_without_coder_round(monkeypatch, tmp_path):
+    real_loop = D.revise_loop
+    _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "revise_loop", real_loop)
+    seen = []
+
+    async def apply(rec, payload, info, **kw):
+        seen.append(payload)
+        rec["operator_revisions"] = [{"contested": []}]
+        return True
+
+    def regate(args, rec, *a, **kw):
+        rec["verdict"] = "verify-reject"
+        rec["verify"] = {"verdict": "reject", "findings": FINDINGS}
+
+    monkeypatch.setattr(D, "apply_operator_cells", apply)
+    monkeypatch.setattr(D, "gates_then_verify", regate)
+    payload = tmp_path / "operator.json"
+    payload.write_text(json.dumps({"cells": [{"idx": 1, "cell_type": "code",
+                                             "source": "print(1)"}]}), encoding="utf-8")
+    trace = _trace(tmp_path, verdict="gates-failed:rust-conformance", gates=[RC_NO_TOL])
+    got = _resume(_rev_args(tmp_path, trace, operator_cells=str(payload), revise_rounds=0,
+                            max_stage=4))
+    assert len(seen) == 1 and got["revised_from"]["mode"] == "operator"
+    assert got["verdict"] == "verify-reject" and not got.get("revisions")
+    assert not got["calls"]
 
 
 def test_revise_from_still_repairs_when_the_table_has_rows_or_is_not_recorded(monkeypatch, tmp_path):
@@ -2460,61 +2765,3 @@ def test_admission_of_a_rust_creation_with_a_spec_carries_no_warning(monkeypatch
     asyncio.run(D.run(args, rec))
     assert rec["stages"]["issue"]["admission_warning"] is None
     assert "admission_warnings" not in rec
-
-
-# ---------------------------------------------------------------- ms#2208 source drift guard
-def _source_trace(tmp_path, **over):
-    """A creation-mode trace whose twin is a TRACKED source (--source-nb), not a spec twin."""
-    _nb(tmp_path / "wt" / "Series", "twin.ipynb")
-    return _trace(tmp_path, create_mode={"source": "Series/twin.ipynb"}, **over)
-
-
-@pytest.mark.parametrize("drift", ["structure", "code", "deleted"])
-def test_a_creation_resume_refuses_before_paying_when_the_source_twin_drifted(
-        monkeypatch, tmp_path, capsys, drift):
-    """ms#2208: the drift was measured at stage 5, AFTER the verifier was paid (9 calls,
-    522 s, 0 PR on CoursIA#27133). The resume now measures it before any model turn."""
-    seen = _stub_resume(monkeypatch)
-    called = {}
-
-    def fake_drift(*a, **kw):
-        called.update({"args": a, "kw": kw})
-        return {"drift": drift, "base_blob": "a65766f906a5", "main_blob": "30cbeb430b2b",
-                "commits": ["43abe18da7 2026-12-04T10:00:00Z #29749"]}
-
-    monkeypatch.setattr(D, "stage5_base_rev", lambda wt, rec: "13fb6ba545")
-    monkeypatch.setattr(D, "stage5_source_drift", fake_drift)
-    got = _resume(_rev_args(tmp_path, _source_trace(tmp_path)))
-    assert got["verdict"] == f"refused-revise-source-drifted:{drift}"
-    assert seen["loop"] == 0 and seen["pr"] == 0
-    assert got["revise_source_drift"]["base_blob"] == "a65766f906a5"
-    assert got["revise_source_drift"]["main_blob"] == "30cbeb430b2b"
-    assert got["revise_source_drift"]["base_rev"] == "13fb6ba545"
-    assert called["args"][1] == "Series/twin.ipynb"
-    assert called["kw"]["rebase"] is False and called["kw"]["base_rev"] == "13fb6ba545"
-    err = capsys.readouterr().err
-    assert "[revise source drift]" in err and drift in err and "43abe18da7" in err
-
-
-@pytest.mark.parametrize("drift", ["unmeasured", "none", "markdown-only", "markdown-added"])
-def test_a_creation_resume_continues_on_unmeasured_or_markdown_drift(
-        monkeypatch, tmp_path, drift):
-    """An instrument gap is not a verdict (as at stage 5), and markdown drift is stage 5's
-    graft's business: the resume proceeds as before."""
-    seen = _stub_resume(monkeypatch)
-    monkeypatch.setattr(D, "stage5_base_rev", lambda wt, rec: "13fb6ba545")
-    monkeypatch.setattr(D, "stage5_source_drift", lambda *a, **kw: {"drift": drift})
-    got = _resume(_rev_args(tmp_path, _source_trace(tmp_path)))
-    assert got["verdict"] == "pr-created" and seen["loop"] == 1 and seen["pr"] == 1
-    assert got["revise_source_drift"]["drift"] == drift
-
-
-def test_a_spec_twin_resume_does_not_call_the_source_drift_guard(monkeypatch, tmp_path):
-    """A --from-spec trace has no tracked source twin, nothing to measure (existing
-    resumes keep their exact call sequence)."""
-    seen = _stub_resume(monkeypatch)
-    called = []
-    monkeypatch.setattr(D, "stage5_source_drift",
-                        lambda *a, **kw: called.append(1) or {"drift": "none"})
-    got = _resume(_rev_args(tmp_path, _trace(tmp_path)))
-    assert got["verdict"] == "pr-created" and seen["loop"] == 1 and called == []

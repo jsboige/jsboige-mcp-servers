@@ -94,10 +94,20 @@ export interface IUnifiedStoreWriter {
   close(): Promise<void>;
   /** Atomic upsert of conversation + messages. */
   upsertConversation(bundle: ConversationBundle): Promise<void>;
-  /** Conversation-only upsert (msg_count refresh, no message rows). */
-  upsertConversationOnly(row: ConversationRow): Promise<void>;
-  /** Batched message upsert. */
-  upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void>;
+  /**
+   * Conversation-only upsert (msg_count refresh, no message rows).
+   * #5616: RETURNS the writer's terminal state instead of swallowing it. A
+   * caller that gates a cursor or a follow-up on "written" reads `ok`; the call
+   * still never rejects.
+   */
+  upsertConversationOnly(row: ConversationRow): Promise<UnifiedStoreWriteOutcome>;
+  /**
+   * Batched message upsert. #5616: returns the terminal state (see
+   * upsertConversationOnly). A batch the server refused row by row (#5312
+   * split) answers `ok:false, reason:'deterministic'` with the refused row's
+   * error: its accepted rows are written, the refused ones are not.
+   */
+  upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<UnifiedStoreWriteOutcome>;
   /**
    * #5266 — what the store holds of these tasks: the message range (rows, max
    * seq, first/last ts) and the header's last_ts.
@@ -452,6 +462,11 @@ export interface MessageSeqGap {
  * Discriminated outcome of a checked write (rework #1134, review ask 2).
  *
  * - `written` — the transaction committed.
+ *   #5616 review: `held` counts message rows a #5312 split left to the next batch
+ *   because its statement budget ran out (nothing was refused about them). The
+ *   batch is a success with `held` rows still missing — never a refusal. Absent
+ *   when zero. `deterministic` carries the same count when rows were held besides
+ *   the refused ones.
  * - `retired-skip` — #4596 (ii): an ACTIVE retirement mark (#3782) was found
  *   for the dashboard key inside the transaction; the sync was a designed
  *   no-op (empty transaction committed, nothing written). Gate semantics:
@@ -466,11 +481,11 @@ export interface MessageSeqGap {
  * - `exhausted` — retries spent, last error in `detail`.
  */
 export type UnifiedStoreWriteOutcome =
-  | { ok: true; reason: 'written' }
+  | { ok: true; reason: 'written'; held?: number }
   | { ok: true; reason: 'retired-skip' }
   | { ok: false; reason: 'disabled' }
   | { ok: false; reason: 'breaker-skip'; detail: string }
-  | { ok: false; reason: 'deterministic'; detail: string }
+  | { ok: false; reason: 'deterministic'; detail: string; held?: number }
   | { ok: false; reason: 'exhausted'; detail: string };
 
 /**
@@ -503,8 +518,12 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async init(): Promise<void> {}
   async close(): Promise<void> {}
   async upsertConversation(_bundle: ConversationBundle): Promise<void> {}
-  async upsertConversationOnly(_row: ConversationRow): Promise<void> {}
-  async upsertMessages(_rows: MessageRow[]): Promise<void> {}
+  async upsertConversationOnly(_row: ConversationRow): Promise<UnifiedStoreWriteOutcome> {
+    return { ok: false, reason: 'disabled' };
+  }
+  async upsertMessages(_rows: MessageRow[]): Promise<UnifiedStoreWriteOutcome> {
+    return { ok: false, reason: 'disabled' };
+  }
   async readMessageRanges(_taskIds: string[]): Promise<UnifiedStoreMessageRange[]> { return []; }
   async readMessageTail(_taskId: string, _limit: number): Promise<MessageRow[]> { return []; }
   async readMessagesAt(_taskId: string, _stamps: string[], _maxSeq: number): Promise<MessageRow[]> { return []; }

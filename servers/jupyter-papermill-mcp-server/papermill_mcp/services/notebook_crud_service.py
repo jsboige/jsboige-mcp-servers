@@ -411,6 +411,77 @@ class NotebookCRUDService:
             logger.error(f"Error removing cell from notebook {path}: {e}")
             raise
 
+    async def normalize_newlines(self, path: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Rewrite a notebook with LF line endings, changing nothing else.
+
+        An ``update_cell`` copies the untouched cells byte for byte (#5194),
+        so a notebook written with CRLF keeps its CRs through every edit. This
+        rewrites the line endings only. The file is read as a notebook first:
+        ``FileUtils.normalize_newlines`` has no content guard and would strip
+        a CR from any file, a binary included.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with the operation result: ``rewritten`` (the file was
+            rewritten), ``cr_before`` / ``cr_after`` (CR bytes counted in the
+            file before and after)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If the path is not a ``.ipynb`` file or does not hold
+                a readable notebook
+        """
+        try:
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(f"Normalizing line endings of notebook: {path} -> {resolved_path}")
+
+            if resolved_path.suffix.lower() != ".ipynb":
+                raise ValueError(
+                    "normalize_notebook_newlines rewrites a .ipynb file, "
+                    f"not {resolved_path.name!r}"
+                )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                # The content guard, whatever the line endings: a document that
+                # parses as a notebook has no CR inside a string (there it is
+                # the two characters "\r"), so dropping its CRs leaves the same
+                # document.
+                FileUtils.read_notebook(resolved_path)
+
+                cr_before = resolved_path.read_bytes().count(b"\r")
+                if cr_before == 0:
+                    # Nothing to rewrite: the file is not even touched.
+                    return {
+                        "path": str(resolved_path),
+                        "rewritten": False,
+                        "cr_before": 0,
+                        "cr_after": 0,
+                        "success": True,
+                    }
+
+                rewritten = FileUtils.normalize_newlines(resolved_path)
+                result = {
+                    "path": str(resolved_path),
+                    "rewritten": rewritten,
+                    "cr_before": cr_before,
+                    "cr_after": resolved_path.read_bytes().count(b"\r"),
+                    "success": True,
+                }
+
+            logger.info(
+                f"Line endings of {path}: rewritten={result['rewritten']} "
+                f"cr_before={cr_before} cr_after={result['cr_after']}"
+            )
+            return result
+
+        except Exception as e:
+            logger.error(f"Error normalizing line endings of notebook {path}: {e}")
+            raise
+
     async def update_cell(
         self,
         path: Union[str, Path],
@@ -695,8 +766,11 @@ class NotebookCRUDService:
                     raise ValueError("mode='range' requires 'start_index' parameter")
 
             # Read notebook — use lightweight parse for list mode (#2108)
+            file_has_outputs: List[bool] = []
             if mode == "list":
-                notebook = FileUtils.read_notebook_light(resolved_path)
+                notebook, file_has_outputs = (
+                    FileUtils.read_notebook_light_with_output_flags(resolved_path)
+                )
             else:
                 notebook = FileUtils.read_notebook(resolved_path)
             total_cells = len(notebook.cells)
@@ -827,8 +901,13 @@ class NotebookCRUDService:
                         cell_info["execution_count"] = getattr(
                             cell, "execution_count", None
                         )
-                        cell_info["has_outputs"] = hasattr(cell, "outputs") and bool(
-                            cell.outputs
+                        # Read from the FILE, never from `cell.outputs`: the light
+                        # view this mode works on has its outputs emptied (#2108),
+                        # so bool(cell.outputs) answered False for every cell (#5434).
+                        cell_info["has_outputs"] = (
+                            file_has_outputs[i]
+                            if i < len(file_has_outputs)
+                            else bool(getattr(cell, "outputs", None))
                         )
 
                     cells_info.append(cell_info)
@@ -885,4 +964,217 @@ class NotebookCRUDService:
 
         except Exception as e:
             logger.error(f"Error reading cells from notebook {path}: {e}")
+            raise
+
+    async def normalize_papermill_paths(
+        self, path: Union[str, Path]
+    ) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook's metadata to file names.
+
+        Only ``metadata.papermill.input_path`` / ``output_path`` change: the
+        cells, the outputs and every other byte of the file are written back
+        as they were read (#5433). The file is rewritten only when at least one
+        of the two values changes.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``normalized`` (key -> file name), ``skipped`` (key ->
+            reason) and ``reason`` when nothing was rewritten
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If the file cannot be spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Normalizing papermill paths in notebook: {path} -> {resolved_path}"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.normalize_papermill_paths(resolved_path)
+
+            logger.info(
+                f"Papermill paths of {path}: changed={result['changed']} "
+                f"normalized={sorted(result['normalized'])}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error normalizing papermill paths in notebook {path}: {e}")
+            raise
+
+    async def set_kernelspec(
+        self,
+        path: Union[str, Path],
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.kernelspec`` of a notebook, changing no other byte.
+
+        Only the kernelspec block changes: the cells, the outputs and every
+        other byte of the file are written back as they were read (#5462).
+        A ``dry_run`` reports the block a real call would write, and rewrites
+        nothing.
+
+        Args:
+            path: Path to the notebook file
+            name: Name of the kernel
+            display_name: Display name of the kernel; None keeps or derives it
+            language: Language of the kernel; None keeps or derives it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``would_change``, ``created`` (the block was absent
+            and is added), ``dry_run``, ``before`` and ``after`` (the block as
+            it was and as written)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If ``name`` is not a kernel name or the block cannot
+                be spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Setting kernelspec of notebook: {path} -> {resolved_path} "
+                f"(name={name!r}, dry_run={dry_run})"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.set_kernelspec(
+                    resolved_path,
+                    name,
+                    display_name=display_name,
+                    language=language,
+                    dry_run=dry_run,
+                )
+
+            logger.info(
+                f"Kernelspec of {path}: changed={result['changed']} "
+                f"created={result['created']} after={result['after']}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error setting kernelspec of notebook {path}: {e}")
+            raise
+
+    async def set_coursia_id(
+        self,
+        path: Union[str, Path],
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.coursia.id`` of a notebook, changing no other byte.
+
+        Only that member changes: the cells, the outputs and every other byte
+        of the file are written back as they were read (roo-extensions#5528).
+        A ``dry_run`` reports the member a real call would write, and rewrites
+        nothing.
+
+        Args:
+            path: Path to the notebook file
+            id: Value of ``metadata.coursia.id``
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``would_change``, ``created`` (the member was absent
+            and is added), ``dry_run``, ``before`` and ``after`` (the member
+            as it was and as written)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If ``id`` is not a coursia id or the member cannot be
+                spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Setting coursia id of notebook: {path} -> {resolved_path} "
+                f"(id={id!r}, dry_run={dry_run})"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.set_coursia_id(resolved_path, id, dry_run=dry_run)
+
+            logger.info(
+                f"Coursia id of {path}: changed={result['changed']} "
+                f"created={result['created']} after={result['after']}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error setting coursia id of notebook {path}: {e}")
+            raise
+
+    async def set_notebook_metadata(
+        self,
+        path: Union[str, Path],
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set dotted members under ``metadata``, changing no other byte.
+
+        Only those members change: the cells, the outputs and every other byte
+        of the file are written back as they were read (roo-extensions#5714).
+        A ``dry_run`` reports the members a real call would write, and rewrites
+        nothing.
+
+        Args:
+            path: Path to the notebook file
+            set: Dotted path under ``metadata`` -> value, or None to remove it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``would_change``, ``created`` (the members added),
+            ``dry_run``, ``before`` and ``after`` (per key)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If a key is reserved or a member cannot be spliced
+                without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            # Tolerate an invalid ``set`` here: FileUtils raises the refusal.
+            keys = sorted(set) if isinstance(set, dict) else set
+            logger.info(
+                f"Setting metadata of notebook: {path} -> {resolved_path} "
+                f"(keys={keys}, dry_run={dry_run})"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.set_notebook_metadata(
+                    resolved_path, set, dry_run=dry_run
+                )
+
+            logger.info(
+                f"Metadata of {path}: changed={result['changed']} "
+                f"created={result['created']}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error setting metadata of notebook {path}: {e}")
             raise

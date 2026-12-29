@@ -35,6 +35,7 @@ import type {
   RooSyncDashboardMessageRow,
   DashboardTagCensusRow,
   DashboardRetirementMark,
+  DashboardEntryRead,
 } from './types.js';
 import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
 import type { RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
@@ -42,6 +43,8 @@ import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
+import { makePgReadFailure, pgReadFailureReason, type PgReadFailure } from './pg-read-failure.js';
+import { normalizeDashboardMachineId } from '../../utils/dashboard-activity.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import {
   isDashboardPgPrimaryEnabled,
@@ -114,7 +117,7 @@ export async function readDashboardFromPgUngated(key: string): Promise<Dashboard
     if (!result) return null;
     return mapRowsToDashboard(result.dashboard, result.messages);
   } catch (error) {
-    logger.warn('[dashboard-pg] ungated read failed — caller falls back', { key, error: String(error) });
+    logger.warn('[dashboard-pg] ungated read failed — caller falls back', { key, error: pgReadFailureReason(error) });
     return null;
   }
 }
@@ -251,14 +254,35 @@ export function mapRowToIntercomMessage(m: RooSyncDashboardMessageRow): Intercom
 }
 
 /**
+ * #5884 — issue of ONE `readDashboardFromPg` call, handed to that caller only
+ * (never a shared table: two concurrent reads of the same key used to lend
+ * each other their failure, or erase it — ai-01 review of ms#2507, point 2).
+ */
+export type PgDashboardReadOutcome =
+  | { status: 'gate-off' }
+  | { status: 'no-row' }
+  | { status: 'pg' }
+  | { status: 'failed'; failure: PgReadFailure };
+
+/**
  * Read one dashboard from PG.
  *
+ * @param onOutcome Optional observer of THIS call's outcome (gate off / no
+ *   row / served by PG / read failed). A throwing observer never changes the
+ *   read it observes.
  * @returns The dashboard, or null when the gate is off, PG fails, or the key
  *   has no row — the caller falls back to the GDrive file in all three cases.
  */
-export async function readDashboardFromPg(key: string): Promise<Dashboard | null> {
+export async function readDashboardFromPg(
+  key: string,
+  onOutcome?: (outcome: PgDashboardReadOutcome) => void
+): Promise<Dashboard | null> {
+  const notify = (outcome: PgDashboardReadOutcome): void => {
+    try { onOutcome?.(outcome); } catch { /* the observer must not break the read */ }
+  };
   const reader = getDashboardPgReader();
-  if (!reader) return null;
+  // #5884 — gate off: not a failure, nothing to report downstream.
+  if (!reader) { notify({ status: 'gate-off' }); return null; }
   // #4304 — instrument: every PG-served read emits a grep-able info line
   // (same family as "[channel-pg] inbox served", MessageManager), so the
   // PG/file ratio can be measured on a seat before the 27/10 switchover.
@@ -268,14 +292,21 @@ export async function readDashboardFromPg(key: string): Promise<Dashboard | null
       () => reader.getRooSyncDashboard(key),
       `dashboard-read:${key}`
     );
-    if (!result) return null;
+    // #5884 — PostgreSQL ANSWERED (no row, or a dashboard): not a failure.
+    if (!result) { notify({ status: 'no-row' }); return null; }
     const dashboard = mapRowsToDashboard(result.dashboard, result.messages);
     logger.info(
       `[dashboard-pg] dashboard served from PG in ${Date.now() - startedAt}ms (${key}, ${result.messages.length} messages)`
     );
+    notify({ status: 'pg' });
     return dashboard;
   } catch (error) {
-    logger.warn('[dashboard-pg] read failed — caller should fall back to GDrive', { key, error: String(error) });
+    // #5884 — the read FAILED (distinct from "no row" and from gate off):
+    // the caller falls back to the file and receives the failure for THIS
+    // call, so its answer can say so.
+    const failure = makePgReadFailure(error);
+    logger.warn('[dashboard-pg] read failed — caller should fall back to GDrive', { key, error: failure.reason });
+    notify({ status: 'failed', failure });
     return null;
   }
 }
@@ -603,13 +634,50 @@ export interface TaggedDashboardCensus {
  * Rides the dedicated archive reader like the batch reads: one query, the same
  * connect and statement bounds, the same race, the same gap vocabulary.
  *
- * The rows are matched by tag OR by the leading [TAG] token of the body, so the
- * query scans the body text. Measured 29/11 (127 061 archived rows, tags
- * degraded+repaired, 1 313 rows served): without `key` 3.6 s on a cold cache,
- * 0.61 s warm — the cold figure is past ARCHIVE_STATEMENT_TIMEOUT_MS and
- * ARCHIVE_BATCH_TIMEOUT_MS, so the all-dashboards form can answer
- * `gap: 'timeout'` (never a partial list). With `key`, ≤ 149 ms warm for the
- * largest dashboard: callers that need a verdict read one key per call.
+ * The rows are matched by tag OR by the leading [TAG] token of the body, so
+ * without an index the query scans the body text. Measured 29/11, BEFORE
+ * migration 014 (127 061 archived rows, tags degraded+repaired, 1 313 rows
+ * served): without `key` 3.6 s on a cold cache, 0.61 s warm — the cold figure
+ * is past ARCHIVE_STATEMENT_TIMEOUT_MS and ARCHIVE_BATCH_TIMEOUT_MS, so the
+ * all-dashboards form can answer `gap: 'timeout'` (never a partial list). With
+ * `key`, ≤ 149 ms warm for the largest dashboard: callers that need a verdict
+ * read one key per call.
+ *
+ * #5382 — with the two indexes of migration 014 on the store, the reader sends
+ * the same census on the index expressions and the linear scan is gone.
+ * Re-measured 15/12 from this worktree on a synthetic journal of the issue's
+ * profile (154 614 rows, workspace-CoursIA = 32 712 archived rows, tags
+ * degraded+repaired, the reader's own statements under EXPLAIN (ANALYZE,
+ * BUFFERS), PostgreSQL 17.12 in throwaway containers, min-max of 28 and 25
+ * warm passes):
+ *   without `key` : 503-779 ms warm -> 12.3-26.5 ms ; ~29 800 -> 1 139 pages
+ *   with `key`    : 100-185 ms warm -> 1.45-3.52 ms ; 6 780 -> 354 pages,
+ *                   148 ms cold -> 4.34 ms cold (first statement after a
+ *                   cluster restart: cold shared buffers, OS cache not cold)
+ * The all-dashboards form is therefore no longer the timeout risk it was, and
+ * reading one key per call remains the cheap shape; a tag carried by a large
+ * part of a key gains about 2.5x, not fiftyfold (the cost is then the rows
+ * served).
+ *
+ * Measured 15/12 20:28Z on the live store (pg.myia.io, PostgreSQL 18.7,
+ * shared_buffers 1 GB, migration 014 applied at 19:38Z; 169 073 rows, 159 234
+ * archived, workspace-CoursIA = 33 183 archived). Both forms were built from
+ * tagCensusWhere and run read-only, warm, `read = 0`, indexed passes after
+ * legacy passes, same rows before and after (row-by-row md5 equal):
+ *   with `key`, full rows : 233.1-273.3 ms (median 255.3) -> 5.6-13.1 ms
+ *                           (median 7.5) ; buffers 48 689 -> 1 001-1 007
+ *   with `key`, light rows: 274.5-338.1 ms (median 326.6) -> 10.4-19.9 ms
+ *                           (median 12.8) ; 48 723 -> 1 035
+ *   whole journal         : 1 353.8-1 506.9 ms (median 1 467.0) -> 4.5-8.5 ms
+ *                           (median 6.0) ; 206 527 -> 1 976
+ * The live store has no cold figure: the indexed form already ran there and
+ * the reader role has no way to evict buffers. What carries over to a cold
+ * host is the page count (about 1 000 instead of 48 700 for the same key). In
+ * production (16/12 05:48:59Z) a host rebuilt from this reader sent the
+ * indexed predicate on a workspace-CoursIA census — captured in
+ * pg_stat_activity, 10 ms server-side (state_change - query_start).
+ *
+ * Migration 014 carries the whole measurement and the order of its rollback.
  */
 export async function fetchTaggedDashboardMessages(
   tags: string[],
@@ -623,6 +691,60 @@ export async function fetchTaggedDashboardMessages(
   );
   if (gap !== null) return { messages: null, gap };
   return { messages: (value ?? []).map(mapRowToIntercomMessage), gap: null };
+}
+
+/**
+ * #5295 volet 2 — the `msg:` death probe's entry read on the journal of one
+ * key, through the dedicated archive reader (same bounds and gap vocabulary
+ * as the census: one connection, 2.5 s statement and connect, 3 s race).
+ *
+ * Ungated like the #3782 tombstones: a probe verdict is a decision input,
+ * and the read is light (the reply is decided in SQL, no body crosses the
+ * wire). `null` = no PG story (gap) — the probe then stays INDÉTERMINÉE
+ * (`source-unreadable`), never VIVANTE; an entry the journal does not hold
+ * answers `{ found: false }`, which the caller reads the same way. Never
+ * throws.
+ */
+export async function fetchDashboardEntryRead(
+  key: string,
+  entryId: string,
+): Promise<DashboardEntryRead | null> {
+  const pgUrl = process.env.UNIFIED_STORE_PG_URL;
+  if (!pgUrl) return null;
+  const reader = getArchiveReader(pgUrl);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([
+      reader.getRooSyncDashboardEntryRead(key, entryId),
+      timeout,
+    ]);
+    if (result === null && timedOut) {
+      logger.warn('[probe-entry-pg] entry read timed out — probe stays INDÉTERMINÉE', { key, entryId });
+      return null;
+    }
+    return result ?? { found: false };
+  } catch (error) {
+    if (isPgConnectionTimeout(error) || isPgStatementTimeout(error)) {
+      logger.warn('[probe-entry-pg] entry read timed out (connection or statement) — probe stays INDÉTERMINÉE', {
+        key,
+        entryId,
+        error: String(error),
+      });
+      return null;
+    }
+    logger.warn('[probe-entry-pg] entry read failed — probe stays INDÉTERMINÉE', {
+      key,
+      entryId,
+      error: String(error),
+    });
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
@@ -974,9 +1096,76 @@ export async function listRooSyncDashboardKeysFromPg(): Promise<string[] | null>
     return keys.filter(isValidDashboardKeyShape);
   } catch (error) {
     logger.warn('[dashboard-pg] key list failed — caller should fall back to GDrive', {
+      error: pgReadFailureReason(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * #2431 — dedicated budget for the machine-presence aggregate. Presence is
+ * read on every `get-status` / `inventory type="status"` / `type="machines"`
+ * call, so the bound is tighter than the key list's (8 s). Past it the caller
+ * reads the mirror, and the answer names the mirror as its source — the main
+ * reader pool's own 15 s connect and statement timeouts would otherwise hold
+ * every status call of an unreachable seat.
+ */
+const MACHINE_PRESENCE_TIMEOUT_MS = 5000;
+
+/**
+ * #2431 (jsboige-mcp-servers) — the latest dashboard append per machine,
+ * read from the PG journal in ONE aggregate query (no per-dashboard read).
+ *
+ * Dashboards are canonical in PG (#4131); a seat whose GDrive mirror is
+ * disabled (ROOSYNC_DASHBOARD_MIRROR_REPAIR=0, roo-extensions#4596) appends
+ * to PG only, so a presence derived from the observer's mirror classified it
+ * UNKNOWN while it was alive and posting. Decision of 25/12 (issue comment
+ * 8064488211): presence is read from PG, the mirror becomes the fallback.
+ *
+ * Gated like the dashboard reads (`getDashboardPgReader`): the read gate is
+ * the under-show protection — a store that was never backfilled must not
+ * present "no row" as a machine's truth.
+ *
+ * @returns Map keyed by the NORMALIZED bare machine id (lowercase, `myia-`
+ *   only — `normalizeDashboardMachineId`, the mirror parser's own rule, so
+ *   both surfaces speak the same keys) → newest journal `created_at` (ISO).
+ *   `null` = no PG story on this seat (gate off, no URL, PG unreachable or
+ *   slower than MACHINE_PRESENCE_TIMEOUT_MS) — the caller reads the mirror as
+ *   before, and names the source. Never throws.
+ */
+export async function readDashboardMachineLastSeenFromPg(): Promise<Map<string, string> | null> {
+  const reader = getDashboardPgReader();
+  if (!reader) return null;
+  const startedAt = Date.now();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // A dedicated instrument family: the #4304 dashboard PG/file ratio counts
+  // `[dashboard-pg] … served from PG` lines, and presence is not a dashboard read.
+  try {
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve(null); }, MACHINE_PRESENCE_TIMEOUT_MS);
+    });
+    const rows = await Promise.race([reader.getRooSyncDashboardMachineLastSeen(), timeout]);
+    if (timedOut || rows === null) {
+      logger.warn(`[presence-pg] aggregate timed out after ${MACHINE_PRESENCE_TIMEOUT_MS}ms — caller falls back to the GDrive mirror`);
+      return null;
+    }
+    const activity = new Map<string, string>();
+    for (const row of rows) {
+      const machineId = normalizeDashboardMachineId(row.author_machine);
+      if (!machineId) continue;
+      const existing = activity.get(machineId);
+      if (!existing || row.last_seen > existing) activity.set(machineId, row.last_seen);
+    }
+    logger.info(`[presence-pg] machine presence served from PG in ${Date.now() - startedAt}ms (${rows.length} author rows, ${activity.size} machines)`);
+    return activity;
+  } catch (error) {
+    logger.warn('[presence-pg] aggregate failed — caller falls back to the GDrive mirror', {
       error: String(error),
     });
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

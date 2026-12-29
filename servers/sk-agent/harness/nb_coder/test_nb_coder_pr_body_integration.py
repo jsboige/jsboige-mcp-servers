@@ -12,6 +12,7 @@ empty "Intégration dépôt" header -- including CoursIA#27900, whose integratio
 had FAILED: the failure the docstring promises to say was never said."""
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,7 +26,7 @@ def _sh(*cmd, cwd=None):
     return p.stdout
 
 
-def _run_stage5(tmp_path, monkeypatch, fake_integrate):
+def _stage5(tmp_path, monkeypatch, fake_integrate, **over):
     origin = tmp_path / "origin.git"
     origin.mkdir()
     _sh("git", "init", "--bare", str(origin), cwd=origin)
@@ -48,7 +49,7 @@ def _run_stage5(tmp_path, monkeypatch, fake_integrate):
         issue=27999, notebook="Series/N-Rust.ipynb", pr_branch="nbcoder/integ-27999",
         agent="producer", verifier_agent="critic", grain_tier="MED",
         lane="myia-ai-01:vllm", pr_base="main", pr_repo="jsboige/CoursIA",
-        out_dir=str(out_dir))
+        out_dir=str(out_dir), **over)
     rec = {"plan": {"plan": []},
            "create_mode": {"source": "Series/N-Python.ipynb"},
            "verify": {"verdict": "approve", "model_used": "swift", "conversation_id": "v",
@@ -66,9 +67,10 @@ def _run_stage5(tmp_path, monkeypatch, fake_integrate):
         red_guards=real.red_guards)
     monkeypatch.setattr(d, "_load_integrate_module", lambda: fake)
     monkeypatch.setattr(d, "lane_predecessor", lambda *a, **k: None)
-    bodies = []
+    bodies, calls = [], []
 
     def fake_gh(argv, token=None, timeout=60):
+        calls.append(argv[1])
         if argv[1].endswith("/pulls"):
             path = next(a for a in argv if a.startswith("body=@"))[len("body=@"):]
             bodies.append(open(path, encoding="utf-8").read())
@@ -77,8 +79,31 @@ def _run_stage5(tmp_path, monkeypatch, fake_integrate):
     monkeypatch.setattr(d, "gh", fake_gh)
 
     d.stage5_pr(args, rec, wt, built_nb, {"issue": 27999}, None)
+    return rec, bodies, calls, origin
+
+
+def _run_stage5(tmp_path, monkeypatch, fake_integrate):
+    rec, bodies, _, _ = _stage5(tmp_path, monkeypatch, fake_integrate)
     assert rec["verdict"] == "pr-created", rec.get("pr")
     return bodies[0]
+
+
+def _integrated(wt, nb, src, **kw):
+    return {"touched": [], "nav": {"how": "list"}, "readme": {"label": "Rust"},
+            "conformance": None, "pair": None}
+
+
+def test_a_held_branch_is_pushed_and_opens_no_pr(tmp_path, monkeypatch):
+    """22/12 (CoursIA c0403): one PR per series, opened by the lane from the held branches."""
+    rec, bodies, calls, origin = _stage5(tmp_path, monkeypatch, _integrated, hold_pr=True)
+    assert rec["verdict"] == d.HELD_VERDICT == "branch-held"
+    pr = rec["pr"]
+    assert pr["held"] is True and pr.get("number") is None
+    assert _sh("git", "rev-parse", pr["branch"], cwd=origin).strip() == pr["head_sha"].strip()
+    # no PR, and no [DELIVERED] marker that would close the reservation
+    assert bodies == [] and calls == []
+    body = Path(pr["body_file"]).read_text(encoding="utf-8")
+    assert "## Mesures" in body and "Ligne README (`Rust`)" in body and pr["title"]
 
 
 def test_pr_body_carries_the_integration_lines(tmp_path, monkeypatch):

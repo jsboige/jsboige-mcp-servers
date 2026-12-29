@@ -1,0 +1,17 @@
+{
+  "driver": {
+    "base-url": "http://127.0.0.1:5003/v1",
+    "model": "sensenova-9b",
+    "key-container": "myia_vllm-mini-sensenova-9b:VLLM_API_KEY",
+    "modes": "off,off,off,off",
+    "workers": 8,
+    "sandboxes": 3
+  },
+  "repos": [
+    {"repo": "D:/dev/vllm", "subdirs": ["myia_vllm"]},
+    {"repo": "D:/dev/roo-extensions", "subdirs": ["scripts"]},
+    {"repo": "D:/dev/jsboige-mcp-servers", "subdirs": ["servers/sk-agent"]},
+    {"repo": "D:/dev/claudish", "subdirs": ["scripts"]},
+    {"repo": "D:/dev/CoursIA", "subdirs": ["scripts"]}
+  ]
+}

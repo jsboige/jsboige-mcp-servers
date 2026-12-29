@@ -31,6 +31,11 @@ services:
       - SK_AGENT_CONFIG=/app/sk_agent_config.json
       - SK_AGENT_HOST=0.0.0.0
       - SK_AGENT_USAGE_LOG=/app/usage/usage.jsonl
+    # Seat keys (roo-extensions#5673): a migrated config only names its variables,
+    # the values are in the .env beside it. Without that file nothing changes.
+    env_file:
+      - path: .env
+        required: false
     volumes:
       - ./sk_agent_config.json:/app/sk_agent_config.json:ro
       - ${SK_AGENT_USAGE_DIR:-./usage}:/app/usage

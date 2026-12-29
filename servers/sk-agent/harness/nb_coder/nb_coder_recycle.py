@@ -61,7 +61,7 @@ RESUME_CRASH = "verify-error"
 # livrable n'est pas rejete -- il attend un AUTRE verificateur. Sans branche ici, le groupe
 # retombait sur un ancien `verify-reject` (mesure vllm du 05/12 sur ms#2075).
 RESUME_SAME_MODEL = "verify-same-served-model"
-DELIVERED_VERDICTS = frozenset({"verify-approved", "pr-created"})
+DELIVERED_VERDICTS = frozenset({"verify-approved", "pr-created", "branch-held"})
 
 REVISE_ROUNDS_DEFAULT = 3
 MAX_STAGE_DEFAULT = 5

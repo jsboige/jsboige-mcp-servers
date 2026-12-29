@@ -221,8 +221,10 @@ describe('#4104 — contentPattern appliqué ET visible (tiers fichier + PG)', (
       },
     ]);
 
+    // roo-extensions#5830 — the fixture sessions are `claude-*`, and the cache
+    // block now serves those only when Claude is requested: `source: 'all'`.
     const result = await listConversationsTool.handler(
-      { contentPattern: 'roosync' },
+      { source: 'all', contentPattern: 'roosync' },
       cache,
     );
     const conversations = parseConversations(result);
@@ -268,7 +270,8 @@ describe('#4104 — contentPattern appliqué ET visible (tiers fichier + PG)', (
       },
       sequence: [{ role: 'user', content: 'Bonjour' }],
     };
-    const result = await listConversationsTool.handler({}, new Map<string, any>([[session.taskId, session]]));
+    // roo-extensions#5830 — `claude-*` cache entry: ask for Claude as well.
+    const result = await listConversationsTool.handler({ source: 'all' }, new Map<string, any>([[session.taskId, session]]));
     const conversations = parseConversations(result);
     expect(conversations).toHaveLength(1);
     expect(conversations[0].contentMatch).toBeUndefined();

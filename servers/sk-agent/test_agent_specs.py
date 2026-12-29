@@ -42,6 +42,7 @@ sys.path.insert(0, str(HERE))
 
 from sk_agent_config import (  # noqa: E402
     AgentConfig,
+    ConversationConfig,
     McpConfig,
     ModelConfig,
     SKAgentConfig,
@@ -227,6 +228,13 @@ class TestSpecValidation:
     def test_sampling_partial_ok(self):
         spec = parse_agent_spec({"sampling": {"max_tokens": 512}})
         assert spec.sampling.overrides() == {"max_tokens": 512}
+
+    def test_sampling_thinking_token_budget_ok(self):
+        spec = parse_agent_spec(
+            {"sampling": {"max_tokens": 32768, "thinking_token_budget": 16384}}
+        )
+        assert spec.sampling.overrides() == {
+            "max_tokens": 32768, "thinking_token_budget": 16384}
 
     def test_conversation_spec_validation(self):
         with pytest.raises(Exception):
@@ -636,14 +644,8 @@ class TestDocumentModelResolution:
 
 
 class TestSpecRecursionGuard:
-    def test_spec_mcp_load_failure_degrades_gracefully(self, monkeypatch):
-        """A refused/unloadable MCP degrades the agent (no crash, no tool).
-
-        The spec path loads MCPs through _collect_mcp_plugins ->
-        _ensure_mcp_loaded, i.e. the same #3409-guarded loader as the legacy
-        path — a refused spawn can only drop the tool, never bypass the
-        ceiling (covered discriminately in test_recursion_guard.py).
-        """
+    def test_spec_required_mcp_load_failure_is_refused(self, monkeypatch):
+        """A required MCP refused by the guarded loader must not be stripped."""
         import sk_agent
 
         config = make_config()
@@ -663,10 +665,9 @@ class TestSpecRecursionGuard:
                 agent_spec={"extends": "analyst", "mcps": {"replace": ["wincli"]}},
             )
         )
-        assert "error" not in result, result
-        # The agent ran, without the refused tool; effective config still
-        # reports the requested refs (load outcome is runtime, not config).
-        assert result["effective_config"]["mcps"] == ["wincli"]
+        assert result["error"] == "mcp_plugin_unavailable"
+        assert result["mcp_id"] == "wincli"
+        assert result["reason"] == "load_failed"
 
     def test_spec_builder_routes_through_ensure_mcp_loaded(self, monkeypatch):
         """_build_ephemeral_agent must go through the guarded loader."""
@@ -683,8 +684,9 @@ class TestSpecRecursionGuard:
         cfg = AgentConfig(
             id="x-spec", model="text-model", system_prompt="p", mcps=["searxng"]
         )
-        built = asyncio.run(manager._build_ephemeral_agent(cfg))
-        assert built is not None
+        with pytest.raises(sk_agent.McpPluginUnavailableError) as error:
+            asyncio.run(manager._build_ephemeral_agent(cfg))
+        assert error.value.mcp_id == "searxng"
         assert manager._test_loads[len(loads_before):] == ["searxng"]
 
 
@@ -923,6 +925,32 @@ class TestResolveConversationSpec:
         # preset inline agents preserved
         assert {a.id for a in conv.inline_agents} >= {"optimist", "mediator"}
 
+    def test_extends_preset_inherits_the_auto_invoke_budget(self):
+        """roo-extensions#5514: a spec built on a capped preset stays capped."""
+        base = ConversationConfig(
+            id="base",
+            type="group_chat",
+            agents=["analyst"],
+            max_rounds=2,
+            max_auto_invoke_attempts=2,
+        )
+        spec = parse_conversation_spec({"extends": "base"})
+        conv = resolve_conversation_spec(self.config, spec, base)
+        assert conv.max_auto_invoke_attempts == 2
+
+    def test_extends_preset_inherits_the_max_tokens_ceiling(self):
+        """roo-extensions#5514: a spec built on a capped preset keeps its ceiling."""
+        base = ConversationConfig(
+            id="base",
+            type="group_chat",
+            agents=["analyst"],
+            max_rounds=2,
+            max_tokens=8000,
+        )
+        spec = parse_conversation_spec({"extends": "base"})
+        conv = resolve_conversation_spec(self.config, spec, base)
+        assert conv.max_tokens == 8000
+
     def test_replace_agents_and_type(self):
         spec = parse_conversation_spec(
             {"agents": ["analyst", "vision-analyst"], "type": "concurrent"}
@@ -982,6 +1010,24 @@ class TestResolveConversationSpec:
         assert "system_prompt" not in blob
         assert "api_key" not in blob
         assert eff["inline_agents"][0]["mcps"] == ["searxng"]
+
+    def test_effective_conversation_reports_the_auto_invoke_budget(self):
+        """roo-extensions#5514: the response says which cap the turns ran under."""
+        conv = ConversationConfig(
+            id="c", type="group_chat", agents=["analyst"], max_auto_invoke_attempts=2
+        )
+        assert effective_conversation_config(conv)["max_auto_invoke_attempts"] == 2
+        uncapped = ConversationConfig(id="c", agents=["analyst"])
+        assert effective_conversation_config(uncapped)["max_auto_invoke_attempts"] is None
+
+    def test_effective_conversation_reports_the_max_tokens_ceiling(self):
+        """roo-extensions#5514: the response says which ceiling the turns ran under."""
+        conv = ConversationConfig(
+            id="c", type="group_chat", agents=["analyst"], max_tokens=8000
+        )
+        assert effective_conversation_config(conv)["max_tokens"] == 8000
+        uncapped = ConversationConfig(id="c", agents=["analyst"])
+        assert effective_conversation_config(uncapped)["max_tokens"] is None
 
 
 class TestConversationRunnerSpec:

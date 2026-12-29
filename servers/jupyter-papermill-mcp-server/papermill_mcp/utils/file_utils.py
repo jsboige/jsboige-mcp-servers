@@ -4,10 +4,12 @@ File utility functions for notebook operations.
 Provides helper functions for notebook file manipulation.
 """
 
+import copy
 import difflib
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple, Union
@@ -65,16 +67,39 @@ class FileUtils:
     @staticmethod
     def read_notebook_light(path: Union[str, Path]) -> NotebookNode:
         """Read a notebook with outputs stripped from code cells."""
+        return FileUtils.read_notebook_light_with_output_flags(path)[0]
+
+    @staticmethod
+    def read_notebook_light_with_output_flags(
+        path: Union[str, Path],
+    ) -> Tuple[NotebookNode, List[bool]]:
+        """Read a notebook with outputs stripped, and say which cells HAD outputs.
+
+        Returns the light notebook and, second, one boolean per cell of the
+        file, in cell order: True for a code cell whose ``outputs`` list was
+        not empty. The notebook itself cannot answer that question -- its
+        outputs are emptied on purpose -- and ``bool(cell.outputs)`` on it said
+        False for every cell (#5434).
+
+        The flags cover the top-level ``cells`` of the file, i.e. of a v4
+        notebook. A document nbformat upgrades from an older major version has
+        none to walk, so nothing was stripped there: its flags list is empty
+        and the returned notebook still carries the file's own outputs.
+        """
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Notebook file not found: {path}")
         try:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
+            had_outputs: List[bool] = []
             for cell in raw.get("cells", []):
                 if cell.get("cell_type") == "code":
+                    had_outputs.append(bool(cell.get("outputs")))
                     cell["outputs"] = []
-            return nbformat.reads(json.dumps(raw), as_version=4)
+                else:
+                    had_outputs.append(False)
+            return nbformat.reads(json.dumps(raw), as_version=4), had_outputs
         except (json.JSONDecodeError, nbformat.ValidationError) as e:
             raise ValueError(f"Invalid notebook format in {path}: {e}")
 
@@ -156,6 +181,12 @@ class FileUtils:
             os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -522,6 +553,12 @@ class FileUtils:
             os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -529,6 +566,1098 @@ class FileUtils:
             raise
 
         return True
+
+    @staticmethod
+    def _scan_raw_members(
+        text: str, start: int, end: int
+    ) -> Optional[Dict[str, Tuple[int, int]]]:
+        """
+        Locate the members of the raw JSON object spanning ``text[start:end]``.
+
+        Same walk as the top level of ``_scan_raw_notebook``, bounded by the
+        object's own span: returns, per key, the span of its value -- the
+        positions ``json.JSONDecoder.raw_decode`` stops at. None when a key
+        appears twice: the walk maps a name to ONE span, and the other value
+        would stay in place.
+        """
+        decoder = json.JSONDecoder()
+
+        def skip_ws(index: int) -> int:
+            while index < end and text[index] in " \t\r\n":
+                index += 1
+            return index
+
+        members: Dict[str, Tuple[int, int]] = {}
+        index = start + 1
+        while True:
+            index = skip_ws(index)
+            if index >= end - 1 or text[index] == "}":
+                break
+            try:
+                key, after_key = decoder.raw_decode(text, index)
+            except ValueError:
+                return None
+            if not isinstance(key, str) or key in members:
+                return None
+            colon = skip_ws(after_key)
+            if colon >= end or text[colon] != ":":
+                return None
+            value_start = skip_ws(colon + 1)
+            try:
+                _, after_value = decoder.raw_decode(text, value_start)
+            except ValueError:
+                return None
+            members[key] = (value_start, after_value)
+            index = skip_ws(after_value)
+            if index < end and text[index] == ",":
+                index += 1
+                continue
+            break
+        return members
+
+    @staticmethod
+    def _scan_raw_members_detailed(
+        text: str, start: int, end: int
+    ) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Same walk as ``_scan_raw_members``, keeping each key's span too.
+
+        Removing a member means removing its key as well as its value, plus one
+        comma, which needs the neighbour's positions: returns, per key, ``key``
+        (span of the key literal), ``value`` (span of the value) and ``parsed``.
+        None on the same conditions as ``_scan_raw_members``.
+        """
+        decoder = json.JSONDecoder()
+
+        def skip_ws(index: int) -> int:
+            while index < end and text[index] in " \t\r\n":
+                index += 1
+            return index
+
+        members: Dict[str, Dict[str, Any]] = {}
+        index = start + 1
+        while True:
+            index = skip_ws(index)
+            if index >= end - 1 or text[index] == "}":
+                break
+            try:
+                key, after_key = decoder.raw_decode(text, index)
+            except ValueError:
+                return None
+            if not isinstance(key, str) or key in members:
+                return None
+            colon = skip_ws(after_key)
+            if colon >= end or text[colon] != ":":
+                return None
+            value_start = skip_ws(colon + 1)
+            try:
+                parsed, after_value = decoder.raw_decode(text, value_start)
+            except ValueError:
+                return None
+            members[key] = {
+                "key": (index, after_key),
+                "value": (value_start, after_value),
+                "parsed": parsed,
+            }
+            index = skip_ws(after_value)
+            if index < end and text[index] == ",":
+                index += 1
+                continue
+            break
+        return members
+
+    @staticmethod
+    def _remove_raw_member(
+        text: str, span: Tuple[int, int], members: Dict[str, Dict[str, Any]], key: str
+    ) -> str:
+        """Remove ``key`` -- key literal, value and one comma -- from the object.
+
+        A member followed by another goes from its key to the next key's start;
+        the last one goes from the end of the previous value to its own value's
+        end (the comma before it). The only member leaves the empty object
+        nbformat writes, ``{}``. Nothing outside that slice moves.
+        """
+        keys = list(members)
+        position = keys.index(key)
+        key_start = members[key]["key"][0]
+        value_end = members[key]["value"][1]
+        if position + 1 < len(keys):
+            # Its lead stays, as the lead of the member that follows it.
+            return text[:key_start] + text[members[keys[position + 1]]["key"][0] :]
+        if position > 0:
+            # The comma that separated it from the previous member goes too.
+            previous_end = members[keys[position - 1]]["value"][1]
+            return text[:previous_end] + text[value_end:]
+        return text[: span[0]] + "{}" + text[span[1] :]
+
+    @staticmethod
+    def normalize_papermill_paths(
+        path: Union[str, Path], final_output_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook to file names, changing no
+        other byte of the file.
+
+        ``final_output_name`` (#5503, contract of the vendored
+        ``normalize_papermill_metadata_paths``): when given, ``output_path``
+        is reduced to this name instead of the file's own last segment --
+        the async flow normalises a partial whose name is not the
+        reader-facing one. Since #5503 this writer is the ONLY write channel
+        of the automatic path normalisation: ``nbformat.write`` would
+        re-serialise the cells, the outputs and the formatting, while this
+        splice changes the two string literals and no other byte.
+
+        Papermill stamps ``metadata.papermill.input_path`` and ``output_path``
+        with the absolute paths of the machine that ran it. Re-serializing the
+        notebook (``write_notebook``) would also rewrite the cells, the outputs
+        and the formatting; here the file is spliced: each of the two JSON
+        string literals is replaced in place, and every other byte -- line
+        endings included -- is written back as it was read.
+
+        The file is rewritten only when at least one value changes.
+
+        Args:
+            path: Notebook file to rewrite
+            final_output_name: When given, ``output_path`` is reduced to
+                this name (the async partial flow); ``input_path`` still
+                reduces to its own file name. The name is a file name: a
+                value that still carries a directory is reduced to its
+                last segment, as the stored paths are
+
+        Returns:
+            ``changed``: True when the file was rewritten. ``normalized``:
+            key -> file name, for the keys rewritten. ``skipped``: key ->
+            reason, for the keys left as they are. ``reason``: why nothing was
+            rewritten, when ``changed`` is False.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: The file is not UTF-8, is not a notebook JSON object,
+                or the block to edit cannot be located without ambiguity --
+                the file is then left untouched
+            OSError: The write failed
+        """
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None:
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        members = scan["members"]
+
+        def object_members(
+            span: Optional[Tuple[int, int]], where: str
+        ) -> Optional[Dict[str, Tuple[int, int]]]:
+            """Members of the object at ``span``; None when ``span`` holds no object."""
+            if span is None or text[span[0]] != "{":
+                return None
+            found = FileUtils._scan_raw_members(text, span[0], span[1])
+            if found is None:
+                raise ValueError(
+                    f"The {where} object cannot be spliced without ambiguity "
+                    f"(a key appears twice): {path}"
+                )
+            return found
+
+        metadata_members = object_members(members.get("metadata"), "metadata")
+        block_members = (
+            object_members(
+                metadata_members.get("papermill"), "metadata.papermill"
+            )
+            if metadata_members is not None
+            else None
+        )
+
+        # #5503 (review): final_output_name is a FILE name. A value that
+        # still carries a directory would defeat the reduction it exists
+        # for, so it is reduced by the rule applied to the stored paths;
+        # what reduces to nothing falls back to the file's own name.
+        # str values only: anything else keeps the path it had.
+        if isinstance(final_output_name, str) and final_output_name:
+            final_output_name = final_output_name.replace("\\", "/").rsplit("/", 1)[-1]
+
+        normalized: Dict[str, str] = {}
+        skipped: Dict[str, str] = {}
+        edits: List[Tuple[int, int, str]] = []
+        if block_members is None:
+            reason = "no metadata.papermill block"
+        else:
+            for key in ("input_path", "output_path"):
+                if key not in block_members:
+                    skipped[key] = "absent"
+                    continue
+                value_start, value_end = block_members[key]
+                value = json.loads(text[value_start:value_end])
+                if not isinstance(value, str):
+                    skipped[key] = "not a string"
+                    continue
+                # The last segment, whichever separator the path was written with.
+                name = value.replace("\\", "/").rsplit("/", 1)[-1]
+                if key == "output_path" and final_output_name:
+                    name = final_output_name
+                if not value:
+                    skipped[key] = "empty"
+                elif not name:
+                    skipped[key] = "reduces to an empty name"
+                elif name == value:
+                    skipped[key] = "already a file name"
+                else:
+                    normalized[key] = name
+                    edits.append(
+                        (
+                            value_start,
+                            value_end,
+                            json.dumps(name, ensure_ascii=False),
+                        )
+                    )
+            reason = "no path to reduce"
+
+        if not edits:
+            return {
+                "changed": False,
+                "normalized": {},
+                "skipped": skipped,
+                "reason": reason,
+            }
+
+        spliced = text
+        # From the end, so the offsets of the edits still to come stay valid.
+        for value_start, value_end, literal in sorted(edits, reverse=True):
+            spliced = spliced[:value_start] + literal + spliced[value_end:]
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with the two values replaced, nothing else.
+        expected = json.loads(text)
+        for key, name in normalized.items():
+            expected["metadata"]["papermill"][key] = name
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        # Same atomic swap as normalize_newlines: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        return {"changed": True, "normalized": normalized, "skipped": skipped}
+
+    @staticmethod
+    def _member_layout(text: str, span: Tuple[int, int]) -> Optional[Dict[str, Any]]:
+        """
+        How the object spanning ``text[start:end]`` lays out its members.
+
+        Returns ``newline``, ``pad`` (the whitespace in front of the members)
+        and ``closing`` (what stands between the last member and the closing
+        brace: its line ending and indentation, or only a space when the brace
+        is glued to the member). None when the object sits on one line, i.e.
+        when no line break follows its opening brace.
+        """
+        start, end = span
+        first = start + 1
+        while first < end and text[first] in " \t\r\n":
+            first += 1
+        if "\n" not in text[start:first]:
+            return None
+        pad_start = first
+        while text[pad_start - 1] in " \t":
+            pad_start -= 1
+        close = end - 1
+        while text[close - 1] in " \t":
+            close -= 1
+        if text[close - 1] in "\r\n":
+            closing = (
+                "\r\n" if text[close - 2 : close] == "\r\n" else "\n"
+            ) + text[close : end - 1]
+        else:
+            closing = text[close : end - 1]
+        return {
+            "newline": "\r\n" if text[pad_start - 2 : pad_start] == "\r\n" else "\n",
+            "pad": text[pad_start:first],
+            "closing": closing,
+        }
+
+    @staticmethod
+    def _indent_step(text: str) -> str:
+        """
+        The whitespace the document puts in front of its first member; ""
+        when that member is written on the opening brace's line.
+        """
+        after = text.index("{") + 1
+        stop = after
+        while stop < len(text) and text[stop] in " \t\r\n":
+            stop += 1
+        gap = text[after:stop]
+        return gap.rsplit("\n", 1)[-1] if "\n" in gap else ""
+
+    @staticmethod
+    def _line_indent(text: str, position: int) -> str:
+        """The whitespace that starts the line holding ``position``."""
+        line_start = text.rfind("\n", 0, position) + 1
+        head = text[line_start:position]
+        return head[: len(head) - len(head.lstrip(" \t"))]
+
+    @staticmethod
+    def _newline_at(text: str, index: int) -> str:
+        """The line ending of the first line that ends at or after ``index``."""
+        eol = text.find("\n", index)
+        return "\r\n" if eol > 0 and text[eol - 1] == "\r" else "\n"
+
+    @staticmethod
+    def _pretty_object(obj: Dict[str, Any], newline: str, pad: str, closing: str) -> str:
+        """``obj`` as a JSON object, one member per line, closed by ``closing`` and a brace."""
+        members = [
+            pad + json.dumps(key, ensure_ascii=False) + ": "
+            + json.dumps(value, ensure_ascii=False)
+            for key, value in obj.items()
+        ]
+        return "{" + newline + ("," + newline).join(members) + closing + "}"
+
+    @staticmethod
+    def _pretty_value(value: Any, newline: str, pad: str, closing: str) -> str:
+        """``value`` as a member: an object one member per line, the rest on one line."""
+        if isinstance(value, dict):
+            return FileUtils._pretty_object(value, newline, pad, closing)
+        return json.dumps(value, ensure_ascii=False)
+
+    @staticmethod
+    def _prepend_member(
+        text: str,
+        span: Tuple[int, int],
+        key: str,
+        value: Any,
+        empty: bool,
+    ) -> str:
+        """
+        ``key: value`` inserted as the first member of the object at ``span``,
+        laid out like the object it enters (or, for an empty one, like the
+        document, every byte that stood between its braces kept): an object
+        one member per line, any other value on one line.
+        """
+        start, end = span
+        member = json.dumps(key, ensure_ascii=False) + ": "
+        compact = json.dumps(value, ensure_ascii=False)
+        layout = FileUtils._member_layout(text, span)
+        if layout is not None and not empty:
+            pad, newline = layout["pad"], layout["newline"]
+            own = FileUtils._line_indent(text, start)
+            step = (
+                pad[len(own) :]
+                if pad.startswith(own) and len(pad) > len(own)
+                else FileUtils._indent_step(text)
+            )
+            member += FileUtils._pretty_value(value, newline, pad + step, newline + pad)
+            return text[: start + 1] + newline + pad + member + "," + text[start + 1 :]
+
+        if not empty:
+            # One line, like the object it enters.
+            spacer = "" if text[start + 1] in " \t\r\n" else " "
+            return text[: start + 1] + member + compact + "," + spacer + text[start + 1 :]
+
+        # An empty object takes the layout of the document; what stood between
+        # its braces stays, after the member.
+        inner = text[start + 1 : end - 1]
+        step = FileUtils._indent_step(text)
+        if not step:
+            return text[:start] + "{" + member + compact + inner + "}" + text[end:]
+        own = FileUtils._line_indent(text, start)
+        pad = own + step
+        lf = inner.find("\n")
+        newline = (
+            FileUtils._newline_at(text, start)
+            if lf < 0
+            else ("\r\n" if lf > 0 and inner[lf - 1] == "\r" else "\n")
+        )
+        return (
+            text[:start]
+            + "{"
+            + newline
+            + pad
+            + member
+            + FileUtils._pretty_value(value, newline, pad + step, newline + pad)
+            + (inner or newline + own)
+            + "}"
+            + text[end:]
+        )
+
+    @staticmethod
+    def set_kernelspec(
+        path: Union[str, Path],
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.kernelspec`` of a notebook, changing no other byte of
+        the file.
+
+        The block is replaced by exactly ``display_name``, ``language`` and
+        ``name``, the way ``create_notebook`` writes it for a new notebook --
+        a seat-specific kernel name, or a key the seat added, does not
+        survive. A field left None keeps the value of the block being
+        replaced when that block names the same kernel, and is derived from
+        ``name`` otherwise. A notebook without a kernelspec block gets one,
+        as the first member of ``metadata``, in the layout of that object: on
+        one line when its first member sits on its opening brace's line.
+        Every other byte -- cells,
+        outputs (base64 included), cell ids, the other metadata, line
+        endings -- is written back as it was read: the file is spliced, not
+        re-serialized. The block is written in the layout of the one it
+        replaces (line ending, indentation, one line or several); a block
+        whose layout cannot be reproduced is refused.
+
+        The file is rewritten only when the block differs from the one asked
+        for, and never on a dry run.
+
+        Args:
+            path: Notebook file to rewrite
+            name: Name of the kernel (``jupyter kernelspec list``), e.g. ``python3``
+            display_name: Display name of the kernel; None keeps or derives it
+            language: Language of the kernel; None keeps or derives it
+            dry_run: Report what a real call would write, and write nothing
+
+        Returns:
+            ``changed``: the file was rewritten. ``would_change``: a call
+            without ``dry_run`` rewrites it. ``created``: the block was
+            absent, so one is -- or, on a dry run, would be -- added.
+            ``dry_run``. ``before``: the block as it was (None when absent).
+            ``after``: the block written, or that a real call would write.
+            ``reason`` when nothing would be rewritten.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: ``name`` is not a kernel name, the file is not UTF-8,
+                is not a notebook JSON object, holds no ``metadata`` object,
+                its ``kernelspec`` is not an object or is written in a layout
+                the operation does not reproduce, or the block cannot be
+                spliced without ambiguity -- the file is then left untouched
+            OSError: The write failed
+        """
+        if not name or name.split() != [name] or "/" in name or "\\" in name:
+            raise ValueError(f"Not a kernel name: {name!r}")
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        # The whole document is parsed before any answer, the "already this
+        # kernelspec" one included: text after the notebook object is refused.
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Not a notebook JSON object: {path}") from e
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None or not isinstance(parsed, dict):
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        span = scan["members"].get("metadata")
+        if span is None or text[span[0]] != "{":
+            raise ValueError(
+                f"The notebook has no metadata object to hold a kernelspec: {path}"
+            )
+        metadata = FileUtils._scan_raw_members(text, span[0], span[1])
+        if metadata is None:
+            raise ValueError(
+                "The metadata object cannot be spliced without ambiguity "
+                f"(a key appears twice): {path}"
+            )
+
+        before = None
+        if "kernelspec" in metadata:
+            before = json.loads(text[slice(*metadata["kernelspec"])])
+            if not isinstance(before, dict):
+                raise ValueError(f"metadata.kernelspec is not an object: {path}")
+        # An omitted field describes the kernel being asked for: it is kept
+        # from the block being replaced only when that one names that kernel.
+        same_kernel = before is not None and before.get("name") == name
+        if display_name is None:
+            display_name = (
+                before["display_name"]
+                if same_kernel and isinstance(before.get("display_name"), str)
+                else name.title()
+            )
+        if language is None:
+            language = (
+                before["language"]
+                if same_kernel and isinstance(before.get("language"), str)
+                else ("python" if "python" in name.lower() else name)
+            )
+        block = {"display_name": display_name, "language": language, "name": name}
+
+        result: Dict[str, Any] = {
+            "changed": False,
+            "created": False,
+            "dry_run": dry_run,
+            "before": before,
+            "after": block,
+        }
+        if before == block:
+            return {**result, "would_change": False, "reason": "already this kernelspec"}
+
+        if before is None:
+            spliced = FileUtils._prepend_member(
+                text, span, "kernelspec", block, empty=not metadata
+            )
+            result["created"] = True
+        else:
+            block_span = metadata["kernelspec"]
+            layout = FileUtils._member_layout(text, block_span)
+            old_block = text[slice(*block_span)]
+            multiline = "\n" in old_block or "\r" in old_block
+            # A raw CR can only be whitespace here (a JSON string escapes it).
+            if multiline and (layout is None or re.search(r"\r(?!\n)", old_block)):
+                # Written over several lines, but not one member per line under
+                # the opening brace, or with a line that ends with a lone CR: no
+                # layout to reproduce, so nothing is written.
+                raise ValueError(
+                    "The kernelspec block is written in a layout this operation "
+                    "does not reproduce (a member on the opening brace's line, "
+                    f"or a line that ends with a lone CR): {path}"
+                )
+            literal = (
+                json.dumps(block, ensure_ascii=False)
+                if layout is None
+                else FileUtils._pretty_object(
+                    block, layout["newline"], layout["pad"], layout["closing"]
+                )
+            )
+            start, end = block_span
+            spliced = text[:start] + literal + text[end:]
+
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with the kernelspec block replaced, nothing else.
+        expected = parsed
+        expected["metadata"]["kernelspec"] = block
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        result["would_change"] = True
+        if dry_run:
+            return result
+
+        # Same atomic swap as normalize_papermill_paths: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        result["changed"] = True
+        return result
+
+    @staticmethod
+    def set_coursia_id(
+        path: Union[str, Path], id: str, dry_run: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.coursia.id`` of a notebook, changing no other byte of
+        the file.
+
+        The member becomes exactly ``id``. A ``metadata.coursia`` object
+        without an ``id`` gets one as its first member; a notebook without a
+        ``metadata.coursia`` object gets one, holding that ``id`` only, as the
+        first member of ``metadata`` -- the two forms the CoursIA organ
+        ``notebook_ids.py`` writes, which mints ``nb-`` followed by ten
+        hexadecimal digits. Every other byte -- cells, outputs (base64
+        included), cell ids, the other metadata, line endings -- is written
+        back as it was read: the file is spliced, not re-serialized. A value
+        already in place rewrites nothing. The object the member enters is
+        never re-laid out, so no layout is refused. A ``metadata`` key
+        written twice at the root of the notebook is not refused either:
+        the last block is the one ``json.loads`` reads, and the one that
+        receives the id; the earlier block is left as it was read.
+
+        Args:
+            path: Notebook file to rewrite
+            id: Value of ``metadata.coursia.id``: a non-empty string without
+                whitespace, that UTF-8 can encode; its format is the caller's
+                to keep
+            dry_run: Report what a real call would write, and write nothing
+
+        Returns:
+            ``changed``: the file was rewritten. ``would_change``: a call
+            without ``dry_run`` rewrites it. ``created``: the member was
+            absent, so one is -- or, on a dry run, would be -- added.
+            ``dry_run``. ``before``: the member as it was (None when absent).
+            ``after``: the member written, or that a real call would write.
+            ``reason`` when nothing would be rewritten.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: ``id`` is not a coursia id, the file is not UTF-8,
+                is not a notebook JSON object, holds no ``metadata`` object,
+                its ``coursia`` member is not an object, or a block cannot be
+                spliced without ambiguity -- the file is then left untouched
+            OSError: The write failed
+        """
+        if not isinstance(id, str) or not id or id.split() != [id]:
+            raise ValueError(f"Not a coursia id: {id!r}")
+        try:
+            id.encode("utf-8")
+        except UnicodeEncodeError as e:
+            # A lone surrogate passes the test above and no file can carry it:
+            # refused here, so that a dry run does not announce that write.
+            raise ValueError(f"Not a coursia id: {id!r}") from e
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        # The whole document is parsed before any answer, the "already this
+        # id" one included: text after the notebook object is refused.
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Not a notebook JSON object: {path}") from e
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None or not isinstance(parsed, dict):
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        span = scan["members"].get("metadata")
+        if span is None or text[span[0]] != "{":
+            raise ValueError(
+                f"The notebook has no metadata object to hold a coursia id: {path}"
+            )
+        metadata = FileUtils._scan_raw_members(text, span[0], span[1])
+        if metadata is None:
+            raise ValueError(
+                "The metadata object cannot be spliced without ambiguity "
+                f"(a key appears twice): {path}"
+            )
+
+        block = None
+        present = False
+        before = None
+        if "coursia" in metadata:
+            block_span = metadata["coursia"]
+            if text[block_span[0]] != "{":
+                raise ValueError(f"metadata.coursia is not an object: {path}")
+            block = FileUtils._scan_raw_members(text, block_span[0], block_span[1])
+            if block is None:
+                raise ValueError(
+                    "The metadata.coursia object cannot be spliced without ambiguity "
+                    f"(a key appears twice): {path}"
+                )
+            present = "id" in block
+            if present:
+                before = json.loads(text[slice(*block["id"])])
+
+        result: Dict[str, Any] = {
+            "changed": False,
+            "created": False,
+            "dry_run": dry_run,
+            "before": before,
+            "after": id,
+        }
+        if before == id:
+            return {**result, "would_change": False, "reason": "already this coursia id"}
+
+        if not present:
+            if block is None:
+                # No coursia object: one is created, holding the id only, as
+                # the first member of metadata.
+                insertion = (span, "coursia", {"id": id}, not metadata)
+            else:
+                # A coursia object without an id: the id becomes its first member.
+                insertion = (metadata["coursia"], "id", id, not block)
+            spliced = FileUtils._prepend_member(text, *insertion)
+            result["created"] = True
+        else:
+            start, end = block["id"]
+            spliced = text[:start] + json.dumps(id, ensure_ascii=False) + text[end:]
+
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with the id member set, nothing else.
+        expected = parsed
+        expected["metadata"].setdefault("coursia", {})["id"] = id
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        result["would_change"] = True
+        if dry_run:
+            return result
+
+        # Same atomic swap as set_kernelspec: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        result["changed"] = True
+        return result
+
+    # The two members that already have a setter of their own (roo-extensions
+    # #5462 and #5528): the generic writer refuses them and names those tools.
+    RESERVED_METADATA_PATHS = {
+        "kernelspec": "set_notebook_kernelspec",
+        "coursia.id": "set_notebook_coursia_id",
+    }
+
+    @staticmethod
+    def _member_literal(text: str, span: Tuple[int, int], value: Any) -> str:
+        """``value`` as the literal of the member at ``span``, in its own layout.
+
+        A member written on one line is replaced on one line; one written on
+        several lines keeps its line endings and indentation, the way
+        ``set_kernelspec`` rewrites its block. None when the value is not an
+        object: a scalar, a list or null is one JSON literal.
+        """
+        if not isinstance(value, dict):
+            return json.dumps(value, ensure_ascii=False)
+        layout = FileUtils._member_layout(text, span)
+        if layout is None:
+            return json.dumps(value, ensure_ascii=False)
+        return FileUtils._pretty_object(
+            value, layout["newline"], layout["pad"], layout["closing"]
+        )
+
+    @staticmethod
+    def _json_equal(left: Any, right: Any) -> bool:
+        """JSON equality, not Python's: true is not 1, nor is 1.0 equal to 1."""
+        if isinstance(left, dict) and isinstance(right, dict):
+            return left.keys() == right.keys() and all(
+                FileUtils._json_equal(left[k], right[k]) for k in left
+            )
+        if isinstance(left, list) and isinstance(right, list):
+            return len(left) == len(right) and all(
+                FileUtils._json_equal(a, b) for a, b in zip(left, right)
+            )
+        return type(left) is type(right) and left == right
+
+    @staticmethod
+    def set_notebook_metadata(
+        path: Union[str, Path],
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set dotted members under ``metadata``, changing no other byte of the file.
+
+        Each key of ``set`` is a path of members under ``metadata``: the value
+        replaces the member, and ``None`` removes it. The value is written as
+        given -- never derived, never computed: ``execution_signature`` in
+        particular is what the caller passes (roo-extensions#5714). An absent
+        member is added as the first member of its object, in that object's
+        layout; absent intermediate objects are created the same way, in the
+        order the caller gave the keys. Every other byte -- cells, outputs
+        (base64 included), cell ids, the other metadata, line endings -- is
+        written back as it was read: the file is spliced, not re-serialized.
+
+        ``metadata.kernelspec`` and ``metadata.coursia.id`` are refused:
+        ``set_notebook_kernelspec`` and ``set_notebook_coursia_id`` own them.
+        So are the members under them and the object holding ``coursia.id``
+        (``metadata.coursia``); the other members of ``coursia`` are written.
+        An empty ``set``, a non-object ``metadata`` and a path whose parent
+        exists and is not an object are refused too. A missing file, a refusal
+        and a dry run write nothing, an identity call rewrites nothing, and
+        no call ever writes into the objects of ``set`` themselves.
+
+        Args:
+            path: Notebook file to rewrite
+            set: Dotted path under ``metadata`` -> value to write, or None to
+                remove the member
+            dry_run: Report what a real call would write, and write nothing
+
+        Returns:
+            ``changed``: the file was rewritten. ``would_change``: a call
+            without ``dry_run`` rewrites it. ``created``: the keys whose member
+            was absent and is added. ``dry_run``. ``before`` / ``after``: per
+            key, the member as it was in the file and as asked (``before`` is
+            None for an absent member). ``reason`` when nothing is rewritten.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: A key is empty or reserved, a value is not
+                JSON-serializable or not UTF-8 encodable, the file is not
+                UTF-8, is not a notebook JSON object, holds no ``metadata``
+                object, a parent is not an object, or an object cannot be
+                spliced without ambiguity -- the file is then left untouched
+            OSError: The write failed
+        """
+        if not isinstance(set, dict) or not set:
+            raise ValueError("No metadata key to set: pass an object holding at least one")
+        edits: List[Tuple[str, Tuple[str, ...], Any]] = []
+        for key, value in set.items():
+            if not isinstance(key, str) or not key or any(
+                not part for part in key.split(".")
+            ):
+                raise ValueError(f"Not a dotted path under metadata: {key!r}")
+            # Refused: the member itself, anything under it, and any object
+            # holding it -- writing that object would write the member too.
+            if any(
+                key == reserved
+                or key.startswith(reserved + ".")
+                or reserved.startswith(key + ".")
+                for reserved in FileUtils.RESERVED_METADATA_PATHS
+            ):
+                raise ValueError(
+                    f"metadata.{key} is owned by its own tool: "
+                    + ", ".join(
+                        f"metadata.{p} -> {t}"
+                        for p, t in FileUtils.RESERVED_METADATA_PATHS.items()
+                    )
+                )
+            if value is not None:
+                # Serialize now, so a dry run never announces an impossible write.
+                try:
+                    literal = json.dumps(value, ensure_ascii=False, allow_nan=False)
+                    literal.encode("utf-8")
+                except (TypeError, ValueError, UnicodeEncodeError) as e:
+                    raise ValueError(
+                        f"metadata.{key}: the value is not JSON-serializable "
+                        f"in UTF-8: {e}"
+                    ) from e
+            # A private copy: the caller's object is never written to, neither
+            # by a later key of the same call (``a`` then ``a.b``) nor on a dry run.
+            edits.append((key, tuple(key.split(".")), copy.deepcopy(value)))
+
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        # The whole document is parsed before any answer, the identity one
+        # included: text after the notebook object is refused.
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Not a notebook JSON object: {path}") from e
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None or not isinstance(parsed, dict):
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        span = scan["members"].get("metadata")
+        if span is None or text[span[0]] != "{":
+            raise ValueError(
+                f"The notebook has no metadata object to hold these members: {path}"
+            )
+
+        def members_at(current: str, object_span: Tuple[int, int], where: str):
+            found = FileUtils._scan_raw_members_detailed(
+                current, object_span[0], object_span[1]
+            )
+            if found is None:
+                raise ValueError(
+                    f"The {where} object cannot be spliced without ambiguity "
+                    f"(a key appears twice): {path}"
+                )
+            return found
+
+        def not_an_object(dotted: str) -> ValueError:
+            return ValueError(f"metadata.{dotted} is not an object: {path}")
+
+        def held(model: Any, parts: Tuple[str, ...]) -> Any:
+            """The member ``parts`` names in ``model``; None when the path stops."""
+            for part in parts:
+                if not isinstance(model, dict) or part not in model:
+                    return None
+                model = model[part]
+            return model
+
+        # ``before`` is read on ``parsed``, the notebook as the FILE held it:
+        # when two keys of the call overlap (``a.b`` then ``a``), the earlier
+        # edit must not become the "before" of the later one.
+        before = {
+            key: copy.deepcopy(held(parsed["metadata"], parts))
+            for key, parts, _ in edits
+        }
+        # Each key reports the value asked for IT: when a later key of the
+        # call edits inside the object of an earlier one, ``after`` still
+        # holds what that earlier key asked.
+        after = {key: copy.deepcopy(value) for key, _, value in edits}
+
+        # An independent model of what the file must become -- the splice
+        # never consults it: the original notebook, deep-copied, with the
+        # same dotted updates applied in the order of the call, each on its
+        # own copy of the value (an object given to two keys is written to
+        # both, not to one through the other). This is also where a parent
+        # that is not an object is refused, before any splice.
+        expected = copy.deepcopy(parsed)
+        for _, parts, value in edits:
+            target: Any = expected["metadata"]
+            for depth, part in enumerate(parts[:-1]):
+                if part not in target:
+                    if value is None:
+                        # Removing a member under an absent parent: nothing to
+                        # remove, and no parent to create.
+                        target = None
+                        break
+                    target[part] = {}
+                elif not isinstance(target[part], dict):
+                    raise not_an_object(".".join(parts[: depth + 1]))
+                target = target[part]
+            if target is None:
+                continue
+            if value is None:
+                target.pop(parts[-1], None)
+            else:
+                target[parts[-1]] = copy.deepcopy(value)
+
+        created: List[str] = []
+        spliced = text
+        for key, parts, value in edits:
+            # Re-scan at every key: the previous splice moved every offset.
+            scan = FileUtils._scan_raw_notebook(spliced)
+            if scan is None:
+                raise ValueError(f"Not a notebook JSON object after a splice: {path}")
+            object_span = scan["members"]["metadata"]
+            current = members_at(spliced, object_span, "metadata")
+            for depth, part in enumerate(parts[:-1]):
+                if part not in current:
+                    if value is None:
+                        # Removing a member whose parent is absent: nothing to do.
+                        break
+                    # An absent parent is created, holding the rest of the path.
+                    rest: Any = value
+                    for name in reversed(parts[depth + 1 :]):
+                        rest = {name: rest}
+                    spliced = FileUtils._prepend_member(
+                        spliced, object_span, part, rest, empty=not current
+                    )
+                    created.append(key)
+                    break
+                member = current[part]
+                if spliced[member["value"][0]] != "{":
+                    raise not_an_object(".".join(parts[: depth + 1]))
+                object_span = member["value"]
+                current = members_at(
+                    spliced, object_span, "metadata." + ".".join(parts[: depth + 1])
+                )
+            else:
+                leaf = parts[-1]
+                if leaf not in current:
+                    if value is not None:
+                        spliced = FileUtils._prepend_member(
+                            spliced, object_span, leaf, value, empty=not current
+                        )
+                        created.append(key)
+                elif value is None:
+                    spliced = FileUtils._remove_raw_member(
+                        spliced, object_span, current, leaf
+                    )
+                elif not FileUtils._json_equal(current[leaf]["parsed"], value):
+                    start, end = current[leaf]["value"]
+                    spliced = (
+                        spliced[:start]
+                        + FileUtils._member_literal(spliced, (start, end), value)
+                        + spliced[end:]
+                    )
+
+        result: Dict[str, Any] = {
+            "changed": False,
+            "created": created,
+            "dry_run": dry_run,
+            "before": before,
+            "after": after,
+        }
+        if spliced == text:
+            return {**result, "would_change": False, "reason": "already these metadata"}
+
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with exactly the asked members set or removed.
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        result["would_change"] = True
+        if dry_run:
+            return result
+
+        # Same atomic swap as set_kernelspec: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        result["changed"] = True
+        return result
 
     @staticmethod
     def create_empty_notebook(kernel_name: str = "python3") -> NotebookNode:

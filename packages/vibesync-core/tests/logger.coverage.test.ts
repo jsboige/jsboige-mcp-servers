@@ -6,19 +6,21 @@
  * Il NE couvre PAS :
  *   - checkRotation (no-file / size-triggered / catch)      L270-283
  *   - rotateLog (méthode entière + catch)                   L288-308
- *   - cleanupOldLogs (no-dir / skip / delete-old / catch)   L313-340
+ *   - construction sans balayage synchrone du répertoire    scheduleLogCleanup
  *   - logToFile catch (test-dir return + fallback console)  L232-239
  *   - ensureLogDirectory catch (test-dir return + console)  L249-255
  *
  * Ces chemins nécessitent de contrôler fs de façon déterministe → vi.mock('fs').
  * Le mock est hoisté par fichier : il n'affecte pas le test de base (vrai fs).
  * add-only, 0 source touché (anti-churn #1936).
+ * Le balayage de rétention lui-même (différé, asynchrone) est testé sur un vrai
+ * système de fichiers dans logger.cleanup.test.ts.
  */
 
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Mock fs AVANT l'import du logger. On préserve le vrai module et on n'override
-// que les 6 fonctions utilisées par logger.ts.
+// que les 5 fonctions synchrones utilisées par logger.ts.
 vi.mock('fs', async (importActual) => {
 	const actual = await importActual<typeof import('fs')>();
 	return {
@@ -28,11 +30,10 @@ vi.mock('fs', async (importActual) => {
 		appendFileSync: vi.fn(),
 		readdirSync: vi.fn(),
 		statSync: vi.fn(),
-		unlinkSync: vi.fn(),
 	};
 });
 
-import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync } from 'fs';
 import { Logger } from '../src/utils/logger.js';
 
 const mockExistsSync = vi.mocked(existsSync);
@@ -40,7 +41,6 @@ const mockMkdirSync = vi.mocked(mkdirSync);
 const mockAppendFileSync = vi.mocked(appendFileSync);
 const mockReaddirSync = vi.mocked(readdirSync);
 const mockStatSync = vi.mocked(statSync);
-const mockUnlinkSync = vi.mocked(unlinkSync);
 
 let errorSpy: ReturnType<typeof vi.spyOn>;
 
@@ -51,7 +51,6 @@ function setSafeDefaults() {
 	mockAppendFileSync.mockImplementation(() => undefined as any);
 	mockReaddirSync.mockReturnValue([] as any);
 	mockStatSync.mockReturnValue({ size: 0, mtimeMs: Date.now() } as any);
-	mockUnlinkSync.mockImplementation(() => undefined as any);
 }
 
 beforeEach(() => {
@@ -102,7 +101,7 @@ describe('logToFile error handling', () => {
 
 describe('ensureLogDirectory error handling', () => {
 	test('test-dir logDir: mkdir failure swallowed at construction (L251)', () => {
-		mockExistsSync.mockReturnValue(false); // dir n'existe pas → mkdir tenté ; cleanup no-dir
+		mockExistsSync.mockReturnValue(false); // dir n'existe pas → mkdir tenté
 		mockMkdirSync.mockImplementation(() => {
 			throw new Error('EPERM');
 		});
@@ -211,58 +210,19 @@ describe('checkRotation and rotateLog', () => {
 });
 
 // ============================================================
-// cleanupOldLogs — exécuté au constructeur (L313-340)
+// Construction — aucun balayage synchrone du répertoire de logs
 // ============================================================
 
-describe('cleanupOldLogs', () => {
-	test('no log directory: returns early (L315-317)', () => {
-		mockExistsSync.mockReturnValue(false);
-		new Logger({ logDir: '/tmp/roosync-test-logs' });
-		// readdirSync n'est jamais appelé pour lister le cleanup.
-		expect(mockReaddirSync).not.toHaveBeenCalled();
-	});
-
-	test('skips files not matching prefix/suffix (L324-326)', () => {
-		mockExistsSync.mockReturnValue(true);
-		mockReaddirSync.mockReturnValue(['other.txt', 'notes.md', 'random.json'] as any);
-
-		new Logger({ logDir: '/var/data/logs', filePrefix: 'roosync' });
-		// Aucun fichier ne matche → aucun statSync ni unlink.
-		expect(mockStatSync).not.toHaveBeenCalled();
-		expect(mockUnlinkSync).not.toHaveBeenCalled();
-	});
-
-	test('deletes log files older than retention (L332-335)', () => {
-		mockExistsSync.mockReturnValue(true);
+describe('log cleanup scheduling', () => {
+	test('construction lists nor stats the log directory (balayage différé)', () => {
 		mockReaddirSync.mockReturnValue(['roosync-20200101.log'] as any);
-		mockStatSync.mockReturnValue({ size: 0, mtimeMs: 0 } as any); // très ancien
+		mockStatSync.mockReturnValue({ size: 0, mtimeMs: 0 } as any);
 
 		new Logger({ logDir: '/var/data/logs', filePrefix: 'roosync', retentionDays: 7 });
-		expect(mockUnlinkSync).toHaveBeenCalled();
-		expect(errorSpy).toHaveBeenCalledWith(
-			expect.stringContaining('Cleaned up old log file'),
-		);
-	});
-
-	test('keeps log files within retention (L332 false arm)', () => {
-		mockExistsSync.mockReturnValue(true);
-		mockReaddirSync.mockReturnValue(['roosync-recent.log'] as any);
-		mockStatSync.mockReturnValue({ size: 0, mtimeMs: Date.now() } as any); // récent
-
 		new Logger({ logDir: '/var/data/logs', filePrefix: 'roosync', retentionDays: 7 });
-		expect(mockUnlinkSync).not.toHaveBeenCalled();
-	});
 
-	test('readdirSync failure caught during cleanup (L337-339)', () => {
-		mockExistsSync.mockReturnValue(true);
-		mockReaddirSync.mockImplementation(() => {
-			throw new Error('EIO');
-		});
-
-		expect(() => new Logger({ logDir: '/var/data/logs' })).not.toThrow();
-		expect(errorSpy).toHaveBeenCalledWith(
-			expect.stringContaining('Error during log cleanup'),
-			expect.anything(),
-		);
+		expect(mockReaddirSync).not.toHaveBeenCalled();
+		expect(mockStatSync).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
 	});
 });

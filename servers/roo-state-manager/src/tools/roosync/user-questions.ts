@@ -14,6 +14,8 @@
  *   1. JAMAIS une liste vide qui se lise comme « zéro question » — python
  *      absent, collecteur introuvable, délai dépassé, exit ≠ 0 ou sortie
  *      illisible rendent un état DÉGRADÉ qui nomme la cause, sans vue ;
+ *      seule exception (#5722) : exit 1 avec une vue qui se dit elle-même
+ *      dégradée (`degraded_source`) — cette vue est servie, avec son label ;
  *   2. la sortie dit d'où vient la vue (store PG ou miroir G:), telle que le
  *      collecteur la rapporte — un repli, un journal non servi ou un bloc
  *      épinglé non servi ne se lisent jamais comme une vue complète ; une
@@ -27,11 +29,14 @@
  * depuis roo-extensions #5295. Un parseur par grammaire : celle des ENTRÉES
  * reste au collecteur, celle des SONDES au module
  * `user-question-death-probe`. Un collecteur qui ne rend pas `question_text`
- * donne `probe-not-exposed`, comme avant. Le RSM ne branche aucun lecteur de
- * source (aucun accès GitHub interne, mesuré 12/12) : une sonde qui se lit est
- * donc `INDÉTERMINÉE` de cause `reader-absent`, et une question n'est jamais
- * présentée `VIVANTE` — seule une source injectée (`probeSource`), qui n'a
- * aujourd'hui que les tests pour appelant, peut la décider.
+ * donne `probe-not-exposed`, comme avant. Le RSM branche les lecteurs LOCAUX
+ * (volet 2 de #5509, décision ai-01 19/12) : `file:` sous une racine déclarée
+ * et `msg:` dans le journal PG du `global` — module
+ * `local-probe-source`, construit par défaut par `collectUserQuestions`.
+ * `pr:`, `issue:` et `label:` restent sans lecteur (aucun accès GitHub
+ * interne, mesuré 12/12) : `INDÉTERMINÉE` de cause `reader-absent`. Une
+ * question n'est jamais présentée `VIVANTE` sur un silence ou une panne de
+ * source : `source-unreadable` et `source-error` rendent INDÉTERMINÉE.
  *
  * @module tools/roosync/user-questions
  */
@@ -52,6 +57,7 @@ import {
   type ProbeSource,
   type ProbeVerdict,
 } from '../../services/roosync/user-question-death-probe.js';
+import { createLocalProbeSource } from '../../services/roosync/local-probe-source.js';
 
 // ---------------------------------------------------------------------------
 // Réglages
@@ -383,7 +389,15 @@ export type CollectorRunFailureKind =
 
 export type CollectorRunResult =
   | { ok: true; stdout: string }
-  | { ok: false; kind: CollectorRunFailureKind; exitCode?: number; message: string; outputHead?: string };
+  | {
+    ok: false;
+    kind: CollectorRunFailureKind;
+    exitCode?: number;
+    message: string;
+    outputHead?: string;
+    /** Sortie entière d'un exit ≠ 0 : le collecteur peut y avoir écrit sa vue (#5722). */
+    stdout?: string;
+  };
 
 export type CollectorRunner = (options: CollectorRunOptions) => Promise<CollectorRunResult>;
 
@@ -469,6 +483,7 @@ function toRunFailure(error: ExecFailure, python: string, timeoutMs: number): Co
       exitCode: error.code,
       message: `le collecteur a rendu exit ${error.code} — ${collectorExitMeaning(error.code)}`,
       outputHead,
+      stdout: error.stdout,
     };
   }
   return {
@@ -686,8 +701,9 @@ function parseCollectorProbe(question: Record<string, unknown>): ProbeParseResul
 
 /**
  * État de sonde d'une question telle que la sortie du collecteur la sert,
- * décidé sans aucun lecteur de source — l'état final tant que le RSM n'en
- * branche pas (aucun accès GitHub interne, mesuré 12/12) :
+ * décidé sans aucun lecteur de source — l'état SANS source (tests ; formes
+ * sans lecteur local : `pr:`, `issue:`, `label:`, aucun accès GitHub interne,
+ * mesuré 12/12) :
  *
  * - `probe-not-exposed` : le collecteur ne rend pas `question_text` ;
  * - `probe-absent` : la question ne porte pas de ligne de sonde — ou elle est
@@ -1025,15 +1041,21 @@ export async function collectUserQuestions(
     runner?: CollectorRunner;
     now?: () => number;
     /**
-     * Source des sondes de mort (roo-extensions #5295) — injectée, jamais lue
-     * de l'environnement : le RSM n'a pas d'accès GitHub interne et n'en
-     * branche aucune en production. Sans source, l'état de sonde de chaque
-     * question vient de `collectorQuestionProbeState`.
+     * Source des sondes de mort (roo-extensions #5295) — injectée par les
+     * tests. Le DÉFAUT branche la source locale (volet 2 de #5509) :
+     * lecteurs `file` (racines déclarées) et `entry` (journal PG du
+     * `global`), lus de l'environnement par `createLocalProbeSource` ; les
+     * lecteurs GitHub (`pr:`, `issue:`, `label:`) n'existent pas — aucun
+     * accès interne, mesuré 12/12.
      */
     probeSource?: ProbeSource;
   } = {},
 ): Promise<UserQuestionsOutcome> {
   const env = options.env ?? process.env;
+  // Volet 2 de #5509 : la source locale est le DÉFAUT — lecteurs `file` et
+  // `entry` seulement (aucune entrée/sortie à la construction, chaque lecture
+  // est bornée et mémoïsée dans la source). Les tests injectent la leur.
+  const probeSource = options.probeSource ?? createLocalProbeSource({ env });
   const startedAt = (options.now ?? Date.now)();
   const elapsed = () => (options.now ?? Date.now)() - startedAt;
   const python = resolvePython(env);
@@ -1093,7 +1115,11 @@ export async function collectUserQuestions(
   for (const candidate of python.candidates) {
     const result = await runner({ python: candidate, scriptPath: collector.scriptPath, timeoutMs });
     if (result.ok) {
-      return parseCollectorOutput(result.stdout, elapsed(), degraded, options.probeSource);
+      return parseCollectorOutput(result.stdout, elapsed(), degraded, probeSource);
+    }
+    const degradedView = selfDeclaredDegradedView(result);
+    if (degradedView !== undefined) {
+      return parseCollectorOutput(degradedView, elapsed(), degraded, probeSource);
     }
     lastFailure = result;
     if (result.kind !== 'python-missing') break;
@@ -1109,6 +1135,29 @@ export async function collectUserQuestions(
     exitCode: failure.exitCode,
     outputHead: failure.outputHead,
   });
+}
+
+/**
+ * La vue qu'un collecteur a écrite tout en rendant exit 1, ou `undefined`.
+ *
+ * Depuis roo-extensions #5384, exit 1 a deux sens : une exception (rien sur
+ * stdout), ou une lecture du miroir — la vue complète est alors sur stdout et
+ * porte `degraded_source`. Jeter la seconde cachait les questions au moment où
+ * le store est en panne (#5722). Sans ce libellé, l'exit reste un échec.
+ */
+function selfDeclaredDegradedView(failure: CollectorRunResult & { ok: false }): string | undefined {
+  if (failure.kind !== 'exit-not-zero' || failure.exitCode !== 1 || !failure.stdout) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(failure.stdout);
+    return isRecord(parsed)
+      && Array.isArray(parsed.lanes)
+      && typeof parsed.degraded_source === 'string'
+      && parsed.degraded_source.trim() !== ''
+      ? failure.stdout
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Une sortie qui ne se parse pas, ou sans liste `lanes`, est un état dégradé — jamais une vue vide. */

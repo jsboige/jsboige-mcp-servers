@@ -76,8 +76,9 @@ describe('#2267 — per-tool anti-hang race (registry.ts)', () => {
         expect(outcome.value).toBeInstanceOf(Error);
         expect((outcome.value as Error).message).toBe(
             `Tool "${TOOL}" timed out after ${budget / 1000}s — ` +
-                'possible cause: stuck GDrive read, dead transport bridge, or unresponsive Qdrant. ' +
-                'See #2267.'
+                'the work was NOT cancelled and may still be running in this host: re-read its state ' +
+                'before calling again. Possible cause: a long write, a stuck GDrive read, a dead ' +
+                'transport bridge, or an unresponsive Qdrant. See #2267.'
         );
     });
 

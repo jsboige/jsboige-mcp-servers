@@ -23,6 +23,7 @@ import { getToolTimeoutMs } from '@vibesync/core/config/tool-timeouts';
 import { formatErrorForLog } from '../utils/error-format.js';
 import { getServerCapabilities, type Capability } from '@vibesync/core/utils/server-capabilities';
 import { resolveFullConversationSkeleton, hydrateTier3SkeletonFromCache } from '../utils/server-helpers.js';
+import { startEventLoopLagMonitor } from '../utils/event-loop-lag.js';
 import { ensureBackfillMarkersFresh } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 
 // 511396f0: Lazy-loaded heavy modules — these pull deep ESM dependency chains
@@ -100,15 +101,33 @@ export const TOOL_CAPABILITIES: Record<string, Capability[]> = {
  * Enregistre le handler pour ListTools
  * Uses static tool-definitions.ts — zero handler imports, instant startup.
  */
-export function registerListToolsHandler(server: Server): void {
+export type ToolDomain = 'all' | 'vibesync' | 'conversations';
+
+const VIBESYNC_TOOLS = new Set([
+    'roosync_dashboard', 'roosync_messages', 'roosync_config', 'roosync_compare_config',
+    'roosync_baseline', 'roosync_inventory', 'roosync_mcp_management',
+    'roosync_harmonization', 'roosync_claudish_cascade', 'claudish_traffic',
+]);
+const CONVERSATION_TOOLS = new Set([
+    'conversation_browser', 'codebase_search', 'roosync_search', 'roosync_indexing',
+    'export_data', 'roosync_storage_management', 'roosync_diagnose', 'read_vscode_logs',
+]);
+
+export function isToolInDomain(name: string, domain: ToolDomain): boolean {
+    return domain === 'all' || (domain === 'vibesync' ? VIBESYNC_TOOLS : CONVERSATION_TOOLS).has(name);
+}
+
+export function registerListToolsHandler(server: Server, domain: ToolDomain = 'all'): void {
     // #1861: Inject server reference for workspace auto-detection (listRoots)
     import('../utils/workspace-resolver.js').then(({ setServerReference }) => {
         setServerReference(server);
     }).catch(() => {});
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
+        // The historical entry point publishes the whole list, the one the budget guard measures.
+        if (domain === 'all') return { tools: allToolDefinitions as any[] };
         return {
-            tools: allToolDefinitions as any[],
+            tools: (allToolDefinitions as any[]).filter(tool => isToolInDomain(tool.name, domain)),
         };
     });
 }
@@ -123,15 +142,20 @@ export function registerCallToolHandler(
     handleTouchMcpSettings: () => Promise<CallToolResult>,
     // #519: handleExportConversationJson et handleExportConversationCsv retirés (CONS-10 legacy)
     ensureSkeletonCacheIsFresh: (args?: { workspace?: string }) => Promise<boolean>,
-    saveSkeletonToDisk: (skeleton: any) => Promise<void>
+    saveSkeletonToDisk: (skeleton: any) => Promise<void>,
+    domain: ToolDomain = 'all'
 ): void {
     server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
         const { name, arguments: args } = request.params;
+        if (!isToolInDomain(name, domain)) {
+            return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
+        }
         // Temporary cast: cache holds SkeletonHeader but many callees still expect StoredConversation.
         // Safe because those callees only read header fields. Will be fixed in follow-up refactor.
         const cache = state.conversationCache as any as Map<string, import('../services/unified-store/types.js').StoredConversation>;
 
         const toolCallStart = Date.now();
+        const loopLag = startEventLoopLagMonitor();
         let result: CallToolResult;
 
         // #1635: Capability guard — check degraded capabilities before executing tool.
@@ -296,6 +320,24 @@ export function registerCallToolHandler(
                                 }
                             } catch { /* disk fallback failed */ }
                         }
+                        // 4. #5233 — palier PG (session d'une autre machine) : le
+                        //    même chargeur que `view` (#2191), même gate. Budget
+                        //    de contenu 2000 = celui de la source claude pour
+                        //    trace/cluster. Un miss ou une panne PG rend null,
+                        //    comportement d'avant.
+                        //    Revue ai-01 c0374 : ce squelette BUDGÉTÉ n'entre PAS
+                        //    dans le cache partagé — `view` le lirait tel quel
+                        //    (contenu coupé, sans la ligne de provenance PG) au
+                        //    lieu de son chargement PG non coupé
+                        //    (renderFromUnifiedStore), et saveSkeletonIndex
+                        //    pourrait le persister. Rendu à l'appelant seul.
+                        try {
+                            const { loadPgConversationBody } = await import('../services/unified-store/conversation-list-store.js');
+                            const pgSkeleton = await loadPgConversationBody(id, { maxContentLength: 2000 });
+                            if (pgSkeleton) {
+                                return pgSkeleton;
+                            }
+                        } catch { /* PG unavailable — historical miss */ }
                         return null;
                     },
                     async (rootId: string) => {
@@ -876,8 +918,9 @@ export function registerCallToolHandler(
             new Promise<never>((_, reject) =>
                 setTimeout(() => reject(new Error(
                     `Tool "${name}" timed out after ${toolTimeoutMs / 1000}s — ` +
-                    `possible cause: stuck GDrive read, dead transport bridge, or unresponsive Qdrant. ` +
-                    `See #2267.`
+                    `the work was NOT cancelled and may still be running in this host: re-read its state ` +
+                    `before calling again. Possible cause: a long write, a stuck GDrive read, a dead ` +
+                    `transport bridge, or an unresponsive Qdrant. See #2267.`
                 )), toolTimeoutMs)
             ),
         ]);
@@ -888,6 +931,7 @@ export function registerCallToolHandler(
             registryLogger.error(`Tool call FAILED: ${name}`, {
                 tool: name,
                 elapsed: `${elapsed}ms`,
+                loopLagMax: `${loopLag.read()}ms`,
                 error: errInfo.message,
                 stack: errInfo.stack
             });
@@ -897,12 +941,13 @@ export function registerCallToolHandler(
         // Log successful tool calls with duration
         const elapsed = Date.now() - toolCallStart;
         const isError = result?.isError === true;
+        const loopLagMax = `${loopLag.read()}ms`;
         if (isError) {
-            registryLogger.warn(`Tool call returned error: ${name}`, { tool: name, elapsed: `${elapsed}ms` });
+            registryLogger.warn(`Tool call returned error: ${name}`, { tool: name, elapsed: `${elapsed}ms`, loopLagMax });
         } else if (elapsed > 5000) {
-            registryLogger.warn(`Tool call SLOW: ${name}`, { tool: name, elapsed: `${elapsed}ms` });
+            registryLogger.warn(`Tool call SLOW: ${name}`, { tool: name, elapsed: `${elapsed}ms`, loopLagMax });
         } else {
-            registryLogger.info(`Tool call OK: ${name}`, { tool: name, elapsed: `${elapsed}ms` });
+            registryLogger.info(`Tool call OK: ${name}`, { tool: name, elapsed: `${elapsed}ms`, loopLagMax });
         }
 
         // #1609: Auto-heartbeat on any successful tool call

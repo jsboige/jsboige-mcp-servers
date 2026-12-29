@@ -59,14 +59,7 @@ export default defineConfig({
       'tests/unit/skeleton-cache-reconstruction.test.ts',
       'tests/unit/workspace-filtering-diagnosis.test.ts',
       'tests/integration/hierarchy-real-data.test.ts',
-      'tests/integration/integration.test.ts',
-      // Issue #307: FileLockManager échoue en mode threads à cause de proper-lockfile
-      // Cause: proper-lockfile cache mtime dans Symbol partagé entre threads
-      // Exclure tous les tests FileLockManager et PresenceManager sur Windows
-      // (#2639 repli, 05/10 : FileLockManager.test.ts et .diagnostic.test.ts retirés —
-      // fichiers supprimés par #1843, exclusions fantômes, list avant/après identique)
-      'tests/unit/services/roosync/FileLockManager.simple.test.ts',
-      'tests/unit/services/roosync/PresenceManager.integration.test.ts'
+      'tests/integration/integration.test.ts'
     ],
     // Setup files (équivalent à setupFilesAfterEnv)
     setupFiles: ['./tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],

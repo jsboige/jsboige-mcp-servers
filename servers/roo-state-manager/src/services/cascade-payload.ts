@@ -13,8 +13,10 @@
  * Chaque règle de grammaire est calquée sur `packages/cli/src/fork/failover.ts`
  * (le code qui lit `CLAUDISH_FAILOVER_*` au boot du proxy Claudish) :
  *
- *  - `splitSteps` (labels/directions/notes) : split sur '>' puis FILTRE les
+ *  - `splitSteps` (labels/directions) : split sur '>' puis FILTRE les
  *    vides → une valeur SCALAIRE n'atteint que le STEP 0. Pas de diffusion.
+ *  - `splitStepNotes` (claudish `34941b09`) : split sur '>' SANS filtrer → la
+ *    NOTE est POSITIONNELLE, `>luna` appartient au step 1.
  *  - `parseStepResets` : split sur '>' SANS filtrer → le RESET est
  *    POSITIONNEL (une case vide compte), et c'est une date ISO par step.
  *  - `splitStepClass` : le suffixe `!own` est une CLASSE, pas une partie du
@@ -223,14 +225,14 @@ export function parseCascadeCanon(text: string): { payload: CascadePayload | nul
                 continue;
             }
             draft[flag] = true;
-            if (key === 'RESET') {
-                // `parseStepResets` : les cases VIDES comptent (position), on ne
-                // filtre donc rien ici.
-                draft.resets = value.split('>').map(s => s.trim());
+            if (key === 'RESET' || key === 'NOTE') {
+                // `parseStepResets` / `splitStepNotes` : les cases VIDES
+                // comptent (position), on ne filtre donc rien ici.
+                draft[key === 'RESET' ? 'resets' : 'notes'] = value.split('>').map(s => s.trim());
             } else {
                 // `splitSteps` : on filtre les fragments vides — une valeur
                 // scalaire n'atteint donc que le step 0.
-                draft[key === 'LABEL' ? 'labels' : key === 'DIRECTION' ? 'directions' : 'notes'] =
+                draft[key === 'LABEL' ? 'labels' : 'directions'] =
                     value.split('>').map(s => s.trim()).filter(s => s.length > 0);
             }
             continue;
@@ -357,7 +359,7 @@ export function parseCascadeCanon(text: string): { payload: CascadePayload | nul
                 ...(draft.classes[i] ? { class: draft.classes[i] as 'own' } : {}),
                 label,
                 direction,
-                ...(note !== undefined ? { note } : {}),
+                ...(note ? { note } : {}),
                 ...(resetAt !== undefined ? { resetAt } : {}),
             };
         });
@@ -430,6 +432,56 @@ function parseStepExcludeRaw(raw: string): { entries: CascadeStepExclusion[]; en
 // ---------------------------------------------------------------------------
 
 /**
+ * #5700 — la forme JSON QUOTÉE d'un nom de secret, calquée sur le masqueur de
+ * publication partagé (`@vibesync/core/utils/secret-redaction`) : mêmes noms,
+ * même classe de valeur, pour que les DEUX couches lisent la même valeur à
+ * toute profondeur d'échappement (0 à 3 mesurés).
+ *
+ * Le motif demande le guillemet fermant : une valeur tronquée (sans lui) n'est
+ * ni masquée là-bas, ni refusée ici — même verdict des deux côtés.
+ *
+ * Les atomes de la valeur sont ordonnés par la profondeur à laquelle ils
+ * ferment — 8 backslashes, puis 7 + guillemet, puis 4, puis 3 + guillemet,
+ * puis 2, puis un échappement (backslash + un caractère), puis un caractère
+ * qui n'est pas un backslash. Avec un seul atome `\\.` (motif proposé dans la
+ * revue d'ai-01 du 23/12), une valeur contenant un guillemet échappé restait
+ * en clair à la profondeur 1 et n'était masquée que jusqu'à ce guillemet aux
+ * profondeurs 2 à 5 (mesuré sur des valeurs inventées).
+ *
+ * La boucle est ATOMIQUE (lookahead + backreference) : sans elle le
+ * backtracking d'un échec croît exponentiellement avec un run de backslashes
+ * (28 backslashes sans guillemet fermant : 11,4 ms sans, 0,09 ms avec).
+ *
+ * `URL`/`URI` quittent ce motif : un chemin d'URL n'est pas un secret. Les
+ * identifiants transportés par une URL (`scheme://user:password@host`) sont
+ * masqués par le masqueur et restent refusés ici par leur propre règle,
+ * ci-dessous — la parité #1957 tient.
+ */
+const backslashSource = (count: number): string => '\\\\'.repeat(count);
+
+const JSON_QUOTED_SECRET_NAME =
+    '(?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)';
+
+/** Les atomes d'une valeur quotée — voir la note ci-dessus. */
+const JSON_QUOTED_SECRET_VALUE = [
+    backslashSource(8),
+    `${backslashSource(7)}["']`,
+    backslashSource(4),
+    `${backslashSource(3)}["']`,
+    backslashSource(2),
+    '\\\\.',
+    '[^\\\\\r\n]',
+].join('|');
+
+/** La boucle de valeur — `\1` est le guillemet ouvrant : le fermant l'arrête. */
+const JSON_QUOTED_SECRET_VALUE_LOOP = `(?:(?!\\1)(?:${JSON_QUOTED_SECRET_VALUE})){8,}`;
+
+const JSON_QUOTED_SECRET_REFUSAL = new RegExp(
+    String.raw`(?<![A-Za-z0-9_])${JSON_QUOTED_SECRET_NAME}\\*["']\s*[:=]\s*(\\*["'])(?=(${JSON_QUOTED_SECRET_VALUE_LOOP}))\2\1`,
+    'i',
+);
+
+/**
  * Patterns sécrêts — allow-list NON-secrète : la moindre correspondance rejette.
  * Les noms PRÉFIXÉS sont couverts (`ANTHROPIC_API_KEY=`, `DB_PASSWORD=`,
  * `AWS_SECRET_ACCESS_KEY=`, `HF_TOKEN=`) : un `.env` complet glissé dans un
@@ -472,6 +524,12 @@ const SECRET_PATTERNS: Array<{ re: RegExp; name: string }> = [
     { re: /github_pat_[A-Za-z0-9_]{20,}/, name: 'token GitHub fine-grained' },
     { re: /xox[baprs]-[A-Za-z0-9-]{10,}/, name: 'token Slack' },
     { re: /\b\w*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSPHRASE)\w*\s*[:=]/i, name: 'assignation de secret' },
+    // #5700 — clé JSON quotée (`"api_key": "..."`) et ses formes échappées :
+    // même famille, même classe de valeur que le masqueur (voir plus haut).
+    { re: JSON_QUOTED_SECRET_REFUSAL, name: 'assignation de secret' },
+    // Identifiants dans une URL — la règle `scheme://user:password@` du masqueur,
+    // côté refus (#1957) : `URL`/`URI` ont quitté le motif JSON ci-dessus.
+    { re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i, name: 'identifiants dans une URL' },
     { re: /Bearer\s+[A-Za-z0-9_+/=.\-]+/i, name: 'header d\'authentification Bearer' },
     { re: /Basic\s+[A-Za-z0-9+/=]{20,}/i, name: 'header d\'authentification Basic' },
 ];

@@ -5,7 +5,7 @@
  * @module services/synthesis/__tests__/SynthesisOrchestratorService
  */
 
-import { describe, test, expect, vi, beforeEach } from 'vitest';
+import { describe, test, expect, vi, beforeEach, afterAll } from 'vitest';
 import path from 'path';
 import { SynthesisServiceError, SynthesisServiceErrorCode } from '@vibesync/core/types/errors';
 
@@ -29,8 +29,15 @@ import {
 	SynthesisOrchestratorOptions
 } from '../SynthesisOrchestratorService.js';
 
+// #5789 — the export tests really write: a literal '/tmp/synthesis' is
+// <drive>:\tmp\synthesis on Windows. `fs` and `os` are mocked globally.
+const realFs = await vi.importActual<typeof import('fs')>('fs');
+const realOs = await vi.importActual<typeof import('os')>('os');
+const outputDir = realFs.mkdtempSync(path.join(realOs.tmpdir(), 'rsm-test-synthesis-'));
+afterAll(() => realFs.rmSync(outputDir, { recursive: true, force: true }));
+
 const defaultOptions: SynthesisOrchestratorOptions = {
-	synthesisOutputDir: '/tmp/synthesis',
+	synthesisOutputDir: outputDir,
 	maxContextSize: 50000,
 	maxConcurrency: 2,
 	defaultLlmModel: 'test-model'
@@ -334,7 +341,7 @@ describe('SynthesisOrchestratorService', () => {
 
 			// Create temporary analysis directory
 			const taskId = 'test-export-task';
-			const analysisDir = path.join('/tmp/synthesis', taskId);
+			const analysisDir = path.join(outputDir, taskId);
 			await mockFs.promises.mkdir(analysisDir, { recursive: true });
 
 			// Write mock analysis file
@@ -363,7 +370,7 @@ describe('SynthesisOrchestratorService', () => {
 			const mockFs = vi.importedMocks?.fs || require('fs');
 
 			const taskId = 'test-md-task';
-			const analysisDir = path.join('/tmp/synthesis', taskId);
+			const analysisDir = path.join(outputDir, taskId);
 			await mockFs.promises.mkdir(analysisDir, { recursive: true });
 
 			const analysisPath = path.join(analysisDir, 'analysis.json');
@@ -389,7 +396,7 @@ describe('SynthesisOrchestratorService', () => {
 
 			// Create two analysis files
 			for (const id of ['task-1', 'task-2']) {
-				const analysisDir = path.join('/tmp/synthesis', id);
+				const analysisDir = path.join(outputDir, id);
 				await mockFs.promises.mkdir(analysisDir, { recursive: true });
 
 				const analysisPath = path.join(analysisDir, 'analysis.json');
@@ -408,7 +415,7 @@ describe('SynthesisOrchestratorService', () => {
 
 			// Cleanup
 			for (const id of ['task-1', 'task-2']) {
-				await mockFs.promises.rm(path.join('/tmp/synthesis', id), { recursive: true, force: true });
+				await mockFs.promises.rm(path.join(outputDir, id), { recursive: true, force: true });
 			}
 		});
 	});

@@ -21,6 +21,7 @@ import { createHash } from 'crypto';
 import { homedir } from 'os';
 import { join, dirname } from 'path';
 import { readFileWithoutBOM } from '../utils/encoding-helpers.js';
+import { preserveFileAcl } from './file-acl.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 
 const logger: Logger = createLogger('ClaudeSettingsService');
@@ -211,7 +212,7 @@ export function looksLikeSecretValue(value: string): boolean {
  * pas (sinon `projectSettingsSafe` puis `formatValue` dégraderaient un marqueur
  * en digest, et les passes embarquées se masqueraient l'une l'autre).
  */
-function hasRedactionMarkers(value: string): boolean {
+export function hasRedactionMarkers(value: string): boolean {
   return (
     value.includes('<credentials@>') || // marqueurs hérités (anciens snapshots)
     value.includes('<redacted>') ||
@@ -231,16 +232,27 @@ function hasRedactionMarkers(value: string): boolean {
 function redactUrlCore(value: string, parsed: URL): string {
   let out = value;
   if (parsed.username || parsed.password) {
-    // le userinfo est le premier '//x@' — sûr car url.username/password le
-    // confirment. L'empreinte (non réversible) du userinfo garde la
-    // discrimination : deux credentials différents => deux marqueurs
-    // différents, sans jamais exposer le raw.
-    const m = /\/\/([^@/]+)@/.exec(out);
-    const userinfoSecret = m ? m[1] : `${parsed.username}:${parsed.password}`;
-    out = out.replace(/\/\/[^@/]+@/, `//<credentials:sha256=${secretDigest(userinfoSecret)}>@`);
+    // Le userinfo s'arrête au DERNIER '@' de l'autorité : un '@' cru dans un
+    // mot de passe est toléré par WHATWG (il ne sépare que le dernier) et le
+    // prendre comme frontière ne masquait qu'un FRAGMENT du mot de passe —
+    // le reste sortait en clair (#5751). L'empreinte (non réversible) du
+    // userinfo garde la discrimination : deux credentials différents => deux
+    // marqueurs différents, sans jamais exposer le raw.
+    const span = userinfoSpan(out);
+    // Garde (review ms#2455) : un userinfo que l'analyseur lit mais que la
+    // rédaction n'a pas su SITUER dans la chaîne d'origine ne sort jamais tel
+    // quel — la valeur entière part en digest, comme une URL non parsable.
+    // Si elle laissait `out` inchangé, un réglage saisi avec une forme que
+    // `new URL` tolère et `authorityStart` pas publiait son mot de passe.
+    if (!span) return maskSecretValue(value);
+    const userinfoSecret = out.slice(span.start, span.end);
+    out = out.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfoSecret)}>` + out.slice(span.end);
   }
-  const sensitiveParams = [...parsed.searchParams.keys()].filter(
-    k => isSensitiveQueryParamName(k) || looksLikeSecretValue(parsed.searchParams.get(k) || '')
+  // Une valeur vide n'est pas un secret : c'est aussi ce qui reste d'un paramètre
+  // déjà masqué (la candidate s'arrête au `<` du marqueur). La digérer posait un
+  // second marqueur à chaque passe.
+  const sensitiveParams = [...parsed.searchParams.keys()].filter(k =>
+    parsed.searchParams.getAll(k).some(v => v !== '' && (isSensitiveQueryParamName(k) || looksLikeSecretValue(v)))
   );
   if (sensitiveParams.length > 0) {
     // Reconstruit la query en préservant l'ordre et les valeurs non sensibles,
@@ -252,8 +264,8 @@ function redactUrlCore(value: string, parsed: URL): string {
     const parts = parsed.search.slice(1).split('&').map(pair => {
       const eq = pair.indexOf('=');
       const k = eq >= 0 ? pair.slice(0, eq) : pair;
-      if (sensitive.has(k)) {
-        const decoded = parsed.searchParams.get(k) ?? (eq >= 0 ? pair.slice(eq + 1) : '');
+      if (sensitive.has(k) && eq >= 0 && eq < pair.length - 1) {
+        const decoded = parsed.searchParams.get(k) || pair.slice(eq + 1);
         return `${k}=<redacted:sha256=${secretDigest(decoded)}>`;
       }
       return pair;
@@ -264,27 +276,159 @@ function redactUrlCore(value: string, parsed: URL): string {
 }
 
 /**
- * Masque les credentials des URLs http(s) EMBARQUÉES dans une chaîne quelconque
+ * Étendue du userinfo dans une URL : du début de l'autorité (`authorityStart`)
+ * au DERNIER '@' de l'autorité (avant le premier '/', '?' ou '#'). `null` si
+ * l'autorité n'a pas d'userinfo. WHATWG sépare l'userinfo par le dernier
+ * '@' : un '@' cru dans un mot de passe ne le coupe pas (#5751). Tolérance
+ * propre à la rédaction : un « :// » dans l'autorité ne la clôt pas — un mot
+ * de passe peut le contenir, et le réviseur doit masquer plus large que
+ * l'analyseur ne lit. Limite, dite : ce saut lit PLUS LARGE que l'analyseur
+ * quand l'autorité est déjà close — dans `http://u:p@host://x@y/z` (port vide,
+ * « @ » dans le premier segment du chemin) l'analyseur lit l'autorité
+ * `u:p@host:` et le chemin `//x@y/z`, la rédaction masque `u:p@host://x`
+ * (`http://<…>@y/z`) : sur-masquage du côté sûr, l'hôte part dans le marqueur
+ * et l'empreinte n'est plus celle du seul userinfo.
+ */
+function userinfoSpan(value: string): { start: number; end: number } | null {
+  const start = authorityStart(value);
+  if (start < 0) return null;
+  let at = -1;
+  let i = start;
+  while (i < value.length) {
+    // Un « :// » À L'INTÉRIEUR de l'autorité (mot de passe qui le contient) ne
+    // clôt pas l'autorité : le prendre pour un début de chemin laissait le
+    // userinfo entier en clair (#5751).
+    if (value.startsWith('://', i)) {
+      i += 3;
+      continue;
+    }
+    const ch = value[i];
+    if (ch === '/' || ch === '?' || ch === '#') break;
+    if (ch === '@') at = i;
+    i++;
+  }
+  if (at < start) return null;
+  return { start, end: at };
+}
+
+/**
+ * Début de l'AUTORITÉ d'une URL : après le `scheme://` ANCRÉ EN TÊTE (schéma
+ * RFC 3986), ou après le `//` d'une URL relative au schéma. `-1` si la chaîne
+ * n'ouvre aucune autorité. L'ancrage compte : `indexOf('://')` trouvait le
+ * « :// » d'un mot de passe avant celui du schéma. En tête, les caractères
+ * ≤ U+0020 (contrôles C0 et espace) sont sautés, parce que `new URL` les
+ * retire avant d'analyser : ancré AVANT eux, le schéma n'était pas trouvé sur
+ * ` https://user:pw@host`, et le userinfo sortait en clair (review ms#2455).
+ * Le décompte les inclut : l'offset rendu est celui de la chaîne d'origine.
+ */
+function authorityStart(value: string): number {
+  const scheme = /^[\u0000-\u0020]*[a-z][a-z0-9+.-]*:\/\//i.exec(value);
+  if (scheme) return scheme[0].length;
+  return value.startsWith('//') ? 2 : -1;
+}
+
+/**
+ * Candidats d'URL d'une chaîne quelconque (#2464). Le motif de #5751 / ms#2455
+ * (`(?:[a-z][a-z0-9+.-]*:\/\/|\/\/)[^\s"'`<>]+`) refaisait, à chaque position
+ * d'une longue suite de lettres ou de caractères de schéma non suivie de
+ * `://`, le balayage gourmand du schéma : coût quadratique, mesuré ici à
+ * 116 ms pour 10 000 lettres et 1 774 ms pour 40 000 — un BASE_URL ou un jeton
+ * de 40 000 caractères bloque le collecteur.
+ *
+ * Le verrou de départ `(?<![a-z0-9+.-])` supprime ces reprises : une position
+ * précédée d'un caractère de schéma ne peut pas ouvrir un candidat, puisque le
+ * candidat a commencé à la PREMIÈRE lettre de la suite. Le groupe `lead`
+ * (`[0-9+.-]*`) rend au texte les caractères de schéma qui précèdent cette
+ * première lettre : le candidat reste celui du motif d'origine, à l'indice et
+ * au texte près (témoin : une sonde différentielle sur 26 formes fixes et
+ * 300 000 chaînes à graine, 0 candidat différent ; 40 000 lettres : 0,4 ms).
+ * Un simple verrou en tête de l'alternative entière N'EST PAS neutre :
+ * `x//user:pw@host/db` n'a alors plus de candidat (le mot de passe sort en
+ * clair) ; posé devant la seule alternative de schéma, le candidat glisse
+ * sur `//u:p@h` (`5https://u:p@h`), qui prend le repli textuel au lieu du
+ * chemin analysé.
+ */
+export const URL_CANDIDATE_RE =
+  /(?<![a-z0-9+.-])([0-9+.-]*)([a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+)|\/\/[^\s"'`<>]+/gi;
+
+/**
+ * Masque les credentials des URLs EMBARQUÉES dans une chaîne quelconque
  * (review ms#1706) — indépendant du chemin : la branche `BASE_URL` de
  * `redactValue` ne couvre que les chemins finissant par BASE_URL, donc un
  * serveur de transport `url` (dont la `command` EST l'URL) ou une URL glissée
  * dans un arg publiait son userinfo brut. Mêmes marqueurs que `redactValue`,
  * même discrimination par empreinte. Idempotent.
+ *
+ * #5751 : le schéma n'est plus restreint à http(s). Une URL de base de
+ * données ou de broker (`postgres://`, `mysql://`, `mongodb+srv://`, `redis://`,
+ * `amqp://`) porte son credential dans le userinfo, sous un nom de clé
+ * souvent anodin (`DATABASE_URL`) : limitée à http(s), elle sortait en clair
+ * dans le paquet collecté. Schéma reconnu : celui de la RFC 3986
+ * (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`), et l'URL RELATIVE AU
+ * SCHÈME (`//user:pw@host`) quand elle porte un mot de passe.
+ *
+ * HORS PÉRIMÈTRE, dit : `user:pw@host/db` SANS schéma. WHATWG y lit un
+ * schéma (`user:`) et un chemin opaque — pas d'autorité, pas d'userinfo — et
+ * la forme est celle d'un spec de version (`npm:pkg@1.2.3`) : la digérer
+ * détruirait la lisibilité du paquet publié.
+ *
+ * HORS PÉRIMÈTRE, dit aussi : dans le REPLI TEXTUEL, un espace, un guillemet
+ * ou un `<` CRU dans le mot de passe coupe la candidate — le mot de passe
+ * reste alors en clair, comme sur `main`. Sur le chemin PARSÉ, ces formes
+ * ne sortent pas non plus : un `/`, `?` ou `#` dans le mot de passe fait
+ * échouer `new URL` (port invalide) et la valeur ENTIÈRE part en digest ; un
+ * espace ou un guillemet, eux, sont percent-encodés par l'analyseur et la
+ * rédaction les masque avec le reste de l'userinfo.
  */
 export function redactUrlCredentials(value: string): string {
-  if (hasRedactionMarkers(value)) return value;
-  return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate) => {
-    let url: URL;
-    try {
-      url = new URL(candidate);
-    } catch {
-      // Non parsable en URL complète (ponctuation collée, etc.) : repli
-      // textuel sur le seul userinfo — le schéma/host restent lisibles.
-      return candidate.replace(/\/\/([^@/\s"']+)(@)/, (_m, ui: string) =>
-        `//<credentials:sha256=${secretDigest(ui)}>@`);
-    }
-    return redactUrlCore(candidate, url);
-  });
+  // La seconde alternative prend l'URL RELATIVE AU SCHÈME (`//user:pw@host`) :
+  // elle porte le même userinfo, et limitée au schéma elle sortait en clair.
+  // Dans le motif (cf. URL_CANDIDATE_RE), ses groupes sont ABSENTS : le
+  // candidat est alors le texte entier ; sinon c'est le groupe 2, et le groupe
+  // 1 (`lead`) est rendu tel quel.
+  return value.replace(URL_CANDIDATE_RE, (match: string, lead?: string, candidate?: string) =>
+    candidate === undefined ? redactUrlCandidate(match) : (lead ?? '') + redactUrlCandidate(candidate),
+  );
+}
+
+/** Rédaction d'UN candidat d'URL (chemin parsé ou repli textuel). */
+function redactUrlCandidate(candidate: string): string {
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    // Non parsable en URL complète (port invalide, ponctuation collée, URL
+    // relative au schéma…) : repli textuel sur le SEUL userinfo, mesuré par
+    // la même frontière que le chemin parsé. L'ancien repli coupait au
+    // PREMIER « @ » et publiait le reste du mot de passe (#5751).
+    const span = userinfoSpan(candidate);
+    if (!span) return candidate;
+    const userinfo = candidate.slice(span.start, span.end);
+    // Relative au schème et sans mot de passe (`//user@host`) : la forme est
+    // celle d'une mention ou d'une référence, pas d'un credential — lue telle
+    // quelle. Avec un mot de passe, elle est digérée comme les autres.
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate) && !userinfo.includes(':')) return candidate;
+    return candidate.slice(0, span.start) + `<credentials:sha256=${secretDigest(userinfo)}>` + candidate.slice(span.end);
+  }
+  return redactUrlCore(candidate, url);
+}
+
+/**
+ * Masque la VALEUR d'une affectation : les segments EN CLAIR sont digérés, les
+ * marqueurs de redaction déjà posés sont conservés. Une valeur déjà masquée
+ * reste inchangée (idempotence) ; une valeur à moitié masquée perd son secret
+ * restant au lieu de rester claire (#5751).
+ */
+function maskAssignedValue(val: string): string {
+  // `Bearer <redacted:…>` : le secret est déjà masqué, le mot du schéma reste.
+  if (/^(bearer|basic|token|jwt|negotiate)$/i.test(val.replace(/<[^>]*>/g, '').trim())) return val;
+  if (!hasRedactionMarkers(val)) return `<redacted:sha256=${secretDigest(val)}>`;
+  return val
+    .split(/(<[^>]*>)/)
+    .map(part => (part.startsWith('<') || part.trim().length === 0
+      ? part
+      : `<redacted:sha256=${secretDigest(part)}>`))
+    .join('');
 }
 
 /**
@@ -300,18 +444,16 @@ export function redactUrlCredentials(value: string): string {
  * query-string de `redactValue` : deux secrets différents restent distinguables.
  */
 export function redactAssignedSecrets(value: string): string {
-  if (hasRedactionMarkers(value)) return value;
   let out = value;
   // Jeton `Bearer <tok>` au milieu de la chaîne (`-H "Authorization: Bearer …"`).
   out = out.replace(/(Bearer\s+)([A-Za-z0-9._-]{8,})/gi,
     (_m, lead: string, tok: string) => `${lead}<redacted:sha256=${secretDigest(tok)}>`);
   // Forme compacte NOM=VALEUR (args `KEY=sk-…`, `--flag=v`, `set KEY=v`) : la
-  // valeur est un token sans espace, borné par les séparateurs de shell. Une
-  // valeur déjà marquée (posée par redactUrlCredentials) n'est pas re-digérée.
+  // valeur est un token sans espace, borné par les séparateurs de shell.
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^\s"'`;|&]{6,})/g,
     (m, name: string, eq: string, val: string) =>
-      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val)) && !val.startsWith('<redacted:')
-        ? `${name}${eq}<redacted:sha256=${secretDigest(val)}>`
+      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val))
+        ? `${name}${eq}${maskAssignedValue(val)}`
         : m
   );
   // Forme en-tête « NOM: valeur » (`Authorization: xyz…`, sans Bearer) : nom
@@ -319,8 +461,8 @@ export function redactAssignedSecrets(value: string): string {
   // traité par la passe du dessus (sa valeur est le marqueur, pas un secret).
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(:\s+)([^\s"';|&]{6,})/g,
     (m, name: string, sep: string, val: string) =>
-      isSensitiveQueryParamName(name) && !/^Bearer$/i.test(val) && !val.startsWith('<redacted:')
-        ? `${name}${sep}<redacted:sha256=${secretDigest(val)}>`
+      isSensitiveQueryParamName(name)
+        ? `${name}${sep}${maskAssignedValue(val)}`
         : m
   );
   return out;
@@ -346,7 +488,7 @@ const SENSITIVE_QUERY_WORDS = new Set([
   'accesskey', 'accesstoken', 'privatekey', 'authkey',
 ]);
 
-function isSensitiveQueryParamName(key: string): boolean {
+export function isSensitiveQueryParamName(key: string): boolean {
   if (!key) return false;
   // Frontières : camelCase ('secretKey' → 'secret Key'), séparateurs non
   // alphanumériques ('x-api-key' → ['x','api','key']) ET transitions
@@ -980,6 +1122,21 @@ export async function applyCanonToFile(
   await fs.mkdir(dirname(settingsPath), { recursive: true });
   const content = JSON.stringify(working, null, 2) + '\n';
   const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}`;
+  // #5876 : `settings.json` peut porter des `env.*_KEY` → les DROITS de la
+  // cible sont reproduits sur le temporaire AVANT que le contenu n'y entre,
+  // et le `rename` ne peut plus les remplacer par ceux du dossier. Si les
+  // droits ne peuvent pas être reposés, l'apply échoue sans écrire.
+  // Le temporaire est CRÉÉ VIDE (`open` en mode exclusif) et non ÉCRIT : le
+  // contenu n'entre dans le fichier qu'une fois ses droits posés.
+  const tmpHandle = await fs.open(tmpPath, 'wx');
+  await tmpHandle?.close?.();
+  const acl = preserveFileAcl(settingsPath, tmpPath);
+  if (acl === 'error') {
+    await fs.rm(tmpPath, { force: true });
+    throw new Error(
+      `Droits (ACL) de settings.json non reportés sur le temporaire — le fichier n'est PAS remplacé (${settingsPath})`,
+    );
+  }
   await fs.writeFile(tmpPath, content, 'utf-8');
   await fs.rename(tmpPath, settingsPath);
 
@@ -1005,8 +1162,24 @@ export async function applyCanonToFile(
       // Fichier présent et valide avant l'apply (ok/empty) : snapshot mémoire.
       const restore = JSON.stringify(read.settings, null, 2) + '\n';
       const restoreTmp = `${settingsPath}.tmp-rollback-${process.pid}-${Date.now()}`;
-      await fs.writeFile(restoreTmp, restore, 'utf-8');
-      await fs.rename(restoreTmp, settingsPath);
+      // #5876 : le rollback ne doit pas perdre les droits de la cible qu'il
+      // remplace — même chemin que l'écriture principale. Si les droits ne
+      // peuvent pas être reportés, la restauration se fait EN PLACE (une
+      // écriture dans le fichier existant garde sa DACL) : on préfère une
+      // restauration non atomique à un fichier redevenu ouvert à tous.
+      const restoreHandle = await fs.open(restoreTmp, 'wx');
+      await restoreHandle?.close?.();
+      const restoreAcl = preserveFileAcl(settingsPath, restoreTmp);
+      if (restoreAcl === 'error') {
+        await fs.rm(restoreTmp, { force: true });
+        logger.warn(
+          `Droits (ACL) non reportés sur le temporaire de rollback — restauration EN PLACE (la DACL du fichier est conservée)`,
+        );
+        await fs.writeFile(settingsPath, restore, 'utf-8');
+      } else {
+        await fs.writeFile(restoreTmp, restore, 'utf-8');
+        await fs.rename(restoreTmp, settingsPath);
+      }
       logger.warn('Vérification post-apply échouée — état pré-write restauré depuis le snapshot mémoire (#3998)');
     } else {
       // Fichier absent avant l'apply (state 'missing') : restaurer l'absence.

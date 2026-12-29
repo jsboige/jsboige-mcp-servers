@@ -89,6 +89,7 @@ class NotebookService:
         log_output: bool = True,
         progress_bar: bool = False,
         report_mode: str = "summary",
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         🆕 PHASE 3 - Exécution consolidée de notebook avec Papermill.
@@ -98,7 +99,8 @@ class NotebookService:
 
         Args:
             input_path: Chemin du notebook source
-            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None)
+            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None).
+                Égal à input_path = exécution en place (#5337).
             parameters: Paramètres à injecter dans le notebook (dict clé-valeur)
             mode: Mode d'exécution ("sync" | "async")
             kernel_name: Nom du kernel à utiliser (auto-détecté si None)
@@ -106,6 +108,8 @@ class NotebookService:
             log_output: Activer logging des outputs pendant exécution
             progress_bar: Afficher barre de progression (mode sync uniquement)
             report_mode: Niveau de détail du rapport ("full" | "summary" | "minimal")
+            relative_paths: Réécrire metadata.papermill.input_path/output_path en
+                noms de fichiers (défaut True) au lieu des chemins absolus (#5337)
 
         Returns:
             Dictionary avec résultat selon le mode (voir ExecuteNotebookConsolidated.execute_notebook)
@@ -120,6 +124,7 @@ class NotebookService:
             log_output=log_output,
             progress_bar=progress_bar,
             report_mode=report_mode,
+            relative_paths=relative_paths,
         )
 
     def resolve_path(self, path: Union[str, Path]) -> str:
@@ -221,6 +226,18 @@ class NotebookService:
         """
         return await self.crud_service.remove_cell(path, index)
 
+    async def normalize_newlines(self, path: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Rewrite a notebook with LF line endings, changing nothing else.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.normalize_newlines(path)
+
     async def update_cell(
         self,
         path: Union[str, Path],
@@ -246,6 +263,97 @@ class NotebookService:
         """
         return await self.crud_service.update_cell(
             path, index, source, metadata, cell_id, dry_run
+        )
+
+    async def normalize_papermill_paths(
+        self, path: Union[str, Path]
+    ) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook's metadata to file names.
+
+        Only ``metadata.papermill.input_path`` / ``output_path`` change; the
+        cells, the outputs and every other byte of the file are kept.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.normalize_papermill_paths(path)
+
+    async def set_kernelspec(
+        self,
+        path: Union[str, Path],
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.kernelspec`` of a notebook.
+
+        Only the kernelspec block changes; the cells, the outputs and every
+        other byte of the file are kept (#5462).
+
+        Args:
+            path: Path to the notebook file
+            name: Name of the kernel
+            display_name: Display name of the kernel; None keeps or derives it
+            language: Language of the kernel; None keeps or derives it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.set_kernelspec(
+            path, name, display_name=display_name, language=language, dry_run=dry_run
+        )
+
+    async def set_coursia_id(
+        self,
+        path: Union[str, Path],
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.coursia.id`` of a notebook.
+
+        Only that member changes; the cells, the outputs and every other byte
+        of the file are kept (roo-extensions#5528).
+
+        Args:
+            path: Path to the notebook file
+            id: Value of ``metadata.coursia.id``
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.set_coursia_id(path, id, dry_run=dry_run)
+
+    async def set_notebook_metadata(
+        self,
+        path: Union[str, Path],
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set dotted members under ``metadata`` of a notebook.
+
+        Only those members change; the cells, the outputs and every other byte
+        of the file are kept (roo-extensions#5714).
+
+        Args:
+            path: Path to the notebook file
+            set: Dotted path under ``metadata`` -> value, or None to remove it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.set_notebook_metadata(
+            path, set, dry_run=dry_run
         )
 
     async def execute_notebook(

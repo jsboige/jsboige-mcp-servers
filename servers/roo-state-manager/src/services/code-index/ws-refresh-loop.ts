@@ -28,11 +28,20 @@
  *    files whose blocks all landed are cached and skipped.
  *  - 'partial' runs do NOT advance `indexed_head` either: a partially-written
  *    commit is not "served", and the retry only re-embeds the missing batches.
+ *  - A TRUNCATED pass is a 'success' for the writer (every block it planned
+ *    landed) but not for the loop: the per-pass block cap left files out. The
+ *    commit stays "not served" and the next tick goes on where the pass stopped,
+ *    without backoff; a pass cut short with nothing indexed is a failure.
  *  - ANNOUNCED DELAY: the SLO is derived, never declared out of thin air —
  *    `announced_delay_s = poll_seconds + ceil(last successful run seconds)`.
  *    A commit becomes served at worst one poll after it lands, plus one
- *    incremental run. `last_refresh_ms` measures detection→served so the SLO
- *    is checkable against reality.
+ *    incremental run. With several watched workspaces (#5655) the last run
+ *    time of each of the others is added, since a commit can wait behind them.
+ *    That figure is a snapshot: another workspace's catch-up can exceed it, so
+ *    `run_started_at` marks the pass in flight and the independent probe
+ *    credits a queued workspace with the time the loop spent elsewhere.
+ *    `last_refresh_ms` measures detection→served so the SLO is checkable
+ *    against reality.
  *  - STATE = a local JSON file (atomic tmp+rename), per seat: the loop only
  *    runs on the writer seat, and the observability read (`ws_refresh_status`)
  *    is served by that seat's host. It survives host restarts.
@@ -40,17 +49,25 @@
  *    bounds one PROCESS, and a machine runs N RSM host processes (one per
  *    Claude session) — each would start a loop with the SAME writer string,
  *    which the sentinel cannot tell apart. A machine-level file lease
- *    (PID + heartbeat, fail-closed, stale takeover — same shape as the Worker
- *    A leader lock #3661/#4352) closes that: the first starter holds it, the
+ *    (PID + heartbeat, fail-closed, serialized dead-holder takeover) closes
+ *    that: the first starter holds it, the
  *    others refuse to start, a dead holder is stolen by PID probe, and a loop
  *    that loses the lease mid-flight self-disarms instead of writing alongside.
+ *  - DEGRADED SIGNAL (roo-extensions#5443): from WS_REFRESH_DEGRADED_AFTER_FAILURES
+ *    failed runs on, the loop escalates through an injected `signal` sink (the
+ *    host wires it to the dashboard) and closes the escalation itself on the
+ *    first full success. Before this, 99 consecutive failures stayed in the
+ *    state file and nobody read them.
  */
 import { execFile } from 'child_process';
-import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync, statSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { isProcessAlive } from '../pid-liveness.js';
-import type { WsIndexWriterReport } from './ws-index-writer.js';
+import { withWsRefreshMutex } from './ws-refresh-mutex.js';
+// Node links a JSON module only with its import attribute: without it the
+// compiled loop dies at load (tests/unit/ws-refresh-loop-compiled.test.ts).
+import leaseThreshold from './ws-refresh-lease.json' with { type: 'json' };
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -65,6 +82,8 @@ export interface WsRefreshRunRecord {
 	points_written: number;
 	points_deleted: number;
 	elapsed_ms: number;
+	/** The per-pass block cap left files out: the next tick goes on. */
+	truncated?: boolean;
 	error?: string;
 }
 
@@ -83,7 +102,19 @@ export interface WsRefreshState {
 	announced_delay_s: number | null;
 	/** detection→served of the last successful refresh, in ms. */
 	last_refresh_ms: number | null;
+	/** Set while a writer pass over this workspace is in flight; null/absent otherwise. */
+	run_started_at?: string | null;
 	updated_at: string;
+	/** The open `[DEGRADED]` escalation of the current failure episode; null/absent = none. */
+	degraded_escalation?: WsRefreshEscalation | null;
+}
+
+export interface WsRefreshEscalation {
+	/** messageId of the `[DEGRADED]` post — the `scope:` of the `[REPAIRED]` that closes it. */
+	message_id: string;
+	/** null until the `[DEGRADED]` post landed (retried every tick until it does). */
+	degraded_posted_at: string | null;
+	repaired_posted_at: string | null;
 }
 
 export function defaultWsRefreshStatePath(): string {
@@ -102,7 +133,7 @@ export function readWsRefreshState(statePath: string): WsRefreshState | null {
 }
 
 /** Atomic write (tmp + rename) — a torn state file must never replace a good one. */
-function writeWsRefreshState(statePath: string, state: WsRefreshState): void {
+export function writeWsRefreshState(statePath: string, state: WsRefreshState): void {
 	mkdirSync(dirname(statePath), { recursive: true });
 	const tmp = `${statePath}.tmp`;
 	writeFileSync(tmp, JSON.stringify(state, null, '\t'), 'utf8');
@@ -122,6 +153,22 @@ export function wsRefreshBackoffSeconds(consecutiveFailures: number, pollSeconds
 	return Math.min(pollSeconds * 2 ** exp, 3600);
 }
 
+// ── Degraded signal (roo-extensions#5443) ─────────────────────────────────────
+
+/**
+ * Consecutive failed runs after which the loop escalates. A single failure is
+ * already retried in-run (ms#2222) and backs off for hours: at poll 120 s the
+ * backoff before the 12th failure alone sums to 4 h 44 min.
+ */
+export const WS_REFRESH_DEGRADED_AFTER_FAILURES = 12;
+
+/** Dashboard-messageId safe ([A-Za-z0-9._:-], ≤128 chars), unique per failure episode. */
+export function wsRefreshDegradedMessageId(writer: string, openedIso: string, kind: RefreshCheckKind = 'ws'): string {
+	const slug = writer.toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(-64);
+	const prefix = kind === 'supplement' ? 'sup-refresh-degraded' : 'ws-refresh-degraded';
+	return `${prefix}-${slug}-${openedIso.slice(0, 19).replace(/[-:]/g, '')}Z`;
+}
+
 // ── Host lease (review ms#1782, blocker B2) ──────────────────────────────────
 
 /**
@@ -132,14 +179,21 @@ export function wsRefreshBackoffSeconds(consecutiveFailures: number, pollSeconds
  * duration of a pass — a pass can exceed the stale threshold: measured 19 min
  * catch-up on web1 vs a 15 min steal window, which is exactly the "second host
  * steals mid-pass" window the ms#1782 review flagged), fail-closed on any
- * unexpected error, dead-holder steal by PID probe (accelerator) and
- * stale-threshold steal (the net — a recycled PID never proves identity).
+ * unexpected error, and serialized dead-holder takeover after a PID probe.
+ * An old heartbeat alone never proves that a living holder is dead — but it
+ * does prove the holder stopped renewing, and that (not the PID probe) is
+ * what releases a lease whose PID was recycled; see tryTakeOverWsRefreshLease.
  *
  * SYNC fs on purpose: the whole loop module writes its state synchronously,
  * and `stop()` must release the lease before process.exit() in the shutdown
  * path — a fire-and-forget async unlink would race it.
  */
-export const WS_REFRESH_LEASE_STALE_MS = 15 * 60 * 1000;
+/**
+ * The single stale threshold, shared with the independent probe
+ * (scripts/probe-ws-refresh.mjs reads this very file). One definition, one
+ * value: a lease older than 15 minutes proves its holder stopped renewing.
+ */
+export const WS_REFRESH_LEASE_STALE_MS = leaseThreshold.staleMs;
 
 export function defaultWsRefreshLeasePath(): string {
 	return join(homedir(), '.roo-state-manager', 'ws-refresh-loop.lock');
@@ -150,32 +204,19 @@ interface WsRefreshLeaseFile {
 	timestamp: number;
 }
 
-/** Sync twin of lock-atomicity's readLockForAtomicity (#4352 W1 semantics). */
-function readLeaseForAtomicity(leasePath: string): { pid: number } | null {
-	try {
-		const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
-		return typeof parsed?.pid === 'number' ? parsed : null;
-	} catch {
-		return null;
-	}
-}
-
 export interface WsRefreshLeaseOptions {
 	/** Default `~/.roo-state-manager/ws-refresh-loop.lock`. */
 	leasePath?: string;
-	/** Tests tighten it; production uses WS_REFRESH_LEASE_STALE_MS. */
-	staleMs?: number;
+	/** Optional takeover diagnostic, emitted only after the new lease is created. */
+	log?: (message: string) => void;
 }
 
 /**
- * Acquire-or-renew the host lease. Returns false WITHOUT taking over when the
- * file names a live foreign holder; steals a dead or stale holder, then
- * re-reads — whoever's pid the file carries after the overwrite wins (the
- * steal is not atomic; two contenders can both overwrite, #4352 W1).
+ * Acquire a new host lease or renew our own. Foreign or malformed leases are
+ * never overwritten here; dead-holder takeover uses the serialized path.
  */
 export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): boolean {
 	const leasePath = options.leasePath ?? defaultWsRefreshLeasePath();
-	const staleMs = options.staleMs ?? WS_REFRESH_LEASE_STALE_MS;
 	const payload: WsRefreshLeaseFile = { pid: process.pid, timestamp: Date.now() };
 	const write = JSON.stringify(payload);
 	try {
@@ -191,45 +232,98 @@ export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): b
 		const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
 		if (typeof parsed?.pid === 'number') existing = parsed;
 	} catch {
-		/* unparseable — handled below by the mtime net */
+		/* A malformed lease remains untouched: its holder is unknown. */
 	}
 	if (existing) {
 		if (existing.pid === process.pid) {
 			// Our own lease from the previous tick → renew (the heartbeat).
 			try {
-				writeFileSync(leasePath, write);
+				// Write beside the lease, then replace it atomically; a failed write
+				// must not truncate the last valid holder record.
+				const tmp = `${leasePath}.${process.pid}.tmp`;
+				writeFileSync(tmp, write);
+				renameSync(tmp, leasePath);
 				return true;
 			} catch {
 				return false;
 			}
 		}
-		const age = Date.now() - existing.timestamp;
-		const holderDead = !isProcessAlive(existing.pid);
-		if (!holderDead && age <= staleMs) return false; // a live, fresh foreign loop
-		// Dead holder (steal before the threshold — ai-01's #4352 fix) or stale
-		// one (the net for recycled PIDs). Steal + read-back arbitration.
-		try {
-			writeFileSync(leasePath, write);
-		} catch {
-			return false;
-		}
-		const stolen = readLeaseForAtomicity(leasePath);
-		return stolen === null || stolen.pid === process.pid;
+		// Foreign leases are never overwritten here, even when the holder is
+		// dead. A contender must use the serialized asynchronous takeover path.
+		return false;
 	}
-	// Unparseable content: either a holder between its O_EXCL and its write, or
-	// an abandoned file. Only an old-enough file is treated as abandoned — the
-	// same deliberate one-stale-window self-heal as worker-a-lock.
-	try {
-		const stat = existsSync(leasePath) ? statSync(leasePath) : null;
-		if (stat && Date.now() - stat.mtimeMs > staleMs) {
-			writeFileSync(leasePath, write);
-			const stolen = readLeaseForAtomicity(leasePath);
-			return stolen === null || stolen.pid === process.pid;
-		}
-	} catch {
-		/* fall through, fail-closed */
-	}
+	// Malformed leases also require serialized takeover.
 	return false;
+}
+
+/**
+ * A lease whose heartbeat is older than the stale threshold: its holder has
+ * stopped renewing it. The holder renews on EVERY tick and every staleMs/3
+ * while a pass is in flight, so an age beyond the threshold proves the holder
+ * is gone or hung — not that it is merely busy.
+ *
+ * A non-finite timestamp proves nothing: the lease is then treated as fresh
+ * (fail-closed), never as stale.
+ */
+export function isWsRefreshLeaseStale(
+	existing: { timestamp?: number } | null,
+	staleMs: number = WS_REFRESH_LEASE_STALE_MS,
+	now: number = Date.now(),
+): boolean {
+	if (!existing || typeof existing.timestamp !== 'number' || !Number.isFinite(existing.timestamp) || existing.timestamp <= 0) return false;
+	return now - existing.timestamp > staleMs;
+}
+
+/**
+ * Attempt a dead-holder takeover under the process-owned mutex. The existing
+ * holder is re-read inside the critical section; a living PID is displaced
+ * ONLY when its lease is stale (a recycled PID — see below).
+ * The retry controller calls this after synchronous acquisition fails.
+ *
+ * The PID probe alone cannot decide: `isProcessAlive` proves that SOME process
+ * holds the PID, not that it is the process that wrote the lock, and PIDs are
+ * recycled (pid-liveness.ts says so in its own reserve). A lease left behind
+ * by a crashed writer whose PID was later reused therefore wedged the loop
+ * FOREVER: the probe said "alive", the takeover refused, the retry controller
+ * retried every 15-30 s, and no pass ever ran again. The age of the heartbeat
+ * is the net that catches what the probe cannot see: the holder renews every
+ * tick and every staleMs/3 during a pass, so a lease older than the threshold
+ * proves the holder stopped renewing — the same verdict the independent
+ * probe already renders as 'stale-live-holder' (scripts/probe-ws-refresh.mjs).
+ */
+export async function tryTakeOverWsRefreshLease(options: WsRefreshLeaseOptions = {}): Promise<boolean> {
+	const leasePath = options.leasePath ?? defaultWsRefreshLeasePath();
+	try {
+		const acquired = await withWsRefreshMutex(leasePath, () => {
+			let existing: WsRefreshLeaseFile | null = null;
+			try {
+				const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
+				if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) existing = parsed;
+			} catch { /* An absent or malformed file is handled below. */ }
+			let holderAlive = false;
+			if (existing) {
+				if (existing.pid === process.pid) return false;
+				holderAlive = isProcessAlive(existing.pid);
+				// A living holder with a FRESH lease is never displaced. A living
+				// holder with a STALE lease stopped renewing: the PID was recycled.
+				if (holderAlive && !isWsRefreshLeaseStale(existing)) return false;
+			} else if (existsSync(leasePath)) {
+				// No trustworthy PID: age cannot prove that the creator is dead.
+				return false;
+			}
+			if (existsSync(leasePath)) unlinkSync(leasePath);
+			writeFileSync(leasePath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }), { flag: 'wx' });
+			if (existing) {
+				const age = Number.isFinite(existing.timestamp) ? `${Math.max(0, Date.now() - existing.timestamp)}ms` : 'unknown';
+				const why = holderAlive ? 'stale-live-holder' : 'dead-holder';
+				try { options.log?.(`[WsRefresh] took over reason=${why} pid=${existing.pid} age=${age}`); } catch { /* Logging must not invalidate ownership. */ }
+			}
+			return true;
+		});
+		return acquired === true;
+	} catch {
+		return false; // fail closed on errors or competing exclusive creation
+	}
 }
 
 /** Release on clean stop, only if the lease carries OUR pid — never throws. */
@@ -261,28 +355,119 @@ export function readGitHead(workspaceRoot: string): Promise<string | null> {
 
 // ── One check ─────────────────────────────────────────────────────────────────
 
+/**
+ * What the loop reads from ONE writer pass. Both writers it can drive return it:
+ * `WsIndexWriterReport` (the `ws-` collection) and `SupplementIndexReport` (the
+ * `sup-` collection, roo-extensions#5821) — same status vocabulary, same counts.
+ */
+export interface RefreshPassReport {
+	status: 'success' | 'partial' | 'failed' | 'dry_run';
+	files_indexed?: number;
+	files_removed?: number;
+	points_written?: number;
+	points_deleted?: number;
+	elapsed_ms?: number;
+	truncated?: boolean;
+	files_failed?: { path: string; error: string }[];
+	warnings?: string[];
+}
+
+/** Which corpus a check refreshes — the escalation label and messageId follow it. */
+export type RefreshCheckKind = 'ws' | 'supplement';
+
 export interface WsRefreshCheckDeps {
 	workspaceRoot: string;
 	writer: string;
 	hashPathPrefix: string;
 	pollSeconds: number;
+	/** Default 'ws'. A 'supplement' check keeps its own state file and escalation ids. */
+	kind?: RefreshCheckKind;
 	/**
 	 * One guarded writer pass over the workspace. Injected by the host so this
 	 * module stays free of the qdrant/embedding chains (same pattern as the
 	 * dashboard reconcile daemon, which cannot import the tool module either).
 	 */
-	runWriter: () => Promise<WsIndexWriterReport>;
+	runWriter: () => Promise<RefreshPassReport>;
+	/**
+	 * Posts the degraded signal (injected like runWriter: the loop module stays
+	 * free of the dashboard chain). Absent = the loop never escalates.
+	 */
+	signal?: (signal: WsRefreshSignal) => Promise<void>;
 	statePath?: string;
+	/** Run time of the other watched workspaces, which a commit can wait behind (#5655). */
+	waitBehindMs?: () => number;
 	readHead?: (workspaceRoot: string) => Promise<string | null>;
 	now?: () => { iso: string; ms: number };
 	log?: (message: string) => void;
 }
 
+export interface WsRefreshSignal {
+	kind: 'degraded' | 'repaired';
+	/** The escalation's messageId — the `scope:` a `[REPAIRED]` must carry. */
+	messageId: string;
+	state: Readonly<WsRefreshState>;
+}
+
 export interface WsRefreshCheckResult {
 	ran: boolean;
-	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'run-failed';
+	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'truncated' | 'run-failed';
 	head: string | null;
 	state: WsRefreshState;
+}
+
+function refreshLogLabel(kind: RefreshCheckKind | undefined): string {
+	return kind === 'supplement' ? 'SupRefresh' : 'WsRefresh';
+}
+
+/**
+ * At-least-once on purpose: the escalation id is persisted BEFORE its first
+ * post (a crash never re-opens one episode under a second id), every post is
+ * retried on the next tick until it lands, and only a full success closes it.
+ * A signal that throws never breaks the loop's own bookkeeping.
+ */
+async function settleDegradedEscalation(
+	deps: WsRefreshCheckDeps,
+	statePath: string,
+	state: WsRefreshState,
+	now: () => { iso: string; ms: number },
+	log: (message: string) => void,
+): Promise<void> {
+	if (!deps.signal) return;
+	const label = refreshLogLabel(deps.kind);
+	const persist = () => writeWsRefreshState(statePath, state);
+	if (state.consecutive_failures >= WS_REFRESH_DEGRADED_AFTER_FAILURES && !state.degraded_escalation) {
+		state.degraded_escalation = {
+			message_id: wsRefreshDegradedMessageId(state.writer, now().iso, deps.kind),
+			degraded_posted_at: null,
+			repaired_posted_at: null,
+		};
+		persist();
+	}
+	const escalation = state.degraded_escalation;
+	if (!escalation) return;
+	try {
+		if (!escalation.degraded_posted_at) {
+			if (state.consecutive_failures < WS_REFRESH_DEGRADED_AFTER_FAILURES) {
+				// Recovered before the post landed: nothing is open, nothing to close.
+				state.degraded_escalation = null;
+				persist();
+				return;
+			}
+			await deps.signal({ kind: 'degraded', messageId: escalation.message_id, state });
+			escalation.degraded_posted_at = now().iso;
+			persist();
+		}
+		if (state.consecutive_failures === 0) {
+			await deps.signal({ kind: 'repaired', messageId: escalation.message_id, state });
+			state.degraded_escalation = null;
+			persist();
+		}
+	} catch (error) {
+		log(
+			`[${label}] ${escalation.degraded_posted_at ? 'repaired' : 'degraded'} signal not posted, retry next tick: ` +
+			`${error instanceof Error ? error.message : String(error)}`
+		);
+	}
 }
 
 export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRefreshCheckResult> {
@@ -290,6 +475,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	const readHead = deps.readHead ?? readGitHead;
 	const now = deps.now ?? (() => ({ iso: new Date().toISOString(), ms: Date.now() }));
 	const log = deps.log ?? (() => {});
+	const label = refreshLogLabel(deps.kind);
 
 	const persisted = readWsRefreshState(statePath);
 	const state: WsRefreshState = persisted ?? {
@@ -304,11 +490,17 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		announced_delay_s: null,
 		last_refresh_ms: null,
 		updated_at: now().iso,
+		degraded_escalation: null,
 	};
 	// Config drift (poll cadence) must not outlive the file it was written with.
 	state.workspace_root = deps.workspaceRoot;
 	state.writer = deps.writer;
 	state.poll_seconds = deps.pollSeconds;
+	// One pass at a time: a marker found here is left over (final write lost).
+	if (state.run_started_at) {
+		state.run_started_at = null;
+		writeWsRefreshState(statePath, state);
+	}
 
 	const head = await readHead(deps.workspaceRoot);
 	if (head === null) {
@@ -317,26 +509,38 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			state.last_error = message;
 			state.updated_at = now().iso;
 			writeWsRefreshState(statePath, state);
-			log(`[WsRefresh] ${message}`);
+			log(`[${label}] ${message}`);
 		}
 		return { ran: false, reason: 'no-head', head: null, state };
 	}
 
 	if (state.indexed_head === head) {
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: false, reason: 'unchanged', head, state };
 	}
 
 	const nowMs = now().ms;
 	if (state.retry_not_before_ms > nowMs) {
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: false, reason: 'backoff', head, state };
 	}
 
 	const detectedMs = nowMs;
 	const startedIso = now().iso;
-	log(`[WsRefresh] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
+	log(`[${label}] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
 	try {
+		state.run_started_at = startedIso;
+		try {
+			writeWsRefreshState(statePath, state);
+		} catch (error) {
+			// The marker only informs the probe — never a reason to skip the pass.
+			log(`[${label}] in-flight marker not written: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		const report = await deps.runWriter();
+		state.run_started_at = null;
 		const finished = now();
+		const truncated = report.status === 'success' && report.truncated === true;
+		const stuck = truncated && !report.files_indexed && !report.files_removed;
 		const run: WsRefreshRunRecord = {
 			started_at: startedIso,
 			finished_at: finished.iso,
@@ -344,15 +548,29 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			// 'dry_run' cannot come from the loop (dryRun: false) but a
 			// miswired injected writer returning one has written NOTHING —
 			// the commit is not served, so it counts as a failure here.
-			status: report.status === 'success' || report.status === 'partial' ? report.status : 'failed',
+			status: !stuck && (report.status === 'success' || report.status === 'partial') ? report.status : 'failed',
 			files_indexed: report.files_indexed ?? 0,
 			files_removed: report.files_removed ?? 0,
 			points_written: report.points_written ?? 0,
 			points_deleted: report.points_deleted ?? 0,
 			elapsed_ms: report.elapsed_ms ?? 0,
+			...(truncated ? { truncated: true } : {}),
 		};
 		state.last_run = run;
-		if (report.status === 'success') {
+		if (truncated && !stuck) {
+			state.consecutive_failures = 0;
+			state.retry_not_before_ms = 0;
+			state.last_error = null;
+			state.updated_at = finished.iso;
+			writeWsRefreshState(statePath, state);
+			log(
+				`[${label}] ${head.slice(0, 10)} partly served: ${run.files_indexed} file(s) indexed before the ` +
+				`per-pass cap — the next tick goes on`
+			);
+			await settleDegradedEscalation(deps, statePath, state, now, log);
+			return { ran: true, reason: 'truncated', head, state };
+		}
+		if (report.status === 'success' && !stuck) {
 			// Only a full success advances the indexed HEAD — partial keeps the
 			// commit "not served", and the retry only re-embeds the missing
 			// batches (files whose blocks all landed are hash-cached).
@@ -361,25 +579,31 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			state.retry_not_before_ms = 0;
 			state.last_error = null;
 			state.last_refresh_ms = finished.ms - detectedMs;
-			state.announced_delay_s = deps.pollSeconds + Math.ceil((report.elapsed_ms ?? 0) / 1000);
+			state.announced_delay_s =
+					deps.pollSeconds + Math.ceil(((report.elapsed_ms ?? 0) + (deps.waitBehindMs?.() ?? 0)) / 1000);
 			state.updated_at = finished.iso;
 			writeWsRefreshState(statePath, state);
 			log(
-				`[WsRefresh] ${head.slice(0, 10)} served in ${state.last_refresh_ms} ms ` +
+				`[${label}] ${head.slice(0, 10)} served in ${state.last_refresh_ms} ms ` +
 				`(${run.files_indexed} file(s) indexed, ${run.points_deleted} stale point(s) purged) — ` +
 				`announced delay now ${state.announced_delay_s} s`
 			);
+			await settleDegradedEscalation(deps, statePath, state, now, log);
 			return { ran: true, reason: 'refreshed', head, state };
 		}
-		// 'partial' or 'failed' — do NOT advance indexed_head.
+		// 'partial', 'failed' or stuck at the cap — do NOT advance indexed_head.
 		state.consecutive_failures += 1;
 		state.retry_not_before_ms = now().ms + wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds) * 1000;
-		state.last_error = `run ${report.status}: ${report.files_failed?.map((f) => `${f.path} (${f.error})`).join('; ') || report.warnings?.slice(0, 3).join('; ') || 'no detail'}`;
+		state.last_error = stuck
+			? 'run stopped at the per-pass cap with no file indexed: the next file holds more blocks than one pass allows'
+			: `run ${report.status}: ${report.files_failed?.map((f) => `${f.path} (${f.error})`).join('; ') || report.warnings?.slice(0, 3).join('; ') || 'no detail'}`;
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
-		log(`[WsRefresh] run ${report.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		log(`[${label}] run ${run.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	} catch (error) {
+		state.run_started_at = null;
 		const finished = now();
 		const message = error instanceof Error ? error.message : String(error);
 		state.consecutive_failures += 1;
@@ -387,7 +611,8 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		state.last_error = message;
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
-		log(`[WsRefresh] run refused/failed on ${head.slice(0, 10)}: ${message} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		log(`[${label}] run refused/failed on ${head.slice(0, 10)}: ${message} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	}
 }
@@ -395,6 +620,8 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 // ── The loop ──────────────────────────────────────────────────────────────────
 
 let activeLoop: { stop: () => void } | null = null;
+let retryingLoop: { stop: () => void } | null = null;
+let startingRetryLoop = false;
 
 /** Whether a refresh loop runs in this host — surfaced by ws_refresh_status. */
 export function isWsRefreshLoopRunning(): boolean {
@@ -402,6 +629,13 @@ export function isWsRefreshLoopRunning(): boolean {
 }
 
 export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
+	/**
+	 * Further workspaces watched by this loop (#5655): same host lease, one pass
+	 * after the other, one state file each (distinct `statePath` required).
+	 */
+	moreWorkspaces?: WsRefreshCheckDeps[];
+	/** Runs once the host lease is held, before the first tick. */
+	onLeaseHeld?: () => void;
 	/** First check delay (default 30 s) — do not race host startup. */
 	initialDelayMs?: number;
 	/** Test seam isolating the lease from any real loop on the machine. */
@@ -419,6 +653,9 @@ export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
 	 */
 	renewalSchedule?: (fn: () => void, ms: number) => any;
 	renewalCancel?: (handle: any) => void;
+	/** Test seams for host lease acquisition retries. */
+	retrySchedule?: (fn: () => void, ms: number) => any;
+	retryCancel?: (handle: any) => void;
 }
 
 /**
@@ -439,24 +676,49 @@ export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
  * shared endpoint. The next poll is armed only after the previous check — run
  * included — has settled.
  */
-export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => void } {
-	if (activeLoop !== null) {
+export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: () => void): { stop: () => void } {
+	if (activeLoop !== null || (retryingLoop !== null && !startingRetryLoop)) {
 		throw new Error('a ws refresh loop is already active in this host — one loop per host (#4736 P4)');
 	}
-	const leaseOptions: WsRefreshLeaseOptions = { leasePath: config.leasePath, staleMs: config.leaseStaleMs };
+	const leaseOptions: WsRefreshLeaseOptions = { leasePath: config.leasePath };
 	if (!tryAcquireWsRefreshLease(leaseOptions)) {
 		throw new Error(
 			`the ws-refresh HOST lease is held by another process on this machine ` +
 			`(${config.leasePath ?? defaultWsRefreshLeasePath()}) — only one loop per HOST (#4736 P4, review B2)`
 		);
 	}
+	try {
+		config.onLeaseHeld?.();
+	} catch (error) {
+		config.log?.(`[WsRefresh] state adoption failed: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	const targets: WsRefreshCheckDeps[] = [config, ...(config.moreWorkspaces ?? [])];
+	// No pass runs yet, so an in-flight marker found now was left by a host that
+	// died mid-pass. All are dropped before the first one starts: the probe would
+	// otherwise credit that time to the workspaces queued behind it.
+	for (const target of targets) {
+		const statePath = target.statePath ?? defaultWsRefreshStatePath();
+		const state = readWsRefreshState(statePath);
+		if (!state?.run_started_at) continue;
+		try {
+			writeWsRefreshState(statePath, { ...state, run_started_at: null });
+		} catch (error) {
+			config.log?.(`[WsRefresh] stale in-flight marker not cleared: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	const lastRunMs =(target: WsRefreshCheckDeps) =>
+		readWsRefreshState(target.statePath ?? defaultWsRefreshStatePath())?.last_run?.elapsed_ms ?? 0;
+	const checkDeps = targets.length === 1 ? targets : targets.map((target) => ({
+		...target,
+		waitBehindMs: () => targets.reduce((sum, other) => (other === target ? sum : sum + lastRunMs(other)), 0),
+	}));
 	const schedule = config.schedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
 	const cancel = config.cancel ?? ((handle: any) => clearTimeout(handle));
 	const renewSchedule = config.renewalSchedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
 	const renewCancel = config.renewalCancel ?? ((handle: any) => clearTimeout(handle));
 	const pollMs = Math.max(10_000, config.pollSeconds * 1000);
-	// Mid-run renewal cadence: a third of the steal threshold, so a pass of any
-	// length renews the lease at least twice before a contender could steal.
+	// Mid-run renewal cadence: a third of the probe's stale threshold, so a
+	// healthy long pass refreshes its heartbeat before the alarm becomes due.
 	const renewalMs = Math.max(1_000, Math.floor((config.leaseStaleMs ?? WS_REFRESH_LEASE_STALE_MS) / 3));
 	let stopped = false;
 	let handle: any = null;
@@ -467,10 +729,9 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 	const armRenewal = () => {
 		renewalHandle = renewSchedule(() => {
 			renewalHandle = null;
-			// Outside a pass (or after a stop) the top-of-tick renewal on the
-			// next tick owns the heartbeat — a late-fired renewal must stay
-			// inert, or it would re-take a lease that stop() just released.
-			if (stopped || !passInFlight) return;
+			// Renew through a pending stop while the uncancellable pass runs;
+			// a late callback after settlement must not re-acquire the lease.
+			if (!passInFlight) return;
 			if (!tryAcquireWsRefreshLease(leaseOptions)) {
 				leaseLostMidRun = true;
 				config.log?.('[WsRefresh] host lease lost mid-run — this loop will disarm when the pass settles');
@@ -483,14 +744,16 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 		stop: () => {
 			stopped = true;
 			if (handle !== null) cancel(handle);
-			if (renewalHandle !== null) {
-				renewCancel(renewalHandle);
-				renewalHandle = null;
+			// An in-flight writer cannot be cancelled. Keep its lease and singleton
+			// until it settles; renewal continues while stop is pending.
+			if (!passInFlight) {
+				if (renewalHandle !== null) {
+					renewCancel(renewalHandle);
+					renewalHandle = null;
+				}
+				releaseWsRefreshLeaseIfOurs(leaseOptions);
+				if (activeLoop === loop) activeLoop = null;
 			}
-			releaseWsRefreshLeaseIfOurs(leaseOptions);
-			// Stopping through the returned handle clears the singleton too —
-			// a later start must not be refused by a dead loop's ghost.
-			if (activeLoop === loop) activeLoop = null;
 		},
 	};
 	const tick = async () => {
@@ -503,22 +766,42 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 			stopped = true;
 			if (handle !== null) cancel(handle);
 			if (activeLoop === loop) activeLoop = null;
+			onLeaseLost?.();
 			return;
 		}
 		leaseLostMidRun = false;
 		try {
 			passInFlight = true;
 			armRenewal();
-			await checkWsRefreshOnce(config);
-		} catch (error) {
-			// checkWsRefreshOnce already catches its own writer errors; this
-			// belt is for the seams themselves (state file unwritable…).
-			config.log?.(`[WsRefresh] tick crashed: ${error instanceof Error ? error.message : String(error)}`);
+			for (const [index, deps] of checkDeps.entries()) {
+				if (index > 0) {
+					// A stop or a lost lease ends the round: no new pass starts.
+					if (stopped || leaseLostMidRun) break;
+					if (!tryAcquireWsRefreshLease(leaseOptions)) {
+						leaseLostMidRun = true;
+						break;
+					}
+				}
+				try {
+					await checkWsRefreshOnce(deps);
+				} catch (error) {
+					// checkWsRefreshOnce already catches its own writer errors; this
+					// belt is for the seams themselves (state file unwritable…), and
+					// keeps one workspace from holding back the others (#5655).
+					(deps.log ?? config.log)?.(
+						`[WsRefresh] tick crashed: ${error instanceof Error ? error.message : String(error)} [${deps.workspaceRoot}]`
+					);
+				}
+			}
 		} finally {
 			passInFlight = false;
 			if (renewalHandle !== null) {
 				renewCancel(renewalHandle);
 				renewalHandle = null;
+			}
+			if (stopped) {
+				releaseWsRefreshLeaseIfOurs(leaseOptions);
+				if (activeLoop === loop) activeLoop = null;
 			}
 		}
 		// The lease was stolen WHILE the pass ran: the pass result stands (the
@@ -530,6 +813,7 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 			stopped = true;
 			if (handle !== null) cancel(handle);
 			if (activeLoop === loop) activeLoop = null;
+			onLeaseLost?.();
 			return;
 		}
 		if (!stopped) handle = schedule(tick, pollMs);
@@ -539,10 +823,71 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 	return loop;
 }
 
+/** Start an armed host and retry lease contention with bounded jitter. */
+export function startWsRefreshLoopWithRetry(config: WsRefreshLoopConfig): { stop: () => void } {
+	if (retryingLoop || activeLoop) throw new Error('a ws refresh loop is already active in this host');
+	let stopped = false;
+	let acquiring = false;
+	let timer: any = null;
+	const scheduleRetry = config.retrySchedule ?? ((fn: () => void, ms: number) => {
+		const handle = setTimeout(fn, ms);
+		handle.unref?.();
+		return handle;
+	});
+	const cancelRetry = config.retryCancel ?? ((handle: any) => clearTimeout(handle));
+	let running: { stop: () => void } | null = null;
+	const leaseOptions = { leasePath: config.leasePath, log: config.log };
+	const retry = () => {
+		if (stopped) return;
+		// Bounded 15–30 s per round; no unbounded retry rate or synchronized herd.
+		timer = scheduleRetry(() => { timer = null; void attempt(); }, 15_000 + Math.floor(Math.random() * 15_001));
+	};
+	const attempt = async () => {
+		if (stopped) return;
+		if (!tryAcquireWsRefreshLease(leaseOptions)) {
+			acquiring = true;
+			const acquired = await tryTakeOverWsRefreshLease(leaseOptions);
+			acquiring = false;
+			if (stopped) {
+				if (acquired) releaseWsRefreshLeaseIfOurs(leaseOptions);
+				if (retryingLoop === controller) retryingLoop = null;
+				return;
+			}
+			if (!acquired) { retry(); return; }
+		}
+		if (stopped) {
+			releaseWsRefreshLeaseIfOurs(leaseOptions);
+			return;
+		}
+		try {
+			startingRetryLoop = true;
+			running = startWsRefreshLoop(config, () => { running = null; retry(); });
+		} catch (error) {
+			releaseWsRefreshLeaseIfOurs(leaseOptions);
+			config.log?.(`[WsRefresh] start failed: ${error instanceof Error ? error.message : String(error)}`);
+			retry();
+		} finally {
+			startingRetryLoop = false;
+		}
+	};
+	const controller = {
+		stop: () => {
+			stopped = true;
+			if (timer !== null) {
+				cancelRetry(timer);
+				timer = null;
+			}
+			running?.stop();
+			if (!acquiring && retryingLoop === controller) retryingLoop = null;
+		},
+	};
+	retryingLoop = controller;
+	void attempt();
+	return controller;
+}
+
 /** Stops the loop (host shutdown). Safe when not running. */
 export function stopWsRefreshLoop(): void {
-	if (activeLoop) {
-		activeLoop.stop();
-		activeLoop = null;
-	}
+	if (retryingLoop) retryingLoop.stop();
+	if (activeLoop) activeLoop.stop();
 }

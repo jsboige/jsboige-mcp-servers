@@ -11,7 +11,7 @@ import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { classifySearchError, formatClassifiedError, isNetworkErrorLike, isTimeoutLikeError } from './search-error-classifier.js';
 import { getQdrantClient } from '../../services/qdrant.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
-import { resolveWorkspace } from '../../utils/workspace-resolver.js';
+import { getCachedRoots, resolveWorkspace } from '../../utils/workspace-resolver.js';
 import { listWsWriterPopulationPaths } from '../../services/code-index/git-visible.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
@@ -47,8 +47,10 @@ import {
 	CONTENT_MATCH_MIN_OVERLAP,
 	CONTENT_MATCH_MAX_CANDIDATES,
 	type VariantCandidate,
+	type VariantSelection,
 	type WsWriterSignal,
 } from '../../services/code-index/collection-naming.js';
+import { listGitAncestors, type GitAncestor } from '../../services/code-index/git-ancestry.js';
 
 export {
 	getWorkspaceCollectionName,
@@ -85,6 +87,23 @@ function isFilePathReachable(filePath: string, workspaceRoot: string): boolean {
 	} catch {
 		// On any FS error, be permissive (don't nuke legitimate hits on edge cases).
 		return true;
+	}
+}
+
+/**
+ * #5824: whether the directory a caller named in directory_prefix exists under
+ * the workspace root. A misspelled directory name otherwise reads as an empty
+ * or off-topic answer (measured 25/12 18:22Z: the wrong server directory kept
+ * one `package.json` and the call read as a success). null when the check
+ * itself fails — the response never asserts existence then.
+ */
+function isDirectoryPrefixOnDisk(prefixSegments: string[], workspaceRoot: string): boolean | null {
+	try {
+		const relative = prefixSegments.join('/');
+		const resolved = isAbsolute(relative) ? relative : join(workspaceRoot, relative);
+		return existsSync(resolved);
+	} catch {
+		return null;
 	}
 }
 
@@ -155,6 +174,34 @@ const VARIANT_LIVENESS_PROBE_TIMEOUT_MS = resolveVariantLivenessTimeout(process.
 /** #4863: bounds each ws-writer sentinel probe (shared with the probe module's env contract). */
 const WRITER_SENTINEL_PROBE_TIMEOUT_MS = resolveWriterProbeTimeout(process.env.WRITER_SENTINEL_PROBE_TIMEOUT_MS);
 
+/**
+ * #5655: a claimed corpus whose LAST writer pass is older than this is flagged.
+ * The sentinel's `since` is rewritten at every non-dry pass (claimWsWriter, now()),
+ * so its age is the age of the last writer pass — `claimed` alone says nothing
+ * about freshness (a corpus 15 days old was served without a word about its age).
+ */
+const WRITER_AGE_WARN_HOURS = 48;
+
+/**
+ * #5655: milliseconds since the last writer pass recorded in the ws-writer
+ * sentinel, or null when `since` is missing / unparsable — an unknown age is
+ * never read as a fresh one.
+ */
+function writerPassAgeMs(signal: Pick<WsWriterSignal, 'since'>, nowMs: number = Date.now()): number | null {
+	const sinceMs = Date.parse(signal.since ?? '');
+	return Number.isFinite(sinceMs) ? nowMs - sinceMs : null;
+}
+
+/**
+ * #5655: the exact call that re-indexes a frozen (WRITER-LESS) or stale corpus.
+ * `index_code_ws` is a dry run by default; the report is read, then the same
+ * call with `dry_run:false` writes. `hash_path_prefix` is the absolute writer
+ * path prefix Zoo hashed under (the reference corpus: d:\dev\roo-extensions).
+ */
+function writerRemedy(workspace: string): string {
+	return `roosync_indexing(action:"index_code_ws", workspace:"${workspace}", hash_path_prefix:"<path as it was hashed>") — a dry run by default: read its report, then call it again with dry_run:false to write. hash_path_prefix is the absolute writer path prefix Zoo hashed under (on the reference corpus: d:\\dev\\roo-extensions); a wrong prefix is refused by evidence.`;
+}
+
 // ─── #4880: the content-match resolution cache ────────────────────────────────
 // Measured ai-01, 23/11 13:20Z (read-only): for the workspace `d:/roo-extensions` NO
 // `ws-*` collection matches any of the 4 hash spellings (each answers 404 in <30 ms),
@@ -193,7 +240,7 @@ export function contentMatchCacheKey(workspace: string): string {
 export interface ContentMatchDetails {
 	jaccard: number; jaccard_threshold: number;
 	overlap?: number; overlap_threshold?: number;
-	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap';
+	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap' | 'writer';
 	selection_basis?: 'score' | 'liveness' | 'writer';
 	liveness_ratio?: number; liveness_checked_paths?: number;
 	liveness_flipped_selection?: boolean;
@@ -205,8 +252,24 @@ export interface ContentMatchDetails {
 	cached?: boolean;
 }
 
-/** Per-workspace cache of a SUCCESSFUL content-match resolution. */
-const contentMatchCache = new Map<string, { name: string; details: ContentMatchDetails; expiresAt: number }>();
+/**
+ * #5825: a resolution that came from a GIT ANCESTOR of the requested root (its
+ * main worktree, or the superproject listing it) — what the cached entry restores.
+ */
+export interface AncestorResolution {
+	/** The checkout whose collection serves the request. */
+	root: string;
+	relation: GitAncestor['relation'];
+	/** The requested root's location inside `root`, forward slashes — '' for a worktree of the root itself. */
+	pathPrefix: string;
+	/** The chain from the requested root down to `root`, nearest first. */
+	via: string[];
+	/** How the ancestor's OWN collection resolved: its hash ladder, or its content-match. */
+	servedBy: 'hash' | 'content-match';
+}
+
+/** Per-workspace cache of a SUCCESSFUL resolution: the root's own content-match, or a git ancestor's collection. */
+const contentMatchCache = new Map<string, { name: string; details?: ContentMatchDetails; ancestor?: AncestorResolution; expiresAt: number }>();
 /**
  * Upper bound on the cache size. The workspace fleet is small, but the key comes
  * from the CALLER — an unbounded map keyed by a caller-supplied path must not
@@ -221,7 +284,7 @@ export function _resetContentMatchCacheForTests(): void {
 }
 
 /** Reads a live cache entry (null = miss, expired entries are dropped). */
-function readContentMatchCache(key: string): { name: string; details: ContentMatchDetails } | null {
+function readContentMatchCache(key: string): { name: string; details?: ContentMatchDetails; ancestor?: AncestorResolution } | null {
 	const ttlMs = resolveContentMatchCacheTtlMs(process.env.CONTENT_MATCH_RESOLUTION_CACHE_TTL_MS);
 	if (ttlMs <= 0) return null; // kill-switch
 	const entry = contentMatchCache.get(key);
@@ -230,14 +293,14 @@ function readContentMatchCache(key: string): { name: string; details: ContentMat
 		contentMatchCache.delete(key);
 		return null;
 	}
-	return { name: entry.name, details: entry.details };
+	return { name: entry.name, details: entry.details, ancestor: entry.ancestor };
 }
 
 /** Stores a successful resolution. Misses and errors never reach this. */
-function writeContentMatchCache(key: string, name: string, details: ContentMatchDetails): void {
+function writeContentMatchCache(key: string, name: string, details?: ContentMatchDetails, ancestor?: AncestorResolution): void {
 	const ttlMs = resolveContentMatchCacheTtlMs(process.env.CONTENT_MATCH_RESOLUTION_CACHE_TTL_MS);
 	if (ttlMs <= 0) return; // kill-switch
-	contentMatchCache.set(key, { name, details: { ...details }, expiresAt: Date.now() + ttlMs });
+	contentMatchCache.set(key, { name, details: details ? { ...details } : undefined, ancestor, expiresAt: Date.now() + ttlMs });
 	if (contentMatchCache.size <= CONTENT_MATCH_CACHE_MAX_ENTRIES) return;
 	// Over the cap: the expired entries first, then the oldest (the Map preserves
 	// insertion order). The cache is an optimisation — dropping an entry only
@@ -303,11 +366,25 @@ async function boundedDiagnosticSignature(
 
 /** Warn when distinct indexed files / eligible disk files falls below this ratio. */
 const COVERAGE_WARN_RATIO = parseFloat(process.env.CODEBASE_COVERAGE_WARN_RATIO || '0.8');
-/** Scroll page size for the distinct-file count (payload-only, no vector). */
-const COVERAGE_SCROLL_LIMIT = 256;
-/** Hard cap on scroll pages — bounds the count on a runaway collection. */
-const COVERAGE_SCROLL_MAX_PAGES = 1200;
-/** Per-collection TTL: the full scroll is O(points), never re-paid per search. */
+/** Largest answer asked of the facet count; a collection with more files is not measured. */
+const COVERAGE_FACET_LIMIT = 200_000;
+/**
+ * Without a `filePath` index the count has to read every point, so it runs only on a small
+ * collection (5 requests at most). On ai-01, 22/12 (#5641), walking the large ones page by
+ * page was 81 % of the engine's scrolls: up to 1,200 requests and 302 s per walk.
+ */
+const COVERAGE_SCROLL_LIMIT = 10_000;
+const COVERAGE_SCROLL_MAX_POINTS = 50_000;
+/**
+ * #5877: `type: metadata` points are not files. The ws-writer keeps one checkpoint per file
+ * (source rsm-ws-writer-cache) carrying the file's `filePath` with forward slashes where the
+ * content points carry native separators — counted, every file read twice (coverage ≈ 2 on
+ * ai-01, 27/12) and a half-empty index passed for complete.
+ */
+const COVERAGE_FILE_FILTER = {
+	must_not: [{ key: 'type', match: { value: 'metadata' } }],
+};
+/** Per-collection TTL, for a count that failed too: it is never re-paid per search. */
 const COVERAGE_CACHE_TTL_MS = parseInt(process.env.CODEBASE_COVERAGE_CACHE_TTL_MS || '900000', 10);
 /**
  * Extensions the Zoo indexer parses — the denominator's eligible set. #4352: Zoo 3.92's
@@ -344,29 +421,58 @@ export type CoverageInfo = {
 /** Git-visible text files outside the Zoo index by design, counted per kind (`.ps1`, `hidden-dir`…). */
 export type BlindSpotInfo = { files: number; kinds: Record<string, number> };
 
-/** Distinct-file count of a collection via full payload-only scroll (no vector). */
-async function countIndexedFiles(qdrant: any, collectionName: string): Promise<number | null> {
+/** The number of distinct indexed files, or why it was not measured — never a lower bound. */
+type IndexedFileCount = { files: number } | { unmeasured: string };
+
+/**
+ * Distinct-file count of a collection (#5641). With a `keyword` index on `filePath` it is one
+ * facet request: 25-176 ms on 61 k to 554 k points, ai-01 22/12. Both paths count content
+ * points only (`COVERAGE_FILE_FILTER`, #5877).
+ */
+async function countIndexedFiles(qdrant: any, collectionName: string): Promise<IndexedFileCount> {
 	try {
+		const info: any = await qdrant.getCollection(collectionName);
+		const points: number = info?.points_count ?? 0;
+		const index: any = info?.payload_schema?.filePath;
+		if (index?.data_type === 'keyword') {
+			// A complete collection still holds a few points without a filePath (the writers'
+			// sentinels), absent from the keyword index: hence the 1 % tolerated here. Metadata
+			// points that DO carry one are excluded by the filter below (#5877).
+			if (index.points < points * 0.99) {
+				return { unmeasured: `the filePath index covers ${index.points} of ${points} points` };
+			}
+			const facet: any = await qdrant.facet(collectionName, {
+				key: 'filePath',
+				limit: COVERAGE_FACET_LIMIT,
+				filter: COVERAGE_FILE_FILTER,
+			});
+			return facet.hits.length < COVERAGE_FACET_LIMIT
+				? { files: facet.hits.length }
+				: { unmeasured: `more than ${COVERAGE_FACET_LIMIT} distinct files` };
+		}
+		if (points > COVERAGE_SCROLL_MAX_POINTS) {
+			return { unmeasured: `no keyword index on filePath, and ${points} points are too many to read one by one` };
+		}
 		const files = new Set<string>();
 		let offset: any = undefined;
-		for (let page = 0; page < COVERAGE_SCROLL_MAX_PAGES; page++) {
+		for (let read = 0; read < COVERAGE_SCROLL_MAX_POINTS; read += COVERAGE_SCROLL_LIMIT) {
 			const result: any = await qdrant.scroll(collectionName, {
 				limit: COVERAGE_SCROLL_LIMIT,
 				...(offset !== undefined && offset !== null ? { offset } : {}),
+				filter: COVERAGE_FILE_FILTER,
 				with_payload: { include: ['filePath'] },
 				with_vector: false,
 			});
-			const points = result?.points || result?.result?.points || [];
-			for (const p of points) {
+			for (const p of result?.points || []) {
 				const fp = p?.payload?.filePath;
 				if (fp) files.add(String(fp));
 			}
-			offset = result?.next_page_offset ?? result?.result?.next_page_offset;
-			if (offset === undefined || offset === null) return files.size;
+			offset = result?.next_page_offset;
+			if (offset === undefined || offset === null) return { files: files.size };
 		}
-		return files.size; // page cap hit — a lower bound, still reported as-is
-	} catch {
-		return null;
+		return { unmeasured: `the collection grew past ${COVERAGE_SCROLL_MAX_POINTS} points while it was read` };
+	} catch (error) {
+		return { unmeasured: `the count failed: ${error instanceof Error ? error.message : String(error)}` };
 	}
 }
 
@@ -456,8 +562,11 @@ export function evaluateCoverage(indexedFiles: number, eligibleFiles: number, th
 	};
 }
 
+/** One coverage read: `info` is null when undecidable; `unmeasured` says why the count is missing. */
+type CoverageRead = { info: CoverageInfo | null; unmeasured?: string };
+
 /** Per-collection coverage cache (module-level, TTL-bounded). */
-const coverageCache = new Map<string, { value: CoverageInfo; expiresAt: number }>();
+const coverageCache = new Map<string, { value: CoverageRead; expiresAt: number }>();
 
 // ─── #2609 V2 follow-up (ai-01, 2026-09-30): overlapping-window merge at ranking ──
 // The indexer stores overlapping windows as SEPARATE chunks — measured live, golden
@@ -527,49 +636,123 @@ export function dropIdenticalChunks<T extends { point: any; score: number }>(
 	return { kept, merged };
 }
 
+/**
+ * A pool hit after the range pre-pass — the shape both merges and the cap walk read.
+ * `expanded` is the block expansion when one applied (the renderer reuses it, never recomputes).
+ */
+export type RangedHit = {
+	point: any;
+	score: number;
+	expanded: ReturnType<typeof expandHitBlock>;
+	range: { s: number; e: number } | null;
+};
+
+/**
+ * #5820 PR 2 (decision ai-01, 2026-12-27): the range pre-pass, both merges and the per-file
+ * cap walk, run on a PREFIX of the sorted pool that grows until the page is full.
+ *
+ * Why a prefix yields the page of the whole pool. Each step — the overlap merge, the
+ * identical-text merge, the cap walk — only ever KEEPS a hit or DROPS it, reading nothing but
+ * the hits before it; nothing is reordered. The walk over a prefix is thus the head of the
+ * walk over the pool: `picked` and both merge counters of the pool EXTEND those of every
+ * prefix. Once a prefix holds `limit` picked hits, the leftovers backfill of the pool has
+ * nothing left to add (it runs only while `picked` is short) and the first `limit` picked hits
+ * are already final — no hit beyond the prefix can enter, move or evict one of them. Short of
+ * that the prefix is extended; at the end of the pool this IS the whole-pool walk.
+ *
+ * `rangeOf` is the costly step (a block expansion reads the file): it runs once per examined
+ * hit and never for the rest. The two counters are those of the examined prefix — hits past a
+ * full page are never looked at, so their echoes are not counted.
+ *
+ * PRECONDITION: `sorted` sorted by score descending (the caller sorts before capping).
+ */
+export function selectRankedHits(
+	sorted: { point: any; score: number }[],
+	limit: number,
+	rangeOf: (hit: { point: any; score: number }) => RangedHit,
+	mergeKeyOf: (filePath: string) => string,
+	capKeyOf: (filePath: string) => string,
+	maxChunksPerFile: number,
+): { ranked: RangedHit[]; examined: number; overlappingMerged: number; identicalMerged: number } {
+	const prefix: RangedHit[] = [];
+	let overlappingMerged = 0;
+	let identicalMerged = 0;
+	let picked: RangedHit[] = [];
+	let leftovers: RangedHit[] = [];
+	// First lot: the page itself. Then half again as much: each round replays the merges and the
+	// cap walk on the prefix (no file read) and takes up to half again as many hits, which bounds
+	// that replay to three times the examined length whatever the page has to skip.
+	for (let lot = Math.min(sorted.length, limit); ; lot = Math.min(sorted.length, Math.ceil(lot * 1.5))) {
+		while (prefix.length < lot) prefix.push(rangeOf(sorted[prefix.length]));
+		const { kept: windowDeduped, merged: overlapping } = dropOverlappingWindows(prefix, mergeKeyOf);
+		const { kept: deduped, merged: identical } = dropIdenticalChunks(windowDeduped, mergeKeyOf);
+		overlappingMerged = overlapping;
+		identicalMerged = identical;
+		picked = [];
+		leftovers = [];
+		const perFileCount = new Map<string, number>();
+		for (const a of deduped) {
+			const capKey = capKeyOf(String(a.point.payload.filePath || ''));
+			if ((perFileCount.get(capKey) || 0) < maxChunksPerFile) {
+				picked.push(a);
+				perFileCount.set(capKey, (perFileCount.get(capKey) || 0) + 1);
+			} else {
+				leftovers.push(a);
+			}
+		}
+		if (picked.length >= limit || lot >= sorted.length) break;
+	}
+	for (const a of leftovers) {
+		if (picked.length >= limit) break;
+		picked.push(a);
+	}
+	return { ranked: picked.slice(0, limit), examined: prefix.length, overlappingMerged, identicalMerged };
+}
+
 /** Test hook — clears the TTL cache between suites. */
 export function clearCoverageCache(): void {
 	coverageCache.clear();
 	coverageInFlight.clear();
 }
 
-/** Orchestrates the resolution-time coverage check (cache → scroll → disk walk). */
-async function computeCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageInfo | null> {
+/** Orchestrates the resolution-time coverage check (cache → count → disk walk). */
+async function computeCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageRead> {
 	const cached = coverageCache.get(collectionName);
 	if (cached && cached.expiresAt > Date.now()) return cached.value;
+	const remember = (value: CoverageRead): CoverageRead => {
+		coverageCache.set(collectionName, { value, expiresAt: Date.now() + COVERAGE_CACHE_TTL_MS });
+		return value;
+	};
 	const indexed = await countIndexedFiles(qdrant, collectionName);
-	if (indexed === null) return null;
+	if ('unmeasured' in indexed) return remember({ info: null, unmeasured: indexed.unmeasured });
 	const gitVisible = await countGitVisibleFiles(workspaceRoot);
 	const eligible = gitVisible?.eligible ?? countEligibleWorkspaceFiles(workspaceRoot);
-	if (eligible <= 0) return null; // workspace not on disk here — ratio undecidable
-	const value = evaluateCoverage(indexed, eligible);
-	if (value && gitVisible && gitVisible.blindSpots.files > 0) value.not_indexed_by_design = gitVisible.blindSpots;
-	if (value) coverageCache.set(collectionName, { value, expiresAt: Date.now() + COVERAGE_CACHE_TTL_MS });
-	return value;
+	if (eligible <= 0) return { info: null }; // workspace not on disk here — ratio undecidable
+	const info = evaluateCoverage(indexed.files, eligible);
+	if (info && gitVisible && gitVisible.blindSpots.files > 0) info.not_indexed_by_design = gitVisible.blindSpots;
+	return remember({ info });
 }
 
 /**
- * #4352: the indexed-file count scrolls the whole collection — measured on ai-01, 25/10:
- * 12-14 s for ws-59e7574de63c6e62 (486,533 points). It ran BEFORE the embedding, so every
- * search after the TTL paid it in full (17.6 s against 2-4 s for the raw Qdrant search).
- * It now starts before the search and is read after it, within a short wait; a count
- * still running is reported as pending and fills the cache for the next search.
+ * #4352: the count starts before the search and is read after it, within a short wait, so a
+ * slow engine never holds the answer; a count still running is reported as pending and fills
+ * the cache for the next search.
  * Concurrent searches on one collection share the same count.
  */
-const coverageInFlight = new Map<string, Promise<CoverageInfo | null>>();
+const coverageInFlight = new Map<string, Promise<CoverageRead>>();
 
-function startCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageInfo | null> {
+function startCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageRead> {
 	const running = coverageInFlight.get(collectionName);
 	if (running) return running;
 	const started = computeCollectionCoverage(qdrant, collectionName, workspaceRoot)
-		.catch(() => null)
+		.catch((): CoverageRead => ({ info: null }))
 		.finally(() => coverageInFlight.delete(collectionName));
 	coverageInFlight.set(collectionName, started);
 	return started;
 }
 
-/** The count if it settles within `ms` (null = undecidable), `undefined` if still running. */
-async function readCoverageWithin(count: Promise<CoverageInfo | null>, ms: number): Promise<CoverageInfo | null | undefined> {
+/** The count if it settles within `ms`, `undefined` if still running. */
+async function readCoverageWithin(count: Promise<CoverageRead>, ms: number): Promise<CoverageRead | undefined> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const stillRunning = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), ms); });
 	try {
@@ -749,7 +932,10 @@ async function tryTextFallback(
 	query: string,
 	limit: number,
 	directoryPrefix: string | undefined,
-	workspace: string
+	workspace: string,
+	// #5825: set when the collection is a git ancestor's — its paths are relative
+	// to the ancestor, so the subtree filter and the reported paths are adjusted.
+	ancestor: { servedPrefixSegments: string[]; redirect?: Record<string, unknown> } = { servedPrefixSegments: [] }
 ): Promise<CallToolResult | null> {
 	try {
 		const queryTokens = query
@@ -771,16 +957,10 @@ async function tryTextFallback(
 			],
 		};
 
-		if (directoryPrefix) {
-			const normalizedPrefix = directoryPrefix.replace(/\\/g, '/').replace(/^\.\//, '');
-			const segments = normalizedPrefix.split('/').filter(Boolean).slice(0, 5);
-			if (segments.length > 0) {
-				filter.must = segments.map((segment, index) => ({
-					key: `pathSegments.${index}`,
-					match: { value: segment }
-				}));
-			}
-		}
+		// #5493: NO `pathSegments` must here — ws-* points carry none (see
+		// directoryPrefixSegments). The prefix is post-filtered on filePath below.
+		const callerPrefixSegments = directoryPrefix ? directoryPrefixSegments(directoryPrefix) : [];
+		const prefixSegments = [...ancestor.servedPrefixSegments, ...callerPrefixSegments];
 
 		// Over-fetch so token-matching has headroom
 		const overFetch = Math.min(limit * 4, 200);
@@ -795,7 +975,12 @@ async function tryTextFallback(
 
 		// Score by token-match count (case-insensitive, whole-word-ish)
 		const scored: { point: any; score: number; matchedTokens: string[] }[] = [];
+		let prefixFilteredOut = 0;
 		for (const p of points) {
+			if (prefixSegments.length > 0 && !filePathMatchesDirectoryPrefix(String(p.payload?.filePath || ''), prefixSegments)) {
+				prefixFilteredOut++;
+				continue;
+			}
 			const codeChunk = String(p.payload?.codeChunk || '');
 			const lowerChunk = codeChunk.toLowerCase();
 			const matched: string[] = [];
@@ -815,7 +1000,7 @@ async function tryTextFallback(
 		const top = scored.slice(0, limit);
 
 		const results = top.map(({ point, score, matchedTokens }) => ({
-			file_path: point.payload?.filePath,
+			file_path: stripLeadingPathSegments(String(point.payload?.filePath || ''), ancestor.servedPrefixSegments.length),
 			score,
 			relevance: 'text-match',
 			matched_tokens: matchedTokens,
@@ -834,11 +1019,26 @@ async function tryTextFallback(
 					query,
 					workspace,
 					collection: collectionName,
+					// #5825: the collection served is an ancestor's — said here under the SAME
+					// two fields as the semantic path, so one reader serves both answers.
+					...(ancestor.redirect ? { collection_resolved_by: 'git-ancestor', workspace_redirect: ancestor.redirect } : {}),
 					fallback_used: true,
 					fallback_reason: 'embedding_unreachable',
 					original_search_mode: 'semantic',
 					actual_search_mode: 'text',
 					results_count: results.length,
+					// #5493: report what the directory_prefix filter did on this fallback.
+					...(prefixSegments.length > 0 ? {
+						directory_prefix_filter: {
+							prefix: directoryPrefix,
+							segments: prefixSegments,
+							applied: 'filePath',
+							candidates_filtered_out: prefixFilteredOut,
+							...(prefixFilteredOut > 0 && results.length === 0 ? {
+								directory_prefix_warning: `directory_prefix '${directoryPrefix}' excluded all ${prefixFilteredOut} candidate(s) returned by scroll: none carries a filePath under that prefix.`
+							} : {}),
+						},
+					} : {}),
 					results,
 					warning: 'Embedding service unreachable. This is a token-match fallback, NOT a semantic search. Results are ranked by substring match count, not by concept similarity.',
 				}, null, 2)
@@ -856,7 +1056,7 @@ export interface CodebaseSearchArgs {
 	/** Requête de recherche sémantique */
 	query: string;
 
-	/** Chemin absolu du workspace. Fortement recommande — auto-detection via MCP roots/WORKSPACE_PATH echoue souvent. */
+	/** Chemin absolu du workspace (obligatoire). */
 	workspace: string;
 
 	/** Préfixe de répertoire pour filtrer les résultats */
@@ -875,6 +1075,100 @@ export interface CodebaseSearchArgs {
 const DEFAULT_LIMIT = 15;
 const MAX_LIMIT = 50;
 const DEFAULT_MIN_SCORE = 0.5;
+
+// #5493 — directory_prefix on ws-* collections.
+// Points written by runWsIndexWriter (toZooPointPayload, Zoo parity #4736) carry
+// filePath, codeChunk, startLine, endLine, segmentHash — NO `pathSegments`.
+// A Qdrant `must: pathSegments.N` filter therefore matched only the residue of an
+// older indexer and returned 0 on the live corpus. The query now goes out
+// prefix-free and over-sampled; the prefix is enforced after retrieval on the
+// normalized `filePath` of every candidate (segment-wise — `context` never
+// matches `context_extra`), and the response reports what the filter did.
+const PREFIX_OVERFETCH_FACTOR = 10;
+const PREFIX_OVERFETCH_CAP = 500;
+
+// #5820 (decision ai-01, 2026-12-26 — PR 1): the candidate lot is a FIXED size, whatever the
+// page asked. Census of 20/12 on po-2026 (66 recorded calls): 27 missed their target. The
+// 10 replayed here had their target indexed, with tests, docs or a file quoting it above
+// it in a lot of `min(3 × limit, 50)` (9 to 45 candidates for those calls). The re-ranking
+// below (maluses, per-file cap) only orders what the lot holds: a target at raw rank 114
+// never entered a page of 15. Replayed 27/12 on the same seat and collection, the three
+// changes together put 5 of the 10 on the page (raw ranks 9, 98, 104, 114 and 233): 4 were
+// absent from the page at the base commit, the fifth moves from rank 4 to rank 1. It costs
+// +47 ms of paired median latency over 468 pairs, of which +36 ms in the block-expansion
+// pre-pass, which expands the whole lot, +4 ms in the dead-path filter and +5 ms in Qdrant
+// (stage medians over 5 pairs; the HNSW cost, hnsw_ef, is unchanged). A call that carries
+// a directory_prefix gets 300: the prefix is a post-filter on the lot (#5493), and the
+// target of p57 sits 6th under its prefix at raw rank 233.
+// PR 2 (same seat, collection, probes and 468 pairs) bounds that pre-pass to the prefix the
+// page needs: -36 ms of paired median latency (95 % CI -76 to -5), the stage itself -26 ms
+// (the note at the call site), and no page changed by the walk itself.
+const CANDIDATE_LOT = 150;
+const CANDIDATE_LOT_WITH_PREFIX = 300;
+
+/** #5493: normalize a directory_prefix into comparable lowercase path segments. */
+export function directoryPrefixSegments(prefix: string): string[] {
+	return prefix
+		.replace(/\\/g, '/')
+		.replace(/^\.\//, '')
+		.split('/')
+		.filter(Boolean)
+		.map((segment) => segment.toLowerCase());
+}
+
+/**
+ * #5493: true when `filePath` lives under the prefix. Segment-wise, never a bare
+ * string prefix; separators and case are normalized (Windows corpora store
+ * native `\` relative paths). Empty prefix segments = no filter.
+ */
+export function filePathMatchesDirectoryPrefix(filePath: string, prefixSegments: string[]): boolean {
+	if (prefixSegments.length === 0) return true;
+	const parts = filePath
+		.replace(/\\/g, '/')
+		.replace(/^\.\//, '')
+		.split('/')
+		.filter(Boolean);
+	if (parts.length < prefixSegments.length) return false;
+	for (let i = 0; i < prefixSegments.length; i++) {
+		if (parts[i].toLowerCase() !== prefixSegments[i].toLowerCase()) return false;
+	}
+	return true;
+}
+
+/**
+ * #5825: removes the first `count` path segments, keeping the rest VERBATIM (the
+ * separators the corpus stored). A collection indexed at an ancestor checkout
+ * stores paths relative to THAT root; the reader makes them relative to the
+ * requested root by dropping the ancestor's own path prefix.
+ */
+export function stripLeadingPathSegments(filePath: string, count: number): string {
+	if (count <= 0) return filePath;
+	let rest = filePath.replace(/^\.\//, '');
+	for (let i = 0; i < count; i++) {
+		const segment = /^[^\\/]+[\\/]/.exec(rest);
+		if (!segment) return '';
+		rest = rest.slice(segment[0].length);
+	}
+	return rest;
+}
+
+/**
+ * #5825: the response block that says WHICH checkout's collection served the
+ * request, through which git relationship, and that its paths were made
+ * relative to the requested one.
+ */
+export function buildWorkspaceRedirect(requested: string, collection: string, ancestor: AncestorResolution): Record<string, unknown> {
+	return {
+		requested_workspace: requested,
+		served_workspace: ancestor.root,
+		relation: ancestor.relation,
+		via: ancestor.via,
+		served_by: ancestor.servedBy,
+		collection,
+		path_prefix: ancestor.pathPrefix,
+		note: `No ws-* collection is keyed on the requested workspace. It is a git ${ancestor.relation} of the served workspace, whose collection was served${ancestor.pathPrefix ? ` restricted to "${ancestor.pathPrefix}/"` : ''}; results' file_path are relative to the REQUESTED workspace. The corpus is the one indexed at the served workspace — files that exist only in this checkout's branch are not in it.`,
+	};
+}
 
 /**
  * Définition de l'outil MCP codebase_search
@@ -897,7 +1191,7 @@ export const codebaseSearchTool: Tool = {
 			},
 			workspace: {
 				type: 'string',
-				description: 'Chemin absolu du workspace. Fortement recommande — auto-detection via MCP roots/WORKSPACE_PATH echoue souvent. Passer explicitement recommande.'
+				description: 'Chemin absolu du workspace (obligatoire). Ex: "C:/dev/roo-extensions"'
 			},
 			directory_prefix: {
 				type: 'string',
@@ -912,7 +1206,7 @@ export const codebaseSearchTool: Tool = {
 				description: 'Score minimum de similarité 0-1 (défaut: 0.5)'
 			}
 		},
-		required: ['query']
+		required: ['query', 'workspace']
 	}
 };
 
@@ -1008,6 +1302,116 @@ function countBraces(line: string): number {
 	return depth;
 }
 
+/** Naive per-line parenthesis delta — a declaration line that leaves it positive opens a multi-line signature. */
+function countParens(line: string): number {
+	let depth = 0;
+	for (const ch of line) {
+		if (ch === '(') depth++;
+		else if (ch === ')') depth--;
+	}
+	return depth;
+}
+
+/**
+ * The declaration line opens its BODY and, further on the same line, a parenthesis it does not close —
+ * `function f() { return foo(`, `class A { m() { return call({`. The brace that matters sits before
+ * that parenthesis: the line is a body line, not the head of a multi-line signature, and is walked as
+ * before the signature walk existed. Measured 2026-12-19 (independent review of the first version): as
+ * a signature line it lost its own body brace and the block ran to the next declaration.
+ * A brace met before any parenthesis closed on the line is not a body — `function f<T extends {`
+ * opens a type, the line is still a signature head.
+ */
+function declarationOpensBody(line: string): boolean {
+	let paren = 0;
+	let closedGroup = false;
+	for (const ch of line) {
+		if (ch === '(') paren++;
+		else if (ch === ')') {
+			if (paren > 0 && --paren === 0) closedGroup = true;
+		} else if (ch === '{' && paren === 0 && closedGroup) return true;
+	}
+	return false;
+}
+
+/**
+ * Comment-only line (line, block and JSDoc comment, `#` comment): it carries no signature syntax.
+ * A `*args` / `**kwargs` parameter is not one — the `*` must be followed by a space or `/`.
+ */
+const COMMENT_LINE_RE = /^\s*(\/\/|\/\*|\*(?:\s|$|\/)|#)/;
+
+/**
+ * One line of a multi-line signature: the brace delta of the braces that sit OUTSIDE the still-open
+ * parameter parentheses, and whether one opened on this line. A brace between the parentheses is a
+ * type — inline object type, destructuring, dict literal — never the body. Measured 2026-12-19
+ * (banc #2609 scenario 3, garde-fou 1): the balanced `{ scroll: … }` on the first parameter line of
+ * VectorIndexer.ts `collectExistingContentHashes` set `opened`, and the block closed on that same
+ * line — two lines served for a 26-line signature. `state` after the line: `paren` the parentheses
+ * not closed yet, `inner` the brace groups opened between them and not closed yet, `afterArrow`
+ * whether an arrow was met outside them.
+ *
+ * `ends`: a brace group opened between the parentheses on an EARLIER line closes on the very line
+ * where the parentheses close, and no brace opens after them. The parentheses were then not a
+ * parameter list but the wrapping of a body — `const x = (() => { … })()`, `const y = () => ({ … })` —
+ * and the declaration ends on this line, as it did before the signature walk existed. Unless the body
+ * opens on the next code line (see `nextCodeLineOpensBrace`): the group was then a destructured
+ * parameter spanning lines, `function f(` / `{ value` / `}: Options)` / `{`.
+ *
+ * A parenthesis opened AFTER an arrow wraps the body the arrow returns — a JSX tree, an object
+ * literal — it is not a parameter list. `inWrapper` marks a line of that body: it carries no depth,
+ * the indent rule ends it. `closesWrapper` marks the line that closes the wrapper. Without this
+ * (measured 2026-12-19, differential scan of the local tree) `const App = () => (` ran past its
+ * closing parenthesis to the next balanced-brace line.
+ */
+function signatureBraceDelta(
+	line: string,
+	state: { paren: number; inner: number; afterArrow: boolean }
+): { delta: number; opens: boolean; ends: boolean; inWrapper: boolean; closesWrapper: boolean } {
+	let delta = 0;
+	let opens = false;
+	let ends = false;
+	let closedGroup = false;
+	const groupOpenAtLineStart = state.inner > 0;
+	const wrapperAtLineStart = state.paren > 0 && state.afterArrow;
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (ch === '(') state.paren++;
+		else if (ch === ')') {
+			if (state.paren > 0) state.paren--;
+			if (state.paren === 0 && closedGroup && state.inner === 0) ends = true;
+		} else if (ch === '=' && line[k + 1] === '>' && state.paren === 0) {
+			state.afterArrow = true;
+			k++;
+		} else if (state.paren === 0) {
+			if (ch === '{') { delta++; opens = true; ends = false; }
+			else if (ch === '}') delta--;
+		} else if (ch === '{') state.inner++;
+		else if (ch === '}') {
+			if (state.inner > 0) state.inner--;
+			if (groupOpenAtLineStart && state.inner === 0) closedGroup = true;
+		}
+	}
+	return {
+		delta,
+		opens,
+		ends,
+		inWrapper: state.paren > 0 && state.afterArrow,
+		closesWrapper: wrapperAtLineStart && state.paren === 0
+	};
+}
+
+/**
+ * The next line carrying code (blank and comment-only lines skipped) starts with a brace: the body of
+ * the declaration opens on a line of its own.
+ */
+function nextCodeLineOpensBrace(lines: string[], idx: number): boolean {
+	for (let j = idx + 1; j < lines.length; j++) {
+		const trimmed = lines[j].trim();
+		if (trimmed === '' || COMMENT_LINE_RE.test(lines[j])) continue;
+		return trimmed.startsWith('{');
+	}
+	return false;
+}
+
 function leadingWhitespace(line: string): number {
 	const m = line.match(/^[ \t]*/);
 	return m ? m[0].length : 0;
@@ -1028,15 +1432,143 @@ function trimTrailingBlanks(lines: string[], idx: number): number {
 }
 
 /**
+ * Fallback when no declaration owns the anchor: the blank-line-delimited window around it (±15 lines, snapped to blanks).
+ *
+ * A paragraph of ONE line is a fragment, not a passage: it takes in the paragraph above and the one
+ * below, inside the same ±15 bound. Measured 2026-12-25 (roo-extensions#5818, bench #2609 scenario 3):
+ * deep in a long handler no declaration sits within the backward walk, and a statement written between
+ * two blank lines — `const pgHits = await unifiedStoreReader.joinFromQdrant(…)` — was served as a block
+ * of one line, cut from the comment that announces it and from the code that uses its result.
+ */
+function blankLineWindow(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } {
+	let s = anchorIdx;
+	const stopUp = Math.max(0, anchorIdx - 15);
+	while (s > stopUp && lines[s - 1] !== undefined && lines[s - 1].trim() !== '') s--;
+	let e = anchorIdx;
+	const stopDown = Math.min(lines.length - 1, anchorIdx + 15);
+	while (e < stopDown && lines[e + 1] !== undefined && lines[e + 1].trim() !== '') e++;
+	if (s === e) {
+		// Cross the blank run; a bound reached on the way means no paragraph to take in on that side.
+		let up = s;
+		while (up > stopUp && lines[up - 1].trim() === '') up--;
+		if (up > stopUp) {
+			up--;
+			while (up > stopUp && lines[up - 1].trim() !== '') up--;
+			s = up;
+		}
+		let down = e;
+		while (down < stopDown && lines[down + 1].trim() === '') down++;
+		if (down < stopDown) {
+			down++;
+			while (down < stopDown && lines[down + 1].trim() !== '') down++;
+			e = down;
+		}
+	}
+	return { startIdx: s, endIdx: e };
+}
+
+/** Leading-whitespace width; a tab advances to the next multiple of 8, as Python counts it. */
+function indentWidth(line: string): number {
+	let col = 0;
+	for (const ch of line) {
+		if (ch === ' ') col++;
+		else if (ch === '\t') col += 8 - (col % 8);
+		else break;
+	}
+	return col;
+}
+
+/** A Python declaration at the first character of a statement line: `def NAME`, `async def NAME`, `class NAME`. */
+const PY_DECL_RE = /^\s*(?:(?:async\s+)?def|class)\s+\w+/;
+
+/**
+ * Python block range: the grammar, not the braces — a brace in Python is a dict, a set, an
+ * f-string, never a body. One linear scan carries the lexer state across lines (the open quote
+ * of a string, the bracket depth outside strings and comments, a backslash continuation), so a
+ * line starts a statement only when nothing is open over it — a `def` inside a docstring is not
+ * a declaration. A declaration's block ends just before the next statement indented lower than
+ * or equal to it; blank and comment-only lines never end it. The served block is the INNERMOST
+ * declaration containing the anchor; when none does, the blank-line window.
+ */
+function computePythonBlockRange(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } | null {
+	if (anchorIdx < 0 || anchorIdx >= lines.length) return null;
+	const startsStatement: boolean[] = [];
+	const indentAt: number[] = [];
+	const commentOnlyAt: boolean[] = [];
+	const openAtStart: boolean[] = [];
+	let quote = '';        // '', "'", '"', "'''" or '"""' — carried across lines
+	let depth = 0;         // ( [ { met outside strings and comments
+	let continued = false; // the previous line ended with a backslash outside a comment
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		const openStart = quote !== '' || depth > 0;
+		openAtStart.push(openStart);
+		indentAt.push(indentWidth(line));
+		const blank = line.trim() === '';
+		// A `#` inside an open string is string content, not a comment.
+		const commentOnly = !blank && quote === '' && /^\s*#/.test(line);
+		commentOnlyAt.push(commentOnly);
+		startsStatement.push(!openStart && !continued && !blank && !commentOnly);
+		let inComment = false;
+		for (let k = 0; k < line.length; k++) {
+			const ch = line[k];
+			if (quote === "'''" || quote === '"""') {
+				if (ch === '\\') k++; // a backslash escapes the next character, raw strings included
+				else if (line.startsWith(quote, k)) { quote = ''; k += 2; }
+			} else if (quote !== '') {
+				if (ch === '\\') k++;
+				else if (ch === quote) quote = '';
+			} else if (ch === '#') { inComment = true; break; }
+			else if (ch === "'" || ch === '"') {
+				if (line.startsWith(ch + ch + ch, k)) { quote = ch + ch + ch; k += 2; }
+				else quote = ch;
+			} else if (ch === '(' || ch === '[' || ch === '{') depth++;
+			else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
+		}
+		// A single-quoted string crosses the line end only on a trailing backslash (it escapes
+		// the newline); a triple-quoted string always does. Any other open string dies here.
+		if (quote.length === 1 && !line.endsWith('\\')) quote = '';
+		continued = !inComment && quote === '' && line.endsWith('\\');
+	}
+	// Nearest declaration above the anchor first: the first whose block contains the anchor is
+	// the innermost one. Declarations beyond the backward bound are not considered.
+	for (let i = anchorIdx; i >= Math.max(0, anchorIdx - BLOCK_EXPANSION_MAX_BACKWARD_WALK); i--) {
+		if (!startsStatement[i] || !PY_DECL_RE.test(lines[i])) continue;
+		const declIndent = indentAt[i];
+		// The block ends just before the next statement indented <= the declaration's own.
+		let end = Math.min(lines.length - 1, i + BLOCK_EXPANSION_MAX_FORWARD_WALK);
+		for (let j = i + 1; j < lines.length && j <= i + BLOCK_EXPANSION_MAX_FORWARD_WALK + 1; j++) {
+			if (startsStatement[j] && indentAt[j] <= declIndent) { end = Math.min(end, j - 1); break; }
+		}
+		// Walk the end back over blank lines and over comment-only lines indented at or below
+		// the declaration — never over a line an open string or bracket runs through.
+		while (end > i) {
+			const blank = lines[end].trim() === '';
+			const comment = commentOnlyAt[end] && indentAt[end] <= declIndent;
+			if ((!blank && !comment) || openAtStart[end]) break;
+			end--;
+		}
+		if (end >= anchorIdx) return { startIdx: i, endIdx: end };
+	}
+	return blankLineWindow(lines, anchorIdx);
+}
+
+/**
  * Expand the anchor line (0-based index) to its enclosing declaration block.
- * Brace languages: walk forward from the declaration until depth closes.
- * Braceless languages (python): end when indentation drops below the FIRST BODY
- * line's indent (the declaration itself may sit at column 0).
+ * Brace languages: walk forward from the declaration until depth closes. A multi-line
+ * signature is walked first — a brace between its parentheses is a type, not the body.
+ * Braceless shapes: end when indentation drops below the FIRST BODY line's indent
+ * (the declaration itself may sit at column 0; a multi-line signature sets no indent —
+ * the body starts after it).
+ * Python (filePath ending in .py, case-insensitive): computePythonBlockRange decides —
+ * it follows the grammar, where a brace is a dict, a set, an f-string, never a body.
+ * Any other path, or none: the brace rules above, unchanged.
  * No declaration found in bounded walk → blank-line window fallback (still a
  * passage, not a fragment).
  */
-export function computeBlockRange(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } | null {
+export function computeBlockRange(lines: string[], anchorIdx: number, filePath?: string): { startIdx: number; endIdx: number } | null {
 	if (anchorIdx < 0 || anchorIdx >= lines.length) return null;
+	if (filePath !== undefined && /\.py$/i.test(filePath)) return computePythonBlockRange(lines, anchorIdx);
 
 	// 1. Backward: nearest declaration-looking line at or above the anchor.
 	let startIdx = -1;
@@ -1049,12 +1581,36 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 		let depth = 0;
 		let opened = false;
 		let bodyIndent: number | null = null;
+		const signature = { paren: 0, inner: 0, afterArrow: false };
+		let inSignature = false;
 		for (let i = startIdx; i <= endIdx; i++) {
 			const line = lines[i];
-			depth += countBraces(line);
-			if (line.includes('{')) opened = true;
+			let closesSignature = false;
+			// The declaration line of a multi-line signature: it leaves a parenthesis open, and that parenthesis
+			// is not opened by a body already started on the line (`declarationOpensBody`).
+			const opensSignature = i === startIdx && !COMMENT_LINE_RE.test(line) && countParens(line) > 0
+				&& !declarationOpensBody(line);
+			if (opensSignature || inSignature) {
+				// The declaration line of a multi-line signature, or a line of its parameter list:
+				// the braces between the parentheses are types, a comment-only line carries no syntax.
+				if (COMMENT_LINE_RE.test(line)) continue;
+				const sig = signatureBraceDelta(line, signature);
+				if (signature.paren > 0 && !sig.inWrapper) { inSignature = true; continue; }
+				inSignature = sig.inWrapper;
+				depth += sig.delta;
+				if (sig.opens) opened = true;
+				if (sig.ends && !nextCodeLineOpensBrace(lines, i)) { endIdx = i; break; }
+				// The line that closes a body wrapper at the indent of its declaration ends the block with it.
+				if (sig.closesWrapper && bodyIndent !== null && leadingWhitespace(line) < bodyIndent) { endIdx = i; break; }
+				// The line that closes a parameter list sets no body indent: the body starts after it.
+				closesSignature = !(sig.inWrapper || sig.closesWrapper);
+			} else {
+				depth += countBraces(line);
+				if (line.includes('{')) opened = true;
+			}
 			if (opened && depth <= 0) { endIdx = i; break; }
-			if (!opened && i > startIdx && line.trim() !== '') {
+			// The line that closes a braceless signature sets no body indent: the body starts after it.
+			if (!opened && !closesSignature && i > startIdx && line.trim() !== '') {
 				if (bodyIndent === null) {
 					bodyIndent = leadingWhitespace(line);
 				} else if (leadingWhitespace(line) < bodyIndent) {
@@ -1073,14 +1629,8 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 		}
 	}
 
-	// 2. Fallback: blank-line-delimited window around the anchor (±15 lines, snapped to blanks).
-	let s = anchorIdx;
-	const stopUp = Math.max(0, anchorIdx - 15);
-	while (s > stopUp && lines[s - 1] !== undefined && lines[s - 1].trim() !== '') s--;
-	let e = anchorIdx;
-	const stopDown = Math.min(lines.length - 1, anchorIdx + 15);
-	while (e < stopDown && lines[e + 1] !== undefined && lines[e + 1].trim() !== '') e++;
-	return { startIdx: s, endIdx: e };
+	// 2. Fallback: blank-line-delimited window around the anchor (still a passage, not a fragment).
+	return blankLineWindow(lines, anchorIdx);
 }
 
 /**
@@ -1309,7 +1859,7 @@ export function expandHitBlock(
 		while (rawChunkLines.length && rawChunkLines[rawChunkLines.length - 1].trim() === '') rawChunkLines.pop();
 		const spanStart = anchor;
 		const spanEnd = Math.min(lines.length - 1, spanStart + Math.max(0, rawChunkLines.length - 1));
-		const blockRange = computeBlockRange(lines, anchor);
+		const blockRange = computeBlockRange(lines, anchor, filePath);
 		if (!blockRange) return null;
 		const range = {
 			startIdx: Math.min(blockRange.startIdx, spanStart),
@@ -1340,6 +1890,7 @@ export function expandHitBlock(
 export type CodebaseSearchPhaseName =
 	| 'workspace_resolution'
 	| 'collection_resolution'
+	| 'git_ancestry'
 	| 'content_match_fallback'
 	| 'embedding'
 	| 'text_fallback'
@@ -1376,7 +1927,7 @@ export function codebaseSearchDeadlineMs(): number {
 export function buildDeadlineResponse(phase: CodebaseSearchPhaseName, deadlineMs: number): CallToolResult {
 	const mode = phase === 'embedding'
 		? 'embedding_timeout'
-		: phase === 'workspace_resolution' || phase === 'post_processing'
+		: phase === 'workspace_resolution' || phase === 'post_processing' || phase === 'git_ancestry'
 			? 'unknown'
 			: 'qdrant_backend_slow';
 	const hint = mode === 'qdrant_backend_slow'
@@ -1394,6 +1945,148 @@ export function buildDeadlineResponse(phase: CodebaseSearchPhaseName, deadlineMs
 				hint,
 				phase,
 				deadline_ms: deadlineMs,
+			}, null, 2)
+		}]
+	};
+}
+
+/** One root's hash ladder: every spelling probed at once, then the reader's selection among the ones that exist. */
+interface HashLadder {
+	variants: string[];
+	existing: VariantCandidate[];
+	unreachable: string[];
+	liveness: Map<string, { ratio: number; checked: number } | null> | null;
+	writers: Map<string, WsWriterSignal | null | undefined> | null;
+	selection: VariantSelection | null;
+}
+
+/**
+ * The reader's hash ladder for ONE root — the requested workspace, or (#5825)
+ * one of its git ancestors. Extracted from handleCodebaseSearchUnbounded so both
+ * are probed by the same code, and with no variant found plus a network failure
+ * the failure propagates (the outer catch classifies it qdrant_unreachable, never
+ * collection_not_found — #2636).
+ */
+async function probeHashLadder(qdrant: any, root: string): Promise<HashLadder> {
+	// #4352: every spelling of the same folder can own its own collection (one per
+	// seat that indexed it under that spelling), so stopping at the first variant
+	// that exists let the spelling of the argument pick the corpus: D:/Dev/… landed
+	// on a frozen 328k-point copy instead of the live 486k-point one. Probe all
+	// variants at once and serve the largest; a tie keeps the earlier spelling.
+	// #2609 q3 (2026-10-31): "largest" is only a proxy for "live" — it inverts when a
+	// stale spelling kept accumulating junk (see selectVariantCollection). Liveness
+	// now decides among the variants that exist; points rank the rest.
+	const variants = getWorkspaceCollectionVariants(root);
+	const probes = await Promise.allSettled(variants.map(async variant => {
+		const collectionInfo = await withTransportRetry<any>(() => qdrant.getCollection(variant));
+		if (collectionInfo.status === undefined) return null;
+		return { name: variant, points: ((collectionInfo as any)?.points_count ?? null) as number | null };
+	}));
+	const existing = probes.flatMap(p => (p.status === 'fulfilled' && p.value ? [p.value] : []));
+	// #2636: a 404 means "this variant doesn't exist"; a network/TLS error means the
+	// backend did not answer. With no variant found, propagate it so the outer catch
+	// classifies it as qdrant_unreachable (not collection_not_found); with one found,
+	// serve it and name the variants that could not be probed.
+	const unreachable = variants.filter((_, i) => {
+		const p = probes[i];
+		return p.status === 'rejected' && isNetworkErrorLike(p.reason);
+	});
+	if (existing.length === 0 && unreachable.length > 0) {
+		throw (probes.find(p => p.status === 'rejected' && isNetworkErrorLike(p.reason)) as PromiseRejectedResult).reason;
+	}
+	// #2609 q3: probe liveness of EVERY existing variant so the liveness preference
+	// (selectVariantCollection) can override #4352's points ranking. Each probe is
+	// one payload-only 200-point scroll, all in parallel under the same timeout, and
+	// only when ≥2 variants exist — the common single-collection case pays nothing.
+	// Probing a subset chosen by points was reviewed out (ms#1599, blocking hold 1):
+	// with ≥3 variants the top-2 by points are exactly the two the pathology inflates,
+	// so the live canonical is never measured while the response claims
+	// basis:'liveness'. There are only a handful of spellings — probe them all.
+	let liveness: HashLadder['liveness'] = null;
+	if (isContentMatchLivenessEnabled() && existing.length >= 2) {
+		const bounded = (p: Promise<{ dirs: Set<string>; paths: string[] } | null>) => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeout = new Promise<null>(r => {
+				timer = setTimeout(() => r(null), VARIANT_LIVENESS_PROBE_TIMEOUT_MS);
+			});
+			// clearTimeout on BOTH exits: the losing setTimeout of a Promise.race
+			// otherwise stays pending for the full bound on every search (review ms#1599).
+			return Promise.race([p, timeout])
+				.then(
+					v => { clearTimeout(timer); return v; },
+					() => { clearTimeout(timer); return null; });
+		};
+		const sigs = await Promise.all(existing.map(v => bounded(getCollectionSignature(qdrant, v.name))));
+		liveness = new Map();
+		existing.forEach((v, i) => {
+			const sig = sigs[i];
+			liveness!.set(v.name, sig ? estimateCollectionLiveness(sig.paths, root) : null);
+		});
+	}
+	// #4863: the writer signal is the freshness discriminator — a variant
+	// claimed by an RSM ws-writer sentinel is the corpus a refresh loop
+	// serves; a variant whose sentinel reads EMPTY is a frozen legacy
+	// corpus. Probed fail-open; the served collection's signal becomes
+	// the response's freshness field. selectVariantCollection stays pure:
+	// same call the probe module makes, one rule in one place.
+	let writers: HashLadder['writers'] = null;
+	if (isWriterSignalEnabled() && existing.length > 0) {
+		writers = new Map();
+		await Promise.all(existing.map(async v => {
+			writers!.set(v.name, await probeWsWriterSentinel(qdrant, v.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS }));
+		}));
+	}
+	return { variants, existing, unreachable, liveness, writers, selection: selectVariantCollection(existing, liveness, writers) };
+}
+
+/**
+ * #5875 (1): a workspace is a PATH, and the ws-* collection name is a hash of the
+ * ABSOLUTE path. A short name ("roo-extensions") hashed to a ws-* name that never
+ * existed; its on-disk signature was null (content-match could accept nothing);
+ * and the collection_not_found reply sent the reader to re-index. Refuse at once.
+ */
+export function isAbsoluteWorkspacePath(workspace: string): boolean {
+	const w = workspace.trim();
+	return isAbsolute(w) || /^[A-Za-z]:[\\/]/.test(w) || w.startsWith('\\\\');
+}
+
+/**
+ * #5875 (1): known local roots (MCP roots cache, WORKSPACE_PATH) whose last
+ * segment equals the short name the caller passed — offered as a suggestion.
+ */
+async function knownLocalRootsWithName(shortName: string): Promise<string[]> {
+	try {
+		// A call with no explicit workspace populates the MCP roots cache when the
+		// client answers listRoots(); a client without roots throws — caught below.
+		await resolveWorkspace();
+	} catch {
+		/* no roots, no env — nothing to suggest */
+	}
+	const known = [
+		...getCachedRoots(),
+		...(process.env.WORKSPACE_PATH ? [process.env.WORKSPACE_PATH] : []),
+	];
+	const wanted = shortName.trim().toLowerCase();
+	return [...new Set(known)].filter(root => {
+		const last = root.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop();
+		return last !== undefined && last.toLowerCase() === wanted;
+	});
+}
+
+async function buildNonAbsoluteWorkspaceRefusal(workspace: string): Promise<CallToolResult> {
+	const matching = await knownLocalRootsWithName(workspace);
+	return {
+		isError: true,
+		content: [{
+			type: 'text',
+			text: JSON.stringify({
+				status: 'workspace_not_absolute',
+				message: `workspace "${workspace}" is not an absolute path — no search was run. The collection name is a hash of the absolute path, so a short name or relative path can never resolve a collection.`,
+				hint: matching.length > 0
+					? `Pass the absolute path. Known local root(s) with this name: ${matching.map(r => `"${r}"`).join(', ')}.`
+					: 'Pass the absolute path of the workspace, e.g. "D:/Dev/roo-extensions" or "/home/user/roo-extensions".',
+				known_matching_roots: matching,
+				workspace,
 			}, null, 2)
 		}]
 	};
@@ -1461,15 +2154,29 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		};
 	}
 
+	// #5875 (1): refuse a short name / relative path before hashing it — the
+	// collection name is a hash of the absolute path, no signature can be read on
+	// disk for a relative name, and collection_not_found would send the reader to
+	// re-index instead of naming the one thing to fix.
+	if (!isAbsoluteWorkspacePath(workspace)) {
+		return await buildNonAbsoluteWorkspaceRefusal(workspace);
+	}
+
 	// Limiter le nombre de résultats
 	const effectiveLimit = Math.min(Math.max(1, limit), MAX_LIMIT);
 	const effectiveMinScore = Math.max(0, Math.min(1, min_score));
 	// tests-rank-reranking (po-2024 c.194, GO ai-01 c.197): over-fetch a candidate pool so post-retrieval re-ranking (test-file malus +
 	// per-file diversification, see block near result formatting) has headroom to work with.
 	// Without this, capping a noisy file at 2 chunks would just shrink recall — there would be
-	// no lower-ranked hits from other files to backfill the freed slots. 3× the requested limit
-	// (capped at MAX_LIMIT) is enough cross-file headroom; the HNSW cost (hnsw_ef) is unchanged.
-	const fetchLimit = Math.min(effectiveLimit * 3, MAX_LIMIT);
+	// no lower-ranked hits from other files to backfill the freed slots. The lot was 3× the
+	// requested limit capped at MAX_LIMIT; the HNSW cost (hnsw_ef) is unchanged.
+	// #5493: directory_prefix is a post-filter on filePath (ws-* points have no
+	// pathSegments), so the Qdrant candidate pool is over-sampled when it is set —
+	// queryLimit is computed once the main corpus's own restriction is known (#5825:
+	// an ancestor's collection is restricted to the requested root's subtree first).
+	const prefixSegments = directory_prefix ? directoryPrefixSegments(directory_prefix) : [];
+	// #5820 (PR 1): the lot no longer follows the page — see CANDIDATE_LOT.
+	const fetchLimit = prefixSegments.length > 0 ? CANDIDATE_LOT_WITH_PREFIX : CANDIDATE_LOT;
 
 	// #4880: the cache entry THIS call served its resolution from (null when the
 	// resolution was fresh). If the collection turns out to be gone (404), the entry
@@ -1481,14 +2188,19 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		phase.current = 'collection_resolution';
 		// 1. Calculer les variantes possibles du nom de collection
 		const primaryCollectionName = getWorkspaceCollectionName(workspace);
-		const collectionVariants = getWorkspaceCollectionVariants(workspace);
 
 		// 2. Trouver la collection existante (essayer toutes les variantes)
 		const qdrant = getQdrantClient();
 		let collectionName = '';
-		// Tracks how the collection was resolved — 'hash' (normal) or 'content-match' (L1 fallback).
-		let collectionResolvedBy: 'hash' | 'content-match' = 'hash';
+		// Tracks how the collection was resolved — 'hash' (normal), 'content-match' (L1
+		// fallback), or 'git-ancestor' (#5825: the main worktree of this worktree, or
+		// the superproject of this submodule, owns the collection).
+		let collectionResolvedBy: 'hash' | 'content-match' | 'git-ancestor' = 'hash';
 		let contentMatchDetails: ContentMatchDetails | undefined;
+		// #5825: the git ancestor whose collection serves this request — set when the
+		// requested root's own ladder AND cache both miss and an ancestor resolves.
+		let ancestorResolution: AncestorResolution | undefined;
+		let gitAncestors: GitAncestor[] = [];
 		// points_count of the hash-matched collection (if any). Used to detect the
 		// "collection exists but is empty" blind-spot: the hash resolves to a real
 		// collection that was never populated (e.g. the indexer hashed a different path
@@ -1497,74 +2209,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// populated collection; web1/po-2026 get 0 from an empty one matched by hash.)
 		let hashMatchedPointsCount: number | null = null;
 
-		// #4352: every spelling of the same folder can own its own collection (one per
-		// seat that indexed it under that spelling), so stopping at the first variant
-		// that exists let the spelling of the argument pick the corpus: D:/Dev/… landed
-		// on a frozen 328k-point copy instead of the live 486k-point one. Probe all
-		// variants at once and serve the largest; a tie keeps the earlier spelling.
-		// #2609 q3 (2026-10-31): "largest" is only a proxy for "live" — it inverts when a
-		// stale spelling kept accumulating junk (see selectVariantCollection). Liveness
-		// now decides among the variants that exist; points rank the rest.
-		const variantProbes = await Promise.allSettled(collectionVariants.map(async variant => {
-			const collectionInfo = await withTransportRetry(() => qdrant.getCollection(variant));
-			if (collectionInfo.status === undefined) return null;
-			return { name: variant, points: ((collectionInfo as any)?.points_count ?? null) as number | null };
-		}));
-		const existingVariants = variantProbes.flatMap(p => (p.status === 'fulfilled' && p.value ? [p.value] : []));
-		// #2636: a 404 means "this variant doesn't exist"; a network/TLS error means the
-		// backend did not answer. With no variant found, propagate it so the outer catch
-		// classifies it as qdrant_unreachable (not collection_not_found); with one found,
-		// serve it and name the variants that could not be probed.
-		const unreachableVariants = collectionVariants.filter((_, i) => {
-			const p = variantProbes[i];
-			return p.status === 'rejected' && isNetworkErrorLike(p.reason);
-		});
-		if (existingVariants.length === 0 && unreachableVariants.length > 0) {
-			throw (variantProbes.find(p => p.status === 'rejected' && isNetworkErrorLike(p.reason)) as PromiseRejectedResult).reason;
-		}
-		// #2609 q3: probe liveness of EVERY existing variant so the liveness preference
-		// (selectVariantCollection) can override #4352's points ranking. Each probe is
-		// one payload-only 200-point scroll, all in parallel under the same timeout, and
-		// only when ≥2 variants exist — the common single-collection case pays nothing.
-		// Probing a subset chosen by points was reviewed out (ms#1599, blocking hold 1):
-		// with ≥3 variants the top-2 by points are exactly the two the pathology inflates,
-		// so the live canonical is never measured while the response claims
-		// basis:'liveness'. There are only a handful of spellings — probe them all.
-		let variantLiveness: Map<string, { ratio: number; checked: number } | null> | null = null;
-		if (isContentMatchLivenessEnabled() && existingVariants.length >= 2) {
-			const bounded = (p: Promise<{ dirs: Set<string>; paths: string[] } | null>) => {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const timeout = new Promise<null>(r => {
-					timer = setTimeout(() => r(null), VARIANT_LIVENESS_PROBE_TIMEOUT_MS);
-				});
-				// clearTimeout on BOTH exits: the losing setTimeout of a Promise.race
-				// otherwise stays pending for the full bound on every search (review ms#1599).
-				return Promise.race([p, timeout])
-					.then(
-						v => { clearTimeout(timer); return v; },
-						() => { clearTimeout(timer); return null; });
-			};
-			const sigs = await Promise.all(existingVariants.map(v => bounded(getCollectionSignature(qdrant, v.name))));
-			variantLiveness = new Map();
-			existingVariants.forEach((v, i) => {
-				const sig = sigs[i];
-				variantLiveness!.set(v.name, sig ? estimateCollectionLiveness(sig.paths, workspace) : null);
-			});
-		}
-		// #4863: the writer signal is the freshness discriminator — a variant
-		// claimed by an RSM ws-writer sentinel is the corpus a refresh loop
-		// serves; a variant whose sentinel reads EMPTY is a frozen legacy
-		// corpus. Probed fail-open; the served collection's signal becomes
-		// the response's freshness field. selectVariantCollection stays pure:
-		// same call the probe module makes, one rule in one place.
-		let writerSignals: Map<string, WsWriterSignal | null | undefined> | null = null;
-		if (isWriterSignalEnabled() && existingVariants.length > 0) {
-			writerSignals = new Map();
-			await Promise.all(existingVariants.map(async v => {
-				writerSignals!.set(v.name, await probeWsWriterSentinel(qdrant, v.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS }));
-			}));
-		}
-		const variantSelection = selectVariantCollection(existingVariants, variantLiveness, writerSignals);
+		// The requested root's ladder (probeHashLadder: #4352 / #2609 q3 / #4863).
+		const requestedLadder = await probeHashLadder(qdrant, workspace);
+		const collectionVariants = requestedLadder.variants;
+		// The ladder the RESPONSE describes: the requested root's, or the ancestor's
+		// that ended up serving (#5825).
+		let existingVariants = requestedLadder.existing;
+		let unreachableVariants = requestedLadder.unreachable;
+		let variantLiveness = requestedLadder.liveness;
+		let writerSignals = requestedLadder.writers;
+		let variantSelection = requestedLadder.selection;
 		if (variantSelection) {
 			collectionName = variantSelection.candidate.name;
 			hashMatchedPointsCount = variantSelection.candidate.points;
@@ -1602,7 +2256,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			const cachedResolution = readContentMatchCache(contentMatchKey);
 			if (cachedResolution) {
 				collectionName = cachedResolution.name;
-				collectionResolvedBy = 'content-match';
+				collectionResolvedBy = cachedResolution.ancestor ? 'git-ancestor' : 'content-match';
+				// #5825: a remembered ancestor resolution — the redirect is restored with the name.
+				ancestorResolution = cachedResolution.ancestor;
 				// #4880 + #4863: the RESOLUTION is cached, the FRESHNESS verdict is
 				// not. The ws-writer sentinel says WHO refreshes the corpus — a
 				// remembered verdict would report a stale freshness for the whole
@@ -1610,10 +2266,52 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// One bounded retrieve re-reads it; the sweep is what we skip.
 				const cachedWriter = isWriterSignalEnabled()
 					? await probeWsWriterSentinel(qdrant, cachedResolution.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS })
-					: cachedResolution.details.writer;
-				contentMatchDetails = { ...cachedResolution.details, writer: cachedWriter, cached: true };
+					: cachedResolution.details?.writer;
+				if (cachedResolution.details) contentMatchDetails = { ...cachedResolution.details, writer: cachedWriter, cached: true };
+				if (cachedResolution.ancestor) {
+					// The ancestor's ladder is not re-run either: its one served variant
+					// carries the re-read sentinel to the response's freshness field.
+					writerSignals = new Map([[collectionName, cachedWriter]]);
+					existingVariants = [{ name: collectionName, points: null }];
+				}
 				// Remembered so a 404 on the cached collection drops the entry.
 				contentMatchCacheEntry = { key: contentMatchKey, name: cachedResolution.name };
+			}
+		}
+		// #5825: a git FACT before any heuristic. A linked worktree has the main
+		// worktree of the same repository; a submodule has the superproject that
+		// lists it — whose ws-writer population already carries its files. Their
+		// ladders are precise and cheap (a few git forks, one getCollection per
+		// spelling), so they run before the requested root's content-match sweep,
+		// nearest ancestor first. Measured on the #5564 corpus: 5 of 66 searches
+		// answered collection_not_found for a worktree of mcps/internal and for
+		// mcps/internal itself while the main clone held every target.
+		if (!collectionName) {
+			phase.current = 'git_ancestry';
+			gitAncestors = await listGitAncestors(workspace, { deadlineAt: phase.deadlineAt });
+			for (const ancestor of gitAncestors) {
+				const ladder = await probeHashLadder(qdrant, ancestor.root);
+				const served = ladder.selection?.candidate;
+				// An EMPTY ladder hit is no more a corpus than for the requested root: the
+				// ancestor's content-match below may still find the populated twin.
+				if (!served || served.points === 0) continue;
+				collectionName = served.name;
+				collectionResolvedBy = 'git-ancestor';
+				ancestorResolution = {
+					root: ancestor.root,
+					relation: ancestor.relation,
+					pathPrefix: ancestor.pathPrefix,
+					via: ancestor.via,
+					servedBy: 'hash',
+				};
+				// The response describes the collection it serves: the ancestor's ladder stands in.
+				existingVariants = ladder.existing;
+				unreachableVariants = ladder.unreachable;
+				variantLiveness = ladder.liveness;
+				writerSignals = ladder.writers;
+				variantSelection = ladder.selection;
+				writeContentMatchCache(contentMatchKey, collectionName, undefined, ancestorResolution);
+				break;
 			}
 		}
 		if (!collectionName) {
@@ -1640,28 +2338,59 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// cold is SKIPPED, and the count says so (a miss caused by cold
 			// candidates must never read like "no collection matches").
 			const contentMatchStats = { unprobed_candidates: 0 };
-			const contentMatch = workspaceSignature
+			let contentMatch = workspaceSignature
 				? await findCollectionByContent(qdrant, candidates, workspaceSignature, workspace, contentMatchStats)
 				: null;
+			// #5825: the requested root's sweep missed — the SAME candidates are swept
+			// against each git ancestor's own top-level dirs, nearest first, stopping at
+			// the first strict match (a worktree of a submodule reaches its main
+			// worktree first, then the superproject whose population carries it).
+			let contentMatchAncestor: GitAncestor | undefined;
+			if (!contentMatch && gitAncestors.length > 0) {
+				phase.current = 'git_ancestry';
+				for (const ancestor of gitAncestors) {
+					const signature = getWorkspaceRootSignature(ancestor.root);
+					const match = signature
+						? await findCollectionByContent(qdrant, candidates, signature, ancestor.root, contentMatchStats)
+						: null;
+					if (match) {
+						contentMatch = match;
+						contentMatchAncestor = ancestor;
+						break;
+					}
+				}
+			}
 
 			if (contentMatch) {
 				// Strict content-match found — serve results from this collection.
 				collectionName = contentMatch.name;
-				collectionResolvedBy = 'content-match';
+				if (contentMatchAncestor) {
+					collectionResolvedBy = 'git-ancestor';
+					ancestorResolution = {
+						root: contentMatchAncestor.root,
+						relation: contentMatchAncestor.relation,
+						pathPrefix: contentMatchAncestor.pathPrefix,
+						via: contentMatchAncestor.via,
+						servedBy: 'content-match',
+					};
+				} else {
+					collectionResolvedBy = 'content-match';
+				}
 				// #2554/#2766: report BOTH metrics so observability shows how the match was
 				// made — Jaccard alone would hide that an inflated workspace matched via overlap.
 				// #2609 follow-up (ai-01, 2026-09-30): also NAME the criterion that accepted.
 				// A live probe read `jaccard: 0.167 < threshold 0.6` alongside
 				// resolved_by=content-match as self-contradictory — it isn't (the
 				// overlap/containment path accepted), but the reader had to re-derive the
-				// gate from source to know that. accepted_via says it in one field.
+				// gate from source to know that. accepted_via says it in one field — as
+				// the service computes it, a writer second chance included (#5443).
 				contentMatchDetails = {
 					jaccard: contentMatch.jaccard,
 					jaccard_threshold: CONTENT_MATCH_MIN_JACCARD,
 					overlap: contentMatch.overlap,
 					overlap_threshold: CONTENT_MATCH_MIN_OVERLAP,
 					shared_discriminant_dirs: contentMatch.sharedDiscriminants,
-					accepted_via: contentMatch.jaccard >= CONTENT_MATCH_MIN_JACCARD ? 'jaccard' : 'overlap',
+					accepted_via: contentMatch.accepted_via,
 					// #2609 grain 3: what selected the served collection among accepted
 					// candidates — liveness (share of sampled paths alive under this
 					// workspace) or structural score — plus the winner's liveness numbers.
@@ -1684,7 +2413,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// live collection may be the skipped one, and caching would pin a
 				// stale twin for the whole TTL. The next search re-sweeps instead.
 				if ((contentMatch.unprobed_candidates ?? 0) === 0) {
-					writeContentMatchCache(contentMatchKey, contentMatch.name, contentMatchDetails);
+					writeContentMatchCache(contentMatchKey, contentMatch.name, contentMatchDetails, ancestorResolution);
 				}
 			} else {
 				// No strict content-match → honest diagnostic. Enrich with the collection
@@ -1729,14 +2458,23 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					}
 				}
 
+				// #5825: name the git relationship instead of leaving a worktree or a
+				// submodule of an indexed repository read as "introuvable" — and say
+				// what was tried on each ancestor (its ladder, then its content-match).
+				const gitAncestryNote = gitAncestors.length > 0
+					? ` This checkout is a git ${gitAncestors[gitAncestors.length - 1].via.join(', itself a ')}; the ws-* collections of these ancestor checkout(s) were tried the same way (hash ladders, then content-match against their own top-level dirs) and none matched either (git_ancestors_tried).`
+					: '';
+
 				return {
 					isError: false,
 					content: [{
 						type: 'text',
 						text: JSON.stringify({
 							status: 'collection_not_found',
-							message: `No Qdrant collection matching workspace "${workspace}" (primary hash: ${primaryCollectionName}). ${collectionVariants.length} hash variants tried + content-based fallback over ${scannedCandidates} of ${candidates.length} ws-* collections, no strict match. Acceptance is: ≥1 shared discriminant dir AND (Jaccard ≥ ${CONTENT_MATCH_MIN_JACCARD} OR (overlap ≥ ${CONTENT_MATCH_MIN_OVERLAP} AND ≥2 shared discriminant dirs)).`,
-							hint: 'The workspace hash differs from what the indexer used AND no collection\'s indexed top-level dirs match yours strictly. Inspect the collection signatures below to identify yours, then re-index the workspace from Roo Code / Zoo Code on this machine, or report the path-format mismatch.',
+							message: `No Qdrant collection matching workspace "${workspace}" (primary hash: ${primaryCollectionName}). ${collectionVariants.length} hash variants tried + content-based fallback over ${scannedCandidates} of ${candidates.length} ws-* collections, no strict match. Acceptance is: ≥1 shared discriminant dir AND (Jaccard ≥ ${CONTENT_MATCH_MIN_JACCARD} OR (overlap ≥ ${CONTENT_MATCH_MIN_OVERLAP} AND ≥2 shared discriminant dirs)).${gitAncestryNote}`,
+							hint: gitAncestors.length > 0
+								? 'This checkout has no collection of its own and none of its git ancestors resolves one either. Index the ancestor checkout at the path listed in git_ancestors_tried (a search on that path then resolves by hash), or give this checkout its own collection: roosync_indexing(action:"index_code_ws", workspace:"<this path>", hash_path_prefix:"<absolute path as indexed>", bootstrap:true) — a dry run by default, read its report, then dry_run:false.'
+								: 'The workspace hash differs from what the indexer used AND no collection\'s indexed top-level dirs match yours strictly. Inspect the collection signatures below to identify yours, then re-index the workspace from Roo Code / Zoo Code on this machine, or report the path-format mismatch.',
 							tried_variants: collectionVariants,
 							primary_hash: primaryCollectionName,
 							hash_matched_empty: hashMatchedEmpty,
@@ -1754,6 +2492,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 							// miss, not a proof that no collection matches — without it the
 							// two read identically.
 							content_match_unprobed_candidates: contentMatchStats.unprobed_candidates,
+							// #5825: the git ancestors of this checkout (nearest first) — all tried.
+							git_ancestors_tried: gitAncestors.map(a => ({
+								root: a.root,
+								relation: a.relation,
+								path_prefix: a.pathPrefix,
+								via: a.via,
+							})),
 							collection_signatures: signatureSamples,
 							existing_collections: collectionDiagnostics,
 							fallback_list_tried: true,
@@ -1768,6 +2513,18 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			}
 		}
 
+		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. The main
+		// corpus is restricted to the requested root's subtree (servedPrefixSegments),
+		// on top of any caller prefix; both over-sample the Qdrant candidate pool.
+		const servedPrefixSegments = ancestorResolution ? directoryPrefixSegments(ancestorResolution.pathPrefix) : [];
+		const mainPrefixSegments = [...servedPrefixSegments, ...prefixSegments];
+		const queryLimit = mainPrefixSegments.length > 0
+			? Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP)
+			: fetchLimit;
+		// The checkout whose files the served collection indexes: the requested root,
+		// or (#5825) its ancestor — coverage and the re-index remedy name THAT path.
+		const servedRoot = ancestorResolution?.root ?? workspace;
+
 		// #2609 V2(c)(b): partial-collection detection at resolution time. A
 		// hash-matched but PARTIAL collection (V2(b): 883/5013, src/tools/roosync
 		// absent) is served as-is — the L1 fallback only fires on miss/empty. This
@@ -1775,9 +2532,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// instead of reading silence as coverage. Fail-open: no `coverage` block
 		// when the ratio is undecidable (scroll error, workspace not on disk).
 		// #4352: started here, read after the search (startCollectionCoverage).
-		const coverageCount = startCollectionCoverage(qdrant, collectionName, workspace);
+		const coverageCount = startCollectionCoverage(qdrant, collectionName, servedRoot);
 		// #4352 (a3): resolve the supplement collection now — the `git config` fork and
-		// the 5-minute cache lookup overlap the embedding call below.
+		// the 5-minute cache lookup overlap the embedding call below. Keyed on the
+		// REQUESTED root: a worktree shares its repository's remote, a submodule has
+		// its own — either way the supplement's paths are relative to the requested root.
 		const supplementProbe = startSupplementProbe(workspace);
 
 		// 3. Générer l'embedding de la requête (uses dedicated codebase embedding client)
@@ -1828,7 +2587,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// then attempt text fallback so the agent gets SOMETHING instead of a dead error.
 			recordCodebaseEmbeddingFailure(errorMsg);
 			phase.current = 'text_fallback';
-			const fallbackResult = await tryTextFallback(qdrant, collectionName, query, effectiveLimit, directory_prefix, workspace);
+			const fallbackResult = await tryTextFallback(qdrant, collectionName, query, effectiveLimit, directory_prefix, workspace, {
+				servedPrefixSegments,
+				redirect: ancestorResolution ? buildWorkspaceRedirect(workspace, collectionName, ancestorResolution) : undefined,
+			});
 			if (fallbackResult) {
 				return fallbackResult;
 			}
@@ -1842,8 +2604,14 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			throw tagged;
 		}
 
-		// 4. Construire le filtre si directory_prefix fourni
-		let filter: any = {
+		// 4. Filtre de base. #5493 : directory_prefix n'est PLUS traduit en
+		// `pathSegments.N` ici — les points ws-* écrits par runWsIndexWriter
+		// (toZooPointPayload, parité Zoo #4736) n'ont PAS de `pathSegments` : le
+		// filtre ANN ne matchait que le résidu d'un indexeur antérieur et la
+		// réponse sortait vide sans le dire. Le préfixe est appliqué plus bas sur
+		// le `filePath` normalisé de chaque candidat (segment par segment), la
+		// requête étant sur-échantillonnée (queryLimit).
+		const filter: any = {
 			must_not: [
 				{ key: 'type', match: { value: 'metadata' } },
 				// #1178: Exclude roo-code/ submodule (reference only)
@@ -1852,25 +2620,6 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				{ key: 'pathSegments.0', match: { value: 'i18n' } },
 			]
 		};
-
-		if (directory_prefix) {
-			// Normaliser le préfixe de répertoire
-			const normalizedPrefix = directory_prefix.replace(/\\/g, '/').replace(/^\.\//, '');
-			const segments = normalizedPrefix.split('/').filter(Boolean);
-
-			if (segments.length > 0) {
-				// Qdrant only indexes pathSegments.0 through pathSegments.4 (5 levels).
-				// Filtering on unindexed levels with HNSW approximate search returns 0 results
-				// because post-filter on ANN candidates eliminates everything.
-				// Cap at 5 segments to match the indexed depth. (#797)
-				const MAX_INDEXED_DEPTH = 5;
-				const cappedSegments = segments.slice(0, MAX_INDEXED_DEPTH);
-				filter.must = cappedSegments.map((segment, index) => ({
-					key: `pathSegments.${index}`,
-					match: { value: segment }
-				}));
-			}
-		}
 
 		// 5. Effectuer la recherche
 		// #2267: Use native Qdrant timeout (seconds) to prevent indefinite hangs.
@@ -1893,7 +2642,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			query: queryVector,
 			filter: filter,
 			score_threshold: effectiveMinScore,
-			limit: fetchLimit,
+			limit: queryLimit,
 			params: {
 				hnsw_ef: 256,
 				exact: false
@@ -1925,7 +2674,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// #4352: the coverage count started before the embedding, read within
 		// CODEBASE_COVERAGE_WAIT_MS; still running → reported as pending.
 		const coverageRead = await readCoverageWithin(coverageCount, parseInt(process.env.CODEBASE_COVERAGE_WAIT_MS || '1000', 10));
-		const coverage: CoverageInfo | null = coverageRead ?? null;
+		const coverage: CoverageInfo | null = coverageRead?.info ?? null;
 		const coveragePending = coverageRead === undefined;
 		// #4352: the blind spots ride in the cached coverage value; the response lifts them out.
 		const { not_indexed_by_design: blindSpots, ...coverageBlock } = coverage ?? ({} as CoverageInfo);
@@ -1937,13 +2686,155 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// workspace root, unmounted drive) and avoid silently returning 0 results.
 		const rawHits: any[] = (searchResults.points || [])
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk);
+		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. Keep
+		// the requested root's subtree only, and make its paths relative to the
+		// requested root, so every stage below (dead-path filter, block expansion,
+		// results) reads the checkout the caller named.
+		let ancestorOutsideFiltered = 0;
+		const mainHits: any[] = servedPrefixSegments.length === 0 ? rawHits : rawHits.flatMap((p: any) => {
+			const filePath = String(p.payload.filePath);
+			if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) {
+				ancestorOutsideFiltered++;
+				return [];
+			}
+			return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+		});
 		// #4352 (a3): supplement hits join the SAME pool — identical dead-path filter,
 		// identical maluses, identical per-file cap and dedup below. `__supplement`
 		// only labels the hit in the response; it never buys it rank.
 		const supplementPoints: any[] = (supplement.points || [])
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
 			.map((p: any) => ({ ...p, __supplement: true }));
-		const pooledHits: any[] = [...rawHits, ...supplementPoints];
+		const candidateHits: any[] = [...mainHits, ...supplementPoints];
+		// #5493: directory_prefix is enforced HERE, on the normalized filePath of
+		// every candidate (main + supplement) — never as a pathSegments ANN filter,
+		// since ws-* points carry no pathSegments. Counts feed
+		// directory_prefix_filter below so an emptied response says why.
+		let directoryPrefixFiltered = 0;
+		let pooledHits: any[] = candidateHits;
+		if (prefixSegments.length > 0) {
+			pooledHits = candidateHits.filter((p: any) => {
+				if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
+				directoryPrefixFiltered++;
+				return false;
+			});
+		}
+
+		// #5824: the prefix post-filter runs on a pool bounded by `queryLimit`
+		// (10 × limit, capped at PREFIX_OVERFETCH_CAP), so a prefix whose
+		// candidates sit below that bound reads as an empty corpus — measured 25/12
+		// 18:22Z: directory_prefix "docs", limit 6 -> queryLimit 60, 60/60
+		// candidates excluded, 0 result, status success. When the prefix emptied
+		// the pool, retry ONCE over the full over-fetch cap; nothing else changes
+		// path, so the retry runs on that case only.
+		let prefixRetry: { queryLimit: number; matched: number; filteredOut: number } | null = null;
+		let prefixRetryFailure: { limit: number; mode: string } | null = null;
+		let prefixRetrySkipped: { limit: number; remaining_ms: number; own_delay_ms: number } | null = null;
+		if (prefixSegments.length > 0 && pooledHits.length === 0 && directoryPrefixFiltered > 0 && queryLimit < PREFIX_OVERFETCH_CAP) {
+			const retryLimit = PREFIX_OVERFETCH_CAP;
+			// #5824 follow-up (ms#2477 review, P3-2): the widened query may take up to its
+			// own delay before the global deadline falls; started with less than that
+			// left, the deadline response would replace the first pool anyway - the
+			// answer the caller did not ask for. Not started, the first pool stays.
+			const retryOwnDelayMs = searchTimeoutSec * 1000;
+			const remainingMs = phase.deadlineAt !== undefined ? phase.deadlineAt - Date.now() : undefined;
+			if (remainingMs !== undefined && remainingMs < retryOwnDelayMs) {
+				prefixRetrySkipped = { limit: retryLimit, remaining_ms: remainingMs, own_delay_ms: retryOwnDelayMs };
+			} else {
+				// #5824 follow-up (ms#2477 review, P3-1): the widened query is a Qdrant
+				// query; a deadline that falls during it must name that phase.
+				phase.current = 'qdrant_query';
+				// The widened query is a best effort, not a second chance to fail: when it
+				// throws (a timeout over 500 candidates, a transport error), the answer
+				// stays the one the bounded first pool gave - 0 result and its warning -
+				// never the error of a retry the caller did not ask for.
+				try {
+					const retryResponse = await withTransportRetry(() => searchQdrant.query(collectionName, {
+						query: queryVector,
+						filter: filter,
+						score_threshold: effectiveMinScore,
+						limit: retryLimit,
+						params: {
+							hnsw_ef: 256,
+							exact: false
+						},
+						timeout: searchTimeoutSec,
+						with_payload: {
+							include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments']
+						}
+					}));
+					// Same two filters as the first pass, in the same order: payload shape,
+					// ancestor subtree (#5825), then the caller's prefix.
+					const retryMain: any[] = ((retryResponse.points || []) as any[])
+						.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
+						.flatMap((p: any) => {
+							if (servedPrefixSegments.length === 0) return [p];
+							const filePath = String(p.payload.filePath);
+							if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) return [];
+							return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+						});
+					let retryFiltered = 0;
+					const retryPooled = [...retryMain, ...supplementPoints].filter((p: any) => {
+						if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
+						retryFiltered++;
+						return false;
+					});
+					prefixRetry = { queryLimit: retryLimit, matched: retryPooled.length, filteredOut: retryFiltered };
+					pooledHits = retryPooled;
+					directoryPrefixFiltered = retryFiltered;
+				} catch (retryErr) {
+					// Mode only, for the response: the caller learns that the retry failed
+					// and its class in one word; the first pool remains the answer.
+					// #5824 follow-up (ms#2477 review, P3-2): the failure probe (the
+					// classifier's /healthz, then its light POST) is capped at 2 s; left
+					// the whole remaining budget it could outlast the deadline, and the
+					// deadline response would replace the first pool.
+					const probeCapMs = 2000;
+					const retryProbeBudgetMs = Math.max(0, Math.min(
+						phase.deadlineAt !== undefined ? phase.deadlineAt - Date.now() : probeCapMs,
+						probeCapMs));
+					let probeTimer: ReturnType<typeof setTimeout> | undefined;
+					const retryMode = await Promise.race([
+						classifySearchError(retryErr, 'codebase_search', retryProbeBudgetMs).then((c) => c.mode, () => 'unknown'),
+						new Promise<string>((resolve) => { probeTimer = setTimeout(() => resolve('unknown'), retryProbeBudgetMs); }),
+					]);
+					clearTimeout(probeTimer);
+					prefixRetryFailure = { limit: retryLimit, mode: retryMode };
+				} finally {
+					phase.current = 'post_processing';
+				}
+			}
+		}
+
+		// #5493 / #5824: the directory_prefix block of the response, computed on the
+		// FINAL pool (after the retry when one ran). A thin match (≤ 10 % of the
+		// pool, fewer than the requested limit) warns too: measured 25/12 18:22Z, a
+		// wrong server directory kept 1 candidate of 100 (`package.json`, 0.55) and
+		// the call read as a success with no warning.
+		const directoryPrefixReport: Record<string, unknown> = {};
+		if (prefixSegments.length > 0) {
+			const poolLimit = prefixRetry ? prefixRetry.queryLimit : queryLimit;
+			const poolTotal = pooledHits.length + directoryPrefixFiltered;
+			const prefixDirExists = isDirectoryPrefixOnDisk(prefixSegments, workspace);
+			const thinMatch = pooledHits.length > 0 && pooledHits.length < effectiveLimit
+				&& pooledHits.length * 10 <= poolTotal;
+			directoryPrefixReport.directory_prefix_filter = {
+				prefix: directory_prefix,
+				segments: prefixSegments,
+				applied: 'filePath',
+				query_limit: poolLimit,
+				...(prefixRetry ? { retried_from_query_limit: queryLimit } : {}),
+				...(prefixRetryFailure ? { retry_failed: prefixRetryFailure } : {}),
+				...(prefixRetrySkipped ? { retry_skipped: prefixRetrySkipped } : {}),
+				candidates_matched: pooledHits.length,
+				candidates_filtered_out: directoryPrefixFiltered,
+			};
+			if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}${prefixRetryFailure ? `; the widened retry over ${prefixRetryFailure.limit} candidate(s) failed (${prefixRetryFailure.mode}), result kept from the first pool` : ''}${prefixRetrySkipped ? `; the widened retry over ${prefixRetrySkipped.limit} candidate(s) was not started — ${prefixRetrySkipped.remaining_ms} ms left before the deadline, under its own ${prefixRetrySkipped.own_delay_ms} ms delay — result kept from the first pool` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
+			} else if (thinMatch) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' kept only ${pooledHits.length} of ${poolTotal} candidate(s) returned by Qdrant (${directoryPrefixFiltered} outside the prefix), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
+			}
+		}
 
 		const liveHits: any[] = [];
 		let deadPathsFiltered = 0;
@@ -1973,8 +2864,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// chunking lives in Roo Code (reference-only submodule); both correctives below are
 		// post-retrieval only, no submodule change.
 		//
-		// B — test-file malus: nudge test files down (×0.95) so a source chunk within ~0.047
-		//     of a test outranks it. Tests stay visible (degraded, not removed).
+		// B — test-file malus: nudge test files down (×0.85) so a source chunk scoring above
+		//     0.85 × a test's raw score outranks it. Tests stay visible (degraded, not removed).
+		//     #5820 (PR 1): ×0.95 until 2026-12-27 — measured 26/12 too gentle: the source of
+		//     p23 stayed 4th under three test files of its own at ×0.95, 1st at ×0.85.
 		// A — per-file diversification: a single noisy file can otherwise occupy most slots
 		//     (measured: task-indexer.test.ts = 5/8). Cap at 2 chunks/file, backfill by score.
 		// #3172 — fixture-file malus (×0.8): tests/fixtures/** captures embed source code as
@@ -1985,12 +2878,17 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// #2609 step 5(a) — tests/manual/: manual test scripts carry no .test./.spec.
 		//     suffix and no __tests__ dir, so they ranked as source. Same anchoring as
 		//     FIXTURE_FILE_RE below (start-of-path or after a separator, both OS slashes).
-		const TEST_FILE_RE = /[\\/]__tests__[\\/]|\.test\.|\.spec\.|(^|[\\/])tests[\\/]manual[\\/]/;
-		const TEST_FILE_MALUS = 0.95;
+		// #5820 (PR 1) — Python test files: pytest names them `test_*.py` / `*_test.py`; no
+		//     `.test.`/`.spec.` suffix and no `__tests__` dir, so they ranked as source.
+		//     Measured 26/12 on p4: three `scripts/testing/python/test_*.py` at full score
+		//     (0.68, 0.68, 0.68) filled the page of 3 above the organ the query asks for.
+		//     Same anchoring as tests/manual/ (start of path or after a separator).
+		const TEST_FILE_RE = /[\\/]__tests__[\\/]|\.test\.|\.spec\.|(^|[\\/])tests[\\/]manual[\\/]|(^|[\\/])test_[^\\/]*\.py$|(^|[\\/])[^\\/]*_test\.py$/;
+		const TEST_FILE_MALUS = 0.85;
 		const FIXTURE_FILE_RE = /(^|[\\/])tests[\\/]fixtures[\\/]/;
 		const FIXTURE_FILE_MALUS = 0.8;
 		// #2609 V2 — data/config-file malus (×0.75). V2 names three confusable classes —
-		//     "data / config / fixtures". Tests (×0.95) and fixtures (×0.8) were demoted;
+		//     "data / config / fixtures". Tests (×0.95 then) and fixtures (×0.8) were demoted;
 		//     data/config files were not, and they won. Measured po-2024 2026-09-21, query
 		//     `unified store Postgres join filters Qdrant semantic search results`: two
 		//     `roo-config/baselines/*.json` entries took ranks 1-2 at 0.8849 — ABOVE every
@@ -2027,7 +2925,18 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// chunk: the indexer drops nodes under MIN_BLOCK_CHARS=50 (roo-code
 		// parser.ts:180/226) and the const is 43 chars — "definition in top-3"
 		// can only mean the declaration site, on a corpus that holds the file.
-		const ARCHIVE_FILE_RE = /(^|[\\/])docs[\\/]archive[\\/]/;
+		// #5820 PR 2 (decision ai-01, 2026-12-27) — the class is a PATH SEGMENT, `archive` or
+		// `_archive`, wherever it sits. On roo-extensions (git ls-files, 27/12) `docs/archive/` is
+		// 65 tracked files; the same stale-by-design documents sit under the same name elsewhere —
+		// `scripts/_archive/` (77), `docs/_archive/` (29), `docs/roosync/archive/` (23),
+		// `docs/architecture/archive/` (21), `docs/suivi/archive/` (19), `docs/dev/*/archive/`
+		// (36), `docs/mcp/archive/` (5), `docs/audit/archive/` (3) — and were on the pages at full
+		// score as ordinary documents (PR 1 bench, §4). Segment-exact: `archive-configuration/` and
+		// `task-archiver/` are living directories, and the plural `archives/` is not in the class.
+		// The existing ×0.7, nothing new to tune. Measured (PR 2 bench): on 4 of the 13 probes
+		// an archived document left the page for a living one — golden 2, s3-recorded 3, s3-50 4, p1 3
+		// — and 1 of the 14 probe targets moved, the source hit of s3-50 from rank 8 to 7.
+		const ARCHIVE_FILE_RE = /(^|[\\/])_?archive[\\/]/;
 		const ARCHIVE_FILE_MALUS = 0.7;
 		// #2609 V2(a) — compiled-build malus (×0.7): `build-<hash>/` vintages and the
 		//     `build-out/` staging dir are compiled derivatives of the source — a
@@ -2137,7 +3046,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			})
 			// Re-apply min_score on the ADJUSTED (post-malus) score. Qdrant already filters on
 			// the RAW score (score_threshold above), but a test file at raw 0.71 passes a 0.70
-			// threshold, gets malussed to 0.6745, and would otherwise be returned — contradicting
+			// threshold, gets malussed to 0.6035, and would otherwise be returned — contradicting
 			// min_score_used. Filtering BEFORE the per-file cap ensures a threshold-eliminated hit
 			// doesn't consume a slot of its file (then get dropped, wasting the slot).
 			.filter(a => a.score >= effectiveMinScore);
@@ -2182,43 +3091,32 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// on stored lines cannot see it, so each hit's range is computed (expanded block
 		// when expansion applies, stored lines otherwise — the same predicate as render)
 		// and the merge runs on those ranges, BEFORE the cap, so the freed budget
-		// backfills with a distinct file instead of a near-duplicate echo. Bounded by
-		// the over-fetch pool (fetchLimit = 3 × limit), file reads cached per file.
-		const withRanges = adjusted.map((a: { point: any; score: number }) => {
-			const fp = String(a.point.payload.filePath || '');
-			const { isFixtureFile, isArchiveFile, isDataFile, isLocaleFile } = classifyFilePath(fp);
-			const expandable = !isFixtureFile && !isArchiveFile && !isDataFile && !isLocaleFile
-				&& BLOCK_EXPANSION_SOURCE_RE.test(fp)
-				&& typeof a.point.payload.startLine === 'number';
-			const expanded = expandable
-				? expandHitBlock(fp, a.point.payload.startLine, String(a.point.payload.codeChunk || ''), workspace, fileLinesCache)
-				: null;
-			const s = expanded ? expanded.startLine
-				: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
-			const e = expanded ? expanded.endLine
-				: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
-			return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null };
-		});
-		const { kept: windowDeduped, merged: overlappingChunksMerged } = dropOverlappingWindows(withRanges, mergeKeyOf);
-		const { kept: dedupedAdjusted, merged: identicalChunksMerged } = dropIdenticalChunks(windowDeduped, mergeKeyOf);
-		const perFileCount = new Map<string, number>();
-		const picked: { point: any; score: number; expanded: any }[] = [];
-		const leftovers: { point: any; score: number; expanded: any }[] = [];
-		for (const a of dedupedAdjusted) {
-			const fp = String(a.point.payload.filePath || '');
-			const capKey = capKeyOf(fp);
-			if ((perFileCount.get(capKey) || 0) < MAX_CHUNKS_PER_FILE) {
-				picked.push(a);
-				perFileCount.set(capKey, (perFileCount.get(capKey) || 0) + 1);
-			} else {
-				leftovers.push(a);
-			}
-		}
-		for (const a of leftovers) {
-			if (picked.length >= effectiveLimit) break;
-			picked.push(a);
-		}
-		const rankedHits = picked.slice(0, effectiveLimit);
+		// backfills with a distinct file instead of a near-duplicate echo.
+		// #5820 PR 2: not on the whole lot any more. With the fixed lot of 150 this pre-pass
+		// expanded every candidate — per call, medians of the 13-probe bench over pages of 3 to
+		// 50: 84 expansions, 41 files read and +36 ms on this stage (PR 1 bench).
+		// selectRankedHits walks the sorted pool in a prefix that stops once the page is full;
+		// the page is the one the whole-pool walk returns (its note; 78 of 78 measured calls,
+		// replayed on the same pool). PR 2 bench, same seat and collection, 195 paired calls:
+		// the stage reads 39 ms at PR 1 and 10 ms here — paired median -26 ms over the 5 pairs
+		// (-27, -25, -27, -26, -23) — for medians of 12 candidates examined, 9
+		// expanded, 6 files read. File reads cached per file.
+		const { ranked: rankedHits, overlappingMerged: overlappingChunksMerged, identicalMerged: identicalChunksMerged }
+			= selectRankedHits(adjusted, effectiveLimit, (a) => {
+				const fp = String(a.point.payload.filePath || '');
+				const { isFixtureFile, isArchiveFile, isDataFile, isLocaleFile } = classifyFilePath(fp);
+				const expandable = !isFixtureFile && !isArchiveFile && !isDataFile && !isLocaleFile
+					&& BLOCK_EXPANSION_SOURCE_RE.test(fp)
+					&& typeof a.point.payload.startLine === 'number';
+				const expanded = expandable
+					? expandHitBlock(fp, a.point.payload.startLine, String(a.point.payload.codeChunk || ''), workspace, fileLinesCache)
+					: null;
+				const s = expanded ? expanded.startLine
+					: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
+				const e = expanded ? expanded.endLine
+					: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
+				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null };
+			}, mergeKeyOf, capKeyOf, MAX_CHUNKS_PER_FILE);
 		let testFileMalusApplied = 0;
 		let fixtureMalusApplied = 0;
 		let dataFileMalusApplied = 0;
@@ -2316,6 +3214,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			? contentMatchDetails?.writer
 			: writerSignals?.get(collectionName);
 
+		// #5655: claimed is not fresh. The sentinel's `since` ages on every non-dry
+		// pass; older than WRITER_AGE_WARN_HOURS the response cites the writer and the
+		// age in hours, plus the exact call that refreshes the corpus.
+		const writerAgeMs = servedWriter ? writerPassAgeMs(servedWriter) : null;
+		const writerAgeHours = writerAgeMs !== null ? Math.floor(writerAgeMs / 3_600_000) : null;
+		const writerAgeStale = writerAgeMs !== null && writerAgeMs > WRITER_AGE_WARN_HOURS * 3_600_000;
+		const writerAgeWarning = servedWriter && writerAgeStale
+			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(servedRoot)}`
+			: undefined;
+
 		// 7. Construire la réponse
 		const writerProbed = collectionResolvedBy === 'content-match'
 			? isWriterSignalEnabled() && contentMatchDetails !== undefined
@@ -2325,10 +3233,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			query: query,
 			workspace: workspace,
 			workspace_source: workspaceSource,
+			// #5825: the collection served belongs to a git ANCESTOR of the requested
+			// checkout (its main worktree, or its superproject) — said here, with the
+			// restriction applied and the path convention of the results.
+			...(ancestorResolution ? { workspace_redirect: buildWorkspaceRedirect(workspace, collectionName, ancestorResolution) } : {}),
 			collection: collectionName,
 			// #2609/#2554 L1: how the collection was resolved. 'content-match' means the
 			// hash missed and we identified the right ws-* collection by its indexed
 			// top-level dirs vs the workspace's actual directory structure.
+			// 'git-ancestor' (#5825): a worktree's main worktree or a submodule's
+			// superproject owns the collection — see workspace_redirect.
 			collection_resolved_by: collectionResolvedBy,
 			// #4863: who refreshes the served corpus — read from its own ws-writer
 			// sentinel, never inferred from this seat's path spelling. The whole
@@ -2346,7 +3260,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				},
 			} : {}),
 			...(servedWriter === null ? {
-				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine.`,
+				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine: ${writerRemedy(servedRoot)}`,
+			} : writerAgeWarning ? {
+				// #5655: a claimed corpus can still be stale — the warning names the writer
+				// and the age of its last pass, and the call that refreshes it.
+				writer_warning: writerAgeWarning,
 			} : writerProbed && !servedWriter && existingVariants.length > 1 ? {
 				// #4863 closure criterion: 'undecidable' (sentinel probe failed on the served
 				// collection) with several variants must ALSO carry a human-readable warning —
@@ -2415,6 +3333,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			// #4352: the count is still running in the background; the next search reports it.
 			...(coveragePending ? { coverage_pending: true } : {}),
+			// #5641: no ratio, and why — a truncated or failed count is not a measurement.
+			...(coverageRead?.unmeasured ? { coverage_unmeasured: coverageRead.unmeasured } : {}),
 			// #2609 grain 3: the resolved collection itself is decaying — most of its
 			// sampled indexed paths no longer exist under this workspace. Its hits are
 			// dead paths no ranking can revive; only a re-index repairs.
@@ -2424,16 +3344,27 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			results_count: results.length,
 			min_score_used: effectiveMinScore,
+			// #5493 / #5824: what directory_prefix did — applied on filePath after
+			// retrieval (ws-* points carry no pathSegments), how many candidates it
+			// matched or eliminated, the pool the counts describe (after the #5824
+			// retry when one ran), and a warning when it emptied the pool or kept a
+			// thin share of it.
+			...(prefixSegments.length > 0 ? directoryPrefixReport : {}),
 			// #2609/#2554: dead-path filtering observability
+			// #5825: candidates the ancestor's collection returned from OUTSIDE the
+			// requested checkout's subtree — set aside before ranking, independently
+			// of the caller's prefix (which directory_prefix_filter reports).
+			...(ancestorOutsideFiltered > 0 ? { ancestor_outside_filtered: ancestorOutsideFiltered } : {}),
 			...(deadPathsFiltered > 0 ? { dead_paths_filtered: deadPathsFiltered } : {}),
 			// tests-rank-reranking: test-file re-ranking observability — how many returned hits had the
-			// ×0.95 malus applied (tests ranked above source by raw cosine; see block above).
+			// test-file malus applied (×0.85 since #5820, was ×0.95; see block above).
 			...(testFileMalusApplied > 0 ? { test_file_malus_applied: testFileMalusApplied } : {}),
 			// #3172: fixture-file malus observability — hits from tests/fixtures/** demoted ×0.8.
 			...(fixtureMalusApplied > 0 ? { fixture_malus_applied: fixtureMalusApplied } : {}),
 			// #2609 V2: data/config-file malus observability — hits from data/config files demoted ×0.75.
 			...(dataFileMalusApplied > 0 ? { data_file_malus_applied: dataFileMalusApplied } : {}),
-			// #3174 (defect 3): archive-file malus observability — hits from docs/archive/** demoted ×0.7.
+			// #3174 (defect 3), #5820 PR 2: archive-file malus observability — hits under a path
+			// segment `archive` or `_archive` demoted ×0.7.
 			...(archiveMalusApplied > 0 ? { archive_malus_applied: archiveMalusApplied } : {}),
 			// #2609 V2(a): compiled-build malus observability — hits from build(-<hash>)/** demoted ×0.7.
 			...(buildDirMalusApplied > 0 ? { build_dir_malus_applied: buildDirMalusApplied } : {}),
@@ -2453,10 +3384,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// stale indexed position in `stored_match_lines`.
 			...(staleAnchorsRelocated > 0 ? { stale_anchors_relocated: staleAnchorsRelocated } : {}),
 			// #2609 V2 follow-up: overlapping-window merge observability — same-file
-			// chunks whose line windows overlap (or abut ≤2 lines) were folded into the
-			// higher-scored window, freeing their slot(s) for a distinct file.
+			// chunks whose line windows overlap were folded into the higher-scored window,
+			// freeing their slot(s) for a distinct file. #5820 PR 2: counted over the
+			// candidates the pre-pass examined — it stops once the page is full
+			// (selectRankedHits), so echoes beyond a full page are not looked at, not counted.
 			...(overlappingChunksMerged > 0 ? { overlapping_chunks_merged: overlappingChunksMerged } : {}),
 			// #4352: same-file hits with identical chunk text, folded into the higher-scored one.
+			// Same scope as the counter above: the examined prefix of the sorted pool.
 			...(identicalChunksMerged > 0 ? { identical_chunks_merged: identicalChunksMerged } : {}),
 			...(allDead ? { warning: 'all hits resolved to dead paths — workspace root may be wrong or drive unmounted; returning raw results unfiltered' } : {}),
 			// #2609: the repair hint must match the store it names — dead-path vectors live in

@@ -16,6 +16,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Adressage par `index` et/ou `cell_id` ; les deux ensemble doivent désigner la même cellule
   - Résultat : écho de la cellule écrite (`index`, `id`, `previous_source`, `previous_source_truncated`, `previous_sha256`, `new_sha256`)
   - `dry_run=True` : valide l'adressage sans écrire (#4969)
+- `normalize_notebook_newlines` - Réécrire un notebook avec des fins de ligne LF, sans rien changer d'autre
+  - CRLF et CR seuls deviennent LF ; cellules, sorties et mise en page sont conservées à l'octet près
+  - Résultat : `rewritten`, `cr_before`, `cr_after` ; un chemin qui n'est pas un notebook `.ipynb` lisible est refusé et laissé intact (EPITA #3727 item 74, roo-extensions#5437)
 - **`read_cells`** 🆕 - **Outil consolidé** pour lire des cellules (remplace `read_cell`, `read_cells_range`, `list_notebook_cells`)
   - Mode `single` : Lire une cellule spécifique
   - Mode `range` : Lire une plage de cellules
@@ -26,6 +29,21 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Mode `outputs` : Analyse des sorties de toutes les cellules code
   - Mode `validate` : Validation nbformat + rapport de problèmes
   - Mode `full` : Combinaison de metadata + outputs + validate
+- `normalize_papermill_paths` - Réduire `metadata.papermill.input_path` / `output_path` au nom du fichier
+  - Seuls ces deux littéraux JSON sont remplacés : cellules, sorties (base64 compris) et fins de ligne sont réécrits à l'octet près
+  - Résultat : `changed`, `normalized` (clé -> nom), `skipped` (clé -> raison), `reason` quand rien n'a été réécrit
+- `set_notebook_kernelspec` - Remplacer le seul bloc `metadata.kernelspec` d'un notebook existant
+  - Le bloc devient exactement `display_name`, `language`, `name` (comme `create_notebook`) ; bloc absent : créé en tête de `metadata`
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté ou de mise en forme non reproductible
+  - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le bloc avant et après sans rien écrire (roo-extensions#5462)
+- `set_notebook_coursia_id` - Remplacer le seul membre `metadata.coursia.id` d'un notebook existant
+  - Le membre devient exactement `id` ; bloc `metadata.coursia` absent : créé en tête de `metadata` avec ce seul membre ; bloc présent sans `id` : `id` ajouté en tête du bloc. L'identifiant ne se tire pas ici
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté
+  - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le membre avant et après sans rien écrire (roo-extensions#5528)
+- `set_notebook_metadata` - Écrire des membres de `metadata` par chemin en points (`cost`, `papermill.output_path`, `execution_signature`, …)
+  - La valeur remplace le membre ; `null` le retire ; membre absent : ajouté en tête de son objet, objets parents absents créés ; la valeur s'écrit telle quelle, jamais calculée
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture : `kernelspec` et `coursia.id` (outils propres : le membre, ses sous-membres et l'objet `coursia` qui le contient — `coursia.autre` s'écrit), `set` vide, parent non objet, ambiguïté
+  - Résultat : `changed`, `would_change`, `created` (clés ajoutées), `before` / `after` par clé, `reason` ; `dry_run=True` n'écrit rien (roo-extensions#5714)
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)
 - `read_cell` ⚠️ DEPRECATED - Utiliser `read_cells(mode="single")` à la place
@@ -202,6 +220,28 @@ export JUPYTER_MCP_EXECUTION_TIMEOUT=120
 export JUPYTER_MCP_LOG_LEVEL=DEBUG
 export JUPYTER_MCP_MAX_KERNELS=5
 ```
+
+#### Démarrage d'un noyau lent
+
+`manage_kernel(action="start")` attend par défaut **30 s** que le noyau réponde (un noyau Rust
+`evcxr` à froid a été mesuré à 39,6 s). Cette attente se règle, par ordre de priorité :
+
+1. métadonnées du kernelspec (`kernel.json`) : `"metadata": {"kernel_start_timeout": 90}` — en
+   secondes, pour ce noyau seulement ;
+2. variable d'environnement du serveur : `PAPERMILL_MCP_KERNEL_START_TIMEOUT=90` — pour tous les noyaux ;
+3. sinon 30 s.
+
+Une valeur qui n'est pas un nombre de secondes positif et fini est ignorée (avertissement dans les
+journaux). Le plafond de durée de l'outil suit la valeur retenue : 120 s avec le réglage par défaut
+(30 s + 90 s de marge pour le lancement du processus et le nettoyage d'un démarrage échoué), la valeur
+retenue + 90 s au-delà.
+
+Allonger l'attente ne sert à rien si le noyau ne peut pas joindre son client : un noyau lancé dans
+une VM WSL en mode réseau `nat` n'atteint pas les ports de bouclage de l'hôte et ne répond jamais.
+
+Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
+`PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
+(activée par défaut), `PAPERMILL_MCP_KERNEL_LOG_DIR` choisit leur dossier.
 
 ### Utilisation avec un client MCP
 

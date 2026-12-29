@@ -33,7 +33,7 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
+import { hostname, tmpdir } from 'os';
 import {
   reconcileDashboardsFromGDrive,
   mainPassCadenceKey,
@@ -260,15 +260,14 @@ describe('#4596 — mirror writer verdict (read at call time)', () => {
     expect(reconcileLockMachineId()).toBe('ignored-host');
     expect(mainPassLockKey()).toBe('dashboard-reconcile-main-pass:ignored-host');
 
-    // Neither names anything: the answer is `unknown`, never "".
+    // Neither variable names anything, nor does the OS: `unknown`, never "".
     process.env.HOSTNAME = '  ';
-    expect(reconcileLockMachineId()).toBe('unknown');
-    expect(mainPassLockKey()).toBe('dashboard-reconcile-main-pass:unknown');
+    expect(reconcileLockMachineId('  ')).toBe('unknown');
 
     // Unset on both sides: same answer.
     delete process.env.COMPUTERNAME;
     delete process.env.HOSTNAME;
-    expect(reconcileLockMachineId()).toBe('unknown');
+    expect(reconcileLockMachineId('')).toBe('unknown');
 
     // The normal case is untouched: the hostname spelling, as it is.
     process.env.COMPUTERNAME = 'MYIA-PO-2024';
@@ -279,6 +278,28 @@ describe('#4596 — mirror writer verdict (read at call time)', () => {
     // the hostname, which is now a name and not an empty string.
     process.env.ROOSYNC_MACHINE_ID = '';
     expect(mirrorWriterMachineId()).toBe('MYIA-PO-2024');
+  });
+
+  test('a reduced environment names the machine through the OS — same row as its neighbours (#4850)', () => {
+    // The gateway of ai-01 (Python MCP SDK) hands its child neither variable:
+    // keyed on `unknown`, it ran its own series of complete passes.
+    delete process.env.ROOSYNC_MACHINE_ID;
+    delete process.env.COMPUTERNAME;
+    delete process.env.HOSTNAME;
+    // Windows: the OS name keeps the case typed at install time, COMPUTERNAME
+    // is its NetBIOS form — upper case, 15 characters at most.
+    expect(reconcileLockMachineId('MyIA-AI-01', 'win32')).toBe('MYIA-AI-01');
+    expect(reconcileLockMachineId('a-very-long-machine-name', 'win32')).toBe('A-VERY-LONG-MAC');
+    // Elsewhere the name is already the spelling of HOSTNAME.
+    expect(reconcileLockMachineId('a29e7f8c9e1a', 'linux')).toBe('a29e7f8c9e1a');
+
+    // The keys themselves, on the host that runs this test.
+    const own = reconcileLockMachineId();
+    expect(own.toLowerCase()).toBe(
+      (process.platform === 'win32' ? hostname().slice(0, 15) : hostname()).toLowerCase()
+    );
+    expect(mainPassLockKey()).toBe(`dashboard-reconcile-main-pass:${own}`);
+    expect(mainPassCadenceKey()).toBe(`dashboard-reconcile-main-pass-cadence:${own}`);
   });
 
   test('the default argument IS this seat — dashboardMirrorWriter and the identity share one source', () => {

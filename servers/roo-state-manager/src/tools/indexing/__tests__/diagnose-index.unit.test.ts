@@ -100,6 +100,11 @@ describe('diagnose-index.tool (unit tests)', () => {
 
 		// Reset env vars
 		process.env = { ...origEnv };
+		// #2485 — tests/setup-env.ts loads the seat's .env. A seat that pins
+		// QDRANT_SEARCH_TIMEOUT_MS (120 000 ms on po-2024) makes the aligned probe client
+		// abort at 125 000 ms, so the 35 000 ms assertion below read the seat's value.
+		// Cleared here; the last case pins the seat's shape.
+		delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
 		// Set default env vars for most tests
 		process.env.QDRANT_URL = 'https://qdrant.example.com';
 		process.env.QDRANT_API_KEY = 'test-key';
@@ -1785,6 +1790,21 @@ describe('diagnose-index.tool (unit tests)', () => {
 			// default QDRANT_SEARCH_TIMEOUT_MS=30000 → client abort 35 000 ms (ms#1892)
 			expect(qdrantClientRequests).toContainEqual({ timeoutMs: 35000 });
 			expect(mockQdrantClient.query).toHaveBeenCalledTimes(1);
+		});
+
+		it('follows a seat QDRANT_SEARCH_TIMEOUT_MS for the aligned client abort (#2485)', async () => {
+			// po-2024's .env pins 120 000 ms: the probe client aborts at 125 000 ms, while
+			// the server-side probe budget stays capped at 30 s (Math.min(raw, 30000)).
+			qdrantClientRequests.length = 0;
+			process.env.QDRANT_SEARCH_TIMEOUT_MS = '120000';
+			try {
+				await handleDiagnoseSemanticIndex(conversationCache);
+			} finally {
+				delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
+			}
+
+			expect(qdrantClientRequests).toContainEqual({ timeoutMs: 125000 });
+			expect(mockQdrantClient.query.mock.calls[0][1].timeout).toBe(30);
 		});
 
 		it('reports the measured elapsed time, not the server budget, when the probe expires', async () => {

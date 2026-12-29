@@ -44,9 +44,11 @@ describe('roosync_send_message - Validation', () => {
 
     // Mock de os pour getLocalMachineId() + tmpdir() used by logger
     // Inclure 'default' car send_message.ts utilise 'import os from "os"' (default import)
+    // #5789 — le logger écrit sous tmpdir() : '/tmp' désigne <lecteur>:\tmp sous Windows.
+    const realTmp = (await vi.importActual<typeof import('os')>('os')).tmpdir();
     const osMock = {
       hostname: vi.fn().mockReturnValue('test-machine'),
-      tmpdir: vi.fn().mockReturnValue('/tmp')
+      tmpdir: vi.fn().mockReturnValue(realTmp)
     };
     vi.doMock('os', () => ({ default: osMock, ...osMock }));
 

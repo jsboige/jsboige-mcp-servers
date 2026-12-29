@@ -259,6 +259,10 @@ def test_a_bom_payload_is_read(tmp_path):
       "addressed": ["x"]}, "addressed #0 is not an object"),
     ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}], "note": 3},
      "note must be a string"),
+    ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}], "known_differences": "SHA-256 en std"},
+     "known_differences must be a list"),
+    ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}], "known_differences": ["deux\nlignes"]},
+     "known_differences must be a list of one-line strings"),
 ])
 def test_an_invalid_payload_is_refused_with_its_cause(tmp_path, payload, needle):
     got, info = D.load_operator_cells(str(_payload(tmp_path, payload)))
@@ -268,6 +272,13 @@ def test_an_invalid_payload_is_refused_with_its_cause(tmp_path, payload, needle)
 def test_a_missing_payload_is_refused(tmp_path):
     got, info = D.load_operator_cells(str(tmp_path / "absent.json"))
     assert got is None and info["error"].startswith("unreadable")
+
+
+def test_only_an_applied_payload_adds_to_the_pair_file():
+    rec = {"operator_revisions": [
+        {"result": "applied", "known_differences": ["a", " b "]}, {"result": "applied", "known_differences": ["b"]},
+        {"result": "refused-unapplicable", "known_differences": ["c"]}, {"result": "applied"}]}
+    assert D.operator_known_differences(rec) == ["a", "b"] and D.operator_known_differences({}) == []
 
 
 # ---------------------------------------------------------------- the resume

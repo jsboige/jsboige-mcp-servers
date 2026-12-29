@@ -242,7 +242,6 @@ const BASELINE = new Set([
     'src/tools/roosync/__tests__/intercom-append.test.ts',
     'src/tools/roosync/__tests__/read-attachments-store-absent-pg.test.ts',
     'src/tools/roosync/__tests__/read-store-absent-pg.test.ts',
-    'src/utils/__tests__/cache-manager-disk.test.ts',
     'src/utils/__tests__/claude-storage-detector.coverage.test.ts',
     'src/utils/__tests__/claude-storage-detector.test.ts',
     'src/utils/__tests__/extension-paths.test.ts',

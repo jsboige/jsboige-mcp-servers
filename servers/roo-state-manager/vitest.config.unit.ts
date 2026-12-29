@@ -39,14 +39,11 @@ export default defineConfig({
       '**/build/**',
       '**/dist/**',
       '**/backups/**',
-      '**/_archives/**',
       '**/vitest-migration/backups/**',
       'vitest-migration/backups/**',
       // #2639 (13e passe, réactivations) : parent-child-validation,
       // skeleton-cache-reconstruction et workspace-filtering-diagnosis ne sont plus
       // exclus — verdict mesuré sous vitest.config.ci.ts (voir census 13e passe).
-      'tests/unit/services/roosync/FileLockManager.simple.test.ts',
-      'tests/unit/services/roosync/PresenceManager.integration.test.ts'
     ],
     setupFiles: ['./tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
     globalSetup: './tests/config/globalSetup.ts',

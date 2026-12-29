@@ -197,3 +197,18 @@ def test_the_wrapped_revise_verdict_of_an_outage_is_a_deferral(tmp_path):
     ramp = sched.state["ramp"]
     assert ramp["deferred"] == 1
     assert ramp["admission_failed"] == 0 and ramp["failed"] == 0
+
+
+def test_a_revision_refused_on_its_notebook_before_the_round_is_an_admission_failure():
+    """ms#2294 (21/12, review NanoClaw P2): the notebook refusals of a post-delivery
+    revision are decided at admission, before any kernel or model call -- the engine was
+    never asked. They were a run failure (one that holds the ramp) when they came after
+    the round; they are an admission failure now, like every refusal that costs the
+    engine nothing."""
+    for verdict in ("refused-pr-revision-notebook:delivered-unreadable",
+                    "refused-pr-revision-notebook:delivered-format",
+                    "refused-pr-revision-notebook:cell-count:delivered=5,pre-revision=4",
+                    "refused-pr-revision-notebook:revised-cell-out-of-range:9"):
+        assert S.failure_class(verdict) == "admission"
+    # a prefix, never a word the verdict merely contains
+    assert S.failure_class("x-refused-pr-revision-notebook:y") != "admission"

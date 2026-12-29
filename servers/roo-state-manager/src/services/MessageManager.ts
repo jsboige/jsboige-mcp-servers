@@ -45,7 +45,9 @@ import {
   planChannelInboxPage,
   readChannelMailboxFromPg,
   countChannelInboxFromPg,
+  countChannelUnreadPrioritiesFromPg,
   getChannelMessageFromPg,
+  lookupChannelMessageInPg,
   readWholeChannelFromPg,
   readChannelSweepRowsFromPg,
   mapRowToMessage,
@@ -63,6 +65,9 @@ import {
   destroyRooSyncMessageInStore,
   purgeArchivedChannelMessages,
 } from './unified-store/roosync-channel-write.js';
+// #5884 — où le message a réellement atterri (PG vs Drive seul), lu par
+// send/reply pour ne plus répondre un succès plat quand PG a refusé.
+import { noteChannelMessageStorageOutcome } from './unified-store/channel-storage-outcome.js';
 // #3292 — periodic GDrive→PG reconcile: heals the dual-write loss classes
 // (hard kill, PG outage, machine state regression) that block #3151 Phase B.
 import {
@@ -325,6 +330,15 @@ export interface MessageListItem {
   
   /** Aperçu des premiers caractères du corps */
   preview: string;
+
+  /**
+   * Message armé pour l'autodestruction (#5819). Absent quand le message ne
+   * porte pas l'option — la liste de `read.ts` le rend alors `null`.
+   */
+  auto_destruct?: boolean;
+
+  /** Horodatage ISO-8601 de destruction (#5819). Absent tant que le message vit. */
+  destroyed_at?: string;
 }
 
 /**
@@ -335,7 +349,7 @@ export interface MessageListItem {
  * would depend on which path happened to fill the cache.
  */
 function toInboxListItem(message: Message): MessageListItem {
-  return {
+  const item: MessageListItem = {
     id: message.id,
     from: message.from,
     to: message.to,
@@ -345,6 +359,11 @@ function toInboxListItem(message: Message): MessageListItem {
     status: message.status,
     preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
   };
+  // #5819 : les deux marques d'autodestruction voyagent avec la ligne de liste
+  // (avant ce correctif, `read.ts` les lisait sur une ligne qui ne les portait pas).
+  if (message.auto_destruct !== undefined) item.auto_destruct = message.auto_destruct;
+  if (message.destroyed_at !== undefined) item.destroyed_at = message.destroyed_at;
+  return item;
 }
 
 /**
@@ -585,6 +604,7 @@ export class MessageManager {
 
   /** Auto-archive daemon timer (#809 — prevents inbox unbounded growth) */
   private autoArchiveTimer: NodeJS.Timeout | null = null;
+  private autoArchiveFirstRun: NodeJS.Timeout | null = null;
   /**
    * Daemon config + last run (#3292) — surfaced by getAutoArchiveStatus() so the
    * fleet can VERIFY the rotation is running. The "nothing schedules the
@@ -603,6 +623,7 @@ export class MessageManager {
    * archive daemon off.
    */
   private channelReconcileTimer: NodeJS.Timeout | null = null;
+  private channelReconcileFirstRun: NodeJS.Timeout | null = null;
   private channelReconcileConfig: { intervalHours: number; lookbackDays: number } | null = null;
   private channelReconcileLastRun: { at: string; result?: ChannelReconcileResult; error?: string } | null = null;
 
@@ -878,16 +899,8 @@ export class MessageManager {
   private addToCache(message: Message): void {
     this.inboxFullCache.set(message.id, message);
     if (this.inboxCache) {
-      const listItem: MessageListItem = {
-        id: message.id,
-        from: message.from,
-        to: message.to,
-        subject: message.subject,
-        priority: message.priority,
-        timestamp: message.timestamp,
-        status: message.status,
-        preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
-      };
+      // Même projection que le rebuild complet (toInboxListItem, #5819).
+      const listItem: MessageListItem = toInboxListItem(message);
       // Insert in sorted position (most recent first)
       const insertIdx = this.inboxCache.findIndex(
         item => new Date(message.timestamp).getTime() >= new Date(item.timestamp).getTime()
@@ -910,16 +923,9 @@ export class MessageManager {
     if (this.inboxCache) {
       const idx = this.inboxCache.findIndex(item => item.id === messageId);
       if (idx !== -1) {
-        this.inboxCache[idx] = {
-          id: message.id,
-          from: message.from,
-          to: message.to,
-          subject: message.subject,
-          priority: message.priority,
-          timestamp: message.timestamp,
-          status: message.status,
-          preview: message.body.substring(0, 100) + (message.body.length > 100 ? '...' : '')
-        };
+        // Même projection que le rebuild complet : destroyMessage (#5819) doit
+        // faire apparaître `destroyed_at` dans la liste servie depuis le cache.
+        this.inboxCache[idx] = toInboxListItem(message);
       }
     }
   }
@@ -1035,7 +1041,47 @@ export class MessageManager {
     if (this.inboxCache !== null && !(opts?.deep && this.inboxCachePartial)) {
       return { items: this.inboxCache, full: this.inboxFullCache };
     }
-    return rebuild;
+    if (!opts?.deep) return rebuild;
+    const first = await rebuild;
+    if (!this.inboxCachePartial) return first;
+    // #5897 — the awaited pass left the slice in place: it DEFERRED on the host
+    // G: scan lock (a neighbour scan holds it) or merged a truncated read. The
+    // deep caller asked for the whole pool, not the slice: wait for the lock
+    // and scan again. ONE rebuild budget for the whole read, counted from its
+    // start: a second full budget after a truncated pass would reach the 120 s
+    // tool timeout, and the caller would get an error instead of the slice.
+    return this.completeDeepInboxPool(files, first, now + this.rebuildBudgetMs);
+  }
+
+  /**
+   * #5897 — finish a deep read whose awaited pass left the cold-start slice in
+   * place (the host G: scan lock was held by a neighbour scan, so the pass
+   * DEFERRED and returned the slice; or it merged a truncated read). Retries
+   * the rebuild while it waits for the lock, until `deadline`: a deep caller
+   * waits for the full pool instead of being handed the slice.
+   *
+   * @param deadline End of the rebuild budget of the WHOLE deep read, first
+   *   pass included (epoch ms).
+   * @private
+   */
+  private async completeDeepInboxPool(
+    files: string[],
+    first: { items: MessageListItem[]; full: Map<string, Message> },
+    deadline: number
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+    let result = first;
+    while (this.inboxCachePartial && Date.now() < deadline) {
+      // Let any in-flight pass settle first: its cleanup clears the slot before
+      // this await resumes (the settle chain is attached at creation), so the
+      // new pass is never deduped into the deferred one.
+      if (this.inboxRebuildInFlight) await this.inboxRebuildInFlight.catch(() => undefined);
+      if (Date.now() >= deadline) break;
+      result = await this.startInboxRebuild(files, { waitForLockMs: deadline - Date.now(), deadlineAt: deadline });
+      // The lock answers "busy" at once, without waiting, when its file cannot be
+      // created at all: pause, so that this loop never spins until the deadline.
+      if (this.inboxCachePartial) await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return result;
   }
 
   /**
@@ -1098,18 +1144,23 @@ export class MessageManager {
    *
    * @private
    */
-  private startInboxRebuild(files: string[]): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+  private startInboxRebuild(
+    files: string[],
+    opts?: { waitForLockMs?: number; deadlineAt?: number }
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
     if (this.inboxRebuildInFlight) {
       return this.inboxRebuildInFlight;
     }
-    const pass = this.rebuildInboxCache(files);
+    const pass = this.rebuildInboxCache(files, opts);
     this.inboxRebuildInFlight = pass;
     // Settle a DERIVED chain, never `pass` itself: a background refresh that
     // rejects with nobody awaiting it is an unhandled rejection, which takes the
     // process down. Callers awaiting `pass` still observe the original rejection.
+    // `finally` (a reaction on `pass`, registered here, before any caller's
+    // await) clears the slot BEFORE the waiting caller resumes (#5897).
     void pass
-      .catch(err => { logger.error('Inbox cache rebuild failed', err); })
-      .then(() => { if (this.inboxRebuildInFlight === pass) this.inboxRebuildInFlight = null; });
+      .finally(() => { if (this.inboxRebuildInFlight === pass) this.inboxRebuildInFlight = null; })
+      .catch(err => { logger.error('Inbox cache rebuild failed', err); });
     return pass;
   }
 
@@ -1119,13 +1170,16 @@ export class MessageManager {
    *
    * @private
    */
-  private async rebuildInboxCache(files: string[]): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+  private async rebuildInboxCache(
+    files: string[],
+    opts?: { waitForLockMs?: number; deadlineAt?: number }
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
     // #4131 B16 — at most ONE RSM process per host scans the G: pool. Without
     // this, every process on the host rebuilds at once and the concurrent
     // reads stall on the same DriveFS (74 live processes on ai-01, 22-23/10).
     // Host-LOCAL lock (os.tmpdir), never the PG dashboard lock: these scans
     // run precisely when PG is not answering.
-    const releaseScanLock = await acquireGdriveScanLock('inbox-pool');
+    const releaseScanLock = await acquireGdriveScanLock('inbox-pool', opts?.waitForLockMs ? { waitMs: opts.waitForLockMs } : undefined);
     if (!releaseScanLock) {
       // Another process on this host is scanning. The lock is a THROTTLE on
       // concurrent G: scans, never a gate on correctness: handing back an empty
@@ -1163,10 +1217,10 @@ export class MessageManager {
       // there is nothing else to serve. One foreground caller cannot storm
       // DriveFS, and the background/reconcile passes stay serialized by the lock.
       logger.warn('Inbox rebuild proceeding WITHOUT the host scan lock — no cache to serve (#4131 B16)');
-      return await this.rebuildInboxCacheLocked(files);
+      return await this.rebuildInboxCacheLocked(files, opts?.deadlineAt);
     }
     try {
-      return await this.rebuildInboxCacheLocked(files);
+      return await this.rebuildInboxCacheLocked(files, opts?.deadlineAt);
     } finally {
       await releaseScanLock().catch(() => { /* release is best-effort; staleness covers a failure */ });
     }
@@ -1178,7 +1232,10 @@ export class MessageManager {
    *
    * @private
    */
-  private async rebuildInboxCacheLocked(files: string[]): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+  private async rebuildInboxCacheLocked(
+    files: string[],
+    deadlineAt?: number
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
     const now = Date.now();
 
     // Skip files that failed a recent read (negative cache): a cloud-only GDrive
@@ -1198,7 +1255,9 @@ export class MessageManager {
 
     logger.info(`Building inbox cache (${readableFiles.length} files${skippedCount ? `, ${skippedCount} skipped (negative cache)` : ''}, concurrency=${MessageManager.READ_CONCURRENCY})`);
 
-    const deadline = now + this.rebuildBudgetMs;
+    // #5897 — a waiting deep caller passes the deadline it is already bounded
+    // by, so lock wait + parse together stay within one rebuild budget.
+    const deadline = deadlineAt ?? now + this.rebuildBudgetMs;
     const { items, full, truncated } = await this.parseInboxFiles(readableFiles, deadline);
 
     if (truncated && this.inboxCache !== null) {
@@ -1587,7 +1646,7 @@ export class MessageManager {
           { messageId: candidate }
         );
       }
-      const existing = await this.getMessage(candidate);
+      const existing = await this.getMessage(candidate, undefined, 'read', { outgoingKey: true });
       if (existing) {
         if (existing.from === from) {
           logger.info('[#3654] sendMessage absorbé — messageId explicite déjà persisté', {
@@ -1632,10 +1691,17 @@ export class MessageManager {
       // insertRooSyncMessagePrimary returns false on PG failure, falling
       // through to the file path below — the send is never lost as long as
       // the file path can still be written: see the lazy mkdir just below.
-      if (isChannelPgPrimary() && await insertRooSyncMessagePrimary(message)) {
-        this.addToCache(message);
-        logger.info(`Message sent (PG primary): ${message.id}`);
-        return message;
+      if (isChannelPgPrimary()) {
+        if (await insertRooSyncMessagePrimary(message)) {
+          noteChannelMessageStorageOutcome(message, 'pg');
+          this.addToCache(message);
+          logger.info(`Message sent (PG primary): ${message.id}`);
+          return message;
+        }
+        // #5884 — PG-primaire armé et l'insert a été REFUSÉ : le message ne
+        // vivra que dans les fichiers GDrive. La trace voyage avec l'objet
+        // rendu pour que send/reply cessent de répondre un succès plat.
+        noteChannelMessageStorageOutcome(message, 'drive-only');
       }
 
       // #4596 (review follow-up): on a PG-primary seat the constructor no
@@ -2069,6 +2135,95 @@ export class MessageManager {
   }
 
   /**
+   * #5431 volet 2 (a) — the UNREAD priority breakdown of the local mailbox.
+   *
+   * The background tick asks for it every minute: the notification footer
+   * needs the unread count and the URGENT/HIGH counts. It used to read 1,000
+   * unread rows per tick to derive them — a cost proportional to the backlog,
+   * and above 1,000 unread a LOWER bound rather than the truth. One aggregate
+   * row answers all three, next to the 50-row page the tick reads for the
+   * notification diff.
+   *
+   * @returns `{ unread, urgent, high }`, or null when neither PG nor the cache
+   *   can answer — the caller then falls back to the page's own numbers.
+   * @throws `SharedStoreInaccessibleError` on a PG-primary host whose in-memory
+   *   inbox cache is not warm and whose PG cannot answer (#4131 B16: failing
+   *   closed, no GDrive fan-out). The caller catches it and keeps the page's
+   *   own numbers.
+   */
+  async getUnreadPriorityCounts(
+    machineId: string,
+    workspaceId?: string,
+    deep?: boolean
+  ): Promise<{ unread: number; urgent: number; high: number } | null> {
+    const pgReader = getChannelPgReader();
+    if (pgReader) {
+      if (isChannelPgPrimary() && channelPgBreakerOpen()) {
+        if (this.routeChannelPgUnavailable('inbox priority count', 'breaker-open') === 'cache-stale') {
+          return this.countUnreadPrioritiesInCache(this.inboxCache!, this.inboxFullCache, machineId, workspaceId);
+        }
+      } else {
+        const startedAt = Date.now();
+        const pgCounts = await countChannelUnreadPrioritiesFromPg(pgReader, machineId, workspaceId);
+        if (pgCounts !== null) {
+          noteChannelPgReadSuccess();
+          // The line the 24 h reading of the background tick counts (#5431
+          // closure): one per tick, with its duration — the page read logs
+          // its own.
+          logger.info(
+            `[channel-pg] unread priority counts served from PG in ${Date.now() - startedAt}ms ` +
+            `(${pgCounts.unread} unread, ${pgCounts.urgent} URGENT, ${pgCounts.high} HIGH)`
+          );
+          return pgCounts;
+        }
+        noteChannelPgReadFailure();
+        if (this.routeChannelPgUnavailable('inbox priority count', 'pg-failed') === 'cache-stale') {
+          return this.countUnreadPrioritiesInCache(this.inboxCache!, this.inboxFullCache, machineId, workspaceId);
+        }
+        logger.warn('[channel-pg] PG mailbox priority count failed — falling back to GDrive');
+      }
+    }
+
+    const { items, full } = await this.ensureInboxCache({ deep });
+    return this.countUnreadPrioritiesInCache(items, full, machineId, workspaceId);
+  }
+
+  /**
+   * The UNREAD priority breakdown from a cache snapshot (#5431 volet 2 (a)).
+   *
+   * Same snapshot, same recipient and status rules as `countInboxCacheFor`:
+   * a partial cache yields a partial count, and the footer says so (the
+   * "tranche récente du cache" scope note).
+   */
+  private countUnreadPrioritiesInCache(
+    items: MessageListItem[],
+    full: Map<string, Message>,
+    machineId: string,
+    workspaceId: string | undefined
+  ): { unread: number; urgent: number; high: number } {
+    let unread = 0;
+    let urgent = 0;
+    let high = 0;
+
+    for (const item of items) {
+      const fullMsg = full.get(item.id);
+      if (!fullMsg) continue;
+      if (!matchesRecipient(fullMsg.to, machineId, workspaceId)) continue;
+
+      const perReader = perReaderStatus(fullMsg, machineId, workspaceId);
+      const isUnreadForMachine =
+        perReader !== null ? perReader === 'unread' : fullMsg.status === 'unread';
+      if (!isUnreadForMachine) continue;
+
+      unread++;
+      if (fullMsg.priority === 'URGENT') urgent++;
+      else if (fullMsg.priority === 'HIGH') high++;
+    }
+
+    return { unread, urgent, high };
+  }
+
+  /**
    * #2287 access verdict shared by the PG and GDrive paths of `getMessage`:
    * `'full'` if the caller is the recipient (workspace-aware) or the sender.
    * No callerId → `'full'` (backward compat, matches the original behavior).
@@ -2132,6 +2287,11 @@ export class MessageManager {
    *   workspace. `'archive'` = idem, plus la MACHINE du caller quand la moitié
    *   workspace de l'adresse ne se résout à rien (#4131 G-A, B8) — un message
    *   que personne ne peut archiver ne quitte jamais le store.
+   * @param options.outgoingKey L'id est la clé d'idempotence d'un message qui
+   *   PART, pas un message à lire (roo-extensions#5782). Sous PG primaire,
+   *   « absent de PG » est alors une réponse complète : aucun chemin G: n'est
+   *   lu, et un id déjà pris par un autre expéditeur est rendu tel quel,
+   *   puisque l'appelant compare `from`. PG muet → chemin habituel.
    * @returns Le message complet ou null si introuvable
    * @throws MessageManagerError ACCESS_DENIED si le message existe mais est adressé
    *   à un autre machine:workspace que celui du caller (po-2024)
@@ -2139,9 +2299,23 @@ export class MessageManager {
   async getMessage(
     messageId: string,
     callerId?: string,
-    accessScope: MessageAccessScope = 'read'
+    accessScope: MessageAccessScope = 'read',
+    options: { outgoingKey?: boolean } = {}
   ): Promise<Message | null> {
     logger.info(`Getting message: ${messageId}`);
+
+    if (options.outgoingKey && isChannelPgPrimary()) {
+      const keyReader = getChannelPgReader();
+      if (keyReader) {
+        const lookup = await lookupChannelMessageInPg(keyReader, messageId);
+        if (lookup.status === 'found') {
+          // #5884 pt1 — absorbé DEPUIS PostgreSQL : le message est dans le magasin.
+          noteChannelMessageStorageOutcome(lookup.message, 'pg');
+          return lookup.message;
+        }
+        if (lookup.status === 'absent') return null;
+      }
+    }
 
     // #3151 Phase B — PG-primary lookup. null = PG unavailable OR unknown id;
     // both fall through to the GDrive paths (a miss is a miss on either side).
@@ -2249,7 +2423,15 @@ export class MessageManager {
           throw this.accessDeniedError(messageId, message, callerId!);
         }
 
-        return applyAccessVerdict(message, verdict);
+        // #5884 pt1 — lookup d'idempotence sous PG primaire : ce message vient
+        // du FICHIER (PG n'a pas répondu, sinon `lookup` aurait tranché plus
+        // haut). Le rejeu d'un envoi drive-only porte le même avertissement
+        // que la première tentative.
+        const granted = applyAccessVerdict(message, verdict);
+        if (options.outgoingKey && isChannelPgPrimary()) {
+          noteChannelMessageStorageOutcome(granted, 'drive-only');
+        }
+        return granted;
       } catch (error) {
         // po-2024: the access-denied throw above is a protocol error, not a
         // filesystem error — never swallow it into "try the next path".
@@ -2299,7 +2481,12 @@ export class MessageManager {
         throw this.accessDeniedError(messageId, cached, callerId!);
       }
       // Return cached message with archived status so callers treat it as processed
-      return { ...applyAccessVerdict(cached, verdict), status: 'archived' as const };
+      const cachedCopy = { ...applyAccessVerdict(cached, verdict), status: 'archived' as const };
+      // #5884 pt1 — même règle que le retour fichier ci-dessus : copie hors PG.
+      if (options.outgoingKey && isChannelPgPrimary()) {
+        noteChannelMessageStorageOutcome(cachedCopy, 'drive-only');
+      }
+      return cachedCopy;
     }
 
     return null;
@@ -3698,7 +3885,7 @@ export class MessageManager {
     };
 
     // Initial run after 30s — let server boot handshake complete first
-    setTimeout(() => { void runOnce(); }, 30_000);
+    this.autoArchiveFirstRun = setTimeout(() => { void runOnce(); }, 30_000);
 
     // Then every intervalHours
     this.autoArchiveTimer = setInterval(() => { void runOnce(); }, intervalHours * 3600 * 1000);
@@ -3710,6 +3897,9 @@ export class MessageManager {
    */
   stopAutoArchiveDaemon(): void {
     if (this.autoArchiveTimer !== null) {
+      // The first pass too: a stopped daemon must not run once more.
+      if (this.autoArchiveFirstRun !== null) clearTimeout(this.autoArchiveFirstRun);
+      this.autoArchiveFirstRun = null;
       clearInterval(this.autoArchiveTimer);
       this.autoArchiveTimer = null;
       logger.info('[AutoArchive] Daemon stopped');
@@ -3776,9 +3966,12 @@ export class MessageManager {
           messagesRoot: this.messagesPath,
           lookbackDays,
           // #4131 B16 — do not open the undated pool while this process's
-          // inbox cache is still hydrating (or absent: under PG_PRIMARY the
-          // G: cache never builds, so undated healing is a non-primary job).
-          inboxHydrated: this.inboxCache !== null && !this.inboxCachePartial,
+          // inbox cache is still hydrating: the opens would compete with that
+          // rebuild. Under PG_PRIMARY (the default) the G: cache is not built,
+          // so there is nothing to wait for: waiting anyway left every message
+          // sent during a PG outage with an undated id as a file its recipient
+          // never saw (roo-extensions#5639).
+          inboxHydrated: isChannelPgPrimary() || (this.inboxCache !== null && !this.inboxCachePartial),
         });
         this.channelReconcileLastRun = { at, result };
         if (result.status === 'ok' && result.reconciled > 0) {
@@ -3797,7 +3990,7 @@ export class MessageManager {
     };
 
     // Initial run after 60s — staggered vs the archive daemon's 30s first pass
-    setTimeout(() => { void runOnce(); }, 60_000);
+    this.channelReconcileFirstRun = setTimeout(() => { void runOnce(); }, 60_000);
 
     this.channelReconcileTimer = setInterval(() => { void runOnce(); }, intervalHours * 3600 * 1000);
     logger.info(`[ChannelReconcile] Daemon started (interval=${intervalHours}h, lookback=${lookbackDays}d)`);
@@ -3808,6 +4001,8 @@ export class MessageManager {
    */
   stopChannelReconcileDaemon(): void {
     if (this.channelReconcileTimer !== null) {
+      if (this.channelReconcileFirstRun !== null) clearTimeout(this.channelReconcileFirstRun);
+      this.channelReconcileFirstRun = null;
       clearInterval(this.channelReconcileTimer);
       this.channelReconcileTimer = null;
       logger.info('[ChannelReconcile] Daemon stopped');

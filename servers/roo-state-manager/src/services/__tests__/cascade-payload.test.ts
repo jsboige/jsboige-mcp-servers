@@ -76,13 +76,24 @@ describe('cascade payload #4427 — parseCascadeCanon (fixture dorée = canon li
         ]);
     });
 
-    test('un scalaire n\'atteint QUE le step 0 (splitSteps filtre les vides) — pas de diffusion', () => {
+    test('un scalaire n\'atteint QUE le step 0 — pas de diffusion', () => {
         // La NOTE du canon live est un scalaire : le runtime l'applique au step 0
         // seulement. La diffusion à tous les barreaux était une invention.
         const sonnet = goldenPayload().roles.SONNET;
         expect(sonnet.steps.map(s => s.note)).toEqual([
             'pas de thinking, raisonne en clair', undefined, undefined, undefined, undefined,
         ]);
+    });
+
+    test('NOTE est POSITIONNELLE (`splitStepNotes`) : une case vide garde son barreau', () => {
+        const parse = (note: string) => parseCascadeCanon(`SONNET = a@1 > b@2 > c@3\n   NOTE = ${note}`);
+        const notes = (note: string) => parse(note).payload?.roles.SONNET.steps.map(s => s.note);
+        expect(notes('un > > trois')).toEqual(['un', undefined, 'trois']);
+        expect(notes('> deux >')).toEqual([undefined, 'deux', undefined]);
+        expect(notes('>>')).toEqual([undefined, undefined, undefined]);
+        // `> deux` ne couvre ni la chaîne ni un scalaire : refusé. Filtrer la case
+        // vide posait « deux » sur le barreau 0, sans le dire.
+        expect(parse('> deux').errors).toEqual(['rôle SONNET : NOTE a 2 entrées pour 3 barreaux']);
     });
 
     test('le marqueur `>>>>` collé ne crée pas de barreaux fantômes, et RESET vide ne pose aucune date', () => {
@@ -738,5 +749,42 @@ describe('cascade payload #1957 — parité masquage / refus des 44 formes mesur
             expect(masked(text), `masquage — ${label}`).toBe(false);
             expect(refused(text), `refus — ${label}`).toBe(false);
         }
+    });
+
+    test('#5700 — quoted JSON secret names masked by the publication layer are refused here too', () => {
+        const forms = [
+            '{"api_key": "abcd1234efgh"}',
+            '{"api_key":"abcd1234efgh"}',
+            "{'api_key': 'abcd1234efgh'}",
+            '{\\"api_key\\": \\"abcd1234efgh\\"}',
+        ];
+        for (const text of forms) {
+            expect(masked(text), `masquage — ${text}`).toBe(true);
+            expect(refused(text), `refus — ${text}`).toBe(true);
+        }
+    });
+
+    test('#5700 — la valeur ENTIÈRE est refusée, whatever it holds (rows of the review)', () => {
+        const forms = [
+            '{"api_key": "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}',
+            '{"token": "123456789:AAFakeFakeFakeFakeFake"}',
+            '{"password": "p@ssw0rd-1234"}',
+            '{"password": "abcd1234!efgh"}',
+            '{"private_key": "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA\\n-----END-----"}',
+            '{\\"password\\": \\"p@ss\\\\\\"w0rd-1234\\"}',
+        ];
+        for (const text of forms) {
+            expect(masked(text), `masquage — ${text}`).toBe(true);
+            expect(refused(text), `refus — ${text}`).toBe(true);
+        }
+    });
+
+    test('#5700 — a URL path is not a secret; a URL that carries a password still is', () => {
+        const path = '{"url": "docs/harness/readme.md"}';
+        expect(masked(path), 'masquage — un chemin d\'URL').toBe(false);
+        expect(refused(path), 'refus — un chemin d\'URL').toBe(false);
+        const creds = '{"url": "https://user:invented-pass@host/db"}';
+        expect(masked(creds), 'masquage — des identifiants dans une URL').toBe(true);
+        expect(refused(creds), 'refus — des identifiants dans une URL').toBe(true);
     });
 });

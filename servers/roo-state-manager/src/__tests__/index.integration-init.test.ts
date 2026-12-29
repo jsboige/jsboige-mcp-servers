@@ -120,6 +120,12 @@ vi.mock('../services/MessageManager.js', () => ({
     getMessageManager: vi.fn(() => ({ startAutoArchiveDaemon: vi.fn(), startChannelReconcileDaemon: vi.fn() })),
 }));
 
+// #5327: the real lock takes a machine-wide kernel name; these tests check the wiring only.
+vi.mock('../services/seat-daemon-lock.js', () => ({
+    getSeatDaemonState: vi.fn(),
+    startSeatDaemon: vi.fn((_daemon: string, _store: unknown, work: { start: () => void }) => { work.start(); }),
+}));
+
 // RooSync preload mock
 vi.mock('../services/lazy-roosync.js', () => ({
     getRooSyncService: vi.fn(),
@@ -405,6 +411,17 @@ describe('#3292 — auto-archive daemon must not be hostage to notifications', (
         const startAutoArchiveDaemon = await daemonStartMock();
 
         const instance = new RooStateManagerServer();
+        await (instance as any).initializeAsync();
+
+        expect(startAutoArchiveDaemon).toHaveBeenCalledTimes(1);
+    });
+
+    test('a retried initialization asks for the daemon once (#5327)', async () => {
+        process.env.ROOSYNC_SHARED_PATH = 'X:\\tmp';
+        const startAutoArchiveDaemon = await daemonStartMock();
+
+        const instance = new RooStateManagerServer();
+        await (instance as any).initializeAsync();
         await (instance as any).initializeAsync();
 
         expect(startAutoArchiveDaemon).toHaveBeenCalledTimes(1);

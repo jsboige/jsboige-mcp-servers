@@ -12,7 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Literal
 
-from ..core.jupyter_manager import JupyterManager, ExecutionResult, ExecutionOutput
+from ..core.jupyter_manager import (
+    DEFAULT_KERNEL_START_TIMEOUT,
+    JupyterManager,
+    ExecutionResult,
+    ExecutionOutput,
+)
 from ..config import MCPConfig
 
 logger = logging.getLogger(__name__)
@@ -67,6 +72,22 @@ class KernelService:
         except Exception as e:
             logger.error(f"Error listing kernels: {e}")
             raise
+
+    def kernel_start_timeout(self, kernel_name: str) -> float:
+        """
+        Handshake wait resolved for this kernel, in seconds (#5458).
+
+        Never raises: manage_kernel sizes its transport cap from it, and an
+        unknown kernelspec must still reach the real start error.
+        """
+        try:
+            return self.jupyter_manager._kernel_start_timeout(kernel_name)
+        except Exception as e:
+            logger.warning(
+                f"#5458 could not resolve the kernel start timeout for "
+                f"'{kernel_name}': {e}"
+            )
+            return DEFAULT_KERNEL_START_TIMEOUT
 
     async def start_kernel(
         self, kernel_name: str = "python3", working_dir: Optional[str] = None

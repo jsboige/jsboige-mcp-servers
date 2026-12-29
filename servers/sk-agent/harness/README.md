@@ -4,7 +4,7 @@
      Source of truth is THIS tree since the 22/11 cutover (#4781): fix bugs here. The
      jsboige/vllm copy is frozen at the SHA above: never re-copy it over this tree. -->
 
-# Harness — nb_coder + nb_audit
+# Harness — nb_coder + nb_audit + unit_tests
 
 Deterministic harnesses that extend sk-agent: they drive the local model through
 `call_agent` (stdio MCP) over a **fresh conversation per grain**, so a work unit can never
@@ -45,13 +45,14 @@ of one harness was the mistake this cutover ends.
 | `nb_audit/register_hourly.ps1` | registers the hourly task, **generates** the invisible VBS launcher outside the tree |
 | `nb_audit/auditor_system_prompt.md` | system prompt of the `notebook-auditor` agent |
 | `nb_audit/agent_entry.example.json` | sanitized example of the sk-agent config entries these tools need |
+| `unit_tests/` | unit tests written by a small model and kept by execution, behind the `unit_tests_workflow` tool — see [`unit_tests/README.md`](unit_tests/README.md) |
 
 ## Notebook enumeration
 
 `nb_coder/nb_coder_spec.py enumerate --repo <checkout>` reads notebooks without modifying them.
 This entry point also implements `classify` and `draft`. U0 is the whole repository; U2 restricts Python notebooks
 to directories containing a C# kernelspec notebook. Language comes exclusively from `metadata.kernelspec.language`. A twin
-is either the `python:` field of a first-level fiche in `scripts/notebook_tools/twin_pairs.d/`
+is either the `python:` field of a fiche in `scripts/notebook_tools/twin_pairs.d/`, at any depth,
 or a sibling named `<stem>-CSharp.ipynb` (the `-Python` suffix is removed first). The
 registry reader accepts block-style mappings with simple quoted or plain values; flow-style
 mappings are ignored. `--no-registry-rule` disables the registry leg. `--ref <sha>` reads
@@ -106,7 +107,9 @@ The indicative archetypes are `exemple résolu`, `exercice`, `préambule`, `calc
 
 `date` is the lane's measurement date for dated clauses; without it the UTC committer date attests the tree, not a PR census. `readme_defer` requires `date`. Cite the resolved commit, not a moving `main`.
 
-`draft --repo <checkout> --reference [--ref <commit>]` defaults to the pinned commit, refuses `--entry` and `--out` by name (exit 1) rather than ignore them, and emits one JSON line. The pin is computed by the code it pins; a second seat must run the control and report `actual` on ms#1927; that consumer reading is not yet obtained.
+`draft --repo <checkout> --reference [--ref <commit>]` defaults to the pinned commit, refuses `--entry` and `--out` by name (exit 1) rather than ignore them, and emits one JSON line. The pin is computed by the code it pins; a second seat must run the control and report `actual` on ms#1927, which that seat did on 2026-12-28.
+
+`DRAFT_REFERENCE` carries two hashes and they move together (#2506): `page_sha256` is the page the pinned commit yields, `composer_sha256` is the fingerprint of the sources that write it (`nb_coder_blank_spec.py` and `render_draft`, line endings aside). The JSON line reports both, so a mismatch says whether the page moved or the composer did. No CI job holds a CoursIA checkout, so the control cannot run there: `test_nb_coder_spec_draft.py` compares the fingerprint instead, and a composer change without a re-measurement turns that test red. Re-measure on a checkout that holds the pinned commit, then set both hashes together.
 
 Exit 0 means a page or reference `ok`/`skipped`; 1 means an input refusal (entry, source, malformed notebook, `--out` path) or reference `mismatch`; 2 means a git read failure, and its line names the Git operation (the sub-command, or `registry fiche batch`). That includes the registry batch: a fiche missing from the object store, a truncated or non-blob frame, a fiche that is not valid UTF-8, or a batch that reports its own failure. A failed listing is never read as an empty registry; an absent registry directory is one. Exit 1 never prints a traceback; exit 2 never prints a command line, the checkout path or a raw Git line. `--out` is written atomically: the page lands in a temporary file beside the target and is `os.replace`d into place, so a failure mid-write leaves an existing target intact.
 

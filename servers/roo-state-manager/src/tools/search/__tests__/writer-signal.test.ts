@@ -72,7 +72,11 @@ import {
 
 const CANONICAL = 'ws-d2ffdbaa832aed16';
 const LEGACY = 'ws-59e7574de63c6e62';
-const WEB1 = { writer: 'myia-web1:roo-extensions', since: '2026-11-21T00:00:00.000Z' };
+// #5655: `since` is the time of the last writer pass (rewritten at every non-dry
+// pass), and a claimed corpus older than 48 h now carries an age warning. WEB1 is
+// the FRESH claimed corpus (last pass 1 h ago); STALE is the aged one (72 h).
+const WEB1 = { writer: 'myia-web1:roo-extensions', since: new Date(Date.now() - 3_600_000).toISOString() };
+const STALE = { writer: 'myia-ai-01:roo-extensions', since: new Date(Date.now() - 72 * 3_600_000).toISOString() };
 
 beforeEach(() => {
 	vi.clearAllMocks();
@@ -267,6 +271,45 @@ describe('handleCodebaseSearch — #4863 response contract', () => {
 		expect(parsed.writer_warning).toBeUndefined();
 	});
 
+	it('#5655: a claimed corpus whose last writer pass is older than 48 h carries the age in hours, the writer and the remedy', async () => {
+		const { workspace, canonical } = setupTwoVariantSearch();
+		mockQdrant.retrieve.mockImplementation(async (name: string) =>
+			name === canonical ? [{ payload: STALE }] : []);
+		const result = await handleCodebaseSearch({ query: 'foo function', workspace });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.collection).toBe(canonical);
+		expect(parsed.collection_writer).toEqual({ status: 'claimed', ...STALE });
+		expect(parsed.writer_warning).toContain(STALE.writer);
+		expect(parsed.writer_warning).toContain('72 h old');
+		expect(parsed.writer_warning).toContain('older than 48 h');
+		expect(parsed.writer_warning).toContain(`roosync_indexing(action:"index_code_ws", workspace:"${workspace}", hash_path_prefix:"<path as it was hashed>")`);
+		expect(parsed.writer_warning).toContain('dry run by default');
+		expect(parsed.writer_warning).toContain('dry_run:false');
+	});
+
+	it('#5655: a fresh claimed corpus (last pass 47 h ago) carries no age warning', async () => {
+		const { workspace, canonical } = setupTwoVariantSearch();
+		const fresh = { writer: 'myia-web1:roo-extensions', since: new Date(Date.now() - 47 * 3_600_000).toISOString() };
+		mockQdrant.retrieve.mockImplementation(async (name: string) =>
+			name === canonical ? [{ payload: fresh }] : []);
+		const result = await handleCodebaseSearch({ query: 'foo function', workspace });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.collection_writer).toEqual({ status: 'claimed', ...fresh });
+		expect(parsed.writer_warning).toBeUndefined();
+	});
+
+	it('#5655: an unreadable `since` is never read as a fresh age — no warning, no age invented', async () => {
+		const { workspace, canonical } = setupTwoVariantSearch();
+		const noSince = { writer: 'myia-web1:roo-extensions', since: 'not-a-date' };
+		mockQdrant.retrieve.mockImplementation(async (name: string) =>
+			name === canonical ? [{ payload: noSince }] : []);
+		const result = await handleCodebaseSearch({ query: 'foo function', workspace });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.collection_writer).toEqual({ status: 'claimed', ...noSince });
+		expect(parsed.writer_warning).toBeUndefined();
+	});
+
 	it('a served writer-less collection is flagged: collection_writer.writer-less + writer_warning', async () => {
 		const workspace = 'D:/Dev/roo-ext';
 		const legacy = getWorkspaceCollectionName('D:/Dev/roo-ext');
@@ -287,6 +330,10 @@ describe('handleCodebaseSearch — #4863 response contract', () => {
 		expect(parsed.collection_writer).toEqual({ status: 'writer-less' });
 		expect(parsed.writer_warning).toContain('WRITER-LESS');
 		expect(parsed.writer_warning).toContain('liveness is NOT freshness');
+		// #5655: the remedy is the exact call — not a vague "re-index from this machine".
+		expect(parsed.writer_warning).toContain(`roosync_indexing(action:"index_code_ws", workspace:"${workspace}", hash_path_prefix:"<path as it was hashed>")`);
+		expect(parsed.writer_warning).toContain('dry run by default');
+		expect(parsed.writer_warning).toContain('dry_run:false');
 	});
 
 	it('an undecidable sentinel read with >1 variants reports undecidable — not writer-less, but freshness-NOT-verified warning', async () => {

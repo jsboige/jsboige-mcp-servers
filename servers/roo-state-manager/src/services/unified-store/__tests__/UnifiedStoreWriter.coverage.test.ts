@@ -83,9 +83,9 @@ describe('NullUnifiedStoreWriter — silent no-op contract', () => {
     ).resolves.toBeUndefined();
   });
 
-  test('upsertConversationOnly(row) resolves without throwing', async () => {
+  test('upsertConversationOnly(row) resolves without throwing (#5616: answers disabled)', async () => {
     const w = new NullUnifiedStoreWriter();
-    await expect(w.upsertConversationOnly(makeConversationRow())).resolves.toBeUndefined();
+    await expect(w.upsertConversationOnly(makeConversationRow())).resolves.toEqual({ ok: false, reason: 'disabled' });
   });
 
   test('upsertConversationOnly(row with all null fields) resolves without throwing', async () => {
@@ -101,12 +101,12 @@ describe('NullUnifiedStoreWriter — silent no-op contract', () => {
           metadata: null,
         })
       )
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ ok: false, reason: 'disabled' });
   });
 
-  test('upsertMessages([]) resolves without throwing', async () => {
+  test('upsertMessages([]) resolves without throwing (#5616: answers disabled)', async () => {
     const w = new NullUnifiedStoreWriter();
-    await expect(w.upsertMessages([])).resolves.toBeUndefined();
+    await expect(w.upsertMessages([])).resolves.toEqual({ ok: false, reason: 'disabled' });
   });
 
   test('upsertMessages(non-empty array) resolves without throwing', async () => {
@@ -117,7 +117,7 @@ describe('NullUnifiedStoreWriter — silent no-op contract', () => {
       makeMessageRow({ seq: 2, role: 'system' }),
       makeMessageRow({ seq: 3, role: 'tool' }),
     ];
-    await expect(w.upsertMessages(messages)).resolves.toBeUndefined();
+    await expect(w.upsertMessages(messages)).resolves.toEqual({ ok: false, reason: 'disabled' });
   });
 
   test('ping() returns false', async () => {
@@ -135,7 +135,7 @@ describe('NullUnifiedStoreWriter — silent no-op contract', () => {
     const b = new NullUnifiedStoreWriter();
     expect(a).not.toBe(b);
     await expect(a.upsertConversation(makeBundle())).resolves.toBeUndefined();
-    await expect(b.upsertConversationOnly(makeConversationRow())).resolves.toBeUndefined();
+    await expect(b.upsertConversationOnly(makeConversationRow())).resolves.toEqual({ ok: false, reason: 'disabled' });
   });
 
   test('all methods callable in any order without error', async () => {

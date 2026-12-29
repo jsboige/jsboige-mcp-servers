@@ -4,7 +4,8 @@
  * Ce fichier teste le système de verrouillage de fichiers pour prévenir
  * les problèmes de concurrence dans RooSync.
  *
- * IMPORTANT: Ces tests utilisent le mock fs existant dans jest.setup.js
+ * IMPORTANT: Ces tests tournent sur le vrai système de fichiers — c'est tests/setup/filelock.setup.js
+ * qui démock `fs` (vi.unmock), pas le mock fs de jest.setup.js
  *
  * @module FileLockManager.simple.test
  * @version 1.0.0

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { DeathSpiralDetector } from '../death-spiral-detector.js';
+import { DeathSpiralDetector } from '../../_archives/death-spiral-detector.js';
 import type { StoredConversation } from '../../unified-store/types.js';
-import { MessageSkeleton } from '../../types/conversation.js';
+import { MessageSkeleton } from '../../../types/conversation.js';
 // Build a StoredConversation with the real type structure:
 // sequence: (MessageSkeleton | ActionMetadata)[]
 // MessageSkeleton: { role, content: string, timestamp: string, isTruncated }

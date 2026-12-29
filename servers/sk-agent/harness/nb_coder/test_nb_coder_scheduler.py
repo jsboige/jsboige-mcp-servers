@@ -115,6 +115,35 @@ def test_yellow_red_unknown_hold_new_launches(tmp_path):
     assert spawn.calls == []
 
 
+# The probe's answer on a seat that declares no local engine (swift_capacity_gate.py,
+# SWIFT_GATE_ENGINE=none): exit 0, every gauge None. Its contract says it means "start".
+NOT_APPLICABLE = {"verdict": "not-applicable", "engine": "none", "running": None,
+                  "waiting": None, "preemptions": None}
+
+
+def test_not_applicable_gate_launches_like_green(tmp_path):
+    """#2280: a seat without a local engine used to loop on `held gate-not-applicable`."""
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(1), item(2), item(3)], spawn=spawn,
+                       gate=lambda: dict(NOT_APPLICABLE), max_active=2)
+    r = sched.tick()
+    # running=None counts as 0 in the budget: the target alone bounds the launches
+    assert r["launched"] == 2 and len(spawn.calls) == 2
+    assert r["held"] == "capacity-target"
+
+
+def test_not_applicable_counts_as_a_green_sample_for_the_ramp(tmp_path):
+    sched = make_sched(tmp_path, [item(1)], spawn=SpawnRecorder(done_after=99),
+                       gate=lambda: dict(NOT_APPLICABLE), ramp=[1, 2])
+    sched._observe_gate(dict(NOT_APPLICABLE), 1000.0)
+    ramp = sched.state["ramp"]
+    assert ramp["green_samples"] == ramp["samples"] == 1
+    assert ramp["first_green_ts"] == 1000.0
+    assert not ramp.get("dirty")
+    # None gauges never become a running/waiting maximum
+    assert ramp["running_max"] == 0 and ramp["waiting_max"] == 0
+
+
 def test_hung_gate_probe_reads_unknown_instead_of_killing_the_scheduler(tmp_path, monkeypatch):
     """A probe slower than its budget is a failed READ, not a crash (#2137).
 
@@ -328,6 +357,41 @@ def test_withdrawn_then_readded_is_requeued(tmp_path):
                          sleep=lambda: None, clock=lambda: 1.0)
     sched3.merge_queue(*S.load_queue(q2))
     assert sched3.state["grains"]["#2:Dir/N2.ipynb"]["status"] == "pending"
+
+
+def test_a_grain_readded_after_its_last_launch_can_start_again(tmp_path):
+    """22/12, CoursIA#33741: `pending` with six launches of six, skipped at every tick."""
+    key = "#2:Dir/N2.ipynb"
+    sched = make_sched(tmp_path, [item(1), item(2)])
+    grain = sched.state["grains"].get(key)
+    if grain is None:
+        sched.merge_queue(*S.load_queue(sched.args.queue))
+        grain = sched.state["grains"][key]
+    grain.update({"attempts": sched.args.max_attempts, "gate_refusals": 99})
+    assert key not in sched._eligible(1.0)
+
+    sched.merge_queue([item(1)], "without")
+    assert sched.state["grains"][key]["status"] == "withdrawn"
+    sched.merge_queue([item(1), item(2)], "with")
+
+    grain = sched.state["grains"][key]
+    assert grain["status"] == "pending" and grain["attempts"] == 0
+    assert "gate_refusals" not in grain
+    assert key in sched._eligible(1.0)
+    assert _events(sched, "requeued")[-1]["previous_attempts"] == sched.args.max_attempts
+
+
+def test_a_held_grain_reaches_the_driver_and_counts_as_done(tmp_path):
+    held = item(1) | {"hold_pr": True, "max_stage": 5}
+    sched = make_sched(tmp_path, [held, item(2)])
+    assert "--hold-pr" in sched.driver_command(held)
+    assert "--hold-pr" not in sched.driver_command(item(2))
+    assert "branch-held".endswith(S.DONE_VERDICT_SUFFIXES)
+
+
+def test_a_held_grain_that_stops_before_the_push_is_refused(tmp_path):
+    with pytest.raises(S.QueueError, match="hold_pr is a stage-5 mode"):
+        S.load_queue(write_queue(tmp_path, [item(1) | {"hold_pr": True, "max_stage": 4}]))
 
 
 def test_dry_run_logs_command_without_spawning(tmp_path):
@@ -626,6 +690,128 @@ def test_launch_gap_never_bypasses_the_capacity_target(tmp_path):
     assert r["launched"] == 0 and r["held"] == "capacity-target"
 
 
+@pytest.mark.parametrize("level,limit,launched,held", [
+    ("ORANGE", 2, 2, "host-memory-orange"),   # five free slots, two grains start
+    ("ORANGE", 0, 3, None),                   # no limit asked for
+    ("VERT", 2, 3, None),                     # the limit only applies in ORANGE
+    (None, 2, 3, None),                       # a gate that reports no level
+])
+def test_orange_host_memory_limits_the_grains_in_flight(tmp_path, level, limit, launched, held):
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(i) for i in (1, 2, 3)], spawn=spawn, max_active=5,
+                       gate=lambda: dict(GREEN, host_memory=level), orange_max_active=limit)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (launched, held)
+
+
+def test_orange_limit_counts_the_grains_already_in_flight(tmp_path):
+    level = {"host_memory": "VERT"}
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(i) for i in (1, 2, 3, 4)], spawn=spawn, max_active=3,
+                       gate=lambda: dict(GREEN, **level), orange_max_active=2)
+    assert sched.tick()["launched"] == 3
+    level["host_memory"] = "ORANGE"                  # three in flight: they go on, none starts
+    r = sched.tick()
+    assert (r["launched"], r["active"], r["held"]) == (0, 3, "host-memory-orange")
+
+
+def test_orange_limit_never_raises_the_capacity_target(tmp_path):
+    sched = make_sched(tmp_path, [item(i) for i in (1, 2, 3)], max_active=1,
+                       spawn=SpawnRecorder(done_after=99),
+                       gate=lambda: dict(GREEN, host_memory="ORANGE"), orange_max_active=2)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (1, "capacity-target")
+
+
+def roomy_sched(tmp_path, items, gate, max_active=8, **over):
+    return make_sched(tmp_path, items, spawn=SpawnRecorder(done_after=99), max_active=max_active,
+                      gate=lambda: dict(GREEN, **gate),
+                      **{"orange_max_active": 2, "orange_roomy_active": 4, **over})
+
+
+@pytest.mark.parametrize("available,launched", [
+    (25.0, 4),      # at the floor: the roomy step
+    (24.9, 2),      # under it: the low step
+    (None, 2),      # a gate that does not publish the figure
+])
+def test_orange_has_two_steps_on_available_memory(tmp_path, available, launched):
+    gate = {"host_memory": "ORANGE", "host_available_gb": available}
+    r = roomy_sched(tmp_path, [item(i) for i in range(1, 7)], gate).tick()
+    assert (r["launched"], r["held"]) == (launched, "host-memory-orange")
+
+
+def test_orange_roomy_step_is_off_by_default(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 60.0}
+    r = roomy_sched(tmp_path, [item(i) for i in range(1, 7)], gate, orange_roomy_active=0).tick()
+    assert r["launched"] == 2
+
+
+def test_orange_stop_holds_every_launch_until_the_roomy_floor_is_back(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 26.0}
+    sched = roomy_sched(tmp_path, [item(i) for i in range(1, 7)], gate)
+    assert sched.tick()["launched"] == 4
+    gate["host_available_gb"] = 21.9                 # the extra grains cost too much
+    assert sched.tick()["launched"] == 0
+    for key in list(sched.active)[:3]:               # one left: under the low step, still held
+        del sched.active[key]
+    gate["host_available_gb"] = 24.0
+    r = sched.tick()
+    assert (r["launched"], r["active"], r["held"]) == (0, 1, "host-memory-orange")
+    gate["host_available_gb"] = 25.0
+    assert sched.tick()["launched"] == 2             # the two grains left in the queue
+
+
+def test_orange_stop_needs_more_than_the_low_step_in_flight(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 20.0}
+    r = roomy_sched(tmp_path, [item(i) for i in (1, 2, 3)], gate).tick()
+    assert r["launched"] == 2                        # the low step is not what lowered the host
+
+
+def test_orange_stop_is_forgotten_when_the_verdict_changes(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 26.0}
+    sched = roomy_sched(tmp_path, [item(i) for i in range(1, 10)], gate)
+    sched.tick()
+    gate["host_available_gb"] = 20.0
+    assert sched.tick()["launched"] == 0
+    gate.update(host_memory="VERT", host_available_gb=40.0)
+    assert sched.tick()["launched"] == 4             # up to the capacity target
+
+
+def test_a_heavy_build_keeps_the_low_orange_step(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 30.0}
+    heavy = [dict(item(1), heavy_build=True), *[item(i) for i in range(2, 7)]]
+    sched = roomy_sched(tmp_path, heavy, gate)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (2, "host-memory-orange")
+    assert sched.tick()["launched"] == 0
+
+
+def test_a_heavy_build_waits_for_the_low_orange_step(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 30.0}
+    sched = roomy_sched(tmp_path, [item(1), item(2), dict(item(3), heavy_build=True), item(4)], gate)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (2, "host-memory-orange")
+    gate["host_memory"] = "VERT"
+    assert sched.tick()["launched"] == 2             # no such limit outside ORANGE
+
+
+def test_heavy_build_is_not_a_driver_argument(tmp_path):
+    sched = make_sched(tmp_path, [dict(item(1), heavy_build=True)])
+    cmd = sched.driver_command(dict(item(1), heavy_build=True))
+    assert cmd == sched.driver_command(item(1))
+
+
+@pytest.mark.parametrize("flags", [
+    ["--orange-roomy-active", "4"],                                     # no low step
+    ["--orange-max-active", "4", "--orange-roomy-active", "4"],
+    ["--orange-max-active", "2", "--orange-roomy-active", "4", "--orange-stop-gb", "25"],
+])
+def test_parse_args_refuses_an_incoherent_orange_step(tmp_path, flags):
+    with pytest.raises(SystemExit):
+        S.parse_args(["--queue", "q.jsonl", "--state-dir", str(tmp_path), "--repo", "R",
+                      "--max-active", "8", *flags])
+
+
 def test_parse_args_refuses_a_negative_launch_gap(tmp_path):
     with pytest.raises(SystemExit):
         S.parse_args(["--queue", "q.jsonl", "--state-dir", str(tmp_path), "--repo", "R",
@@ -736,6 +922,7 @@ def _sched_with_tree(tmp_path, git, verdict="built-executed-ok", rc=0, **over):
     sched.git = git
     wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
     wt.mkdir(parents=True)
+    (wt / ".git").touch()
     return sched, wt
 
 
@@ -770,6 +957,25 @@ def test_a_tree_holding_something_unique_is_kept(tmp_path, git, reason):
     assert not _events(sched, "worktree-released")
     if reason != "remove-failed":
         assert not _removes(git)
+
+
+def test_orphan_folder_does_not_inspect_parent_repo(tmp_path):
+    import subprocess
+
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    git = FakeGit()
+    sched = make_sched(tmp_path, [item(1)])
+    sched.git = git
+    wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
+    wt.mkdir(parents=True)
+    parent = subprocess.run(["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
+                            check=True, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+    assert Path(parent.stdout.strip()).resolve() == tmp_path.resolve()
+    sched._release_worktree("#1:Dir/N1.ipynb", item(1))
+    assert _events(sched, "worktree-kept")[-1]["reason"] == "not-a-worktree"
+    assert git.calls == []
+    assert wt.exists()
 
 
 def test_keep_worktrees_flag_never_touches_the_tree(tmp_path):

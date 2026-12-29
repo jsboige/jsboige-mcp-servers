@@ -20,7 +20,7 @@ import {
     writeWorkerAStatus,
 } from '../worker-a-status.js';
 import { getWorkerALockPath, WORKER_A_LOCK_STALE_MS } from '../worker-a-lock.js';
-import { readMessageAppendCounters } from '../unified-store/writer-factory.js';
+import { readMessageAppendCounters, readWriteOutcomeCounters } from '../unified-store/writer-factory.js';
 import { StateManager } from '../state-manager.service.js';
 
 // The publisher reads the leader's counters through this function. Mocked so the
@@ -29,6 +29,7 @@ import { StateManager } from '../state-manager.service.js';
 vi.mock('../unified-store/writer-factory.js', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../unified-store/writer-factory.js')>()),
     readMessageAppendCounters: vi.fn(),
+    readWriteOutcomeCounters: vi.fn(),
 }));
 
 /** Per-run sandbox id: never collides with the lock or status of any REAL RSM process. */
@@ -58,6 +59,7 @@ const originalEnv = { ...process.env };
 // undefined, which the publisher would serialize as a missing `counters` key.
 beforeEach(() => {
     vi.mocked(readMessageAppendCounters).mockReturnValue(null);
+    vi.mocked(readWriteOutcomeCounters).mockReturnValue(null);
 });
 
 afterEach(async () => {
@@ -96,6 +98,60 @@ describe('#5324 — writeWorkerAStatus / readWorkerAStatus', () => {
         await expect(fs.access(`${statusPath}.tmp-${process.pid}`)).rejects.toThrow();
     });
 
+    it('#5616: publishes upsertsFailed/lastErrorTs and the sessions refused for good, and reads them back', async () => {
+        vi.mocked(readMessageAppendCounters).mockReturnValue(COUNTS);
+        vi.mocked(readWriteOutcomeCounters).mockReturnValue({ upsertsFailed: 4, lastErrorTs: '2026-12-22T20:00:00.000Z' });
+
+        await writeWorkerAStatus(BASE_ID, { 'claude-proj--abc': '2026-12-22T20:01:00.000Z' });
+        const read = await readWorkerAStatus(BASE_ID);
+
+        expect(read.published!.writeFailures).toEqual({ upsertsFailed: 4, lastErrorTs: '2026-12-22T20:00:00.000Z' });
+        expect(read.published!.deterministicRefused).toEqual({ 'claude-proj--abc': '2026-12-22T20:01:00.000Z' });
+    });
+
+    it('#5616 review: publishes heldClaudeSessions apart from deterministicRefused, and reads them back', async () => {
+        vi.mocked(readMessageAppendCounters).mockReturnValue(COUNTS);
+        vi.mocked(readWriteOutcomeCounters).mockReturnValue({ upsertsFailed: 0, lastErrorTs: null });
+
+        await writeWorkerAStatus(
+            BASE_ID,
+            { 'claude-proj--refused': '2026-12-22T20:01:00.000Z' },
+            { 'claude-proj--held': '2026-12-22T20:02:00.000Z' },
+        );
+        const read = await readWorkerAStatus(BASE_ID);
+
+        expect(read.published!.deterministicRefused).toEqual({ 'claude-proj--refused': '2026-12-22T20:01:00.000Z' });
+        expect(read.published!.heldClaudeSessions).toEqual({ 'claude-proj--held': '2026-12-22T20:02:00.000Z' });
+    });
+
+    it('#5616: a payload published before #5616 (no writeFailures / deterministicRefused) still reads', async () => {
+        const id = sandboxId('pre5616');
+        await writeStatusRaw(id, { pid: 424242, since: '2026-12-11T21:43:52.000Z', updatedAt: Date.now(), counters: COUNTS });
+
+        const read = await readWorkerAStatus(id);
+
+        expect(read.published).not.toBeNull();
+        expect(read.published!.writeFailures).toBeNull();
+        expect(read.published!.deterministicRefused).toEqual({});
+        expect(read.published!.heldClaudeSessions).toEqual({});
+    });
+
+    it('#5616: a malformed writeFailures or deterministicRefused reads as corrupt, not as published', async () => {
+        const id = sandboxId('bad5616');
+        const base = { pid: 424242, since: '2026-12-11T21:43:52.000Z', updatedAt: Date.now(), counters: COUNTS };
+        await writeStatusRaw(id, { ...base, writeFailures: { upsertsFailed: 'many', lastErrorTs: null } });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
+        await writeStatusRaw(id, { ...base, deterministicRefused: ['claude-x'] });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
+        await writeStatusRaw(id, { ...base, deterministicRefused: { 'claude-x': 42 } });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
+        // #5616 review: heldClaudeSessions obeys the same validator when present
+        await writeStatusRaw(id, { ...base, heldClaudeSessions: ['claude-x'] });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
+        await writeStatusRaw(id, { ...base, heldClaudeSessions: { 'claude-x': 42 } });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
+    });
+
     it('publishes counters: null when the leader holds no PG writer — a follower then reads "not counted", not 0', async () => {
         vi.mocked(readMessageAppendCounters).mockReturnValue(null);
 
@@ -105,6 +161,31 @@ describe('#5324 — writeWorkerAStatus / readWorkerAStatus', () => {
         expect(read.published).not.toBeNull();
         expect(read.published!.pid).toBe(process.pid);
         expect(read.published!.counters).toBeNull();
+    });
+
+    it('roo-extensions#5670: publishes the memory of the leader, in MB', async () => {
+        await writeWorkerAStatus(BASE_ID);
+        const memory = (await readWorkerAStatus(BASE_ID)).published!.memory!;
+
+        expect(Object.keys(memory).sort()).toEqual(['arrayBuffers', 'external', 'heapTotal', 'heapUsed', 'rss']);
+        // MB, not bytes: this process holds more than 10 MB and less than 100 GB.
+        expect(memory.rss).toBeGreaterThan(10);
+        expect(memory.rss).toBeLessThan(100_000);
+        expect(memory.heapUsed).toBeGreaterThan(0);
+    });
+
+    it.each([
+        ['absent (leader on an older build)', undefined],
+        ['incomplete', { rss: 1200 }],
+        ['not numbers', { rss: '1', heapTotal: '1', heapUsed: '1', external: '1', arrayBuffers: '1' }],
+    ])('roo-extensions#5670: a memory %s reads null, and the counters stay served', async (_label, memory) => {
+        const id = sandboxId('no-memory');
+        await writeStatusRaw(id, { pid: 4242, since: new Date().toISOString(), updatedAt: Date.now(), counters: COUNTS, memory });
+
+        const { published } = await readWorkerAStatus(id);
+
+        expect(published!.memory).toBeNull();
+        expect(published!.counters).toEqual(COUNTS);
     });
 
     it('publishes the process start as `since`, and the same instant at every tick', async () => {

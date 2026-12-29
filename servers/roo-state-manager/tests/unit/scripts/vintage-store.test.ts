@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -237,15 +238,75 @@ describe('pruneVintages — a recycled pid no longer pins (#5165)', () => {
 // command runs and parses — the discriminator's instrument, not its logic
 // (that is what the injected tests above pin).
 describe('processStartTimesMs — the OS instrument (#5165)', () => {
-    it.skipIf(process.platform !== 'win32')('measures a process that exists, and omits one that does not', () => {
-        const start = processStartTimesMs([process.pid, 999999]);
+    it.skipIf(process.platform !== 'win32')('measures a process that exists', () => {
+        const start = processStartTimesMs([process.pid]);
         if (start === null) return; // query failed: not measured, not a failure of the semantics
         const startedAt = start.get(process.pid);
         expect(startedAt).toBeDefined();
         expect(startedAt!).toBeGreaterThan(Date.now() - 24 * 3600_000);
         expect(startedAt!).toBeLessThanOrEqual(Date.now());
-        expect(start.has(999999)).toBe(false);
     });
+});
+
+/**
+ * A pid whose start time this seat's powershell.exe cannot read — a protected
+ * process (nvcontainer, csrss…), the production case of #5453 — or null when
+ * the seat exposes none to the token the tests run under. Measured on
+ * ai-01 under a non-elevated token: the start time of such a process reads
+ * as null, not as an exception; both shapes are taken.
+ */
+function findPidWhoseStartIsUnreadable(): number | null {
+    const script = [
+        'foreach ($p in Get-Process) {',
+        '  try {',
+        '    if ($null -eq $p.StartTime) { Write-Output $p.Id; break }',
+        '  } catch { Write-Output $p.Id; break }',
+        '}',
+        'exit 0',
+    ].join('\r\n');
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    try {
+        const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+            encoding: 'utf-8', timeout: 20_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const m = /^\s*(\d+)\s*$/m.exec(out);
+        return m ? Number.parseInt(m[1], 10) : null;
+    } catch {
+        return null;
+    }
+}
+
+// #5453 — an unreadable pid voided the WHOLE batch. PowerShell exits with the
+// status of its last statement, and an empty catch does not clear the failure
+// it caught: an unreadable pid in last position exited the query with 1,
+// execFileSync threw, and the function answered null for every pid — so
+// retention fell back to existence-only for the whole pass, and #5165 lifted
+// nothing. pruneVintages lists the pids newest vintage first: the pin of the
+// oldest vintage, the one to prune, is the last pid asked.
+describe('processStartTimesMs — an unreadable pid does not void the batch (#5453)', () => {
+    it.skipIf(process.platform !== 'win32')('measures the readable pids when the last one is a pid nobody holds', () => {
+        const start = processStartTimesMs([process.pid, 999999]);
+        // Not the tolerance of the #5165 test: here null IS the defect. The
+        // query ran, and one pid it could not read must not hide the others.
+        expect(start).not.toBeNull();
+        expect(start!.get(process.pid)).toBeDefined();
+        expect(start!.get(process.pid)!).toBeLessThanOrEqual(Date.now());
+        expect(start!.has(999999)).toBe(false);
+    });
+
+    it.skipIf(process.platform !== 'win32')('measures the readable pids when the last one is a protected process', () => {
+        const protectedPid = findPidWhoseStartIsUnreadable();
+        if (protectedPid === null) return; // this seat exposes none to this token: the case cannot be staged here
+        const last = processStartTimesMs([process.pid, protectedPid]);
+        expect(last).not.toBeNull();
+        expect(last!.get(process.pid)).toBeDefined();
+        expect(last!.has(protectedPid)).toBe(false);
+        // The same batch with the protected pid first never failed: the
+        // answer must not depend on where the unreadable pid sits.
+        const first = processStartTimesMs([protectedPid, process.pid]);
+        expect(first).not.toBeNull();
+        expect(last!.get(process.pid)).toEqual(first!.get(process.pid));
+    }, 30_000);
 });
 
 describe('listVintages', () => {

@@ -206,6 +206,10 @@ async function getBackgroundServices() {
  * Classe principale du serveur MCP
  */
 class RooStateManagerServer {
+    private readonly domain: import('./tools/registry.js').ToolDomain;
+    private readonly fallbackCache = new Map();
+    private initStarted = false;
+    private readonly requestedSeatDaemons = new Set<string>();
     private server: ReturnType<typeof createMcpServer>;
     // #4149 F2 : handle du transport HTTP (daemon) — null en mode stdio.
     private httpTransport: import('./transport/http-transport.js').HttpTransportHandle | null = null;
@@ -235,7 +239,8 @@ class RooStateManagerServer {
     // every tool call when the underlying issue persists.
     private static readonly INIT_RETRY_COOLDOWN_MS = 30_000;
 
-    constructor() {
+    constructor(domain: import('./tools/registry.js').ToolDomain = 'all') {
+        this.domain = domain;
         // Create MCP server IMMEDIATELY — no heavy imports yet
         this.server = createMcpServer(SERVER_CONFIG);
 
@@ -264,6 +269,8 @@ class RooStateManagerServer {
      */
     startBackgroundInit(): void {
         const startInit = () => {
+            if (this.initStarted) return;
+            this.initStarted = true;
             this.initializeAsync()
                 .then(() => this._resolveInit())
                 .catch((error: Error) => {
@@ -285,7 +292,7 @@ class RooStateManagerServer {
 
         // Fallback: if client doesn't send initialized notification within 5s, start anyway
         setTimeout(() => {
-            if (!this.stateManager) {
+            if (!this.initStarted) {
                 logger.warn("[511396f0] oninitialized timeout (5s) — starting init without handshake confirmation");
                 startInit();
             }
@@ -303,7 +310,7 @@ class RooStateManagerServer {
         // the retry creates a second StateManager, orphaning the first one's
         // background workers (skeleton refresh interval, Qdrant indexer) which
         // keep running against the old ServerState.
-        if (!this.stateManager) {
+        if (this.domain !== 'vibesync' && !this.stateManager) {
             const { StateManager } = await getStateManager();
             this.stateManager = new StateManager();
             // #4352: capture for gracefulShutdown's lock release (see release site).
@@ -324,26 +331,28 @@ class RooStateManagerServer {
         // d'auto-archive ne doit pas être otage de NOTIFICATIONS_ENABLED ni d'un
         // échec de l'init notification (une machine qui désactive les notifications
         // ne doit pas perdre la rotation silencieusement).
-        await this.initializeAutoArchive();
+        if (this.domain !== 'conversations') {
+            await this.initializeAutoArchive();
 
-        // #3292: reconcile GDrive→PG du canal — referme en continu les classes
-        // de perte dual-write (hard kill, outage PG, régression d'état machine)
-        // qui bloquent la bascule lecture PG #3151. Étape propre, même motif
-        // que l'auto-archive ci-dessus : indépendante des notifications.
-        await this.initializeChannelReconcile();
+            // #3292: reconcile GDrive→PG du canal — referme en continu les classes
+            // de perte dual-write (hard kill, outage PG, régression d'état machine)
+            // qui bloquent la bascule lecture PG #3151. Étape propre, même motif
+            // que l'auto-archive ci-dessus : indépendante des notifications.
+            await this.initializeChannelReconcile();
 
-        // #3151 Phase C residual: reconcile GDrive→PG des dashboards — le
-        // symétrique exact du canal ci-dessus. La dette de parité s'accumule
-        // sans borne depuis la mesure du 13/09 et bloque l'armement de
-        // UNIFIED_STORE_DASHBOARD_READ_PG (#3230).
-        await this.initializeDashboardReconcile();
+            // #3151 Phase C residual: reconcile GDrive→PG des dashboards — le
+            // symétrique exact du canal ci-dessus. La dette de parité s'accumule
+            // sans borne depuis la mesure du 13/09 et bloque l'armement de
+            // UNIFIED_STORE_DASHBOARD_READ_PG (#3230).
+            await this.initializeDashboardReconcile();
+        }
 
         // #4736 P4 — post-commit refresh loop for the ws-* code index.
         // OPT-IN per seat (env-gated, default off): exactly one seat is the
         // writer of a served collection, and that seat's host polls its
         // workspace HEAD and runs one incremental writer pass per new commit.
         // Non-fatal: a misconfigured seat logs and boots without the loop.
-        await this.initializeWsRefreshLoop();
+        if (this.domain !== 'vibesync') await this.initializeWsRefreshLoop();
 
         // #4131 + review ms#1540 — the backfill COMPLETENESS MARKERS decide
         // whether the DEFAULT read surface is PG or GDrive (a default gated on
@@ -365,7 +374,7 @@ class RooStateManagerServer {
         // The inner guards (if(state.skeletonRefreshInterval)) only work when
         // the SAME state object is reused — which the StateManager guard above
         // now ensures. This flag is the outer guard for the service init itself.
-        if (!this._bgServicesInitialized) {
+        if (this.domain !== 'vibesync' && !this._bgServicesInitialized && this.stateManager) {
             const { initializeBackgroundServices } = await getBackgroundServices();
             const state = this.stateManager.getState();
             await initializeBackgroundServices(state);
@@ -381,7 +390,7 @@ class RooStateManagerServer {
         // the whole server: previously a thrown preload propagated to startInit's catch, set
         // _initError, and locked all 16 tools (incl. semantic search, conversation history) for
         // the entire session even after G: recovered. Non-fatal now — recovery happens lazily.
-        try {
+        if (this.domain !== 'conversations') try {
             const { getRooSyncService: preloadRooSync } = await import('./services/lazy-roosync.js');
             await preloadRooSync();
             logger.info('✅ [ColdStart] RooSyncService preloaded — dashboard/heartbeat ready');
@@ -393,7 +402,7 @@ class RooStateManagerServer {
         // (writers killed between copyFile and unlink — no later run recognizes
         // them, DriveFS accumulation). Un-awaited and non-fatal: the sweep must
         // never gate the init path nor the first tool call.
-        void import('./tools/roosync/dashboard.js')
+        if (this.domain !== 'conversations') void import('./tools/roosync/dashboard.js')
             .then(({ sweepOrphanDashboardTmpFiles, sweepCondenseCbTestFiles }) => {
                 // #4434: vitest workers write a per-pid condensation-breaker file and
                 // nothing removed it when the worker was killed (1 441 leftovers on
@@ -412,7 +421,7 @@ class RooStateManagerServer {
      * don't cause thrashing. The retry is shared across concurrent ensureInitialized()
      * callers via _initRetryPromise.
      */
-    private async ensureInitialized(): Promise<import('./services/state-manager.service.js').StateManager> {
+    private async ensureInitialized(): Promise<import('./services/state-manager.service.js').StateManager | null> {
         if (!this.stateManager) {
             try {
                 await this._initPromise;
@@ -474,10 +483,25 @@ class RooStateManagerServer {
         if (this._initError) {
             throw new Error(`MCP server initialization failed: ${this._initError.message}`);
         }
-        if (!this.stateManager) {
+        if (!this.stateManager && this.domain !== 'vibesync') {
             throw new Error('StateManager not available after initialization');
         }
         return this.stateManager;
+    }
+
+    /**
+     * #5327: initializeAsync() runs again after a failed attempt. A second request
+     * would find this process's own lock taken and report a collision.
+     */
+    private async requestSeatDaemon(
+        daemon: string,
+        store: import('./services/seat-daemon-lock.js').SeatDaemonStore,
+        work: { start: () => void; stop: () => void }
+    ): Promise<void> {
+        const { startSeatDaemon } = await import('./services/seat-daemon-lock.js');
+        if (this.requestedSeatDaemons.has(daemon)) return;
+        this.requestedSeatDaemons.add(daemon);
+        startSeatDaemon(daemon, store, work);
     }
 
     /**
@@ -513,7 +537,10 @@ class RooStateManagerServer {
         const maxAgeDays = parseInt(process.env.MESSAGE_AUTO_ARCHIVE_MAX_AGE_DAYS || '30', 10);
         const intervalHours = parseInt(process.env.MESSAGE_AUTO_ARCHIVE_INTERVAL_HOURS || '6', 10);
         const unreadMaxAgeDays = parseInt(process.env.MESSAGE_AUTO_ARCHIVE_UNREAD_MAX_AGE_DAYS || '90', 10);
-        getMessageManager().startAutoArchiveDaemon(maxAgeDays, intervalHours, unreadMaxAgeDays);
+        await this.requestSeatDaemon('auto-archive', { directory: sharedStatePath }, {
+            start: () => getMessageManager().startAutoArchiveDaemon(maxAgeDays, intervalHours, unreadMaxAgeDays),
+            stop: () => getMessageManager().stopAutoArchiveDaemon(),
+        });
     }
 
     /**
@@ -535,10 +562,18 @@ class RooStateManagerServer {
             logger.info('📴 [ChannelReconcile] Dual-write non armé — daemon non démarré');
             return;
         }
+        const sharedStatePath = process.env.ROOSYNC_SHARED_PATH;
+        if (!sharedStatePath) {
+            logger.warn('⚠️ [ChannelReconcile] ROOSYNC_SHARED_PATH non défini, daemon non démarré');
+            return;
+        }
         const { getMessageManager } = await import('./services/MessageManager.js');
         const intervalHours = parseInt(process.env.UNIFIED_STORE_CHANNEL_RECONCILE_INTERVAL_HOURS || '6', 10);
         const lookbackDays = parseInt(process.env.UNIFIED_STORE_CHANNEL_RECONCILE_LOOKBACK_DAYS || '7', 10);
-        getMessageManager().startChannelReconcileDaemon(intervalHours, lookbackDays);
+        await this.requestSeatDaemon('channel-reconcile', { directory: sharedStatePath, pgUrl: process.env.UNIFIED_STORE_PG_URL }, {
+            start: () => getMessageManager().startChannelReconcileDaemon(intervalHours, lookbackDays),
+            stop: () => getMessageManager().stopChannelReconcileDaemon(),
+        });
     }
 
     /**
@@ -563,7 +598,7 @@ class RooStateManagerServer {
             import('./utils/shared-state-path.js'),
             import('path'),
         ]);
-        const { startDashboardReconcileDaemon } = await import(
+        const { startDashboardReconcileDaemon, stopDashboardReconcileDaemon } = await import(
             './services/unified-store/roosync-dashboard-reconcile.js'
         );
         const intervalHours = parseInt(
@@ -574,10 +609,13 @@ class RooStateManagerServer {
         // #4131 demande 2 — mirror repair (PG → file). The VibeSync service
         // owns the append-locked file write; the daemon retains injection.
         const { repairDashboardMirrorFromPg } = await import('./services/roosync/DashboardMirrorService.js');
-        startDashboardReconcileDaemon({
-            dashboardsDir,
-            intervalHours,
-            writeMirror: (key, dashboard) => repairDashboardMirrorFromPg(key, dashboard),
+        await this.requestSeatDaemon('dashboard-reconcile', { directory: dashboardsDir, pgUrl: process.env.UNIFIED_STORE_PG_URL }, {
+            start: () => startDashboardReconcileDaemon({
+                dashboardsDir,
+                intervalHours,
+                writeMirror: (key, dashboard) => repairDashboardMirrorFromPg(key, dashboard),
+            }),
+            stop: stopDashboardReconcileDaemon,
         });
     }
 
@@ -591,24 +629,32 @@ class RooStateManagerServer {
      *   WS_INDEX_REFRESH_HASH_PREFIX=<historical Zoo prefix, e.g. d:\dev\roo-extensions>
      *   WS_INDEX_REFRESH_POLL_SECONDS=<cadence, default 120>
      *
+     * Several workspaces (#5655): WORKSPACE and HASH_PREFIX each take a
+     * `;`-separated list, paired by position.
+     *
      * The writer pass itself is injected here (the loop module stays free of
      * the qdrant/embedding chains) and is the SAME runWsIndexWriter the
      * index_code_ws tool action runs — guards included: a foreign writer, a
      * wrong prefix or an embedding-model switch refuses the run, the loop
-     * records it, backs off and retries; it never writes past a guard.
+     * records it, backs off and retries; it never writes past a guard. From
+     * WS_REFRESH_DEGRADED_AFTER_FAILURES failed runs on, it escalates on the
+     * dashboard of the lane that owns the index (roo-extensions#5443).
      */
     private async initializeWsRefreshLoop(): Promise<void> {
         try {
             if (process.env.WS_INDEX_REFRESH_ENABLED !== 'true') {
                 return; // default off — not a warning, the loop is opt-in per seat
             }
-            const workspaceRoot = process.env.WS_INDEX_REFRESH_WORKSPACE;
-            const hashPathPrefix = process.env.WS_INDEX_REFRESH_HASH_PREFIX;
-            if (!workspaceRoot || !hashPathPrefix) {
-                logger.warn(
-                    '⚠️ [WsRefresh] WS_INDEX_REFRESH_ENABLED=true mais WS_INDEX_REFRESH_WORKSPACE/' +
-                    'WS_INDEX_REFRESH_HASH_PREFIX manquant — boucle non démarrée'
-                );
+            const {
+                parseWsRefreshTargets,
+                buildWsRefreshLoopConfig,
+                parseSupplementRefreshMode,
+                supplementRefreshStatePathFor,
+                decideSupplementRefresh,
+            } = await import('./services/code-index/ws-refresh-targets.js');
+            const { targets, error: configError } = parseWsRefreshTargets(process.env);
+            if (configError) {
+                logger.warn(`⚠️ [WsRefresh] WS_INDEX_REFRESH_ENABLED=true mais ${configError} — boucle non démarrée`);
                 return;
             }
             const pollSeconds = Math.max(
@@ -616,17 +662,19 @@ class RooStateManagerServer {
                 parseInt(process.env.WS_INDEX_REFRESH_POLL_SECONDS || '120', 10) || 120,
             );
             const [
-                { startWsRefreshLoop },
+                { startWsRefreshLoopWithRetry },
                 { runWsIndexWriter },
                 { getQdrantClient },
                 { embedCodebaseTexts, getCodebaseEmbeddingModel, getCodebaseEmbeddingEndpoint },
                 { resolveWsMachineId, resolveWsWriterIdentity },
+                { createWsRefreshDashboardSignal },
             ] = await Promise.all([
                 import('./services/code-index/ws-refresh-loop.js'),
                 import('./services/code-index/ws-index-writer.js'),
                 import('./services/qdrant.js'),
                 import('./services/code-index/embedding-client.js'),
                 import('./services/code-index/ws-writer-identity.js'),
+                import('./services/code-index/ws-refresh-signal.js'),
             ]);
             // Review ms#1782, B1: ONE writer identity for both paths. The loop
             // used to derive it from raw COMPUTERNAME (UPPERCASE on Windows)
@@ -644,14 +692,12 @@ class RooStateManagerServer {
                 );
                 return;
             }
-            const writer = resolveWsWriterIdentity(workspaceRoot, stateMachineId);
-            startWsRefreshLoop({
-                workspaceRoot,
-                writer,
-                hashPathPrefix,
+            const qdrant = getQdrantClient() as any;
+            const config = buildWsRefreshLoopConfig(targets, {
                 pollSeconds,
-                runWriter: () => runWsIndexWriter({
-                    client: getQdrantClient() as any,
+                writerIdentity: (workspaceRoot) => resolveWsWriterIdentity(workspaceRoot, stateMachineId),
+                runWriter: ({ workspaceRoot, hashPathPrefix, writer }) => runWsIndexWriter({
+                    client: qdrant,
                     workspaceRoot,
                     writer,
                     hashPathPrefix,
@@ -660,10 +706,102 @@ class RooStateManagerServer {
                     embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
                     embed: embedCodebaseTexts,
                 }),
+                signal: createWsRefreshDashboardSignal,
                 log: (message) => logger.info(message),
             });
+            // #5821 — the `sup-` collection (Zoo blind spots) had no refresh path at
+            // all: one manual run, then a frozen snapshot. Armed by its own env
+            // (default off, like the loop): WS_INDEX_REFRESH_SUPPLEMENT=own|takeover.
+            const supplementMode = parseSupplementRefreshMode(process.env);
+            if (supplementMode !== 'off') {
+                const [
+                    { runSupplementIndex, readWriterRecord, supplementCollectionName, pickLargestCollection },
+                    { readOriginUrl },
+                    { getWorkspaceCollectionVariants },
+                ] = await Promise.all([
+                    import('./services/code-index/supplement-index.js'),
+                    import('./services/code-index/git-visible.js'),
+                    import('./services/code-index/collection-naming.js'),
+                ]);
+                for (const target of targets) {
+                    const writer = resolveWsWriterIdentity(target.workspaceRoot, stateMachineId);
+                    const remote = await readOriginUrl(target.workspaceRoot);
+                    const collection = supplementCollectionName(remote);
+                    if (!collection) {
+                        logger.warn(
+                            `⚠️ [WsRefresh] supplément de ${target.workspaceRoot} non rafraîchi: ` +
+                            `pas de remote git exploitable (${JSON.stringify(remote)})`
+                        );
+                        continue;
+                    }
+                    let record: { writer: string } | null;
+                    try {
+                        record = await readWriterRecord(qdrant, collection);
+                    } catch (error) {
+                        // #5821 review (P2): an unreadable sentinel is NOT "no writer" —
+                        // arming here would run against a collection another lane owns.
+                        logger.warn(
+                            `⚠️ [SupRefresh] ${target.workspaceRoot} (${collection}) non rafraîchi: ` +
+                            `sentinelle illisible (${error instanceof Error ? error.message : String(error)})`
+                        );
+                        continue;
+                    }
+                    const decision = decideSupplementRefresh({
+                        mode: supplementMode,
+                        seatWriter: writer,
+                        sentinelWriter: record?.writer ?? null,
+                    });
+                    if (!decision.arm) {
+                        logger.warn(`⚠️ [SupRefresh] ${target.workspaceRoot} (${collection}) non rafraîchi: ${decision.reason}`);
+                        continue;
+                    }
+                    config.moreWorkspaces = [
+                        ...(config.moreWorkspaces ?? []),
+                        {
+                            workspaceRoot: target.workspaceRoot,
+                            writer,
+                            // Unused by a supplement check — the `sup-` key is the remote.
+                            hashPathPrefix: '',
+                            pollSeconds,
+                            kind: 'supplement' as const,
+                            statePath: supplementRefreshStatePathFor(target.workspaceRoot, targets.length),
+                            runWriter: async () => {
+                                const templateCollection = await pickLargestCollection(
+                                    qdrant,
+                                    getWorkspaceCollectionVariants(target.workspaceRoot)
+                                );
+                                return runSupplementIndex({
+                                    client: qdrant,
+                                    workspaceRoot: target.workspaceRoot,
+                                    writer,
+                                    dryRun: false,
+                                    takeover: decision.takeover,
+                                    templateCollection,
+                                    embeddingModelId: getCodebaseEmbeddingModel(),
+                                    embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
+                                    embed: embedCodebaseTexts,
+                                });
+                            },
+                            signal: createWsRefreshDashboardSignal(writer, 'supplement'),
+                            log: (message: string) =>
+                                logger.info(
+                                    targets.length > 1 && !message.endsWith(`[${target.workspaceRoot}]`)
+                                        ? `${message} [${target.workspaceRoot}]`
+                                        : message
+                                ),
+                        },
+                    ];
+                    logger.info(
+                        `🧩 [SupRefresh] supplément ${collection} de ${target.workspaceRoot} armé ` +
+                        `(mode ${supplementMode}${decision.takeover ? ', takeover' : ''}, writer ${writer})`
+                    );
+                }
+            }
+            startWsRefreshLoopWithRetry(config);
+            const checks = [config, ...(config.moreWorkspaces ?? [])];
             logger.info(
-                `🔄 [WsRefresh] boucle armée sur ${workspaceRoot} (poll ${pollSeconds}s, writer ${writer})`
+                `🔄 [WsRefresh] boucle armée sur ${checks.map((c) => `${c.workspaceRoot} (${c.kind ?? 'ws'}, writer ${c.writer})`).join(', ')} ` +
+                `(poll ${pollSeconds}s)`
             );
         } catch (error) {
             // Non-fatal by design: the loop is an accelerator, never a boot dependency.
@@ -745,16 +883,17 @@ class RooStateManagerServer {
             // and it is blocked right here. The notification step needs only state, already built.
             const sm = this.stateManager;
             if (!sm) {
-                // Defensive: L265 runs before L278 by construction. If this invariant is ever
-                // violated, fail loudly rather than wire a half-initialized notification system.
-                throw new Error('initializeNotificationSystem called before StateManager construction (caller invariant violated)');
+                // Only the vibesync entry point runs without a StateManager (#5327).
+                if (this.domain !== 'vibesync') {
+                    throw new Error('initializeNotificationSystem called before StateManager construction (caller invariant violated)');
+                }
             }
-            const state = sm.getState();
+            const conversationCache = sm?.getState().conversationCache ?? this.fallbackCache;
             const machineId = process.env.ROOSYNC_MACHINE_ID || 'local_machine';
             this.toolInterceptor = new ToolUsageInterceptor(
                 notificationService,
                 messageManager,
-                state.conversationCache,
+                conversationCache,
                 {
                     enabled: true,
                     checkInbox: process.env.NOTIFICATIONS_CHECK_INBOX !== 'false',
@@ -769,7 +908,7 @@ class RooStateManagerServer {
                     checkMachine:
                         process.env.MACHINE_NOTIF_ENABLED !== 'false' &&
                         process.env.NOTIFICATIONS_FOOTER_ENABLED !== 'false',
-                    refreshCache: true,
+                    refreshCache: this.domain !== 'vibesync',
                     machineId
                 }
             );
@@ -791,13 +930,13 @@ class RooStateManagerServer {
         const { registerListToolsHandler, registerCallToolHandler } = await import('./tools/registry.js');
 
         // Register ListTools handler (static definitions — zero handler imports)
-        registerListToolsHandler(this.server);
+        registerListToolsHandler(this.server, this.domain);
 
         // Register CallTool handler with lazy state access
         // We pass a proxy that lazily initializes state
         const getState = async () => {
             const sm = await this.ensureInitialized();
-            return sm.getState();
+            return sm?.getState();
         };
 
         // Create a lazy state proxy for registerCallToolHandler
@@ -826,7 +965,8 @@ class RooStateManagerServer {
             async (...args: any[]) => {
                 const bg = await getBackgroundServices();
                 return (bg.saveSkeletonToDisk as any)(...args);
-            }
+            },
+            this.domain
         );
 
         // Wrapper pour tronquer les résultats, mesurer la durée d'exécution,
@@ -1151,15 +1291,13 @@ async function gracefulShutdown(signal: string): Promise<void> {
         // pays nothing (the module itself imports node builtins only).
         if (process.env.WS_INDEX_REFRESH_ENABLED === 'true') {
             try {
-                const { isWsRefreshLoopRunning, stopWsRefreshLoop } = await import(
+                const { stopWsRefreshLoop } = await import(
                     './services/code-index/ws-refresh-loop.js'
                 );
-                if (isWsRefreshLoopRunning()) {
-                    stopWsRefreshLoop();
-                    logger.info('[shutdown] ws refresh loop stopped, host lease released');
-                }
+                stopWsRefreshLoop();
+                logger.info('[shutdown] ws refresh loop and retries asked to stop');
             } catch {
-                // never fatal — the lease self-heals via its stale threshold
+                // Never fatal to shutdown; another host can take over after this PID exits.
             }
         }
 
@@ -1250,7 +1388,8 @@ capabilities.markDegraded = (cap: any, reason: string) => {
     try {
         const staticEvalMs = Math.round(process.uptime() * 1000);
         logger.info(`[#1894] Static module eval + env validation: ${staticEvalMs}ms`);
-        serverInstance = new RooStateManagerServer();
+        const domain = (globalThis as typeof globalThis & { __rsmToolDomain?: 'vibesync' | 'conversations' }).__rsmToolDomain ?? 'all';
+        serverInstance = new RooStateManagerServer(domain);
         serverInstance.run().catch((error) => {
             logger.error('Fatal error during server execution:', { error });
             process.exit(1);

@@ -702,18 +702,18 @@ class TestAutoModePdfRouting:
 
     def test_auto_mode_routing_is_safe_for_non_pdf(self, tmp_path):
         """Auto mode on non-PDF formats must keep the historical default (visual)."""
-        # Use a fake PDF suffix that we can rename to .docx to test the
-        # non-PDF branch without needing LibreOffice.
-        fake = tmp_path / "doc.docx"
-        fake.write_bytes(b"not really a docx")
+        # .pptx rather than .docx: a .docx routes to text when LibreOffice is
+        # absent (#5928), .pptx keeps the visual default.
+        fake = tmp_path / "deck.pptx"
+        fake.write_bytes(b"not really a pptx")
 
-        # For .docx, the probe must NOT be called and the path must stay visual.
-        # The implementation will try LibreOffice/python-docx and may raise; we
-        # only assert the probe was never invoked for non-PDF suffixes.
+        # For .pptx, the probe must NOT be called and the path must stay visual.
+        # The implementation will try LibreOffice and may raise; we only assert
+        # the probe was never invoked for non-PDF suffixes.
         with patch(
             "document_processing._pdf_has_text_layer"
         ) as probe, patch(
-            "document_processing._doc_to_images",
+            "document_processing._ppt_to_images",
             side_effect=RuntimeError("stop here"),
         ):
             with pytest.raises(RuntimeError):
@@ -758,6 +758,88 @@ class TestAutoModePdfRouting:
         doc.close()
 
         assert document_processing._pdf_has_text_layer(str(sparse_cover)) is True
+
+
+# ---------------------------------------------------------------------------
+# PyMuPDF error surfacing and .docx text fallback (#5928)
+# ---------------------------------------------------------------------------
+
+
+class TestPymupdfErrorSurfacing:
+    """A PyMuPDF failure must not be reported as a missing library (#5928)."""
+
+    def test_corrupt_pdf_without_pdf2image_surfaces_pymupdf_error(self, tmp_path):
+        """PyMuPDF present but failing, pdf2image absent: report the real error."""
+        import sys
+
+        broken = tmp_path / "broken.pdf"
+        broken.write_bytes(b"this is not a pdf at all")
+
+        with patch.dict(sys.modules, {"pdf2image": None}):
+            with pytest.raises(RuntimeError) as exc:
+                _pdf_to_images(str(broken), max_pages=1)
+
+        message = str(exc.value)
+        assert "PyMuPDF failed" in message
+        assert "requires PyMuPDF" not in message, (
+            "the message must not claim PyMuPDF is missing: it is installed "
+            "and its error is the one to report"
+        )
+
+    def test_both_libraries_missing_keeps_install_message(self, tmp_path):
+        """Neither PyMuPDF nor pdf2image importable: keep the install hint."""
+        import sys
+
+        broken = tmp_path / "broken.pdf"
+        broken.write_bytes(b"%PDF-1.4 fake")
+
+        with patch.dict(sys.modules, {"fitz": None, "pdf2image": None}):
+            with pytest.raises(RuntimeError) as exc:
+                _pdf_to_images(str(broken), max_pages=1)
+
+        assert "requires PyMuPDF or pdf2image" in str(exc.value)
+
+
+class TestDocxAutoWithoutLibreOffice:
+    """Auto mode on .docx without LibreOffice reads the text (#5928)."""
+
+    def test_docx_auto_without_libreoffice_renders_text(self, tmp_path):
+        from docx import Document as DocxDocument
+
+        docx_path = tmp_path / "letter.docx"
+        doc = DocxDocument()
+        doc.add_paragraph("Hello from a docx without LibreOffice")
+        doc.add_paragraph("Second line of the letter")
+        doc.save(str(docx_path))
+
+        with patch(
+            "document_processing._find_libreoffice", return_value=None
+        ), patch(
+            "document_processing._doc_to_images",
+            side_effect=AssertionError("visual path must not be taken"),
+        ):
+            pages = extract_document_pages(str(docx_path), mode="auto", max_pages=1)
+
+        assert len(pages) == 1
+        assert pages[0].has_text
+        assert "Hello from a docx without LibreOffice" in pages[0].text_content
+        assert "Second line of the letter" in pages[0].text_content
+        assert not pages[0].has_image
+
+    def test_docx_auto_with_libreoffice_keeps_visual_default(self, tmp_path):
+        """When LibreOffice is present, auto mode keeps the historical visual path."""
+        docx_path = tmp_path / "letter.docx"
+        docx_path.write_bytes(b"placeholder")
+
+        with patch(
+            "document_processing._find_libreoffice", return_value="soffice"
+        ), patch(
+            "document_processing._doc_to_images",
+            side_effect=RuntimeError("stop here"),
+        ) as images:
+            with pytest.raises(RuntimeError):
+                extract_document_pages(str(docx_path), mode="auto", max_pages=1)
+        images.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

@@ -10,12 +10,13 @@
  * Pour un snapshot cross-machine complet, utiliser type="status".
  *
  * @module tools/roosync/inventory
+ * @version 4.3.0 (#2431: type="machines" presence read from the PG journal first,
+ *                  GDrive mirror fallback — machineLastSeenSource / machineLastSeenFromMirror)
  * @version 4.2.0 (#2766: type="machines" routed to dashboard-derived presence — was stuck on deprecated local-self heartbeat getters, permanently empty)
  * @see #2318, ADR 008 Phase 4, #4004, #2766
  */
 
 import * as os from 'os';
-import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
 import { UnifiedToolContract, ToolCategory, ProcessingLevel, ToolResult } from '../../interfaces/UnifiedToolInterface.js';
@@ -23,6 +24,7 @@ import { InventoryService } from '../../services/roosync/InventoryService.js';
 import { getRooSyncService } from '../../services/lazy-roosync.js';
 import { HeartbeatServiceError } from '../../services/roosync/HeartbeatService.js';
 import { getSharedStatePath } from '../../utils/shared-state-path.js';
+import type { MachinePresenceSource } from '../../utils/machine-presence.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 
 const logger = createLogger('Inventory');
@@ -178,7 +180,7 @@ export const inventoryTool: UnifiedToolContract = {
   description: 'Récupération de l\'inventaire machine, état heartbeat, ou snapshot système.',
   category: ToolCategory.UTILITY,
   processingLevel: ProcessingLevel.IMMEDIATE,
-  version: '4.2.0',
+  version: '4.3.0',
   inputSchema: InventoryArgsSchema,
   execute: async (input: z.infer<typeof InventoryArgsSchema>, context: any): Promise<ToolResult<any>> => {
     const startTime = Date.now();
@@ -323,44 +325,23 @@ export const inventoryTool: UnifiedToolContract = {
         let unknown: string[] = [];
         let stale: string[] = [];
         const machineLastSeen: Record<string, string | null> = {};
+        let machineLastSeenSource: MachinePresenceSource | undefined;
+        let machineLastSeenFromMirror: string[] = [];
 
         try {
           const dashboardsDir = join(getSharedStatePath(), 'dashboards');
-          const dashboardContents: string[] = [];
-          for (const file of readdirSync(dashboardsDir)) {
-            if (file.endsWith('.md') && !file.endsWith('.tmp')) {
-              try {
-                dashboardContents.push(readFileSync(join(dashboardsDir, file), 'utf-8'));
-              } catch {
-                logger.debug(`Dashboard ${file} unreadable — skipped`);
-              }
-            }
-          }
-
-          const { extractMachineActivity, isRecentlyActive, isStaleMachine, lookupMachineActivityInArchives } =
+          const { isRecentlyActive, isStaleMachine } =
             await import('../../utils/dashboard-activity.js');
-          const activity = extractMachineActivity(dashboardContents);
+          const { resolveMachinePresence } = await import('../../utils/machine-presence.js');
 
-          // #4344: a single stale live line used to freeze lastSeen while the
-          // machine kept posting — newer messages were already condensed into
-          // archive/ and never consulted. Look in the archives for EVERY
-          // registry machine, floored by its live timestamp (nothing older is
-          // read); the #3695 recovery is kept for machines absent from live.
-          const archiveFloors = new Map<string, string>();
-          for (const mid of registryMachineIds) {
-            const live = activity.get(mid.toLowerCase());
-            if (live) archiveFloors.set(mid.toLowerCase(), live);
-          }
-          if (registryMachineIds.length > 0) {
-            for (const [mid, ts] of lookupMachineActivityInArchives(
-              dashboardsDir,
-              registryMachineIds,
-              archiveFloors
-            )) {
-              const existing = activity.get(mid);
-              if (!existing || ts > existing) activity.set(mid, ts);
-            }
-          }
+          // #2431 (jsboige-mcp-servers): same resolver as get-status.ts — the
+          // PostgreSQL dashboard journal first (one aggregate query, canonical
+          // store #4131), this observer's GDrive mirror as the fallback. A seat
+          // that appends to PG only is no longer UNKNOWN here either.
+          const presence = await resolveMachinePresence({ registryMachineIds, dashboardsDir });
+          const activity = presence.activity;
+          machineLastSeenSource = presence.source;
+          machineLastSeenFromMirror = presence.fromMirror;
 
           // Classify: registry machines with recent dashboard activity are
           // online; a concluded lastSeen older than STALE_MACHINE_MS is STALE
@@ -408,11 +389,22 @@ export const inventoryTool: UnifiedToolContract = {
           idleMachines: [] as string[],
           idleCount: 0,
           machineLastSeen,
+          // #2431 (jsboige-mcp-servers): the source is part of the answer —
+          // "pg" = PostgreSQL dashboard journal (canonical), "mirror" = this
+          // observer's GDrive mirror; `machineLastSeenFromMirror` names the
+          // registry machines served by the mirror although PG answered.
+          ...(machineLastSeenSource ? { machineLastSeenSource } : {}),
+          ...(machineLastSeenFromMirror.length > 0 ? { machineLastSeenFromMirror } : {}),
           retrievedAt
         };
         if (!summary) {
           Object.assign(result, machinesData);
-          result.crossMachineWarning = 'Machine presence is dashboard-derived (message timestamps, 8h threshold, this observer\'s GDrive mirror). unknown = absence of signal, NOT a confirmed outage. idle* fields are vestigial (#2318) — always empty. For the full system snapshot use type="status".';
+          const sourceText = machineLastSeenSource === 'pg'
+            ? `PostgreSQL journal (canonical; the GDrive mirror is consulted only for machines absent from PG${machineLastSeenFromMirror.length > 0 ? `: ${machineLastSeenFromMirror.join(', ')}` : ''})`
+            : machineLastSeenSource === 'mirror'
+              ? "this observer's GDrive mirror (PG read gate off or unreachable)"
+              : 'unavailable — neither PostgreSQL nor the GDrive mirror answered';
+          result.crossMachineWarning = `Machine presence is dashboard-derived (message timestamps, 8h threshold). Source of this call: ${sourceText}. unknown = absence of signal, NOT a confirmed outage. idle* fields are vestigial (#2318) — always empty. For the full system snapshot use type="status".`;
         }
       }
       if (summary) {
@@ -445,7 +437,7 @@ export const inventoryTool: UnifiedToolContract = {
         }
 
         if (machinesData) {
-          lines.push(`**Machines (dashboard-derived):** online=${machinesData.onlineCount}, unknown=${machinesData.unknownCount}` +
+          lines.push(`**Machines (dashboard-derived, source=${machinesData.machineLastSeenSource ?? 'unknown'}):** online=${machinesData.onlineCount}, unknown=${machinesData.unknownCount}` +
             (machinesData.staleCount ? `, stale=${machinesData.staleCount} (#4344, >7j conclus — parqués)` : ''));
           lines.push('');
         }

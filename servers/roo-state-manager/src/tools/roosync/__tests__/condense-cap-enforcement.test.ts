@@ -170,19 +170,37 @@ describe('#4872 — cloud-first order for the size guard', () => {
     expect(mockFallbackCreate).not.toHaveBeenCalled();
   });
 
-  it('cloudFirst with still-oversized cloud content falls back to the primary', async () => {
-    // Cloud answers but stays over the cap → best-candidate tracked, primary
-    // attempts run, its under-cap answer wins. The trailing legacy cloud block must
-    // NOT run a second cloud chain (the cloud already had its turn).
-    // #4872 (decision 1): the cloud's over-cap answer gets ONE tighter pass to the
-    // SAME model BEFORE the chain gives up — so the cloud leg costs TWO calls here,
-    // not one.
+  it('#5930 (1): cloudFirst with still-oversized cloud content — no local primary call; the floor cuts the cloud candidate', async () => {
+    // #5930 (1): the cloud answered (over the cap) → the smallest candidate is kept
+    // and the deterministic floor cuts it. BEFORE this fix the local primary ran
+    // after the cloud had already answered (ai-01, 29/12: 126 local calls, 0
+    // convergence, 121 s + 109 s per pass after claude-sonnet-5-5 answered 5.2 KB
+    // for a 5 KB cap). #4872 (decision 1) still applies: the cloud's over-cap
+    // answer gets ONE tighter pass to the SAME model before the chain gives up.
+    // Cloud answer over the cap but SMALLER than the source (the production shape:
+    // 7.4 KB source → 5.2 KB answer for a 5 KB cap) — the kept candidate.
+    const cloudOverCap = (`${'Y'.repeat(120)}
+`).repeat(30); // ≈ 3.6 KB > CAP, < 8 KB source
     mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
-    mockFallbackCreate.mockResolvedValue(cloudReply(oversizedLLMReply));
+    mockFallbackCreate.mockResolvedValue(cloudReply(cloudOverCap));
+    mockChatCreate.mockResolvedValue({ choices: [{ message: { content: 'primary condensed under cap' } }] });
+    const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
+    expect(mockChatCreate).not.toHaveBeenCalled(); // the local primary never gets a turn
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(2); // the answer + its tighter pass
+    expect(bytes(out)).toBeLessThanOrEqual(CAP); // hard cap still holds
+    expect(out).toContain('Y'.repeat(50)); // the floor cut the CLOUD candidate, not the source text
+    expect(out).not.toContain('X'.repeat(50)); // the source text is not what got cut
+  });
+
+  it('#5930 (1): cloud silent (the chain fails with no answer) — the local primary keeps its turn', async () => {
+    // The repli must stay: when the cloud answered nothing at all, the local primary
+    // is the guard's only LLM chance before the deterministic floor.
+    class APIConnectionTimeoutError extends Error {}
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate.mockRejectedValue(new APIConnectionTimeoutError('Request timed out.'));
     mockChatCreate.mockResolvedValue({ choices: [{ message: { content: 'primary condensed under cap' } }] });
     const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
     expect(out).toBe('primary condensed under cap');
-    expect(mockFallbackCreate).toHaveBeenCalledTimes(2); // the answer + its tighter pass
     expect(mockChatCreate).toHaveBeenCalledTimes(1);
   });
 

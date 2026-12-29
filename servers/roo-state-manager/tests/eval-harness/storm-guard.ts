@@ -60,7 +60,9 @@ export async function runStormGuard(): Promise<StormGuardResult> {
       // text may not be JSON — treat as unknown
     }
     diagnoseStatus = parsed?.status ?? (diagnoseResult.isError ? 'error' : 'unknown');
-    diagnoseErrors = Array.isArray(parsed?.errors) ? parsed.errors : [];
+    // A slow or expired search probe degrades the status with a WARNING, not an
+    // error: read both, otherwise the verdict says "status=degraded" with no cause.
+    diagnoseErrors = [parsed?.errors, parsed?.warnings].flatMap(list => Array.isArray(list) ? list : []);
   } catch (err: any) {
     diagnoseStatus = 'probe_failed';
     diagnoseErrors = [err?.message ?? String(err)];

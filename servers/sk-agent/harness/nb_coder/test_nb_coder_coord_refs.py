@@ -140,6 +140,43 @@ def test_coord_ref_hits_is_the_gate_rule(tmp_path):
     assert g4["ok"] is True and hits4 == []
 
 
+def test_lane_is_the_fleet_noun_not_a_surname():
+    """CoursIA#33899, 22/12: eight lines of Evolution-03 quote the biologist Nick Lane."""
+    kept = ["L'argument est celui de Nick Lane sur le sexe et la taille du génome.",
+            "Là, Lane change de registre et parle d'une cellule qui veut grossir.",
+            "- Fridman, L. (entretien) avec Lane, N. — épisode 318.",
+            "  `Bibliographie-travaux/2026-12-02/nick-lane-transcript.txt`",
+            "- Saunders Mac Lane, *Categories for the Working Mathematician*.",
+            "La lane interne ne transporte plus rien ; une lane de routage interne suffit.",
+            "Un mineur lent peut ralentir une lane entière."]
+    for line in kept:
+        assert D.strip_coord_refs(line) == (line.strip("\n"), 0), line
+    for line in ["Mesuré par une autre lane, cité sans être recalculé.",
+                 "Carnet produit par la lane `myia-po-2024:CoursIA`.",
+                 "# Lane myia-po-2026:CoursIA", "Lane : `po-2023`", "claims cross-lane",
+                 "voir l'EPIC #12373", "See #4", "part of #9"]:
+        assert D.strip_coord_refs(line) == ("", 1), line
+    twin = [md("\n\n".join(kept))]
+    assert D.coord_ref_hits([md("\n\n".join(kept) + "\n\nPort Rust.")], twin) == []
+
+
+def test_a_remark_about_the_files_handed_to_the_producer_is_refused(tmp_path):
+    """PyDS-01-CSharp cells 0 and 47, verbatim: learners read them until 22/12."""
+    nav = "**Navigation** : [Index](../README.md) | NumPy C# : cible non disponible dans l’arbre fourni."
+    end = "ces liens mènent aux versions Python ; leurs jumeaux C# ne sont pas disponibles dans l'arbre fourni."
+    twin = [md("**Navigation** : [Index](../README.md)"), md("## Pour aller plus loin"),
+            code("# l'arbre fournit le delta\nx = 1")]
+    built = [md(nav), md(end), code("// sinon, l'arbre fournit le delta.\nlet x = 1;")]
+    g, hits = _gate_cells(tmp_path, twin, built)
+    assert g["ok"] is False and hits == [0, 1]
+    assert [d["idx"] for d in D.md_defects(built, twin, create_mode=True, from_spec=False)] == [0, 1]
+    # a lesson whose own twin hands out a tree keeps its sentence
+    lesson = "Parcourez l'arbre fourni en largeur."
+    assert D.coord_ref_hits([md(lesson + " Port Rust.")], [md(lesson)]) == []
+    # the footer note excuses the issue number, not such a remark
+    assert [h["cell"] for h in D.coord_ref_hits([md(end + "\n\n" + FOOTER)], [md("x")])] == [0]
+
+
 # ---------------------------------------------------------------- layer 2: the prose round
 def test_md_defects_merges_and_keeps_to_markdown():
     twin = twin_cells()

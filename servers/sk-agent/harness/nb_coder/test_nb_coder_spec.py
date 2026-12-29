@@ -29,6 +29,7 @@ pytest.importorskip("mcp")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nb_coder_driver as D  # noqa: E402
+import nb_coder_scheduler as SCHED  # noqa: E402
 import nb_coder_verify as V  # noqa: E402
 
 GOOD = """## Objet
@@ -322,6 +323,17 @@ def test_series_canonical_meta_follows_the_target_tag(tmp_path):
     assert D.series_canonical_meta(tmp_path, "S/A-09-Lean.ipynb") == {}  # no such sibling
 
 
+def test_series_canonical_meta_never_lends_the_sibling_identity(tmp_path):
+    (tmp_path / "S").mkdir()
+    sibling = {"cells": [], "nbformat": 4, "nbformat_minor": 5,
+               "metadata": {**_RS["metadata"], "coursia": {"id": "nb-0000000000"}}}
+    _write(tmp_path / "S/A-01-Rust.ipynb", sibling)
+    meta = D.series_canonical_meta(tmp_path, "S/A-02-Rust.ipynb")
+    assert meta["kernelspec"]["name"] == "rust"
+    assert "coursia" not in meta
+    assert set(meta) <= {"kernelspec", "language_info"}
+
+
 # ------------------------------------------- declared kernel = executed kernel (22/11 #27996)
 # CoursIA#27996: a Rust port whose --meta-from was the C# twin (the porting reference)
 # shipped `.net-csharp` metadata while --kernel-override rust executed every cell — all
@@ -594,3 +606,34 @@ def test_kernelspec_gate_refuses_a_coherent_pair_that_is_not_the_tag(tmp_path):
     g = _ks_gate(D.run_gates(src, built, create_mode=True, rel="S/A-09-Rust.ipynb",
                              kernel_name=".net-csharp"))
     assert g and not g[0]["ok"] and g[0]["detail"]["tag"] == "rust"
+
+
+# ---------------------------------------------------------------- stale tolerance rows (29/12)
+_PY_OUT = {"cells": [{"cell_type": "markdown", "metadata": {}, "source": ["# T"]},
+                     {"cell_type": "code", "metadata": {}, "execution_count": 1, "source": ["p"],
+                      "outputs": [{"output_type": "stream", "name": "stdout",
+                                   "text": ["Fichier : nouveau.lean\n", "sorry : 0\n"]}]}],
+           "metadata": _PY["metadata"]}
+_TOL = ("## Tolerances\n\n| Cellule (source) | Grandeur comparée | Tolérance | Comparé à |\n"
+        "|---|---|---|---|\n| 1 | `Fichier : %s` | **absentes côté Rust** | sortie Python 1 |\n")
+
+
+@pytest.mark.parametrize("named, target, verdict", [
+    ("ancien.lean", "Series/New-08-Rust.ipynb", "refused-spec-stale-tolerance-row"),
+    ("nouveau.lean", "Series/New-08-Rust.ipynb", "deferred-by-capacity-gate"),
+    ("ancien.lean", "Series/New-08-CSharp.ipynb", "deferred-by-capacity-gate"),
+])
+def test_a_tolerance_row_no_port_can_satisfy_is_refused_at_launch(monkeypatch, tmp_path, named,
+                                                                  target, verdict):
+    """Only a Rust port of a Python twin is judged by the conformance gate, and only a row
+    that gate refuses whatever the port prints stops the launch."""
+    _stub_common(monkeypatch, _TOL % named)
+    _admitted(monkeypatch, tmp_path, {"Series/Old-01.ipynb": _PY_OUT,
+                                      "Series/Old-02-CSharp.ipynb": _CS,
+                                      "Series/Old-03-Rust.ipynb": _RS})
+    got = asyncio.run(D.run(_port_args(tmp_path, notebook=target), {"stages": {}, "calls": []}))
+    assert got["verdict"] == verdict and got["calls"] == []
+    if verdict.startswith("refused-"):
+        assert "cellule 1 : absent_rust : « Fichier : ancien.lean » est absent côté Python" \
+            in got["refusal"]
+        assert SCHED.failure_class(got["verdict"]) == "admission"

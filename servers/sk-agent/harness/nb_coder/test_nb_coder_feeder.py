@@ -360,6 +360,23 @@ def test_a_foreign_ended_grain_is_not_a_defect(tmp_path):
     assert "foreign-ended 1" in log_text(tmp_path)
 
 
+def test_a_late_claim_deferral_that_outlasted_its_launches_is_not_a_foreign_collision(tmp_path):
+    """20/12 (grain #33070): `late-claim-refused:deferred-by-...` is wrapped like a late
+    refusal and is not one. The scheduler defers such a grain; should its launches be
+    exhausted, the line is re-offered once like any transient failure, never dropped."""
+    verdict = "late-claim-refused:deferred-by-github-rate-limit:reset=1797742487"
+    feeder, q, p, _ = make(tmp_path)
+    k = (1, "Dir/N1.ipynb")
+    feeder.fed = {k}
+    feeder.started = {k: OLD}
+    retried = []
+    feeder.auto_retry = lambda key, v, lv: retried.append(lv) or "retried"
+    st = {k: grain(1, status="failed", finished=LATE, verdict=verdict)}
+    assert feeder.end_of_grain_scan(st) is None
+    assert retried == [verdict]
+    assert "foreign-ended" not in log_text(tmp_path) and feeder.streak == 0
+
+
 def test_scheduler_line_strips_feeder_only_fields_and_refuses_unknown():
     assert "not_before" not in F.scheduler_line({"issue": 1, "notebook": "Dir/N1.ipynb",
                                                  "not_before": "x"})
@@ -573,3 +590,61 @@ def test_no_lane_refuses_before_any_side_effect(tmp_path, monkeypatch, capsys):
                    "--checkout", str(tmp_path / "repo")])
     assert code == 2 and "refused: no lane" in capsys.readouterr().err
     assert not (tmp_path / "feeder.log").exists()   # nothing was measured, nothing written
+
+
+# ---------------------------------------------------------------- the dedicated clone (22/12)
+def _git(cwd, *args):
+    import subprocess
+    p = subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                       capture_output=True, text=True, encoding="utf-8")
+    assert p.returncode == 0, p.stderr
+    return p.stdout.strip()
+
+
+def _cloned(tmp_path):
+    import subprocess
+    up = tmp_path / "up"
+    up.mkdir()
+    _git(up, "init", "-q", "-b", "main")
+    (up / "guard.py").write_text("v1\n", encoding="utf-8")
+    _git(up, "add", "-A")
+    _git(up, "commit", "-qm", "one")
+    subprocess.run(["git", "clone", "-q", str(up), str(tmp_path / "repo")], check=True,
+                   capture_output=True)
+    (up / "guard.py").write_text("v2\n", encoding="utf-8")
+    _git(up, "commit", "-qam", "two")
+    return tmp_path / "repo"
+
+
+def test_a_dedicated_clone_follows_main(tmp_path):
+    repo = _cloned(tmp_path)
+    _git(repo, "config", "nbcoder.dedicated", "true")
+    feeder, *_ = make(tmp_path)
+    feeder.args.sync_checkout_s = 600.0
+    feeder.poll()
+    assert (repo / "guard.py").read_text(encoding="utf-8").strip() == "v2"
+    assert "checkout-sync " in log_text(tmp_path)
+    feeder.poll()                                       # same clock: not twice in the period
+    assert log_text(tmp_path).count("checkout-sync") == 1
+
+
+def test_a_shared_clone_is_never_moved(tmp_path):
+    repo = _cloned(tmp_path)
+    feeder, *_ = make(tmp_path)
+    feeder.poll()                                       # off by default
+    assert "checkout-sync" not in log_text(tmp_path)
+    feeder.args.sync_checkout_s = 600.0                 # asked for on the wrong clone
+    feeder.poll()
+    assert (repo / "guard.py").read_text(encoding="utf-8").strip() == "v1"
+    assert "is not marked nbcoder.dedicated" in log_text(tmp_path)
+
+
+def test_an_edited_file_of_the_dedicated_clone_is_not_overwritten(tmp_path):
+    repo = _cloned(tmp_path)
+    _git(repo, "config", "nbcoder.dedicated", "true")
+    (repo / "guard.py").write_text("edited\n", encoding="utf-8")
+    feeder, *_ = make(tmp_path)
+    feeder.args.sync_checkout_s = 600.0
+    feeder.poll()
+    assert (repo / "guard.py").read_text(encoding="utf-8").strip() == "edited"
+    assert "checkout-sync failed at checkout" in log_text(tmp_path)

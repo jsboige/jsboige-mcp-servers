@@ -27,6 +27,7 @@ import type {
   UnifiedStoreSearchHit,
   ConversationRow,
   MessageRow,
+  Harness,
   RooSyncAttachmentMetadataRow,
   RooSyncMessageRow,
   RooSyncDashboardRow,
@@ -34,6 +35,7 @@ import type {
   DashboardTagCensusRow,
   RooSyncPinnedHeadRow,
   DashboardRetirementMark,
+  DashboardEntryRead,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
@@ -141,6 +143,14 @@ export interface ConversationListFilters {
    * what `endDate: "2026-05-31"` means.
    */
   endDate?: Date;
+  /**
+   * Harness allow-list on the `harness` column (roo-extensions#5830). Absent or
+   * empty → every row, whatever its harness. Rides the WHERE before the LIMIT
+   * for the same reason as the dates: the tier reads at most `limit` rows, so a
+   * filter applied afterwards can return nothing while the store holds matching
+   * rows. A row whose harness is NULL or unknown is visible only unfiltered.
+   */
+  harness?: Harness[];
 }
 
 /**
@@ -156,6 +166,38 @@ export interface ConversationListFilters {
 export interface ConversationListRow extends ConversationRow {
   /** Content of the lowest-seq `role = 'user'` message, or null when the task has none. */
   first_user_message: string | null;
+}
+
+/**
+ * How long each half of one mailbox read took, and the state of the pool at
+ * the moment the connection was handed out.
+ */
+export interface MailboxQueryTiming {
+  /** Getting a connection from the pool: near zero on a warm connection. */
+  connectMs: number;
+  /** The query itself, from its submission to its result. */
+  queryMs: number;
+  /** False on the first read of a newly opened connection. */
+  reused: boolean;
+  /** Open connections, idle ones, and callers waiting for one. */
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+  /** True when the query rejected (the connect half may have succeeded). */
+  failed: boolean;
+}
+
+/**
+ * #2431 (jsboige-mcp-servers) — one machine's latest dashboard append, as the
+ * PG journal holds it: the raw `author_machine` column and the newest
+ * `created_at` of its rows (archived rows included — the journal is the
+ * permanent record). The caller normalizes the machine key
+ * (`normalizeDashboardMachineId`).
+ */
+export interface DashboardMachineLastSeenRow {
+  author_machine: string;
+  /** Newest `created_at` of the machine's journal rows, ISO 8601. */
+  last_seen: string;
 }
 
 export interface IUnifiedStoreReader {
@@ -228,11 +270,17 @@ export interface IUnifiedStoreReader {
    * Precondition: `machineId` is a BARE machine id. The caller
    * (`countChannelInboxFromPg`) keeps a composite id and a broadcast word on
    * the row-counting path, where the raw id is what gets compared.
+   *
+   * #5431 volet 2 (a) — `opts.withPriority` asks for the UNREAD-scoped
+   * URGENT/HIGH breakdown in the SAME aggregate row (the notification footer
+   * needs those numbers, and it must not read 1,000 rows to get them). The
+   * legacy call (no flag) keeps its exact SQL and its exact return shape.
    */
   countRooSyncMailbox(
     machineId: string,
-    workspaceId?: string
-  ): Promise<{ total: number; unread: number; read: number }>;
+    workspaceId?: string,
+    opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number; urgent?: number; high?: number }>;
   /**
    * #4731 lever 3 (b) — ONE page of the inbox, the window applied in SQL.
    *
@@ -251,6 +299,16 @@ export interface IUnifiedStoreReader {
     machineId: string,
     opts: RooSyncMailboxPageOptions
   ): Promise<RooSyncMessageRow[]>;
+  /**
+   * The last mailbox read (list, page or count), timed in its two halves:
+   * getting a connection from the pool, then the query itself. Consumed by
+   * the call that reads it — a second call answers null. With two mailbox
+   * reads in flight in one process the two readings can be swapped.
+   *
+   * OPTIONAL on the interface, like the paged read: only the real PG reader
+   * has a pool to observe.
+   */
+  takeLastMailboxQueryTiming?(): MailboxQueryTiming | null;
   /** Full-fidelity lookup of one channel message by id (any status). */
   getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null>;
   /**
@@ -342,6 +400,17 @@ export interface IUnifiedStoreReader {
   getRooSyncDashboardTagCensusRows(tags: string[], sinceIso: string | null, key: string | null): Promise<DashboardTagCensusRow[]>;
 
   /**
+   * #5295 volet 2 — the `msg:` death probe's entry read: does the journal of
+   * `key` hold a row with `message_id = entryId`, and does a later row of the
+   * same lane reply to it (`reply_to` names the entry — a body that only
+   * cites the id is not a reply)?
+   * Light read — the reply is decided in SQL, no body crosses the wire. An
+   * unreachable store THROWS (the probe then stays INDÉTERMINÉE — the caller
+   * decides, never VIVANTE); an unknown entry answers `{ found: false }`.
+   */
+  getRooSyncDashboardEntryRead(key: string, entryId: string): Promise<DashboardEntryRead>;
+
+  /**
    * #5148 — the newest pinned trace row of EVERY lane on a key, one row per
    * `(author_machine, author_workspace)`, ordered by lane. Pinned rows are
    * born archived, so they only ever live on this archived predicate; the
@@ -351,6 +420,17 @@ export interface IUnifiedStoreReader {
    * "nothing pinned").
    */
   getRooSyncPinnedHeads(key: string): Promise<RooSyncPinnedHeadRow[]>;
+
+  /**
+   * #2431 (jsboige-mcp-servers) — the latest dashboard append per author
+   * machine across the WHOLE journal (every dashboard key, archived rows
+   * included): one aggregate query, never a per-dashboard read. A seat whose
+   * GDrive mirror is disabled (kill-switch ROOSYNC_DASHBOARD_MIRROR_REPAIR=0,
+   * roo-extensions#4596) posts to PG only — the mirror classified it UNKNOWN
+   * while it was alive. An unreachable store THROWS (the caller reads that as
+   * "PG unreachable" and falls back to the mirror, naming the source).
+   */
+  getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]>;
 
   // ─── RooSync attachment reads (#3151 §7.5.2) ─────────────────────
 
@@ -427,7 +507,11 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async ping(): Promise<boolean> { return false; }
   isNull(): boolean { return true; }
   async getRooSyncMailbox(_machineId: string, _opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]> { return []; }
-  async countRooSyncMailbox(_machineId: string, _workspaceId?: string): Promise<{ total: number; unread: number; read: number }> {
+  async countRooSyncMailbox(
+    _machineId: string,
+    _workspaceId?: string,
+    _opts?: { withPriority?: boolean }
+  ): Promise<{ total: number; unread: number; read: number }> {
     return { total: 0, unread: 0, read: 0 };
   }
   async getRooSyncMessageById(_id: string): Promise<RooSyncMessageRow | null> { return null; }
@@ -444,7 +528,9 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardMessagesByTags(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardTagCensusRows(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<DashboardTagCensusRow[]> { return []; }
+  async getRooSyncDashboardEntryRead(_key: string, _entryId: string): Promise<DashboardEntryRead> { return { found: false }; }
   async getRooSyncPinnedHeads(_key: string): Promise<RooSyncPinnedHeadRow[]> { return []; }
+  async getRooSyncDashboardMachineLastSeen(): Promise<DashboardMachineLastSeenRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
   async scanRooSyncAttachments(_messageId?: string): Promise<RooSyncAttachmentMetadataRow[]> { return []; }

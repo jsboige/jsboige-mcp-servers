@@ -29,7 +29,8 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
+import { applySourceRestriction } from './file-acl.js';
 import {
     CASCADE_ROLE_NAMES,
     CascadePayload,
@@ -478,16 +479,12 @@ export function renderCascadeEnv(payload: CascadePayload): Record<string, string
         }
         const notes = steps.map((s) => s.note ?? '');
         // Le runtime lit `_NOTE` POSITIONNELLEMENT (`splitStepNotes`, claudish
-        // `34941b09` : un trou est un placeholder, `a>>c` garde sa place). Une
-        // écriture positionnelle est donc possible, mais elle n'est pas faite
-        // ici — grain de suivi. L'écrivain s'arrête encore au premier trou : ce
-        // préfixe contigu se lit à l'identique sur les DEUX runtimes (l'ancien
-        // filtrait les vides, le nouveau garde les trous), rien n'est décalé en
-        // silence, et ce qui est laissé de côté est RAPPORTÉ
-        // (`findUnrepresentableNotes`).
-        const notePrefix = notePrefixLength(steps);
-        if (notePrefix > 0) {
-            env[`${CASCADE_ENV_PREFIX}${role}_NOTE`] = notes.slice(0, notePrefix).join('>');
+        // `34941b09`) : un barreau sans note garde sa case VIDE (`a>>c`,
+        // `>luna`). Les cases vides de QUEUE ne sont pas écrites : elles ne
+        // portent rien, et un canon sans trou garde sa valeur à l'octet près.
+        const lastNoted = notes.reduce((last, note, i) => (note.trim() === '' ? last : i), -1);
+        if (lastNoted >= 0) {
+            env[`${CASCADE_ENV_PREFIX}${role}_NOTE`] = notes.slice(0, lastNoted + 1).join('>');
         }
         const resets = steps.map((s) => s.resetAt ?? '');
         if (resets.some((r) => r !== '')) {
@@ -514,31 +511,8 @@ export function renderCascadeEnv(payload: CascadePayload): Record<string, string
     return env;
 }
 
-/**
- * Longueur du préfixe contigu de notes que l'écrivain pose aujourd'hui.
- *
- * Depuis `splitStepNotes` (claudish `34941b09`), l'écriture POSITIONNELLE (un
- * `>` par barreau, trou compris) est représentable ; elle est traitée dans un
- * grain de suivi, pas ici. D'ici là le préfixe contigu est le seul encodage qui
- * se lit à l'identique sur les DEUX runtimes : une note n'est écrite que si
- * tous les barreaux AVANT lui en portent une. Le premier barreau sans note est
- * un TROU.
- */
-function notePrefixLength(steps: CascadeStep[]): number {
-    let prefix = 0;
-    while (prefix < steps.length && (steps[prefix].note ?? '') !== '') prefix += 1;
-    return prefix;
-}
-
 /** Pourquoi une note ne sera pas lue comme le canon la porte. */
 export type CascadeUnrepresentableNoteReason =
-    /**
-     * NON ÉCRITE : un barreau précédent n'a pas de note et l'écrivain s'arrête
-     * au trou (écriture positionnelle = grain de suivi). Le runtime actuel
-     * saurait la lire (`a>>c` garde le trou) — c'est l'écrivain, pas le
-     * runtime, qui la laisse de côté.
-     */
-    | 'after-hole'
     /** Écrite, mais le runtime la COUPE sur `>` : elle arrive en fragments. */
     | 'contains-separator'
     /**
@@ -591,7 +565,6 @@ export function findUnrepresentableNotes(payload: CascadePayload): CascadeUnrepr
         const steps = payload.roles[role]?.steps ?? [];
         // Ce que le runtime lira, barreau par barreau : positionnel, trous gardés.
         const read = (env[`${CASCADE_ENV_PREFIX}${role}_NOTE`] ?? '').split('>').map((s) => s.trim());
-        const prefix = notePrefixLength(steps);
         for (const [index, step] of steps.entries()) {
             const note = (step.note ?? '').trim();
             if (note === '') continue;
@@ -601,7 +574,7 @@ export function findUnrepresentableNotes(payload: CascadePayload): CascadeUnrepr
                 index,
                 target: step.ref,
                 note,
-                reason: index >= prefix ? 'after-hole' : note.includes('>') ? 'contains-separator' : 'shifted',
+                reason: note.includes('>') ? 'contains-separator' : 'shifted',
             });
         }
     }
@@ -612,8 +585,21 @@ export function findUnrepresentableNotes(payload: CascadePayload): CascadeUnrepr
 // Comparaison de VALEURS CONCRÈTES
 // ---------------------------------------------------------------------------
 
-function splitChain(value: string): string[] {
-    return value.split('>').map((s) => s.trim()).filter((s) => s !== '');
+/**
+ * Découpe une valeur COMME LE RUNTIME la lit : `_NOTE` et `_RESET` sont
+ * positionnelles (une case vide garde son barreau), le reste filtre les vides.
+ * Sans cette distinction, `>luna` et `luna` — deux barreaux différents —
+ * rendaient un `modified` sans aucun élément.
+ */
+function splitChain(key: string, value: string): string[] {
+    if (value.trim() === '') return [];
+    const parts = value.split('>').map((s) => s.trim());
+    return isPositionalKey(key) ? parts : parts.filter((s) => s !== '');
+}
+
+/** Clés dont le runtime garde les cases vides (`splitStepNotes`, `parseStepResets`). */
+function isPositionalKey(key: string): boolean {
+    return /_(NOTE|RESET)$/.test(key);
 }
 
 /**
@@ -624,10 +610,15 @@ function splitChain(value: string): string[] {
  * vides, alors que le canon ne rend que les clés INFORMATIVES
  * (`renderCascadeEnv`). Une clé présente-vide n'est pas une valeur — c'est
  * l'absence de valeur.
+ *
+ * Même règle pour les cases vides de QUEUE d'une valeur positionnelle : le
+ * canon vif porte `note>>>>` et `RESET=>>>>`, le runtime n'y lit que la note,
+ * et `renderCascadeEnv` ne les écrit pas.
  */
-function blankAsNull(value: string | null): string | null {
+function blankAsNull(key: string, value: string | null): string | null {
     if (value === null) return null;
-    return value.trim() === '' ? null : value;
+    const informative = isPositionalKey(key) ? value.replace(/[\s>]+$/, '') : value;
+    return informative.trim() === '' ? null : informative;
 }
 
 /**
@@ -660,19 +651,20 @@ export function compareCascadeEnv(
     for (const key of [...keys].sort()) {
         const before = Object.prototype.hasOwnProperty.call(seatEnv, key) ? seatEnv[key] : null;
         const after = Object.prototype.hasOwnProperty.call(sourceEnv, key) ? sourceEnv[key] : null;
-        if (blankAsNull(before) === blankAsNull(after)) {
+        if (blankAsNull(key, before) === blankAsNull(key, after)) {
             unchanged += 1;
             continue;
         }
         const kind: CascadeEnvChange['kind'] =
             before === null ? 'added' : after === null ? 'removed' : 'modified';
-        const beforeParts = before === null ? [] : splitChain(before);
-        const afterParts = after === null ? [] : splitChain(after);
+        const beforeParts = before === null ? [] : splitChain(key, before);
+        const afterParts = after === null ? [] : splitChain(key, after);
         const sameCardinality = beforeParts.length === afterParts.length;
         const elements: CascadeEnvChange['elements'] = [];
         for (let i = 0; i < Math.max(beforeParts.length, afterParts.length); i++) {
-            const b = beforeParts[i] ?? null;
-            const a = afterParts[i] ?? null;
+            // Case vide d'une valeur positionnelle ≡ barreau absent.
+            const b = beforeParts[i] || null;
+            const a = afterParts[i] || null;
             if (b !== a) elements.push({ index: i, before: b, after: a });
         }
         changes.push({ key, kind, before, after, sameCardinality, elements });
@@ -792,8 +784,22 @@ export class CascadeBackupStore {
         return `${this.dir}/${backupId}.json`;
     }
 
-    /** Crée une sauvegarde de l'état précédent (les clés du plan uniquement). */
-    async backup(plan: CascadeApplyPlan, seat: string, now: string): Promise<CascadeBackupRecord> {
+    /**
+     * Crée une sauvegarde de l'état précédent (les clés du plan uniquement).
+     *
+     * #5876 : cette sauvegarde porte les VALEURS D'AVANT des clés écrites —
+     * c'est donc un fichier de secrets. Quand le chemin de la cible est donné
+     * (le `.env` du siège), la sauvegarde est créée VIDE, restreinte comme la
+     * cible, puis remplie : son contenu ne passe jamais par un fichier aux
+     * droits du dossier. Si la restriction ne peut pas être posée, la
+     * sauvegarde échoue — l'`apply` qui la demandera n'ira pas plus loin.
+     */
+    async backup(
+        plan: CascadeApplyPlan,
+        seat: string,
+        now: string,
+        aclSourcePath?: string,
+    ): Promise<CascadeBackupRecord> {
         const backupId = `cascade-${now.replace(/[:.]/g, '-')}-${hashEnv({ seed: seat + now }).slice(0, 8)}`;
         const record: CascadeBackupRecord = {
             backupId,
@@ -803,7 +809,25 @@ export class CascadeBackupStore {
             previous: plan.writes.map((w) => ({ key: w.key, value: w.before })),
         };
         mkdirSync(this.dir, { recursive: true });
-        writeFileSync(this.pathFor(backupId), `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+        const target = this.pathFor(backupId);
+        const payload = `${JSON.stringify(record, null, 2)}\n`;
+        if (!aclSourcePath) {
+            writeFileSync(target, payload, 'utf8');
+            return record;
+        }
+        writeFileSync(target, '', 'utf8');
+        const acl = applySourceRestriction(aclSourcePath, target);
+        if (acl === 'error') {
+            try {
+                unlinkSync(target);
+            } catch {
+                /* le fichier vide ne doit pas rester : il ferait croire à une sauvegarde */
+            }
+            throw new Error(
+                `Droits de la cible non reportés sur la sauvegarde — la sauvegarde n'est pas écrite (${target})`,
+            );
+        }
+        writeFileSync(target, payload, 'utf8');
         return record;
     }
 

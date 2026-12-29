@@ -10,8 +10,8 @@
  * @see docs/roosync/convergence-v1-v2-analysis-20251022.md Phase 1.1
  */
 
-import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
+import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, promises as fsp } from 'fs';
+import { join, dirname, resolve, basename } from 'path';
 import { tmpdir } from 'os';
 
 // ANSI color codes for console output
@@ -118,6 +118,82 @@ function metadataReplacer(_key: string, value: unknown): unknown {
     return value;
 }
 
+export const LOG_CLEANUP_DELAY_MS = 30_000;
+
+const scheduledLogCleanups = new Set<string>();
+
+/**
+ * Schedule the retention sweep of a log directory, once per directory per process.
+ * Resolves true when this call scheduled it, false when it was already scheduled.
+ */
+export function scheduleLogCleanup(
+    logDir: string,
+    filePrefix: string,
+    retentionDays: number,
+    delayMs: number = LOG_CLEANUP_DELAY_MS
+): boolean {
+    const key = resolve(logDir);
+    if (scheduledLogCleanups.has(key)) {
+        return false;
+    }
+    scheduledLogCleanups.add(key);
+    // Deferred and asynchronous: the directory holds thousands of files, and a synchronous sweep at each construction blocked the event loop for seconds.
+    const timer = setTimeout(() => {
+        // Nothing awaits this promise: a rejection left alone would terminate the process.
+        cleanupOldLogFiles(logDir, filePrefix, retentionDays).catch((error) => {
+            console.error('[Logger] Error during log cleanup:', error);
+        });
+    }, delayMs);
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+    return true;
+}
+
+function isNotFound(error: unknown): boolean {
+    return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+/**
+ * Remove the log files past the retention period. Resolves with the number removed.
+ */
+export async function cleanupOldLogFiles(logDir: string, filePrefix: string, retentionDays: number): Promise<number> {
+    let removed = 0;
+    let files: string[];
+    try {
+        files = await fsp.readdir(logDir);
+    } catch (error) {
+        if (!isNotFound(error)) {
+            console.error('[Logger] Error during log cleanup:', error);
+        }
+        return removed;
+    }
+
+    const now = Date.now();
+    const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
+    for (const file of files) {
+        if (!file.startsWith(filePrefix) || !file.endsWith('.log')) {
+            continue;
+        }
+
+        const filePath = join(logDir, file);
+        try {
+            const stats = await fsp.stat(filePath);
+            if (now - stats.mtimeMs > retentionMs) {
+                await fsp.unlink(filePath);
+                removed++;
+                console.error(`[Logger] Cleaned up old log file: ${file}`);
+            }
+        } catch (error) {
+            // ENOENT: another process swept the same directory meanwhile.
+            if (!isNotFound(error)) {
+                console.error('[Logger] Error during log cleanup:', error);
+            }
+        }
+    }
+    return removed;
+}
+
 export class Logger {
     private logDir: string;
     private filePrefix: string;
@@ -157,8 +233,7 @@ export class Logger {
         // Initialize current log file
         this.currentLogFile = this.getLogFilePath();
 
-        // Perform initial cleanup of old logs
-        this.cleanupOldLogs();
+        scheduleLogCleanup(this.logDir, this.filePrefix, this.retentionDays);
     }
 
     /**
@@ -255,8 +330,11 @@ export class Logger {
             metadataStr = '\n' + formattedMetadata.split('\n').map(line => `  ${line}`).join('\n');
         }
 
-        // Create log entry for file (plain text, no colors)
-        const logEntry = `[${readableTimestamp}] [${level}] [${this.source}] ${icon} ${message}${metadataStr}`;
+        // Create log entry for file (plain text, no colors).
+        // The day's file is shared by every server process of the machine: without
+        // the pid, a line cannot be tied to the process that wrote it (roo-extensions#5670).
+        // It sits AFTER the source: readers parse `[time] [LEVEL] [source] rest`.
+        const logEntry = `[${readableTimestamp}] [${level}] [${this.source}] [pid ${process.pid}] ${icon} ${message}${metadataStr}`;
 
         // Output to console (critical for Task Scheduler Windows visibility)
         this.logToConsole(level, logEntry);
@@ -337,59 +415,88 @@ export class Logger {
     }
 
     /**
-     * Rotate current log file
+     * Rotation index of a file name for `basePattern`: 0 for the dated main
+     * file (`prefix-YYYYMMDD.log`), N for `prefix-YYYYMMDD-N.log`, null otherwise.
      */
-    private rotateLog(): void {
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const rotatedPath = this.currentLogFile.replace('.log', `-${timestamp}.log`);
-
-        try {
-            // Note: On Windows, we can't rename a file that's being written to
-            // So we just start a new file with incremented suffix
-            const dateStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
-            const basePattern = `${this.filePrefix}-${dateStr}`;
-
-            // Find next available number
-            const existingFiles = readdirSync(this.logDir).filter(f => f.startsWith(basePattern));
-            const nextNum = existingFiles.length + 1;
-
-            this.currentLogFile = join(this.logDir, `${basePattern}-${nextNum}.log`);
-
-            console.error(`[Logger] Log rotated to: ${this.currentLogFile}`);
-        } catch (error) {
-            console.error('[Logger] Failed to rotate log:', error);
-        }
+    private logFileIndex(fileName: string, basePattern: string): number | null {
+        if (fileName === `${basePattern}.log`) return 0;
+        const prefix = `${basePattern}-`;
+        if (!fileName.startsWith(prefix) || !fileName.endsWith('.log')) return null;
+        const suffix = fileName.slice(prefix.length, -'.log'.length);
+        return /^\d+$/.test(suffix) ? Number(suffix) : null;
     }
 
     /**
-     * Clean up old log files beyond retention period
+     * Pick the file today's writers share when the current file is full: the
+     * highest-index file still under the cap, or the next index once every
+     * file is full.
+     *
+     * Refs roo-extensions#5460: rotation used to pick `existingFiles.length + 1`
+     * while every new Logger started on the (already full) dated main file, so
+     * every instance opened its own numbered file (600-2250 one-line files a
+     * day once the main file passed the cap). Resolving from the directory
+     * makes every instance/process join the active file; files fill to the cap
+     * in order. Called from rotateLog only — never at construction, which must
+     * not scan a directory that may hold thousands of files.
      */
-    private cleanupOldLogs(): void {
-        try {
-            if (!existsSync(this.logDir)) {
-                return;
+    private resolveActiveLogFile(): string {
+        const dateStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
+        const basePattern = `${this.filePrefix}-${dateStr}`;
+        const basePath = join(this.logDir, `${basePattern}.log`);
+
+        if (!existsSync(this.logDir)) return basePath;
+
+        const indexByName = new Map<string, number>();
+        for (const name of readdirSync(this.logDir)) {
+            const index = this.logFileIndex(name, basePattern);
+            if (index !== null) indexByName.set(name, index);
+        }
+
+        if (indexByName.size === 0) {
+            // Directory has no file for today: the current file (if today's)
+            // rolls to the next index, otherwise a new day starts at base.
+            const currentIndex = this.logFileIndex(basename(this.currentLogFile), basePattern);
+            return currentIndex === null
+                ? basePath
+                : join(this.logDir, `${basePattern}-${currentIndex + 1}.log`);
+        }
+
+        const descending = [...indexByName.keys()].sort(
+            (a, b) => indexByName.get(b)! - indexByName.get(a)!
+        );
+        for (const name of descending) {
+            const filePath = join(this.logDir, name);
+            try {
+                if (statSync(filePath).size < this.maxFileSize) return filePath;
+            } catch {
+                // Vanished between readdir and stat: appending re-creates it.
+                return filePath;
             }
+        }
 
-            const now = Date.now();
-            const retentionMs = this.retentionDays * 24 * 60 * 60 * 1000;
+        // Every existing file of the day is at/over the cap: open highest + 1
+        // (not the file count, which collides or regresses once files are purged).
+        let highest = Math.max(...indexByName.values());
+        const currentIndex = this.logFileIndex(basename(this.currentLogFile), basePattern);
+        if (currentIndex !== null) highest = Math.max(highest, currentIndex);
+        return join(this.logDir, `${basePattern}-${highest + 1}.log`);
+    }
 
-            const files = readdirSync(this.logDir);
-            for (const file of files) {
-                if (!file.startsWith(this.filePrefix) || !file.endsWith('.log')) {
-                    continue;
-                }
-
-                const filePath = join(this.logDir, file);
-                const stats = statSync(filePath);
-                const age = now - stats.mtimeMs;
-
-                if (age > retentionMs) {
-                    unlinkSync(filePath);
-                    console.error(`[Logger] Cleaned up old log file: ${file}`);
-                }
+    /**
+     * Rotate current log file
+     */
+    private rotateLog(): void {
+        try {
+            // Note: On Windows we don't rename a file that's being written to;
+            // we move to the next numbered file. The chooser shares the active
+            // (non-full) file with every other writer of the same directory.
+            const nextFile = this.resolveActiveLogFile();
+            if (nextFile !== this.currentLogFile) {
+                this.currentLogFile = nextFile;
+                console.error(`[Logger] Log rotated to: ${this.currentLogFile}`);
             }
         } catch (error) {
-            console.error('[Logger] Error during log cleanup:', error);
+            console.error('[Logger] Failed to rotate log:', error);
         }
     }
 
