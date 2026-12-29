@@ -9,7 +9,7 @@
 import { describe, test, expect, afterEach, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import type { WsIndexWriterReport } from '../ws-index-writer.js';
 import {
 	readWsRefreshState,
@@ -43,10 +43,10 @@ function tempDir(): string {
 	return dir;
 }
 
-function report(elapsedMs = 5_000): WsIndexWriterReport {
+function report(elapsedMs = 5_000, chunksReused = 0): WsIndexWriterReport {
 	return {
 		status: 'success', files_indexed: 1, files_removed: 0, points_written: 1,
-		points_deleted: 0, elapsed_ms: elapsedMs,
+		points_deleted: 0, chunks_reused: chunksReused, elapsed_ms: elapsedMs,
 	} as WsIndexWriterReport;
 }
 
@@ -228,6 +228,33 @@ describe('buildWsRefreshLoopConfig — the host wiring (#5655)', () => {
 		{ workspaceRoot: join(dir, 'a'), hashPathPrefix: 'prefix-a' },
 		{ workspaceRoot: join(dir, 'b'), hashPathPrefix: 'prefix-b' },
 	];
+
+	// #5671 — the per-workspace state file is the one the issue names
+	// (`ws-refresh-state.<key>-<digest>.json`): it must carry the blocks the
+	// writer reused, like the single-workspace file does.
+	test('#5671: every workspace state file carries the blocks the writer reused', async () => {
+		const dir = tempDir();
+		const targets = two(dir);
+		const config = buildWsRefreshLoopConfig(targets, wiring(dir, {
+			runWriter: async () => report(5_000, 42),
+		}));
+		const queue: Array<() => void> = [];
+		startWsRefreshLoop({
+			...config,
+			readHead: async () => HEAD,
+			moreWorkspaces: config.moreWorkspaces?.map((c) => ({ ...c, readHead: async () => HEAD })),
+			leasePath: join(dir, 'loop.lock'),
+			schedule: (fn) => { queue.push(fn); return queue.length; },
+			cancel: () => {},
+		});
+		queue.shift()!();
+		await vi.waitFor(() => expect(queue.length).toBe(1));
+
+		for (const check of [config, ...(config.moreWorkspaces ?? [])]) {
+			expect(basename(check.statePath!)).toMatch(/^ws-refresh-state\..+-[0-9a-f]{8}\.json$/);
+			expect(readWsRefreshState(check.statePath!)?.last_run?.chunks_reused).toBe(42);
+		}
+	});
 
 	test('every declared workspace is refreshed, with its own writer, prefix and state file', async () => {
 		const dir = tempDir();
