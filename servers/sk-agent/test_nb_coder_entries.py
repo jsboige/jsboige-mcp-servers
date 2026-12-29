@@ -362,6 +362,10 @@ class TestNbAliasesCarryLaneHeaders:
             assert headers["x-claudish-lane"] == "nb-coder", alias
             machine = headers["X-Claudish-Machine"]
             assert machine and not machine.startswith("http"), alias
+            # claudish (po-2025, 29/12): the machine alone does not tell a
+            # seat's nb_coder lanes apart -- the workspace completes the pair.
+            workspace = headers["X-Claudish-Workspace"]
+            assert workspace and not workspace.startswith("http"), alias
 
     def test_nb_aliases_target_the_seat_sidecar_not_the_hub(self, fragment):
         """Direct-to-hub routing bypasses the seat sidecar: no cluster key

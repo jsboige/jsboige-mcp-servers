@@ -348,7 +348,10 @@ seat's to change):
    (#4816: the id is new, nothing else carries its window); fill the real
    `jupyter_papermill` `PYTHONPATH` and API keys. On each `nb-*` entry,
    replace `<sidecar-port>` with the seat's claudish sidecar port and
-   `<seat machine name>` with the seat's machine id (e.g. `myia-ai-01`).
+   `<seat machine name>` with the seat's machine id (e.g. `myia-ai-01`) and
+   `<seat workspace name>` with the lane's workspace id (e.g. `vllm`) — the
+   hub reads the pair to share the seats between nb_coder and the haiku
+   lanes (claudish, po-2025, 29/12).
 2. Validate (from this directory — `load_config` only LOGS warnings, so
    call the validator directly):
    `python -c "import json,sys; from sk_agent_config import validate_config; e=validate_config(json.load(open('sk_agent_config.json',encoding='utf-8'))); print('\n'.join(e) or 'OK'); sys.exit(1 if e else 0)"`
