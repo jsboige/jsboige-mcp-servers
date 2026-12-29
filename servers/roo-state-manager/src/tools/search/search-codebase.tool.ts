@@ -1135,6 +1135,138 @@ export function filePathMatchesDirectoryPrefix(filePath: string, prefixSegments:
 	return true;
 }
 
+// #5824 (decision ai-01, 2026-12-27): with a directory_prefix the prefix goes into the
+// Qdrant query as a `filePath` keyword filter built from the workspace's files under
+// that prefix. Measured 29/12 on the roo-extensions collection (ws-d2ffdbaa832aed16, a
+// read-only probe, vector 2560, hnsw_ef 256, limit 150): 599 files under `docs` →
+// 1,198 values, 128 KB body, 239/76 ms; 2,795 under `mcps/internal` → 5,590 values,
+// 576 KB, 284/93 ms; the whole 4,918-file population → 9,821 values, 803 KB, 154/86 ms
+// — against 266/133 ms unfiltered; `git ls-files` × 2 = 55 ms. Above this many files
+// under the prefix the filter is not sent and the #5493 post-filtered pool stays the
+// path (the body grows ~160 B per file).
+const PREFIX_QUERY_FILTER_MAX_FILES = 5000;
+const PREFIX_SUGGESTION_LIMIT = 5;
+
+/**
+ * #5824: the files of `population` that sit under `prefixSegments`, segment-wise and
+ * case-insensitively like `filePathMatchesDirectoryPrefix`. The population comes from
+ * `listWsWriterPopulationPaths` — forward slashes, parent plus first-hand submodule.
+ */
+export function pathsUnderDirectoryPrefix(population: string[], prefixSegments: string[]): string[] {
+	return prefixSegments.length === 0
+		? population
+		: population.filter((p) => filePathMatchesDirectoryPrefix(p, prefixSegments));
+}
+
+/**
+ * #5824: the Qdrant keyword-filter values for a set of workspace paths — each path in
+ * BOTH separator spellings. The payload carries the writer's native form (measured on
+ * the roo-extensions collection: `docs\architecture\…`), a corpus written elsewhere
+ * carries `/`, and a keyword match is exact.
+ */
+export function filePathFilterVariants(paths: string[]): string[] {
+	const values = new Set<string>();
+	for (const p of paths) {
+		values.add(p);
+		values.add(p.replace(/\//g, '\\'));
+	}
+	return [...values];
+}
+
+/**
+ * #5824: the folders of the workspace closest to a prefix that holds no file — the
+ * siblings of the missing segment under its deepest existing ancestor folder
+ * (top-level folders when no prefix segment exists), ranked by the common prefix they
+ * share with that missing segment, then alphabetically. Workspace-relative display
+ * paths (forward slashes), at most `limit`.
+ */
+export function closestExistingDirectories(population: string[], prefixSegments: string[], limit: number = PREFIX_SUGGESTION_LIMIT): string[] {
+	if (prefixSegments.length === 0) return [];
+	const dirs = new Map<string, string>();
+	for (const p of population) {
+		const parts = p.split('/');
+		for (let i = 1; i < parts.length; i++) {
+			const display = parts.slice(0, i).join('/');
+			const key = display.toLowerCase();
+			if (!dirs.has(key)) dirs.set(key, display);
+		}
+	}
+	let anchorDepth = 0;
+	for (let i = prefixSegments.length - 1; i >= 1; i--) {
+		if (dirs.has(prefixSegments.slice(0, i).join('/'))) {
+			anchorDepth = i;
+			break;
+		}
+	}
+	const missing = prefixSegments[anchorDepth];
+	const anchor = prefixSegments.slice(0, anchorDepth).join('/');
+	const children: { display: string; leaf: string }[] = [];
+	for (const [key, display] of dirs) {
+		if (key.split('/').length !== anchorDepth + 1) continue;
+		if (anchorDepth > 0 && !key.startsWith(`${anchor}/`)) continue;
+		children.push({ display, leaf: key.slice(key.lastIndexOf('/') + 1) });
+	}
+	const shared = (a: string, b: string): number => {
+		let n = 0;
+		while (n < a.length && n < b.length && a[n] === b[n]) n++;
+		return n;
+	};
+	children.sort((a, b) => shared(b.leaf, missing) - shared(a.leaf, missing) || a.display.localeCompare(b.display));
+	return children.slice(0, limit).map((c) => c.display);
+}
+
+/**
+ * #5824: the answer for a directory_prefix that holds no file of the workspace — no
+ * embedding and no vector query are run: the workspace listing already proves the
+ * corpus under that prefix is empty. The response names the closest existing folders.
+ */
+function buildDirectoryPrefixNoFilesResponse(input: {
+	query: string;
+	workspace: string;
+	workspaceSource: string;
+	collection: string;
+	collectionResolvedBy: string;
+	ancestorResolution?: AncestorResolution;
+	directoryPrefix: string;
+	prefixSegments: string[];
+	servedRoot: string;
+	closest: string[];
+	minScore: number;
+}): CallToolResult {
+	const { query, workspace, workspaceSource, collection, collectionResolvedBy, ancestorResolution, directoryPrefix, prefixSegments, servedRoot, closest, minScore } = input;
+	const suggestions = closest.length > 0
+		? `Closest existing folders under the workspace: ${closest.join(', ')}.`
+		: 'The workspace lists no folder to suggest.';
+	return {
+		isError: false,
+		content: [{
+			type: 'text',
+			text: JSON.stringify({
+				status: 'success',
+				query,
+				workspace,
+				workspace_source: workspaceSource,
+				...(ancestorResolution ? { workspace_redirect: buildWorkspaceRedirect(workspace, collection, ancestorResolution) } : {}),
+				collection,
+				collection_resolved_by: collectionResolvedBy,
+				served_build: getServedBuildId(),
+				results_count: 0,
+				results: [],
+				min_score_used: minScore,
+				search_skipped: 'directory_prefix_no_files',
+				directory_prefix_filter: {
+					prefix: directoryPrefix,
+					segments: prefixSegments,
+					applied: 'none',
+					workspace_files_under_prefix: 0,
+					closest_directories: closest,
+				},
+				directory_prefix_warning: `directory_prefix '${directoryPrefix}' holds no file of the workspace ${servedRoot} — no search was run (no embedding, no vector query). ${suggestions} Check the path spelling or widen the prefix.`,
+			}, null, 2),
+		}],
+	};
+}
+
 /**
  * #5825: removes the first `count` path segments, keeping the rest VERBATIM (the
  * separators the corpus stored). A collection indexed at an ancestor checkout
@@ -2515,15 +2647,60 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 
 		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. The main
 		// corpus is restricted to the requested root's subtree (servedPrefixSegments),
-		// on top of any caller prefix; both over-sample the Qdrant candidate pool.
+		// on top of any caller prefix.
 		const servedPrefixSegments = ancestorResolution ? directoryPrefixSegments(ancestorResolution.pathPrefix) : [];
 		const mainPrefixSegments = [...servedPrefixSegments, ...prefixSegments];
-		const queryLimit = mainPrefixSegments.length > 0
-			? Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP)
-			: fetchLimit;
 		// The checkout whose files the served collection indexes: the requested root,
 		// or (#5825) its ancestor — coverage and the re-index remedy name THAT path.
 		const servedRoot = ancestorResolution?.root ?? workspace;
+
+		// #5824 (decision ai-01, 2026-12-27): the directory_prefix goes INTO the Qdrant
+		// query as a `filePath` keyword filter built from the workspace's own files under
+		// the prefix (measured 27/12 on the roo-extensions collection: unfiltered, 0 of
+		// the 599 `docs` files entered the 300-candidate pool → 0 results; the filtered
+		// query ranks docs passages, 363 ms). The listing is the writer's own population
+		// (`listWsWriterPopulationPaths`: parent + first-hand submodule, forward slashes)
+		// — the SAME list the `ws-` writer indexes, so filter and corpus cannot drift.
+		//  - 0 file under the prefix: answer at once with the closest existing folders,
+		//    no embedding and no vector query — the corpus under that prefix is empty;
+		//  - more than PREFIX_QUERY_FILTER_MAX_FILES files: the #5493 post-filtered pool
+		//    stays the path (the request body would grow ~160 B per file for nothing);
+		//  - listing unavailable (not a git checkout): same fallback, present behaviour.
+		let prefixQueryFilter: string[] | null = null;
+		let prefixFilterFiles = 0;
+		if (mainPrefixSegments.length > 0) {
+			const population = await listWsWriterPopulationPaths(servedRoot).catch(() => null);
+			if (population !== null) {
+				const underPrefix = pathsUnderDirectoryPrefix(population, mainPrefixSegments);
+				if (underPrefix.length === 0) {
+					return buildDirectoryPrefixNoFilesResponse({
+						query,
+						workspace,
+						workspaceSource,
+						collection: collectionName,
+						collectionResolvedBy,
+						ancestorResolution,
+						directoryPrefix: directory_prefix as string,
+						prefixSegments,
+						servedRoot,
+						closest: closestExistingDirectories(population, mainPrefixSegments),
+						minScore: effectiveMinScore,
+					});
+				}
+				if (underPrefix.length <= PREFIX_QUERY_FILTER_MAX_FILES) {
+					prefixQueryFilter = filePathFilterVariants(underPrefix);
+					prefixFilterFiles = underPrefix.length;
+				}
+			}
+		}
+		// #5824: a query filtered on the prefix already ranks the prefix's corpus — the
+		// normal lot of 150 is enough. Without the filter the #5493 post-filtered pool
+		// keeps its over-sampling (10 × limit up to the cap; `fetchLimit` is 300 there).
+		const queryLimit = mainPrefixSegments.length > 0
+			? (prefixQueryFilter !== null
+				? CANDIDATE_LOT
+				: Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP))
+			: fetchLimit;
 
 		// #2609 V2(c)(b): partial-collection detection at resolution time. A
 		// hash-matched but PARTIAL collection (V2(b): 883/5013, src/tools/roosync
@@ -2620,6 +2797,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				{ key: 'pathSegments.0', match: { value: 'i18n' } },
 			]
 		};
+		// #5824: the directory_prefix IN the query — a keyword match on the indexed
+		// `filePath` of the workspace's files under the prefix (both separator spellings,
+		// filePathFilterVariants). Without the filter (listing unavailable, or more files
+		// than PREFIX_QUERY_FILTER_MAX_FILES) the #5493 post-filter below enforces it.
+		if (prefixQueryFilter) {
+			filter.must = [{ key: 'filePath', match: { any: prefixQueryFilter } }];
+		}
 
 		// 5. Effectuer la recherche
 		// #2267: Use native Qdrant timeout (seconds) to prevent indefinite hangs.
@@ -2811,6 +2995,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// pool, fewer than the requested limit) warns too: measured 25/12 18:22Z, a
 		// wrong server directory kept 1 candidate of 100 (`package.json`, 0.55) and
 		// the call read as a success with no warning.
+		// #5824: when the filter went INTO the query, the pool IS the prefix's corpus —
+		// `applied: "query"`, `filter_files` names how many workspace files it carried.
+		// A prefix holding fewer files than the page asks, or a filtered query that
+		// reaches no score floor, warns instead of reading as a quiet zero.
+		const queryFiltered = prefixQueryFilter !== null;
 		const directoryPrefixReport: Record<string, unknown> = {};
 		if (prefixSegments.length > 0) {
 			const poolLimit = prefixRetry ? prefixRetry.queryLimit : queryLimit;
@@ -2818,10 +3007,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			const prefixDirExists = isDirectoryPrefixOnDisk(prefixSegments, workspace);
 			const thinMatch = pooledHits.length > 0 && pooledHits.length < effectiveLimit
 				&& pooledHits.length * 10 <= poolTotal;
+			const thinFiltered = queryFiltered && pooledHits.length < effectiveLimit
+				&& prefixFilterFiles < effectiveLimit;
 			directoryPrefixReport.directory_prefix_filter = {
 				prefix: directory_prefix,
 				segments: prefixSegments,
-				applied: 'filePath',
+				applied: queryFiltered ? 'query' : 'filePath',
+				...(queryFiltered ? { filter_files: prefixFilterFiles } : {}),
 				query_limit: poolLimit,
 				...(prefixRetry ? { retried_from_query_limit: queryLimit } : {}),
 				...(prefixRetryFailure ? { retry_failed: prefixRetryFailure } : {}),
@@ -2829,7 +3021,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				candidates_matched: pooledHits.length,
 				candidates_filtered_out: directoryPrefixFiltered,
 			};
-			if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
+			if (queryFiltered && pooledHits.length === 0) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' holds ${prefixFilterFiles} workspace file(s); the query was filtered to them and no candidate reached min_score ${effectiveMinScore}. An empty result does not mean absence of match — lower min_score, widen the prefix, or drop directory_prefix.`;
+			} else if (thinFiltered) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' holds only ${prefixFilterFiles} workspace file(s); the query was filtered to them and kept ${pooledHits.length} candidate(s), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
+			} else if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
 				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}${prefixRetryFailure ? `; the widened retry over ${prefixRetryFailure.limit} candidate(s) failed (${prefixRetryFailure.mode}), result kept from the first pool` : ''}${prefixRetrySkipped ? `; the widened retry over ${prefixRetrySkipped.limit} candidate(s) was not started — ${prefixRetrySkipped.remaining_ms} ms left before the deadline, under its own ${prefixRetrySkipped.own_delay_ms} ms delay — result kept from the first pool` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
 			} else if (thinMatch) {
 				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' kept only ${pooledHits.length} of ${poolTotal} candidate(s) returned by Qdrant (${directoryPrefixFiltered} outside the prefix), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
@@ -3344,11 +3540,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			results_count: results.length,
 			min_score_used: effectiveMinScore,
-			// #5493 / #5824: what directory_prefix did — applied on filePath after
-			// retrieval (ws-* points carry no pathSegments), how many candidates it
-			// matched or eliminated, the pool the counts describe (after the #5824
-			// retry when one ran), and a warning when it emptied the pool or kept a
-			// thin share of it.
+			// #5493 / #5824: what directory_prefix did — applied as a filePath keyword
+			// filter IN the query when the workspace listing was readable (`applied:
+			// "query"`, `filter_files`), else as the #5493 post-filter on the pool
+			// (`applied: "filePath"`; ws-* points carry no pathSegments); how many
+			// candidates it matched or eliminated, the pool the counts describe, and a
+			// warning when it emptied the pool, kept a thin share, or holds no file at
+			// all (search_skipped, closest_directories — see buildDirectoryPrefixNoFilesResponse).
 			...(prefixSegments.length > 0 ? directoryPrefixReport : {}),
 			// #2609/#2554: dead-path filtering observability
 			// #5825: candidates the ancestor's collection returned from OUTSIDE the
