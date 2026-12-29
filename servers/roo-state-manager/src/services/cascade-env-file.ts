@@ -14,9 +14,10 @@
  * @module services/cascade-env-file
  */
 
-import { chmodSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { chmodSync, closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { randomBytes } from 'crypto';
+import { preserveFileAcl, type FileAclIo, type FileAclOutcome } from './file-acl.js';
 
 export interface CascadeEnvFileWrite {
     /** `true` UNIQUEMENT si la relecture a rendu exactement le texte écrit. */
@@ -33,6 +34,13 @@ export interface CascadeEnvFileWrite {
     reread: string | null;
     /** Erreur d'écriture/renommage/relecture. L'original n'est garanti intact que si `replaced` est `false`. */
     error: string | null;
+    /**
+     * #5876 — le sort des DROITS (ACL) du fichier final : `preserved` (ceux de
+     * la cible ont été reproduits et vérifiés), `inherited` (la cible n'avait
+     * que des droits hérités — rien à reporter), `error` (les droits n'ont pas
+     * pu être lus ou reproduits — la cible n'a alors PAS été remplacée).
+     */
+    acl: FileAclOutcome;
 }
 
 let tempCounter = 0;
@@ -42,7 +50,11 @@ let tempCounter = 0;
  * vérifier. En cas d'échec avant le rename, la cible n'est PAS touchée et le
  * temporaire est retiré.
  */
-export function writeSeatEnvAtomically(envPath: string, text: string): CascadeEnvFileWrite {
+export function writeSeatEnvAtomically(
+    envPath: string,
+    text: string,
+    aclIo?: FileAclIo,
+): CascadeEnvFileWrite {
     const dir = dirname(envPath);
     tempCounter += 1;
     const tmp = join(dir, `.claude-cascade-apply-${process.pid}-${tempCounter}-${randomBytes(4).toString('hex')}.tmp`);
@@ -57,17 +69,36 @@ export function writeSeatEnvAtomically(envPath: string, text: string): CascadeEn
     } catch {
         /* pas de cible (première écriture du siège) : rien à préserver */
     }
+    let acl: FileAclOutcome = 'inherited';
     try {
-        writeFileSync(tmp, text, 'utf8');
+        // #5876 : le temporaire est créé VIDE (`open` exclusif — une création,
+        // pas une écriture), les DROITS de la cible y sont reproduits et
+        // VÉRIFIÉS, et le texte n'y est écrit qu'APRÈS — le contenu ne passe
+        // jamais par un fichier aux droits du dossier. Si les droits ne
+        // peuvent pas être reposés, l'échec est rendu ICI : la cible n'est pas
+        // remplacée.
+        const tmpFd = openSync(tmp, 'wx');
+        try {
+            closeSync(tmpFd);
+        } catch {
+            /* le descripteur se fermera à la sortie du processus */
+        }
         if (originalMode !== null) {
             try {
                 // chmod n'est PAS masqué par l'umask, contrairement au mode
                 // passé à create — c'est le seul moyen fiable de recopier.
                 chmodSync(tmp, originalMode);
             } catch {
-                /* préserver le mode est un mieux, pas le contrat : le contenu primera */
+                /* préserver le mode est un mieux, pas le contrat : le contenu prima */
             }
         }
+        acl = preserveFileAcl(envPath, tmp, aclIo);
+        if (acl === 'error') {
+            throw new Error(
+                `ACL de la cible non reposée sur le temporaire — la cible n'est PAS remplacée (${envPath})`,
+            );
+        }
+        writeFileSync(tmp, text, 'utf8');
         renameSync(tmp, envPath);
     } catch (err) {
         // Le temporaire ne doit jamais survivre à un échec — un voisin qui
@@ -83,7 +114,7 @@ export function writeSeatEnvAtomically(envPath: string, text: string): CascadeEn
         } catch {
             /* la cible peut ne pas exister — on ne masque pas l'erreur amont */
         }
-        return { applied: false, replaced: false, reread, error: err instanceof Error ? err.message : String(err) };
+        return { applied: false, replaced: false, reread, error: err instanceof Error ? err.message : String(err), acl };
     }
     // #4427 (review ai-01, item 2a): la relecture est DANS le filet — une
     // relecture qui échoue (antivirus qui verrouille, fichier retiré entre le
@@ -98,7 +129,7 @@ export function writeSeatEnvAtomically(envPath: string, text: string): CascadeEn
         // Le remplacement A EU LIEU : le nouveau texte est probablement sur
         // disque, c'est la RELECTURE seule qui échoue — d'où `replaced:true`,
         // pour que l'appelant ne dise jamais « l'original est intact » ici.
-        return { applied: false, replaced: true, reread, error: err instanceof Error ? err.message : String(err) };
+        return { applied: false, replaced: true, reread, error: err instanceof Error ? err.message : String(err), acl };
     }
-    return { applied: reread === text, replaced: true, reread, error: null };
+    return { applied: reread === text, replaced: true, reread, error: null, acl };
 }

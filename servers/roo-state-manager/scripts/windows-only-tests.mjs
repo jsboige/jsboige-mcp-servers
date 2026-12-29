@@ -19,4 +19,7 @@ export const WINDOWS_ONLY_TESTS = [
   'tests/unit/services/InventoryCollector.test.ts',
   'tests/unit/services/InventoryCollectorWrapper.test.ts',
   'src/tools/roosync/__tests__/inventory.integration.test.ts',
+  // #5876 : le test pose une ACL Windows réelle (`icacls`) et relit les droits
+  // du `.env` après l'écriture — un job ubuntu ne peut ni la poser ni la lire.
+  'src/services/__tests__/cascade-env-file.windows-acl.test.ts',
 ];
