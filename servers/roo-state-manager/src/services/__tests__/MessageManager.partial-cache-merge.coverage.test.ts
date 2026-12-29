@@ -176,6 +176,22 @@ describe('MessageManager — truncated pass over a PARTIAL cache (#3292 follow-u
     expect((manager as any).lastInboxFileCount).toBe(-1);
   }, 10_000);
 
+  // #5897 — a deep read retries while the cache is partial. The retry must live
+  // inside the budget of the read, not open a second one: 60 s + 60 s reaches the
+  // 120 s tool timeout, and the caller gets an error instead of the partial list.
+  test('a deep read spends ONE rebuild budget, its first pass included (#5897)', async () => {
+    for (let i = 1; i <= POOL_SIZE; i++) seedInboxMessage(sharedState, i);
+    const manager = new MessageManager(sharedState, READ_TIMEOUT_MS);
+
+    const startedAt = fakeNow;
+    const items = await deepPass(manager, READ_CONCURRENCY);
+
+    expect(items).toHaveLength(READ_CONCURRENCY);
+    expect(manager.isInboxCachePartial()).toBe(true);
+    // One tick per file read: a second budget would show twice this number.
+    expect(fakeNow - startedAt).toBe(READ_CONCURRENCY);
+  }, 10_000);
+
   test('the merged listing is the union by id, newest first, with no duplicates', async () => {
     for (let i = 1; i <= POOL_SIZE; i++) seedInboxMessage(sharedState, i);
     const manager = new MessageManager(sharedState, READ_TIMEOUT_MS);

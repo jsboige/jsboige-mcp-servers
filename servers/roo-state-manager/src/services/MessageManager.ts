@@ -1047,24 +1047,28 @@ export class MessageManager {
     // #5897 — the awaited pass left the slice in place: it DEFERRED on the host
     // G: scan lock (a neighbour scan holds it) or merged a truncated read. The
     // deep caller asked for the whole pool, not the slice: wait for the lock
-    // and scan again, bounded by one rebuild budget.
-    return this.completeDeepInboxPool(files, first);
+    // and scan again. ONE rebuild budget for the whole read, counted from its
+    // start: a second full budget after a truncated pass would reach the 120 s
+    // tool timeout, and the caller would get an error instead of the slice.
+    return this.completeDeepInboxPool(files, first, now + this.rebuildBudgetMs);
   }
 
   /**
    * #5897 — finish a deep read whose awaited pass left the cold-start slice in
    * place (the host G: scan lock was held by a neighbour scan, so the pass
    * DEFERRED and returned the slice; or it merged a truncated read). Retries
-   * the rebuild while it waits for the lock, bounded by one rebuild budget:
-   * a deep caller waits for the full pool instead of being handed the slice.
+   * the rebuild while it waits for the lock, until `deadline`: a deep caller
+   * waits for the full pool instead of being handed the slice.
    *
+   * @param deadline End of the rebuild budget of the WHOLE deep read, first
+   *   pass included (epoch ms).
    * @private
    */
   private async completeDeepInboxPool(
     files: string[],
-    first: { items: MessageListItem[]; full: Map<string, Message> }
+    first: { items: MessageListItem[]; full: Map<string, Message> },
+    deadline: number
   ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
-    const deadline = Date.now() + this.rebuildBudgetMs;
     let result = first;
     while (this.inboxCachePartial && Date.now() < deadline) {
       // Let any in-flight pass settle first: its cleanup clears the slot before
@@ -1073,6 +1077,9 @@ export class MessageManager {
       if (this.inboxRebuildInFlight) await this.inboxRebuildInFlight.catch(() => undefined);
       if (Date.now() >= deadline) break;
       result = await this.startInboxRebuild(files, { waitForLockMs: deadline - Date.now(), deadlineAt: deadline });
+      // The lock answers "busy" at once, without waiting, when its file cannot be
+      // created at all: pause, so that this loop never spins until the deadline.
+      if (this.inboxCachePartial) await new Promise(resolve => setTimeout(resolve, 250));
     }
     return result;
   }
