@@ -20,6 +20,7 @@ import { AttachmentManager } from '../roosync/AttachmentManager.js';
 import { existsSync, rmSync, mkdirSync } from 'fs';
 import { promises as fs } from 'fs';
 import { join } from 'path';
+import { acquireGdriveScanLock } from '../gdrive-scan-lock.js';
 
 // Désactiver le mock global de fs pour ce test qui utilise le système de fichiers réel
 vi.unmock('fs');
@@ -28,10 +29,19 @@ vi.unmock('fs/promises');
 describe('MessageManager', () => {
   let messageManager: MessageManager;
   let testSharedStatePath: string;
+  let savedScanLockDir: string | undefined;
 
   beforeEach(async () => {
     // Setup : créer répertoire temporaire pour tests isolés
     testSharedStatePath = join(__dirname, '../../__test-data__/shared-state');
+
+    // #5897 — the host G: scan lock lives in os.tmpdir() by default: shared with
+    // the live RSM processes on this machine and with every parallel test worker.
+    // A contended lock made the cold-start rebuild DEFER, and `deep:true` then got
+    // the 100-item slice instead of the pool (the flake). Keep the lock under this
+    // test's own shared path.
+    savedScanLockDir = process.env.ROOSYNC_SCAN_LOCK_DIR;
+    process.env.ROOSYNC_SCAN_LOCK_DIR = join(testSharedStatePath, '.scanlock');
 
     // Créer structure répertoires de messagerie
     const dirs = [
@@ -72,6 +82,8 @@ describe('MessageManager', () => {
         }
       }
     }
+    if (savedScanLockDir === undefined) delete process.env.ROOSYNC_SCAN_LOCK_DIR;
+    else process.env.ROOSYNC_SCAN_LOCK_DIR = savedScanLockDir;
   });
 
   describe('constructor', () => {
@@ -2011,6 +2023,36 @@ describe('MessageManager', () => {
       const counts = await messageManager.getFilteredCount('machine-a', 'all');
       expect(counts.total).toBe(TOTAL);
     });
+
+    // #5897 — the flake's mechanism, made deterministic: a neighbour scan on this
+    // host holds the inbox-pool lock when the cold-start hydration runs. The
+    // background pass DEFERS (bounded retry, ~0.35 s) and returns the slice;
+    // `deep:true` must WAIT for the lock and return the whole pool, never the
+    // slice. Red before the fix: deep came back with 100.
+    test('deep:true waits for the host G: scan lock held by a neighbour instead of returning the slice (#5897)', async () => {
+      await seedBigPool();
+
+      const release = await acquireGdriveScanLock('inbox-pool');
+      expect(release).not.toBeNull();
+      // The neighbour's scan ends at 1.2 s: past the normal bounded retry that
+      // makes the background pass defer, before the deep wait's next attempt.
+      const timer = setTimeout(() => { void release!(); }, 1200);
+      try {
+        const slice = await messageManager.readInbox('machine-a', 'all');
+        expect(slice).toHaveLength(100);
+        expect(messageManager.isInboxCachePartial()).toBe(true);
+
+        const deep = await messageManager.readInbox('machine-a', 'all', undefined, undefined, undefined, undefined, true);
+        expect(deep).toHaveLength(TOTAL);
+        expect(deep.find(m => m.id === idFor(0))).toBeDefined();
+        expect(messageManager.isInboxCachePartial()).toBe(false);
+      } finally {
+        clearTimeout(timer);
+        await Promise.resolve()
+          .then(() => release!())
+          .catch(() => undefined);
+      }
+    }, 15000);
 
     test('deep:true on a COLD cache parses the full pool directly (no slice detour)', async () => {
       await seedBigPool();

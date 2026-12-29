@@ -262,7 +262,9 @@ describe('ChunkExtractor coverage — extractChunksFromClaudeSession', () => {
     const chunks = await extractChunksFromClaudeSession('claude-tr', '/proj/session.jsonl');
     // Pre-fix: 0 chunks (the user message was skipped because contentText was '').
     expect(chunks.length).toBe(1);
-    expect(chunks[0].chunk_type).toBe('message_exchange');
+    // #5853 (volet B): a message made only of tool output is not a human turn — it
+    // carries the type that lets the search drop it BEFORE reading it.
+    expect(chunks[0].chunk_type).toBe('tool_interaction');
     expect(chunks[0].content.startsWith('[tool_result] Result:')).toBe(true);
     expect(chunks[0].content).toContain('cannot pull with rebase');
   });
@@ -440,5 +442,118 @@ describe('ChunkExtractor coverage — #2828 lineage metadata nits', () => {
     for (const c of chunks) {
       expect(c.child_unit_total).toBeLessThanOrEqual(2);
     }
+  });
+});
+
+// ============================================================================
+// #5853 (volet B): a tool output carries the type that carries the meaning
+// ============================================================================
+//
+// Since #2949 the tool output is folded into the chunk CONTENT of the message
+// that carries it, and that chunk was written as 'message_exchange'. The search
+// excludes the tool outputs with a `must_not` on `chunk_type = tool_interaction`
+// (ms#1568 review, item 1): a 'message_exchange' tool output therefore went
+// through the filter, was READ by the engine, and was dropped afterwards by the
+// post-retrieval classifier (the '[tool_result] Result:' marker).
+//
+// Measured on the 26 known-answer queries of #4352 (27/12, read-only replay):
+// the tool outputs are 77 % (no role filter) and 91 % (`role: user`) of what a
+// search reads; left out of the query, the reading drops by 71 % / 83 % for the
+// same page.
+//
+// Writing the output with 'tool_interaction' moves the exclusion BEFORE the
+// read. The type is not part of the point id any more (#2247): re-writing a
+// session UPDATES its point, it does not duplicate it.
+//
+describe('ChunkExtractor — #5853 (volet B): a tool output is a tool_interaction', () => {
+
+  it('Roo api path: a user message made only of tool_result blocks is a tool_interaction', async () => {
+    setupTaskFiles({
+      metadata: JSON.stringify({}),
+      api: JSON.stringify([
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'Tests: 10 passed, 0 failed' }], timestamp: 't' },
+      ]),
+    });
+    const chunks = await extractChunksFromTask('t5853-roo', '/task');
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].chunk_type).toBe('tool_interaction');
+    // The output itself stays indexed, and stays readable.
+    expect(chunks[0].content.startsWith('[tool_result] Result:')).toBe(true);
+    expect(chunks[0].content).toContain('10 passed');
+  });
+
+  it('Roo api path: a human turn stays a message_exchange', async () => {
+    setupTaskFiles({
+      metadata: JSON.stringify({}),
+      api: JSON.stringify([{ role: 'user', content: 'Run the tests please.', timestamp: 't' }]),
+    });
+    const chunks = await extractChunksFromTask('t5853-human', '/task');
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].chunk_type).toBe('message_exchange');
+  });
+
+  it('Roo api path: a tool output whose payload looks like code is still a tool_interaction', async () => {
+    const code = [
+      'export function main() {',
+      '  const x = 1;',
+      '  return x;',
+      '}',
+    ].join('\n');
+    setupTaskFiles({
+      metadata: JSON.stringify({}),
+      api: JSON.stringify([
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_2', content: code }], timestamp: 't' },
+      ]),
+    });
+    const chunks = await extractChunksFromTask('t5853-code', '/task');
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].chunk_type).toBe('tool_interaction');
+  });
+
+  it('Claude Code path: a user message made only of tool_result blocks is a tool_interaction', async () => {
+    mockStat.mockResolvedValue({ isDirectory: () => false } as any);
+    pushStream(JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'call_abc', content: 'error: cannot pull with rebase' },
+      ] },
+      timestamp: '2024-01-01T10:00:00.000Z',
+    }));
+    const chunks = await extractChunksFromClaudeSession('claude-5853', '/proj/session.jsonl');
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].chunk_type).toBe('tool_interaction');
+    expect(chunks[0].content.startsWith('[tool_result] Result:')).toBe(true);
+    expect(chunks[0].content).toContain('cannot pull with rebase');
+  });
+
+  it('Claude Code path: the assistant answer stays a message_exchange', async () => {
+    mockStat.mockResolvedValue({ isDirectory: () => false } as any);
+    pushStream(JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'The answer is 42.' }] },
+      timestamp: '2024-01-01T10:00:00.000Z',
+    }));
+    const chunks = await extractChunksFromClaudeSession('claude-5853b', '/proj/session.jsonl');
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].chunk_type).toBe('message_exchange');
+  });
+
+  it('Claude Code path: a tool CALL is still a tool_interaction beside the human turn', async () => {
+    mockStat.mockResolvedValue({ isDirectory: () => false } as any);
+    pushStream(JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [
+        { type: 'text', text: 'I will run the tests now.' },
+        { type: 'tool_use', id: 'call_bash_001', name: 'Bash', input: { command: 'npx vitest run' } },
+      ] },
+      timestamp: '2024-01-01T10:00:00.000Z',
+    }));
+    const chunks = await extractChunksFromClaudeSession('claude-5853c', '/proj/session.jsonl');
+    const msg = chunks.filter(c => c.chunk_type === 'message_exchange');
+    const tool = chunks.filter(c => c.chunk_type === 'tool_interaction');
+    expect(msg).toHaveLength(1);
+    expect(msg[0].content).toBe('I will run the tests now.');
+    expect(tool).toHaveLength(1);
+    expect(tool[0].tool_details!.tool_name).toBe('Bash');
   });
 });

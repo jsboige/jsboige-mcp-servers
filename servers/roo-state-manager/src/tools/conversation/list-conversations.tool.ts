@@ -477,6 +477,20 @@ function truncateSummary(summary: string, maxLength: number): string {
 // (#1394), partagé avec le pipeline unifié unified-header-pipeline.ts.
 
 /**
+ * roo-extensions#5856 (ai-01, 27/12) — the local Claude scan losing its 5 s
+ * race is a state the response must be able to name: the rows then come from
+ * the cache, whose `lastActivity`, `messageCount`, previews and rank can be
+ * older than the file. A dedicated error keeps that timeout apart from a scan
+ * that failed for another reason (the two are reported differently).
+ */
+class ClaudeScanTimeoutError extends Error {
+    constructor() {
+        super('Claude session scan timeout (5s)');
+        this.name = 'ClaudeScanTimeoutError';
+    }
+}
+
+/**
  * Définition de l'outil list_conversations
  */
 export const listConversationsTool = {
@@ -589,6 +603,18 @@ export const listConversationsTool = {
         // wasn't ready within budget; surfaced as a `notice` field in the response.
         let archiveNotice: string | undefined;
 
+        // roo-extensions#5856 — the state of the local Claude scan in THIS
+        // response. Set only when the scan did not serve the rows (timeout or
+        // failure): the caller then knows that the Claude rows it sorts on may
+        // be older than their files. Absent when the scan served the rows.
+        let claudeScanInfo: {
+            status: 'timed_out' | 'failed';
+            /** Which tier served the Claude rows of this response. */
+            rows: 'cache' | 'none';
+            /** One readable line: what the caller must not assume. */
+            message: string;
+        } | undefined;
+
 
 
         // Include Roo conversations (default behavior)
@@ -650,7 +676,7 @@ export const listConversationsTool = {
                 try {
                     const claudePromise = scanClaudeSessions(args.workspace, workspaceMatchStrategy);
                     const claudeTimeout = new Promise<StoredConversation[]>((_, reject) =>
-                        setTimeout(() => reject(new Error('Claude session scan timeout (5s)')), 5000)
+                        setTimeout(() => reject(new ClaudeScanTimeoutError()), 5000)
                     );
                     const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
                     // roo-extensions#5830 — `source: 'all'` reads both the shared cache
@@ -663,6 +689,23 @@ export const listConversationsTool = {
                     // `keepMostRecentPerTaskId`, below), never by the tier order.
                     allSkeletons = allSkeletons.concat(claudeSkeletons);
                 } catch (claudeError) {
+                    // roo-extensions#5856 (ai-01, 27/12) — the response names the
+                    // state: the scan did not serve the rows, so the rows come
+                    // from the cache (`source: 'all'` reads it) or from nowhere
+                    // (`source: 'claude'` never reads the cache). The message is
+                    // the one line a reader needs before sorting on lastActivity.
+                    const timedOut = claudeError instanceof ClaudeScanTimeoutError;
+                    const rows: 'cache' | 'none' = includeRoo ? 'cache' : 'none';
+                    const cause = timedOut
+                        ? 'timed out (5 s)'
+                        : `failed (${claudeError instanceof Error ? claudeError.message : String(claudeError)})`;
+                    claudeScanInfo = {
+                        status: timedOut ? 'timed_out' : 'failed',
+                        rows,
+                        message: rows === 'cache'
+                            ? `The local Claude session scan ${cause}: the Claude rows below come from the local cache and may be older than their files (lastActivity, messageCount, previews and rank may be stale).`
+                            : `The local Claude session scan ${cause}: no local Claude row could be read in this call.`,
+                    };
                     console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
                 }
             }
@@ -1414,6 +1457,7 @@ export const listConversationsTool = {
             },
             ...(tier3Info ? { tier3: tier3Info } : {}),
             ...(pgTierInfo ? { pg_tier: pgTierInfo } : {}),
+            ...(claudeScanInfo ? { claude_scan: claudeScanInfo } : {}),
             ...(condensationRowsOmitted > 0 ? { condensation_rows_omitted: condensationRowsOmitted } : {}),
             ...(archiveNotice ? { notice: archiveNotice } : {}),
             ...(machineFilterNotice ? { machine_filter_notice: machineFilterNotice } : {}),

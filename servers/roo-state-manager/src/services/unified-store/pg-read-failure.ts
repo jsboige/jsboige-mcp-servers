@@ -33,6 +33,25 @@ export interface PgReadFailure {
 
 let seq = 0;
 
+const REASON_MAX = 200;
+
+/**
+ * Masked, bounded error text — the one form that may leave the process
+ * (answer notice and journal alike; #5884 follow-up, ai-01 review of ms#2515).
+ *
+ * Mask FIRST, cut AFTER. Cutting at 200 characters before the mask sliced a
+ * credential that straddled the cut: the fragment no longer matched any
+ * pattern (a DSN whose `@host` fell past the cut, a `PASSWORD=` value left
+ * with fewer than 8 characters, an `sk-` key under 20…) and its beginning
+ * stayed readable. The mask sees the WHOLE text; the cut only shortens an
+ * already-masked string, so it cannot re-expose anything.
+ */
+export function pgReadFailureReason(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  const masked = maskSecretTextForPublication(text);
+  return masked.length > REASON_MAX ? `${masked.slice(0, REASON_MAX)}…` : masked;
+}
+
 /**
  * Build the failure carried by one read call.
  *
@@ -43,12 +62,7 @@ let seq = 0;
 export function makePgReadFailure(error: unknown): PgReadFailure {
   return {
     at: new Date().toISOString(),
-    reason: maskSecretTextForPublication(errorText(error)),
+    reason: pgReadFailureReason(error),
     seq: ++seq,
   };
-}
-
-function errorText(error: unknown): string {
-  const text = error instanceof Error ? error.message : String(error);
-  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }

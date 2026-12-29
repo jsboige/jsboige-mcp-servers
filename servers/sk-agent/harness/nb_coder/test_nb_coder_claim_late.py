@@ -192,6 +192,71 @@ def test_late_reservation_ends_when_the_waits_are_spent(monkeypatch, tmp_path):
     assert not f"late-claim-refused:{HELD}".startswith(D.PR_REFUSED_VERDICTS)
 
 
+# ------------------------------------------- the 1-hour App token (29/12, CoursIA#35258)
+def _app(monkeypatch, mint):
+    """A configured App whose mint is `mint()`; the token lands in GH_TOKEN as in a run."""
+    monkeypatch.setenv("NBCODER_GH_APP_ID", "1")
+    monkeypatch.setenv("NBCODER_GH_KEY", "key.pem")
+    monkeypatch.setenv("GH_TOKEN", "stage-0")
+    monkeypatch.setattr(D, "TOKEN_MINT", {})
+
+    def app_token(repo):
+        tok = mint()
+        D._note_token_mint(bool(tok), 0 if tok else 1, None, None)
+        return tok
+
+    monkeypatch.setattr(D, "app_token", app_token)
+
+
+def test_late_reservation_renews_the_token_before_the_guard(monkeypatch, tmp_path):
+    """Witness: without the renewal the guard runs under the token of stage 0, dead after
+    an hour, and an approved build is refused although nobody holds the notebook."""
+    _app(monkeypatch, lambda: "fresh")
+    seen = []
+
+    def reserve(repo, n, lane, intention, nb):
+        seen.append(D.os.environ["GH_TOKEN"])
+        return {"before": None, "posted": None, "verified": None, "verdict": None}
+
+    monkeypatch.setattr(D, "reserve_claim", reserve)
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is True
+    assert seen == ["fresh"]
+    assert rec["stages"]["claim_token_remint"]["ok"] is True
+
+
+def test_a_failed_renewal_keeps_the_guard_in_charge(monkeypatch, tmp_path):
+    def mint():
+        raise D.subprocess.TimeoutExpired("mint", 60)
+
+    _app(monkeypatch, mint)
+    _reserve_seq(monkeypatch, ["refused-claim-check-not-scoped"])
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is False
+    assert rec["verdict"] == "late-claim-refused:refused-claim-check-not-scoped"
+    assert D.os.environ["GH_TOKEN"] == "stage-0"
+
+
+def test_midrun_probe_renews_only_an_aging_token(monkeypatch, tmp_path):
+    minted = []
+    _app(monkeypatch, lambda: minted.append(1) or "fresh")
+    monkeypatch.setattr(D, "last_foreign_marker", lambda n, lane: None)
+    now = D.datetime.now(D.timezone.utc)
+    D.TOKEN_MINT["at"] = now.isoformat(timespec="seconds")
+    assert D.midrun_claim_abort(_args(tmp_path), _deferred_rec(), "build") is False
+    assert minted == []                                    # young token: no mint
+    D.TOKEN_MINT["at"] = now.replace(year=now.year - 1).isoformat(timespec="seconds")
+    assert D.midrun_claim_abort(_args(tmp_path), _deferred_rec(), "build") is False
+    assert minted == [1] and D.os.environ["GH_TOKEN"] == "fresh"
+
+
+def test_without_an_app_nothing_is_minted(monkeypatch, tmp_path):
+    monkeypatch.delenv("NBCODER_GH_APP_ID", raising=False)
+    monkeypatch.delenv("NBCODER_GH_KEY", raising=False)
+    monkeypatch.setattr(D, "app_token", lambda repo: (_ for _ in ()).throw(AssertionError))
+    assert D.renew_gh_token(tmp_path, force=True) is None
+
+
 def test_every_stage5_site_goes_through_late_reservation():
     """The main path, the revision path and the stage-5-only resume (23/11) each open a
     PR; none may skip the gate. Read per call site: the `if` it sits under names the gate."""

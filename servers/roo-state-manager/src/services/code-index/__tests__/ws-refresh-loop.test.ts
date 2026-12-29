@@ -870,8 +870,11 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
 		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
-		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(true);
+		const logs: string[] = [];
+		expect(await tryTakeOverWsRefreshLease({ leasePath, log: (m) => logs.push(m) })).toBe(true);
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
+		// The journal names the case with the probe's own word.
+		expect(logs.join('\n')).toContain('reason=dead-holder');
 	});
 
 	test('serialized takeover rechecks dead and living holders', async () => {
@@ -907,9 +910,13 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 			pid: foreignLivePid(), // alive…
 			timestamp: Date.now() - (WS_REFRESH_LEASE_STALE_MS + 60_000), // …but not renewing
 		});
-		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(true);
+		const logs: string[] = [];
+		expect(await tryTakeOverWsRefreshLease({ leasePath, log: (m) => logs.push(m) })).toBe(true);
 		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
+		// A living holder whose lease expired is NOT the dead-holder case: the
+		// journal says so in the probe's own word.
+		expect(logs.join('\n')).toContain('reason=stale-live-holder');
 	});
 
 	test('a living holder just UNDER the stale threshold is still never stolen', async () => {

@@ -35,6 +35,14 @@ const { MACHINE, WORKSPACE, holder, pgState } = vi.hoisted(() => ({
   pgState: { mode: 'fail' as 'fail' | 'empty', rows: [] as Array<{ key: string; value: string }>, error: undefined as string | undefined },
 }));
 
+const { mockLoggerWarn } = vi.hoisted(() => ({ mockLoggerWarn: vi.fn() }));
+
+// #5884 follow-up (ms#2515): the journal must carry the SAME masked text as
+// the notice — spy on the logger the dashboard store writes through.
+vi.mock('@vibesync/core/utils/logger', () => ({
+  createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: mockLoggerWarn, error: vi.fn() }),
+}));
+
 // The marker lookup's short-lived client, plus the reader/writer pool.
 vi.mock('pg', () => {
   class Client {
@@ -221,6 +229,7 @@ describe('#5884 — PostgreSQL failures are named in the answers', () => {
     pgState.mode = 'fail';
     pgState.rows = [];
     pgState.error = undefined;
+    mockLoggerWarn.mockClear();
     resetReaderInstance();
     resetWriterInstance();
     await seedInbox();
@@ -411,5 +420,34 @@ describe('#5884 — PostgreSQL failures are named in the answers', () => {
     expect(md.markdownContent).toContain('Lecture PostgreSQL en échec');
     expect(md.markdownContent).not.toContain('SUPERSECRET');
     expect(md.markdownContent).toContain('Bearer <redacted>');
+  });
+
+  // (g) point 1 of the ms#2515 follow-up (ai-01, 28/12 20:58Z): mask FIRST,
+  // cut AFTER. Measured on the old order: the DSN below lost its `@host` past
+  // the 200-character cut, no longer matched the credential pattern, and
+  // `SUPERSECRET5884` stayed readable in the notice. The journal carries the
+  // same masked text as the notice.
+  it('roosync_dashboard read: a credential straddling the 200-character cut is masked in the notice AND in the journal', async () => {
+    await seedDashboard();
+    pgState.mode = 'fail';
+    const straddle = 'x'.repeat(170) + 'postgres://user:SUPERSECRET5884@db.example:5432/app';
+    // the cut lands inside the password, before the `@host` that completes the pattern
+    expect(straddle.slice(0, 200)).toContain('SUPERSECRET588');
+    expect(straddle.slice(0, 200)).not.toContain('@db.example');
+    pgState.error = straddle;
+    armPg({ UNIFIED_STORE_PG_URL: PG_URL, UNIFIED_STORE_DASHBOARD_READ_PG: '1' });
+
+    const md: any = await roosyncDashboard({ action: 'read', ...WS, section: 'intercom' });
+    expect(md.success).toBe(true);
+    expect(md.markdownContent).toContain('Lecture PostgreSQL en échec');
+    expect(md.markdownContent).not.toContain('SUPERSECRET5884');
+    expect(md.markdownContent).toContain('postgres://<redacted>@');
+
+    const logged = mockLoggerWarn.mock.calls
+      .filter(([msg]) => String(msg).includes('[dashboard-pg] read failed'))
+      .map((call) => JSON.stringify(call));
+    expect(logged.length).toBeGreaterThan(0);
+    expect(logged.join('\n')).not.toContain('SUPERSECRET5884');
+    expect(logged.join('\n')).toContain('<redacted>');
   });
 });

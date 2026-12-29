@@ -138,7 +138,7 @@ describe('listRooSyncDashboardKeysFromPg', () => {
     await expect(listRooSyncDashboardKeysFromPg()).resolves.toBeNull();
     expect(mockLoggerWarn).toHaveBeenCalledWith(
       expect.stringContaining('key list failed'),
-      expect.objectContaining({ error: 'Error: PG down' })
+      expect.objectContaining({ error: 'PG down' })
     );
   });
 

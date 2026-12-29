@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 // @ts-expect-error The independent Node CLI is plain JavaScript.
-import { busyMsAfter, divergenceSince, evaluateRefresh, formatVerdict } from '../../../../scripts/probe-ws-refresh.mjs';
+import { busyMsAfter, divergenceSince, evaluateRefresh, formatVerdict, leaseStaleMs } from '../../../../scripts/probe-ws-refresh.mjs';
+import { WS_REFRESH_LEASE_STALE_MS } from '../ws-refresh-loop.js';
 
 const indexed = 'a'.repeat(40);
 const middle = 'b'.repeat(40);
@@ -87,5 +89,34 @@ describe('independent ws-refresh probe', () => {
   test('a recent first move is within the allowed delay', () => {
     const reflog = `${head}\tHEAD@{2026-12-22T11:59:00Z}\n${indexed}\tHEAD@{2026-12-22T10:00:00Z}\n`;
     expect(evaluateRefresh({ ...base, reflog })).toEqual({ code: 0, reason: 'within-delay' });
+  });
+
+  // #2502: the probe and the loop share ONE threshold — the same file, not two
+  // literals to keep in sync by hand.
+  describe('the shared stale threshold', () => {
+    const serverRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+
+    test('the probe reads the very threshold the loop module uses', () => {
+      expect(leaseStaleMs(serverRoot)).toBe(WS_REFRESH_LEASE_STALE_MS);
+      expect(WS_REFRESH_LEASE_STALE_MS).toBe(15 * 60 * 1000);
+    });
+
+    test('an unreadable threshold is undetermined, never a guessed value', () => {
+      expect(leaseStaleMs(join(serverRoot, 'no-such-directory'))).toBeNull();
+      const dir = mkdtempSync(join(tmpdir(), 'ws-probe-threshold-'));
+      const file = join(dir, 'src', 'services', 'code-index', 'ws-refresh-lease.json');
+      try {
+        expect(leaseStaleMs(dir)).toBeNull();
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, 'not json');
+        expect(leaseStaleMs(dir)).toBeNull();
+        writeFileSync(file, JSON.stringify({ staleMs: 0 }));
+        expect(leaseStaleMs(dir)).toBeNull();
+        writeFileSync(file, JSON.stringify({ staleMs: 900_000 }));
+        expect(leaseStaleMs(dir)).toBe(900_000);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

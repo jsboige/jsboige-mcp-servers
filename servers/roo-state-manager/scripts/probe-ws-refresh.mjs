@@ -98,7 +98,23 @@ function splitList(value) {
   return (value ?? '').split(';').map(entry => entry.trim()).filter(Boolean);
 }
 
-function probeWorkspace(workspace, state, others, leasePath, lease, factor) {
+/**
+ * The single stale threshold, shared with the loop module: the probe and
+ * WS_REFRESH_LEASE_STALE_MS read the SAME file
+ * (src/services/code-index/ws-refresh-lease.json). One definition, one value —
+ * an unreadable file is undetermined, never a guessed threshold.
+ */
+export function leaseStaleMs(serverRoot) {
+  try {
+    const raw = readFileSync(join(serverRoot, 'src', 'services', 'code-index', 'ws-refresh-lease.json'), 'utf8');
+    const ms = JSON.parse(raw)?.staleMs;
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+function probeWorkspace(workspace, state, others, leasePath, lease, factor, staleMs) {
   let head = null;
   let reflog = '';
   try {
@@ -107,8 +123,7 @@ function probeWorkspace(workspace, state, others, leasePath, lease, factor) {
       reflog = execFileSync('git', ['-C', workspace, 'reflog', 'show', '--date=iso-strict', '--format=%H%x09%gd', 'HEAD'], { encoding: 'utf8', timeout: 10_000 });
     }
   } catch { /* Missing HEAD/reflog is reported as undetermined, never green. */ }
-  // Keep this threshold in sync with WS_REFRESH_LEASE_STALE_MS in ws-refresh-loop.ts.
-  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive, others });
+  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs, factor, isAlive: alive, others });
   return { ...verdict, workspace, message: formatVerdict(verdict, leasePath, lease, state, head) };
 }
 
@@ -120,6 +135,8 @@ export function main(args = process.argv.slice(2)) {
   let env;
   try { env = parse(readFileSync(envPath)); } catch { return result(3, 'unreadable-env'); }
   if (env.WS_INDEX_REFRESH_ENABLED !== 'true') return result(0, 'disabled');
+  const staleMs = leaseStaleMs(serverRoot);
+  if (staleMs === null) return result(3, 'unreadable-lease-threshold');
   const workspaces = splitList(env.WS_INDEX_REFRESH_WORKSPACE);
   const prefixes = splitList(env.WS_INDEX_REFRESH_HASH_PREFIX);
   if (!workspaces.length || workspaces.length !== prefixes.length) return result(3, 'incomplete-config');
@@ -129,7 +146,7 @@ export function main(args = process.argv.slice(2)) {
   const legacyPath = join(dir, 'ws-refresh-state.json');
   const states = workspaces.map(workspace => readJson(statePathFor(workspace, workspaces.length, legacyPath)));
   return combineVerdicts(workspaces.map((workspace, i) =>
-    probeWorkspace(workspace, states[i], states.filter((_, j) => j !== i), leasePath, lease, factor)));
+    probeWorkspace(workspace, states[i], states.filter((_, j) => j !== i), leasePath, lease, factor, staleMs)));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

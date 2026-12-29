@@ -4320,7 +4320,19 @@ export async function readMachineIntercomMessages(machineId: string): Promise<In
 // entre machines + hydratation DriveFS) — mesuré 15→22/08 : échec puis succès au
 // 2e/3e appel à 1-3 s d'intervalle. Backoff calé sur cette fenêtre observée.
 const DASHBOARD_READ_MAX_ATTEMPTS = 3;
-const DASHBOARD_READ_BACKOFF_MS = [500, 1500];
+const DASHBOARD_READ_BACKOFF_MS: readonly number[] = [500, 1500];
+// #5894 — Read per call (not at module load), like llmInitialBackoffMs (#5886):
+// a test suite shortens the REAL wait without touching the production default.
+// The variable holds one delay per retry pause, comma separated (`5,5`);
+// anything else (absent, wrong count, zero, negative, garbage) keeps the default.
+export function dashboardReadBackoffMs(): readonly number[] {
+  const raw = process.env.DASHBOARD_READ_BACKOFF_MS;
+  if (!raw) return DASHBOARD_READ_BACKOFF_MS;
+  const parts = raw.split(',').map(part => Number(part.trim()));
+  if (parts.length !== DASHBOARD_READ_MAX_ATTEMPTS - 1) return DASHBOARD_READ_BACKOFF_MS;
+  if (!parts.every(ms => Number.isFinite(ms) && ms > 0)) return DASHBOARD_READ_BACKOFF_MS;
+  return parts;
+}
 
 /**
  * Lit un dashboard depuis le stockage Markdown GDrive. Retourne null si inexistant.
@@ -4363,7 +4375,7 @@ async function readDashboardFromGdrive(key: string): Promise<Dashboard | null> {
           error: error instanceof Error ? error.message : String(error)
         });
         if (attempt < DASHBOARD_READ_MAX_ATTEMPTS) {
-          await new Promise(resolve => setTimeout(resolve, DASHBOARD_READ_BACKOFF_MS[attempt - 1]));
+          await new Promise(resolve => setTimeout(resolve, dashboardReadBackoffMs()[attempt - 1]));
         }
       }
     }
@@ -11252,6 +11264,16 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // `args.author`** (l.5484). C'est donc l'identité RÉELLEMENT ÉCRITE qui est
   // attestée — un `author` fourni mais non écrit ne doit pas servir de
   // laissez-passer (revue ai-01 08/10).
+  // #5935 — `merge` est le troisième cas de la même famille : sur `merge`,
+  // `machineId` (+ `workspace`) désignent la CLÉ **CIBLE** du merge
+  // (`buildDashboardKey(args.type, resolvedMachineId, resolvedWorkspace)`),
+  // PAS une identité. L'identité réellement écrite par `handleMerge` est
+  // `args.author ?? { getLocalMachineId(), getLocalWorkspaceId() }` (#5236,
+  // l.~14515) — le siège appelant, jamais la cible. Attester la cible
+  // refusait à tort tout merge cross-machine sans `author` explicite (web2,
+  // 29/12 : « la machine « myia-ai-01 » n'est pas assertable sur ce
+  // process » — web2 ne fait confiance qu'à `myia-po-2026`). La garde lit
+  // donc, sur `merge`, l'auteur ou l'appelant — jamais la cible.
   // #5177 — normaliser `author.machineId` AVANT le stamp : l'auteur était
   // écrit tel quel (casse fausse, préfixe doublé, alias court → identité
   // fantôme). Ce qui se ramène sans ambiguïté à une identité admise est
@@ -11283,10 +11305,27 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
 
   if (STAMPING_ACTIONS.has(args.action)) {
     const scrubWritesResolved = args.action === 'scrub';
+    // #5935 — sur `merge`, `machineId`/`workspace` désignent la CLÉ CIBLE du
+    // merge (`buildDashboardKey`), PAS une identité : attester la cible
+    // refusait à tort tout merge cross-machine sans `author` explicite
+    // (mesuré web2 29/12 : « la machine « myia-ai-01 » n'est pas assertable
+    // sur ce process »). L'identité RÉELLEMENT ÉCRITE par `handleMerge` est
+    // `args.author` ou, à défaut, le siège appelant (`getLocalMachineId()`,
+    // #5236) — la garde atteste donc l'une des deux, jamais la cible.
+    const mergeIsTargetScoped = args.action === 'merge';
     const asserted = scrubWritesResolved
       ? resolvedMachineId
-      : (args.author?.machineId ?? resolvedMachineId);
-    const rejectedParam = (scrubWritesResolved || !args.author) ? 'machineId' : 'author';
+      : mergeIsTargetScoped
+        ? (args.author?.machineId ?? getLocalMachineId())
+        : (args.author?.machineId ?? resolvedMachineId);
+    // Le paramètre nommé dans le refus est celui QUI porte l'identité
+    // refusée : `author` quand un author est fourni (merge compris), sinon
+    // `machineId` (le cas scrub / append sans author).
+    const rejectedParam = scrubWritesResolved
+      ? 'machineId'
+      : (args.author || mergeIsTargetScoped)
+        ? 'author'
+        : 'machineId';
     assertStampsMachine(asserted, rejectedParam);
   }
   // read / list / delete / read_archive / read_overview ne stampent pas :
