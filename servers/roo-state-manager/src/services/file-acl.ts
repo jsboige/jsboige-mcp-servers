@@ -43,11 +43,16 @@
  * - `applySourceRestriction(source, destination)` — la destination est dans un
  *   AUTRE dossier (une sauvegarde) : elle ne peut pas hériter des mêmes droits,
  *   elle reçoit donc les droits EFFECTIFS de la source et perd son
- *   héritage — au moins autant de restriction que la source.
+ *   héritage — au moins autant de restriction que la source. Les sauvegardes
+ *   de cascade vivent sur le partage RooSync, un Google Drive que Windows voit
+ *   en FAT32 : ce volume REFUSE toute liste de droits (mesuré le 29/12 sur
+ *   ai-01). La destination n'y est acceptée que si les droits que le volume lui
+ *   donne n'ouvrent le fichier à personne de plus que la source.
  *
  * Le contrat est le même partout : `preserved` (les droits de la cible ont été
  * reproduits et vérifiés), `inherited` (la cible n'avait que des droits
- * hérités — rien à reporter), `error` (les droits n'ont pas pu être lus,
+ * hérités — rien à reporter ; ou le volume de la destination refuse les listes
+ * de droits, et les siens n'ouvrent à personne de plus), `error` (les droits n'ont pas pu être lus,
  * reportés ou vérifiés). `error` ne remplace JAMAIS la cible : l'appelant
  * échoue en laissant le fichier d'origine en place.
  *
@@ -135,6 +140,11 @@ export interface FileAclIo {
      * dont il garde l'héritage.
      */
     apply(path: string, sourceSddl: string, protect: boolean): boolean;
+    /**
+     * Le compte du processus, écrit comme le SDDL l'écrit (un SID, ou son
+     * abréviation) — `null` ou absent quand il est inconnu.
+     */
+    self?(): string | null;
 }
 
 const POWERSHELL_TIMEOUT_MS = 15_000;
@@ -193,6 +203,19 @@ const APPLY_SDDL_SCRIPT = [
     '  if ($ex -is [System.IO.DirectoryNotFoundException]) { exit 2 }',
     '  exit 1',
     '}',
+].join('\n');
+
+/**
+ * Le script du COMPTE COURANT : un descripteur à une seule entrée, pour lire le
+ * compte sous la forme même qu'il a dans un SDDL (`LA` pour l'administrateur
+ * intégré, le SID complet sinon).
+ */
+const SELF_SDDL_SCRIPT = [
+    "$ErrorActionPreference = 'Stop'",
+    '$u = [Security.Principal.WindowsIdentity]::GetCurrent().User',
+    '$d = New-Object Security.AccessControl.FileSecurity',
+    "$d.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($u, 'FullControl', 'Allow')))",
+    "[Console]::Out.Write($d.GetSecurityDescriptorSddlForm('Access'))",
 ].join('\n');
 
 /** Exécute un script PowerShell et rend sa sortie — `null` si l'appel échoue. */
@@ -278,6 +301,11 @@ export const windowsFileAclIo: FileAclIo = {
         });
         return result !== null && result.status === 0;
     },
+    self(): string | null {
+        const result = runPowerShell(SELF_SDDL_SCRIPT, {});
+        if (result === null || result.status !== 0) return null;
+        return parseAccessSddl(result.stdout.trim()).aces[0]?.sid ?? null;
+    },
 };
 
 /** Deux jeux de droits sont-ils les mêmes ? (ordre ignoré, héritage compté) */
@@ -362,12 +390,44 @@ export function preserveFileAcl(
 }
 
 /**
+ * Les droits de `destination` n'ouvrent-ils le fichier à PERSONNE de plus que ceux de `source` ?
+ *
+ * La question est « QUI », pas « combien » : un volume sans liste de droits
+ * annonce toujours un accès complet.
+ *
+ * Le compte du processus (`self`) n'est jamais « quelqu'un de plus » : il vient
+ * de lire la source. Il faut le connaître, parce qu'une source peut lui donner
+ * accès par un GROUPE sans jamais le nommer — c'est le cas d'un `.env` posé sur
+ * un disque de données.
+ *
+ * Trois refus : une destination SANS entrée (une DACL nulle ouvre à tous) ; un
+ * autre compte que la source n'autorise pas ; un autre compte quand la source
+ * porte un REFUS (rien ne dit que le compte refusé n'en est pas membre).
+ */
+function opensToNobodyNew(
+    source: FileAclDescriptor,
+    destination: FileAclDescriptor,
+    self: string | null,
+): boolean {
+    if (destination.aces.length === 0) return false;
+    const others = destination.aces.filter((ace) => ace.type === 'allow' && ace.sid !== self);
+    if (others.length === 0) return true;
+    if (source.aces.some((ace) => ace.type === 'deny')) return false;
+    const allowed = new Set(source.aces.map((ace) => ace.sid));
+    return others.every((ace) => allowed.has(ace.sid));
+}
+
+/**
  * La destination reçoit-elle au moins la RESTRICTION de la source ?
  *
  * La destination vit dans un autre dossier (une sauvegarde) : elle ne peut pas
  * hériter des mêmes droits. Elle reçoit donc TOUS les droits EFFECTIFS de la
  * source, et perd son héritage — elle est ainsi AU MOINS autant restreinte que
  * la source.
+ *
+ * Si la pose échoue, la destination est relue telle quelle : sur un volume sans
+ * liste de droits (Google Drive), elle est acceptée quand elle n'ouvre le
+ * fichier à personne de plus (`opensToNobodyNew`), refusée sinon.
  */
 export function applySourceRestriction(
     sourcePath: string,
@@ -383,10 +443,15 @@ export function applySourceRestriction(
     // donc TOUS les droits de la source, y compris ceux que la source
     // héritait du dossier — une sauvegarde de clés ne doit pas être plus
     // ouverte que la cible qu'elle remplace.
-    if (!io.apply(destinationPath, source.sddl, true)) return 'error';
+    const sourceAcl = parseAccessSddl(source.sddl);
+    const posed = io.apply(destinationPath, source.sddl, true);
     const applied = io.read(destinationPath);
     if (applied.status !== 'ok') return 'error';
-    return sameEffectiveFileAcl(parseAccessSddl(source.sddl), parseAccessSddl(applied.sddl))
+    const destinationAcl = parseAccessSddl(applied.sddl);
+    if (!posed) {
+        return opensToNobodyNew(sourceAcl, destinationAcl, io.self?.() ?? null) ? 'inherited' : 'error';
+    }
+    return sameEffectiveFileAcl(sourceAcl, destinationAcl)
         ? 'preserved'
         : 'error';
 }
