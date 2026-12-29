@@ -181,11 +181,19 @@ function looksCutAtSkeletonBound(content: unknown): boolean {
         && content.substring(half, half + 3) === '...';
 }
 
-/** A message whose text is cut: the flag of the detector, or the cut's signature. */
+/**
+ * A message whose text is cut: the flag of the detector, or the cut's signature.
+ *
+ * The flag alone is not enough: the detector measures the RAW content (a
+ * `tool_use` array can be long while its text is empty), so a message with no
+ * text at all can carry `isTruncated: true`. An empty text is not a cut.
+ */
 function isCutMessage(item: unknown): boolean {
     if (!item || typeof item !== 'object' || !('role' in item)) return false;
     const message = item as { isTruncated?: boolean; content?: string };
-    return message.isTruncated === true || looksCutAtSkeletonBound(message.content);
+    const content = typeof message.content === 'string' ? message.content : '';
+    if (content.length === 0) return false;
+    return message.isTruncated === true || looksCutAtSkeletonBound(content);
 }
 
 /**
@@ -795,10 +803,10 @@ async function handleViewConversationTreeExecutionAsync(
             }
             const stillCut = (mainTask.sequence ?? []).filter(isCutMessage);
             if (stillCut.length > 0) {
-                contentCutNotice = buildCutNotice(
-                    stillCut.length,
-                    reread.reason || 'texte non relu'
-                );
+                const reason = reread.sequence
+                    ? 'certains messages de la fenêtre n\'ont pas été retrouvés dans la relecture'
+                    : reread.reason;
+                contentCutNotice = buildCutNotice(stillCut.length, reason);
             }
         }
     }

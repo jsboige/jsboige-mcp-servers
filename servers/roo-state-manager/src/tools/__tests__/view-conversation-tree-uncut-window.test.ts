@@ -190,4 +190,35 @@ describe('#5925 — view en detail_level full relit la fenetre sans la borne de 
 		expect(text).toMatch(/tronqu/i);
 		expect(text).toMatch(/messageStart|messageEnd|fenêtre|fenetre/i);
 	});
+
+	test('un message sans texte mais flaggue tronque n\'est pas une coupe', async () => {
+		// The detector measures the RAW content: a `tool_use` array can be long
+		// while its text is empty, so `isTruncated` is true on a message with no
+		// text at all (measured on ai-01: 3 such messages in the last window of
+		// a real session). Nothing is cut there — the answer must not say it is.
+		const skeleton = cachedSkeleton();
+		skeleton.sequence = [
+			message('assistant', '', '2026-12-29T21:30:00.000Z', true),
+			message('assistant', CACHED_CONTENT, '2026-12-29T22:00:00.000Z', true),
+		];
+		const cache = new Map<string, StoredConversation>([[TASK_ID, skeleton]]);
+
+		const result = await viewConversationTree.handler(
+			{
+				task_id: TASK_ID,
+				view_mode: 'single',
+				detail_level: 'full',
+				messageStart: 0,
+				messageEnd: 2,
+				max_output_length: 20000,
+			},
+			cache
+		);
+
+		const text = textOf(result);
+		// The window was re-read: the message with a text is whole...
+		expect(text).toContain('END-OF-THE-3000-CHAR-MESSAGE');
+		// ...and nothing is announced as cut.
+		expect(text).not.toMatch(/tronqu/i);
+	});
 });
