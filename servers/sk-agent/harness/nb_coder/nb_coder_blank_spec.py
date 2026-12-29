@@ -918,7 +918,8 @@ def _rust_acceptance() -> str:
         "celui du carnet Rust, par exemple « Rust, bibliothèque standard seule ; graine 7 ». Aucun nombre lu dans "
         "une sortie Python ne devient un `assert!` : vérifie une propriété vraie pour toute entrée ou une valeur "
         "retrouvée par une seconde voie (recomptage, formule fermée). Changer une graine, taille ou budget ne doit "
-        "jamais faire paniquer une cellule ; un écart se teste avec `.abs()`, jamais une expression contre "
+        "jamais faire paniquer une cellule (valeurs strictement positives : une taille ou un budget nul "
+        "n'est pas un cas à traiter) ; un écart se teste avec `.abs()`, jamais une expression contre "
         "elle-même. Le carnet ne parle pas de sa vérification : ni « registre de conformité », ni numéro de "
         "cellule de la source, ni commentaire « comme en Python ». La fidélité au jumeau tient en au plus UNE "
         "phrase de conclusion.")
