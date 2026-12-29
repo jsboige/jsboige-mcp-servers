@@ -424,6 +424,26 @@ describe('the orphan content GC (#5885)', () => {
 		for (const id of subIds) expect(fake.points.has(id)).toBe(true);
 	});
 
+	test.skipIf(process.platform !== 'win32' && process.platform !== 'darwin')(
+		'THE GITLINK CASE — on a case-insensitive filesystem a case variant still sits under the gitlink',
+		async () => {
+			const ws = makeGitlinkWorkspace();
+			const fake = new FakeQdrant();
+			// Stored with a case the gitlink `vendor/lib` does not spell: on Windows
+			// and macOS it is the same path, and the gitlink comparison must say so.
+			const variant = 'VENDOR/LIB/a.md';
+			const subIds = seedContentPoints(fake, variant, SMALL);
+			for (const rel of LIVE) seedContentPoints(fake, rel, SMALL);
+			process.env.WS_WRITER_ORPHAN_GC = '1';
+
+			const report = await runWsIndexWriter({ ...depsFor(fake, ws.root, ws.listFiles), dryRun: false });
+
+			expect(report.warnings.join('\n')).toMatch(/orphan_gc_gitlink_kept/);
+			expect(report.orphan_purge_sample ?? []).not.toContain(variant);
+			for (const id of subIds) expect(fake.points.has(id)).toBe(true);
+		}
+	);
+
 	test('THE DEFAULT BRANCH — the fallback names the ref it read, and a non-repository answers nothing', async () => {
 		// A repository whose remote-tracking default is `origin/master` (no origin/HEAD).
 		const root = mkdtempSync(join(tmpdir(), 'ws-Orphan-Master-'));
@@ -505,6 +525,9 @@ describe('the orphan content GC (#5885)', () => {
 
 		expect(fake.purgeReads).toBeGreaterThan(0);
 		expect(report.warnings.join('\n')).toMatch(/orphan_gc_purge_failed/);
+		// "did not run to completion", never "nothing was deleted": a delete batch of
+		// up to 500 points may already have gone before the failure (review, ai-01).
+		expect(report.warnings.join('\n')).toMatch(/did not run to completion/);
 		expect(report.orphan_files_purged).toBe(0);
 		expect(report.status).not.toBe('failed');
 		// the cache points of the files this pass wrote are there

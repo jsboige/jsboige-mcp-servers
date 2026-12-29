@@ -63,6 +63,7 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 | `tests/unit/services/InventoryCollector.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `tests/unit/services/InventoryCollectorWrapper.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `src/tools/roosync/__tests__/inventory.integration.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `src/services/__tests__/cascade-env-file.windows-acl.test.ts` | jsboige/roo-extensions#5876 (jambe Windows : roo-extensions#5348) | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` — il pose une ACL Windows réelle (`icacls`) qu'un runner `ubuntu-22.04` ne peut ni poser ni relire ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services l'exécute avec `LLM_LIVE_INTEGRATION=1` (roo-extensions#5274), ou le fichier est retiré avec preuve de préservation. |
 | `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services exécute ses 6 tests contre Qdrant et le service d'embeddings (roo-extensions#5274). |
 
@@ -287,12 +288,12 @@ quitte le tableau `exclude` du config unit. Ses 8 fichiers de test archivés pas
 249 verts, 0 rouge**, aucune attente modifiée, aucun fichier supprimé, déplacé ou renommé. → **0 entrée héritée** du
 config unit, **8 lignes au registre pour 8 entrées** (celles du config CI). Les 8 fichiers sont collectés des deux
 côtés (unit et CI) ; les autres répertoires `_archives` restent hors `include`. Garde de justification et
-drift-guard verts (`node scripts/count-ci-exclusions.mjs` : 8 fichiers + 0 glob, 0 héritée, 8/8 justifiées, 0 ligne
+drift-guard verts (`node scripts/count-ci-exclusions.mjs` : 9 fichiers + 0 glob, 0 héritée, 9/9 justifiées, 0 ligne
 périmée).
 
 ---
 
-## Les 8 entrées fichiers de test
+## Les 9 entrées fichiers de test
 
 ### POWERSHELL — 6 entrées, toutes effectives (159 tests)
 
@@ -328,6 +329,16 @@ workflow — ce qui vaut tant que les runners ne sont pas le goulot, pas en gén
 | `tests/unit/services/InventoryCollector.test.ts` | 28 | non |
 | `tests/unit/services/InventoryCollectorWrapper.test.ts` | 3 | non |
 | `src/tools/roosync/__tests__/inventory.integration.test.ts` | 13 | non |
+
+### WINDOWS ACL — 1 entrée (#5876)
+
+`src/services/__tests__/cascade-env-file.windows-acl.test.ts` pose une ACL Windows RÉELLE (`icacls
+/inheritance:r` + `/grant:r`) sur un `.env` temporaire, écrit par le chemin atomique, et relit les
+droits du fichier final : ils doivent être inchangés. Un runner `ubuntu-22.04` ne peut ni poser
+une DACL ni la relire — l'entrée est donc levée sur la jambe Windows seule
+(`vitest.config.ci.windows.ts`), comme les 6 fichiers PowerShell. Le témoin du correctif est la
+contre-mesure : sur le code d'avant #5876, ce test est ROUGE (les droits de la cible sont
+remplacés par ceux du dossier).
 
 ### SMOKE — 0 entrée (toutes réactivées, #2639)
 

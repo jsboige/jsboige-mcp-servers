@@ -104,6 +104,23 @@ def cell_output_text(cell: dict) -> str:
     return "".join(out)
 
 
+def text_without_figures(cell: dict) -> str:
+    """`cell_output_text` of the same cell with its images left out: what a reader can read.
+
+    A figure's fingerprint never equals its twin's (one is a PNG, the other an SVG), so a cell
+    whose text is right to the last character still arrives in the difference annex. Measured
+    29/12, CoursIA#35258 (6f3abaf8), cell 16: the two texts were equal, the critic read an extra
+    blank line before the figure and rejected the page on it.
+    """
+    outs = []
+    for o in cell.get("outputs") or []:
+        if isinstance(o, dict) and isinstance(o.get("data"), dict):
+            data = {m: v for m, v in o["data"].items() if not nbcd.is_nontext_mime(m)}
+            o = {**o, "data": {**data, "text/plain": nbcd.plain_text(o["data"])}}
+        outs.append(o)
+    return cell_output_text({"outputs": outs})
+
+
 def outputs_digest(nb_path: Path) -> list[dict]:
     """Per-code-cell OUTPUT TEXT fingerprint (not per block).
 
@@ -176,6 +193,7 @@ def cell_diffs(src_path: Path, built_path: Path) -> list[dict]:
         # Say so, so the verifier does not read the change as an unexplained alteration.
         edited = _text(s.get("source")) != _text(b.get("source"))
         diffs.append({"cell": i, "kind": "edited" if edited else "outputs-changed",
+                      "texte_identique": text_without_figures(s) == text_without_figures(b),
                       "src_text": _cut_declared(st, CELL_TEXT_CAP),
                       "built_text": _cut_declared(bt, CELL_TEXT_CAP),
                       **_nontext_field(s, b)})
@@ -193,6 +211,17 @@ def cell_diffs(src_path: Path, built_path: Path) -> list[dict]:
             budget -= len(d[k])
     return diffs
 
+
+# 29/12, CoursIA#35257: the annexes follow the deliverable's view under headings of the same
+# level, and the critic read them as cells of the notebook. ICT-15l (233c6524), cell 24, and
+# ICT-15-EnjeuBattery (a9e0d334), cell 31, were rejected within the hour for « une annexe de
+# contrôle absente de la SOURCE » that neither page holds. The end of the notebook is now said.
+END_OF_DELIVERABLE = (
+    "## FIN DU LIVRABLE — le carnet s'arrête ici\n"
+    "Tout ce qui suit est écrit par le HARNAIS pour toi : annexes, empreintes, différences, "
+    "tour précédent, faits mécaniques. Rien de cela n'est dans le carnet. Ne demande jamais "
+    "de retirer une annexe : si tu ne trouves pas une phrase dans une cellule de la vue "
+    "ci-dessus, elle n'est pas dans le livrable.\n\n")
 
 # Our fingerprints are sha1[:8]; the same shape appears in the notebook views, so a token that
 # a legitimate finding may cite is present in the prompt by construction.
@@ -455,6 +484,10 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
                   "`removed` = cellule apparue ou disparue. **Juge sur le TEXTE, pas sur le "
                   "fait qu'il diffère** : un changement demandé par l'issue n'est pas une "
                   "altération.\n"
+                  "`texte_identique: true` : le harnais a comparé les deux textes caractère par "
+                  "caractère, figures mises à part, et ils sont ÉGAUX ; seule la figure diffère "
+                  "(PNG d'un côté, SVG de l'autre). N'y relève aucun écart de texte, d'espace ou "
+                  "de ligne vide.\n"
                   "Les lignes `[affichage non textuel …]` du champ `nontext` sont les sorties "
                   "non textuelles de la cellule (images), lues par le harnais dans le carnet "
                   "exécuté et jamais coupées : empreinte des octets, puis pour un SVG son "
@@ -545,6 +578,7 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         + (TWIN_REFERENCE_HEAD + f"{twin_view}\n\n" if twin_view else "")
         + nbcd.local_module_verifier_block(modules)
         + f"## LIVRABLE — carnet produit (À VÉRIFIER)\n{built_view}\n\n"
+        + END_OF_DELIVERABLE
         + annex
         + "## Faits mécaniques du harnais (des AFFIRMATIONS du producteur — à contre-vérifier "
         "sur les deux vues, jamais à croire sur parole)\n"
@@ -567,8 +601,18 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "sous deux noms ; une structure annoncée (mémoire de rejeu, réseau, critique) réduite à un "
         "compteur ou jamais relue ; un problème si facile que toute politique y obtient le même "
         "score, alors que la prose commente un apprentissage. Une version réduite est recevable "
-        "quand le texte donne le nom de ce qui est réellement codé.\n\n")
+        "quand le texte donne le nom de ce qui est réellement codé. Quand la cellule affiche les "
+        "mêmes valeurs que la SOURCE, dire que son algorithme est faux demande une preuve : un "
+        "petit cas, écrit dans `detail`, où le code et la définition rendent deux valeurs "
+        "différentes. Sans ce cas, c'est un `minor`.\n\n")
         + "## Périmètre — ce qui ne justifie PAS un rejet\n"
+        # ICT-15h (844d09d6) and MIMO-04 (7bf02bea), 29/12: « ne compile pas » on two cells the
+        # kernel had just run, `{:6}/{ }` and `(s > 0.0) as usize`.
+        "- **« Cette cellule ne compile pas »** : le champ `execution` des faits mécaniques est "
+        "écrit par le noyau, jamais par le producteur. Une cellule à `ok: true` a compilé et "
+        "tourné telle qu'elle est livrée, et ses sorties viennent de ce code : n'écris ni qu'elle "
+        "ne compile pas, ni que ses sorties viennent d'ailleurs. Une ligne commentée, un indice "
+        "d'exercice ou une cellule à `ok: false` restent à juger.\n"
         "- Un défaut de convention **déjà présent à l'identique dans la SOURCE**, hors des "
         "cellules que le livrable édite : signale-le en `minor` seulement (le grain ne répare "
         "pas la série ; un balayage dédié s'en charge).\n"
@@ -590,6 +634,10 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "ce programme ne les imprime pas : leur absence n'est ni un contenu perdu ni un écart de "
         "texte, même si l'issue demande les sorties au caractère près. Recopiées dans un littéral, "
         "elles sont un `major`.\n"
+        "- Les **valeurs d'une figure** déjà affichées en texte par le carnet et égales à celles de "
+        "la SOURCE (même empreinte, ou `texte_identique: true`) : la comparaison au jumeau est leur "
+        "seconde voie. Ne demande pas un autre calcul de ces valeurs-là ; relève en revanche une "
+        "étiquette ou une courbe qui ne suit pas les valeurs affichées.\n"
         "- Les **références de coordination retirées des cellules** : la garde du dépôt refuse "
         "`EPIC #`, `see #`, `part of #` et `lane` DANS LES CELLULES du carnet — leur retrait "
         "du corps est imposé par le harnais (la provenance vit en pied de la dernière cellule). "

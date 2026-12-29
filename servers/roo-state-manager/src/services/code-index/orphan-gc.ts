@@ -289,9 +289,13 @@ export async function planOrphanContentPurge(options: OrphanGcPlanOptions): Prom
 	// A path under a gitlink is kept whatever this tree says: its files belong
 	// to the submodule's own repository. An unpopulated submodule (a fresh
 	// clone, before `submodule update`) would otherwise look like a mass deletion.
+	// Both sides go through pathKey: on a case-insensitive filesystem a content
+	// point stored as `Vendor/Lib/a.md` sits under the gitlink `vendor/lib`.
+	const gitlinkKeys = [...branch.gitlinks].map(pathKey);
 	const underGitlink = (p: string) => {
-		for (const g of branch.gitlinks) {
-			if (p === g || p.startsWith(`${g}/`)) return true;
+		const key = pathKey(p);
+		for (const g of gitlinkKeys) {
+			if (key === g || key.startsWith(`${g}/`)) return true;
 		}
 		return false;
 	};

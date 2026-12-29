@@ -80,6 +80,16 @@ export type WorkspaceIdentitySource =
 export function resolveWorkspaceIdentity(): {
   workspaceId: string;
   source: WorkspaceIdentitySource;
+  /**
+   * Chemin BRUT qui a produit le nom (`WORKSPACE_PATH` ou `cwd`), tel quel —
+   * absent quand la source est une assertion explicite (`request-context`,
+   * `ROOSYNC_WORKSPACE_ID`) ou le repli final.
+   *
+   * #5870 : la garde serveur a besoin du chemin, pas seulement du nom — le
+   * dossier du serveur lui-même se reconnaît par son contenu, pas par son
+   * basename (un workspace peut porter le même nom).
+   */
+  sourcePath?: string;
 } {
   // 0. #4149 F2 : identité de la requête courante (daemon HTTP) — prioritaire.
   //    Le workspace asserté par le client (`x-roosync-as: machine:workspace`)
@@ -104,11 +114,11 @@ export function resolveWorkspaceIdentity(): {
     // a worktree). Resolve to parent workspace before using basename.
     const worktreeWorkspace = resolveWorkspaceFromWorktree(normalized);
     if (worktreeWorkspace) {
-      return { workspaceId: worktreeWorkspace, source: 'WORKSPACE_PATH' };
+      return { workspaceId: worktreeWorkspace, source: 'WORKSPACE_PATH', sourcePath: normalized };
     }
     const wsName = path.basename(normalized);
     if (wsName && wsName !== '.' && wsName.length >= 2) {
-      return { workspaceId: wsName, source: 'WORKSPACE_PATH' };
+      return { workspaceId: wsName, source: 'WORKSPACE_PATH', sourcePath: normalized };
     }
   }
 
@@ -119,7 +129,7 @@ export function resolveWorkspaceIdentity(): {
   //     resolve to the parent workspace name instead of the worktree name.
   const worktreeWorkspace = resolveWorkspaceFromWorktree(cwd);
   if (worktreeWorkspace) {
-    return { workspaceId: worktreeWorkspace, source: 'cwd' };
+    return { workspaceId: worktreeWorkspace, source: 'cwd', sourcePath: cwd };
   }
 
   // 3b. Standard: use basename of current directory
@@ -127,7 +137,7 @@ export function resolveWorkspaceIdentity(): {
 
   // Validation basique : le nom doit être significatif
   if (workspaceName && workspaceName !== '.' && workspaceName.length >= 2) {
-    return { workspaceId: workspaceName, source: 'cwd' };
+    return { workspaceId: workspaceName, source: 'cwd', sourcePath: cwd };
   }
 
   // 4. Fallback ultime (ne devrait jamais arriver en production)

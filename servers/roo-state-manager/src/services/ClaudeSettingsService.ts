@@ -21,6 +21,7 @@ import { createHash } from 'crypto';
 import { homedir } from 'os';
 import { join, dirname } from 'path';
 import { readFileWithoutBOM } from '../utils/encoding-helpers.js';
+import { preserveFileAcl } from './file-acl.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 
 const logger: Logger = createLogger('ClaudeSettingsService');
@@ -1121,6 +1122,21 @@ export async function applyCanonToFile(
   await fs.mkdir(dirname(settingsPath), { recursive: true });
   const content = JSON.stringify(working, null, 2) + '\n';
   const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}`;
+  // #5876 : `settings.json` peut porter des `env.*_KEY` → les DROITS de la
+  // cible sont reproduits sur le temporaire AVANT que le contenu n'y entre,
+  // et le `rename` ne peut plus les remplacer par ceux du dossier. Si les
+  // droits ne peuvent pas être reposés, l'apply échoue sans écrire.
+  // Le temporaire est CRÉÉ VIDE (`open` en mode exclusif) et non ÉCRIT : le
+  // contenu n'entre dans le fichier qu'une fois ses droits posés.
+  const tmpHandle = await fs.open(tmpPath, 'wx');
+  await tmpHandle?.close?.();
+  const acl = preserveFileAcl(settingsPath, tmpPath);
+  if (acl === 'error') {
+    await fs.rm(tmpPath, { force: true });
+    throw new Error(
+      `Droits (ACL) de settings.json non reportés sur le temporaire — le fichier n'est PAS remplacé (${settingsPath})`,
+    );
+  }
   await fs.writeFile(tmpPath, content, 'utf-8');
   await fs.rename(tmpPath, settingsPath);
 
@@ -1146,8 +1162,24 @@ export async function applyCanonToFile(
       // Fichier présent et valide avant l'apply (ok/empty) : snapshot mémoire.
       const restore = JSON.stringify(read.settings, null, 2) + '\n';
       const restoreTmp = `${settingsPath}.tmp-rollback-${process.pid}-${Date.now()}`;
-      await fs.writeFile(restoreTmp, restore, 'utf-8');
-      await fs.rename(restoreTmp, settingsPath);
+      // #5876 : le rollback ne doit pas perdre les droits de la cible qu'il
+      // remplace — même chemin que l'écriture principale. Si les droits ne
+      // peuvent pas être reportés, la restauration se fait EN PLACE (une
+      // écriture dans le fichier existant garde sa DACL) : on préfère une
+      // restauration non atomique à un fichier redevenu ouvert à tous.
+      const restoreHandle = await fs.open(restoreTmp, 'wx');
+      await restoreHandle?.close?.();
+      const restoreAcl = preserveFileAcl(settingsPath, restoreTmp);
+      if (restoreAcl === 'error') {
+        await fs.rm(restoreTmp, { force: true });
+        logger.warn(
+          `Droits (ACL) non reportés sur le temporaire de rollback — restauration EN PLACE (la DACL du fichier est conservée)`,
+        );
+        await fs.writeFile(settingsPath, restore, 'utf-8');
+      } else {
+        await fs.writeFile(restoreTmp, restore, 'utf-8');
+        await fs.rename(restoreTmp, settingsPath);
+      }
       logger.warn('Vérification post-apply échouée — état pré-write restauré depuis le snapshot mémoire (#3998)');
     } else {
       // Fichier absent avant l'apply (state 'missing') : restaurer l'absence.

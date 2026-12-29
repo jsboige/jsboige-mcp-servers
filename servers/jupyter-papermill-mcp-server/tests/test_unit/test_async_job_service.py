@@ -426,7 +426,7 @@ class TestAsyncJobService:
         env = manager._build_complete_environment()
 
         assert "CONDA_DEFAULT_ENV" in env
-        assert "DOTNET_ROOT" in env
+        assert env["DOTNET_NOLOGO"] == "1"
         assert "PYTHONPATH" in env
         assert "ROO_WORKSPACE_DIR" in env
         assert "PATH" in env
@@ -456,6 +456,39 @@ class TestAsyncJobService:
         assert ".conda/envs" not in env["PYTHONPATH"]
         assert env["PYTHONPATH"].endswith("jupyter-papermill-mcp-server")
         assert env["PATH"].startswith(resolved.parent.as_posix())
+
+    def test_build_complete_environment_does_not_invent_dotnet_paths(self, monkeypatch):
+        keys = ("DOTNET_ROOT", "DOTNET_HOST_PATH", "NUGET_PACKAGES",
+                "MSBuildExtensionsPath", "MSBuildSDKsPath", "MSBuildToolsPath",
+                "MSBuildUserExtensionsPath")
+        for key in keys:
+            monkeypatch.delenv(key, raising=False)
+        env = AsyncJobService()._build_complete_environment()
+        normalized = {key.upper(): value for key, value in env.items()}
+        for key in keys:
+            assert normalized.get(key.upper()) is None, f"Unexpected .NET path {key}"
+
+    def test_generated_dotnet_directories_exist_if_present(self, monkeypatch):
+        keys = ("DOTNET_ROOT", "NUGET_PACKAGES", "MSBuildExtensionsPath",
+                "MSBuildSDKsPath", "MSBuildToolsPath", "MSBuildUserExtensionsPath")
+        for key in keys:
+            monkeypatch.delenv(key, raising=False)
+        env = AsyncJobService()._build_complete_environment()
+        normalized = {key.upper(): value for key, value in env.items()}
+        for key in keys:
+            value = normalized.get(key.upper())
+            assert value is None or Path(value).is_dir(), f"Invalid generated path: {key}"
+
+    def test_build_complete_environment_inherits_dotnet_paths(self, monkeypatch, tmp_path):
+        keys = ("DOTNET_ROOT", "DOTNET_HOST_PATH", "NUGET_PACKAGES",
+                "MSBuildExtensionsPath", "MSBuildSDKsPath", "MSBuildToolsPath",
+                "MSBuildUserExtensionsPath")
+        for key in keys:
+            monkeypatch.setenv(key, str(tmp_path))
+        env = AsyncJobService()._build_complete_environment()
+        normalized = {key.upper(): value for key, value in env.items()}
+        for key in keys:
+            assert normalized.get(key.upper()) == str(tmp_path)
 
     def test_build_complete_environment_inherits_jupyter_dirs(self, monkeypatch):
         """Un JUPYTER_DATA_DIR hérité traverse tel quel (#1939).
