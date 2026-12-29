@@ -4,7 +4,7 @@
  * Covers:
  * - tool_use block extraction → tool_interaction chunks (#2336 Step A)
  * - Mixed content (text + tool_use) → both message_exchange + tool_interaction
- * - tool_result (user) entries → message_exchange chunks
+ * - tool_result (user) entries → tool_interaction chunks (#5853 volet B)
  * - Non-indexable entry types (system, queue-operation) filtered out
  * - Metadata propagation (workspace, title, source, model)
  *
@@ -276,8 +276,10 @@ describe('extractChunksFromClaudeSession', () => {
     // tool_result entries (user role)
     // ============================================================
 
-    it('creates message_exchange from tool_result entries', async () => {
-        // tool_result blocks are in user messages; text is extracted as message_exchange
+    it('creates a tool_interaction from a tool_result entry (#5853 volet B)', async () => {
+        // tool_result blocks are in user messages; the output is folded into the chunk
+        // content (#2949) and the chunk carries the type of a tool output (#5853 B) —
+        // the search drops those BEFORE reading them.
         const jsonl = buildJsonl([
             entry('user', 'user', [
                 { type: 'tool_result', tool_use_id: 'call_001', content: 'Tests passed. 10/10 tests OK.' },
@@ -287,10 +289,10 @@ describe('extractChunksFromClaudeSession', () => {
 
         const chunks = await extractChunksFromClaudeSession(taskId, jsonlPath, metadata);
 
-        // tool_result blocks have type 'tool_result', not 'text' — text extraction only picks 'text' blocks
-        // So if the tool_result content is inside the block (not as a text block), it won't appear as message_exchange
-        // This is expected behavior — tool_result content is not indexed as message_exchange
-        expect(chunks.length).toBeGreaterThanOrEqual(0);
+        expect(chunks.length).toBe(1);
+        expect(chunks[0].chunk_type).toBe('tool_interaction');
+        expect(chunks[0].content.startsWith('[tool_result] Result:')).toBe(true);
+        expect(chunks[0].content).toContain('10/10 tests OK.');
     });
 
     // ============================================================
@@ -313,12 +315,17 @@ describe('extractChunksFromClaudeSession', () => {
         const msgChunks = chunks.filter(c => c.chunk_type === 'message_exchange');
         const toolChunks = chunks.filter(c => c.chunk_type === 'tool_interaction');
 
-        // user text msg + assistant text msg + tool_interaction (+ tool_result may or may not be message_exchange)
-        expect(toolChunks).toHaveLength(1);
-        expect(toolChunks[0].tool_details!.tool_name).toBe('Bash');
-
-        // At minimum: user text + assistant text = 2 message_exchange
+        // user text msg + assistant text msg (message_exchange)
         expect(msgChunks.length).toBeGreaterThanOrEqual(2);
+        // the tool CALL and the tool RESULT both carry the tool_interaction type
+        // (#5853 volet B): the search excludes them BEFORE reading them.
+        expect(toolChunks).toHaveLength(2);
+        const call = toolChunks.find(c => c.tool_details !== null && c.tool_details !== undefined);
+        expect(call).toBeDefined();
+        expect(call!.tool_details!.tool_name).toBe('Bash');
+        const result = toolChunks.find(c => c.tool_details === null || c.tool_details === undefined);
+        expect(result).toBeDefined();
+        expect(result!.content.startsWith('[tool_result] Result:')).toBe(true);
     });
 
     // ============================================================

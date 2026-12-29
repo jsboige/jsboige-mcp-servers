@@ -487,6 +487,8 @@ export async function extractChunksFromTask(taskId: string, taskPath: string): P
 
                 // Handle both string and array content (OpenAI format) with improved safety
                 let contentText: string = '';
+                // #5853 (volet B): true when the message carries tool output and NOTHING else.
+                let toolOutputOnly = false;
                 if (typeof msg.content === 'string') {
                     contentText = msg.content;
                 } else if (Array.isArray(msg.content)) {
@@ -508,6 +510,11 @@ export async function extractChunksFromTask(taskId: string, taskPath: string): P
                     // reaches Qdrant. Emitted FIRST so any downstream leading-anchor logic holds.
                     const toolResultText = extractToolResultText(msg.content as any[]);
                     if (toolResultText) {
+                        // #5853 (volet B): a message that carries ONLY tool output is not a
+                        // human turn. It is written with the type that carries the meaning
+                        // ('tool_interaction'), so the search's `must_not` on that type removes
+                        // it BEFORE the read instead of after it.
+                        toolOutputOnly = !contentText.trim();
                         contentText = toolResultText + (contentText ? '\n\n' + contentText : '');
                     }
 
@@ -562,9 +569,14 @@ export async function extractChunksFromTask(taskId: string, taskPath: string): P
                     // po-2024 c.161 (SDDD echo half): route code citations to a distinct
                     // chunk_type so search filters can demote them vs genuine prose turns.
                     // Task summary wins — condensation outputs must not be re-tagged.
+                    // #5853 (volet B): a tool output wins over 'code_citation' — it is machine
+                    // output whatever it looks like, and the point of the type is that the
+                    // search can drop it BEFORE reading it.
                     let chunkType: Chunk['chunk_type'];
                     if (sourceKind === 'condensation-fallback') {
                         chunkType = 'task_summary';
+                    } else if (toolOutputOnly) {
+                        chunkType = 'tool_interaction';
                     } else if (isCodeCitation(contentText)) {
                         chunkType = 'code_citation';
                     } else {
@@ -1004,6 +1016,8 @@ export async function extractChunksFromClaudeSession(
                         // Extract text content (can be string or array of content blocks)
                         let contentText = '';
                         let claudeToolUseBlocks: any[] = [];
+                        // #5853 (volet B): true when the message carries tool output and NOTHING else.
+                        let claudeToolOutputOnly = false;
                         if (typeof message.content === 'string') {
                             contentText = message.content;
                         } else if (Array.isArray(message.content)) {
@@ -1018,6 +1032,9 @@ export async function extractChunksFromClaudeSession(
                             // and as claude-storage-detector.extractContent (#894).
                             const toolResultText = extractToolResultText(message.content);
                             if (toolResultText) {
+                                // #5853 (volet B): a message that carries ONLY tool output is not
+                                // a human turn — it is written as 'tool_interaction' below.
+                                claudeToolOutputOnly = !contentText.trim();
                                 contentText = toolResultText + (contentText ? '\n\n' + contentText : '');
                             }
 
@@ -1065,9 +1082,14 @@ export async function extractChunksFromClaudeSession(
                         // po-2024 c.161: route code citations to chunk_type='code_citation'
                         // in the Claude Code path too — the JSONL session can carry
                         // tool_result payloads (often JSON / code) re-ingested as fresh turns.
-                        const claudeChunkType: Chunk['chunk_type'] = isCodeCitation(contentText)
-                            ? 'code_citation'
-                            : 'message_exchange';
+                        // #5853 (volet B): a tool output keeps the type that carries the meaning
+                        // — 'tool_interaction' — so the search drops it BEFORE reading it, even
+                        // when the output looks like code.
+                        const claudeChunkType: Chunk['chunk_type'] = claudeToolOutputOnly
+                            ? 'tool_interaction'
+                            : (isCodeCitation(contentText)
+                                ? 'code_citation'
+                                : 'message_exchange');
                         const chunkWorkspace = metadata?.workspace || derivedWorkspace;
                         // #5367: stamped on the MESSAGE, before the split.
                         const claudeHarnessKind = classifyClaudeHarnessTurn(entry, afterCommandInvocation);

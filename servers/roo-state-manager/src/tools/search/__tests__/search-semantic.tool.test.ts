@@ -4373,6 +4373,8 @@ describe('#4352 machine-output de-rank', () => {
 
 	test('classifies each machine-output shape and leaves prose alone', () => {
 		expect(classifyMachineOutput('tool_interaction', 'Bash: git status')).toBe('tool_call');
+		// #5853: a tool OUTPUT carries the same type; it keeps its own kind.
+		expect(classifyMachineOutput('tool_interaction', '[tool_result] Result:\nTests: 10 passed')).toBe('tool_result');
 		expect(classifyMachineOutput('message_exchange', CLAUDE_TOOL_RESULT)).toBe('tool_result');
 		expect(classifyMachineOutput('message_exchange', "[read_file for 'src/a.ts'] Result: export const a = 1;")).toBe('tool_result');
 		expect(classifyMachineOutput('message_exchange', 'Voici le contexte.\n<environment_details>\n# VSCode Open Tabs\n</environment_details>')).toBe('env_details');
