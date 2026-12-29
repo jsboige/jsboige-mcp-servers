@@ -7240,6 +7240,10 @@ export async function condenseTextIfTooLarge(
   // The guard inherits ITS LEG's switch (Status → CONDENSE_STATUS_CLOUD_FIRST,
   // Summary → CONDENSE_SUMMARY_CLOUD_FIRST): one lever per leg covers the
   // generating call AND the guard — the issue's "same switch, no second one".
+  // #5930 (1): in the cloud-first order, a cloud answer — converging or not — ends
+  // the guard's LLM work: the local primary only runs when the cloud answered
+  // NOTHING at all.
+  let cloudAnswered = false;
   if (cloudFirst) {
     const cfCloud = await runCloudChain();
     if (cfCloud && 'content' in cfCloud) {
@@ -7251,6 +7255,7 @@ export async function condenseTextIfTooLarge(
         return cfCloud.content;
       }
       keepCandidate(cfCloud.content, cfSize, false);
+      cloudAnswered = true;
     }
     // #4872 (decision 2): an answer that did NOT converge under the cap — over it,
     // or cut by the model's own output budget — is a candidate. The chain already ran
@@ -7265,8 +7270,20 @@ export async function condenseTextIfTooLarge(
         cut: cfCloud.candidates.filter(c => c.cut).length,
         bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
       });
+      if (cfCloud.candidates.length > 0) cloudAnswered = true;
     }
-    // Cloud absent / failed / still over cap → fall through to the primary attempts
+    // #5930 (1): the cloud answered above the cap (ai-01, 29/12: 143 guards in four
+    // days, the local model 126 calls for 0 convergence — 121 s + 109 s per pass
+    // AFTER claude-sonnet-5-5 had already answered 5.2 KB for a 5 KB cap). One
+    // candidate is kept and the deterministic floor below cuts it. The local primary
+    // stays the repli ONLY when the cloud answered nothing (absent, failed, or every
+    // answer guard-rejected).
+    if (cloudAnswered) {
+      logger.info(`#5930 cloud already answered above the cap — local primary skipped ${prov}`, {
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
+    }
+    // Cloud absent / failed with no answer → fall through to the primary attempts
     // (the repli). The trailing cloud block below is skipped: the chain already ran.
   }
 
@@ -7277,11 +7294,14 @@ export async function condenseTextIfTooLarge(
     logger.warn(`Cannot auto-condense ${label}: no LLM client — applying deterministic truncation`);
     // #4434 review (b): through the omission-marker wrapper — the floor alone
     // would return a document that reads as complete.
-    return truncateWithOmissionMarker(text, maxSizeBytes, label);
+    // #5930 (1): cut the kept candidate — a cloud answer may already exist.
+    return truncateWithOmissionMarker(cloudAnswered ? bestCandidate : text, maxSizeBytes, label);
   }
   const modelId = getLLMModelId();
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  // #5930 (1): the local primary keeps its turn only when the cloud answered
+  // nothing (absent, failed, or every answer guard-rejected).
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS && !cloudAnswered; attempt++) {
     // #3962 piste 2: same deadline clamp as the pass condensers — the primary
     // spends only what's left beyond the cloud reserve; on refusal, fall through
     // to the cloud fallback below (which runs on the reserve).
