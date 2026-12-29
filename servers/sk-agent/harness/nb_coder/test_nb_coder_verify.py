@@ -1082,3 +1082,21 @@ def test_an_unparsable_answer_carries_no_citation_record(monkeypatch, tmp_path):
     one the unparsable path always wrote."""
     rc, t = _run_main(monkeypatch, tmp_path, [{"response": "no json here"}])
     assert rc == 2 and t["verdict"] == "error:unparsable" and "citation_check" not in t
+
+
+# ---- 29/12, CoursIA#35257, ICT-08b: the critic asked Rust to print matplotlib's name for its picture
+
+def _picture(text, mime="image/png"):
+    return _code([{"output_type": "display_data", "data": {"text/plain": text, mime: "QUJDRA=="}}])
+
+
+def test_the_text_that_only_names_a_picture_is_in_no_view(tmp_path):
+    fig = "<Figure size 1210x396 with 2 Axes>"
+    for view in (v.cell_output_text, v.nbcd._outputs_text):
+        assert fig not in view(_picture(fig)) and fig not in view(_picture([fig, "\n"]))
+        assert "r = 0.98" in view(_picture("r = 0.98"))
+        assert fig in view(_code([_stream(fig + "\n")]))          # printed by the port: seen, and judged
+        assert fig in view(_code([{"output_type": "execute_result", "data": {"text/plain": fig}}]))
+    assert "[image/png" in v.cell_output_text(_picture(fig))       # the picture itself stays declared
+    diffs = v.cell_diffs(_nb(tmp_path, [_picture(fig)], "s.ipynb"), _nb(tmp_path, [_code([])], "b.ipynb"))
+    assert len(diffs) == 1 and "Figure size" not in diffs[0]["src_text"]

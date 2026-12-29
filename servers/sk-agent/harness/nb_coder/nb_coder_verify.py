@@ -81,7 +81,7 @@ def cell_output_text(cell: dict) -> str:
             chunks.append((True, _text(o.get("text"))))
             continue
         data = o.get("data") or {}
-        bits = [_text(data.get(mime)) for mime in ("text/plain", "text/html", "text/markdown")]
+        bits = [nbcd.plain_text(data), *(_text(data.get(mime)) for mime in ("text/html", "text/markdown"))]
         # A non-text payload (image, PDF) IS part of the output's content: without a
         # fingerprint of its bytes, a silent image swap leaves every digest unchanged
         # (finding 26858 c.17 — the display_data image was invisible to the annex).
@@ -561,7 +561,13 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "référence de coordination dans les cellules éditées, sorties réelles non éditées (pour "
         "les cellules NON éditées, même sha dans l'annexe ; pour les cellules éditées, juge le "
         "texte de l'annexe différences). La note de provenance en pied n'est exigée que si "
-        "l'issue l'impose explicitement.\n\n")
+        "l'issue l'impose explicitement.\n"
+        "5. **Calcul réel ?** Un nom porte sur un code qui le tient. Sont des `major` : un "
+        "algorithme nommé (SAC, DDPG, PPO…) dont le code est une autre règle, ou la même règle "
+        "sous deux noms ; une structure annoncée (mémoire de rejeu, réseau, critique) réduite à un "
+        "compteur ou jamais relue ; un problème si facile que toute politique y obtient le même "
+        "score, alors que la prose commente un apprentissage. Une version réduite est recevable "
+        "quand le texte donne le nom de ce qui est réellement codé.\n\n")
         + "## Périmètre — ce qui ne justifie PAS un rejet\n"
         "- Un défaut de convention **déjà présent à l'identique dans la SOURCE**, hors des "
         "cellules que le livrable édite : signale-le en `minor` seulement (le grain ne répare "
@@ -578,6 +584,12 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "protocole est porté et l'écart nommé en prose. Rejette en revanche, et fermement : "
         "une valeur stochastique non calculée, une cellule « indisponible » ou « non calculé », "
         "ou une prose qui affirme une mesure absente des sorties réelles.\n"
+        "- Les **lignes qu'un autre programme écrit dans la SOURCE** : journal d'une bibliothèque "
+        "Python (`Using cpu device`, `Wrapping the env…`, `Sampling 4 chains…`), avertissement "
+        "Python, journal de `lake build`, nom de type (`<class 'int'>`). Un jumeau qui n'exécute pas "
+        "ce programme ne les imprime pas : leur absence n'est ni un contenu perdu ni un écart de "
+        "texte, même si l'issue demande les sorties au caractère près. Recopiées dans un littéral, "
+        "elles sont un `major`.\n"
         "- Les **références de coordination retirées des cellules** : la garde du dépôt refuse "
         "`EPIC #`, `see #`, `part of #` et `lane` DANS LES CELLULES du carnet — leur retrait "
         "du corps est imposé par le harnais (la provenance vit en pied de la dernière cellule). "

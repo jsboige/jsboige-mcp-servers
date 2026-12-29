@@ -3152,6 +3152,11 @@ RUST_NOTEBOOK_RULES = (
     "- Environnement : jamais de version de bibliothèque Python (numpy, matplotlib, networkx, pulp…) ni "
     "« Imports OK » dans une sortie Rust. Quand la source annonce son environnement, annonce celui de CE "
     "carnet (par exemple `Rust, bibliothèque standard seule ; graine 7`), sans copier sa bannière.\n"
+    "- Lignes d'un autre programme : journal d'une bibliothèque Python (`Using cpu device`, `Wrapping the "
+    "env…`, `Sampling 4 chains…`, `Requirement already satisfied`), avertissement Python, journal de "
+    "`lake build`, nom de type (`<class 'int'>`), `<Figure size …>`. Ne les imprime pas, et rien à leur "
+    "place : ni la conformité ni le vérificateur ne les demandent. Un fait que le journal établissait se "
+    "dit dans la prose, en nommant l'exécution Python d'où il vient.\n"
     "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
     "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
     "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
@@ -8312,6 +8317,20 @@ def _json_payload_text(payload) -> str:
         return str(payload)
 
 
+FIGURE_REPR_RE = re.compile(r"\s*(?:<Figure size \d[^>\n]*>\s*)+")
+
+
+def plain_text(data: dict) -> str:
+    """The `text/plain` of a display, empty when it only names the picture stored beside it.
+
+    Jupyter shows the picture and never that line, but both views rendered it as an output: the
+    critic asked a Rust port to print `<Figure size 1210x396 with 2 Axes>` (29/12, CoursIA#35257,
+    ICT-08b), and three other ports did."""
+    text = _text(data.get("text/plain"))
+    pictured = any(is_nontext_mime(mime) and _text(blob) for mime, blob in data.items())
+    return "" if pictured and FIGURE_REPR_RE.fullmatch(text) else text
+
+
 def _outputs_text(cell: dict) -> str:
     """What a cell DISPLAYS: streams, the text stubs of its rich data, its JSON values, and
     error tracebacks."""
@@ -8328,7 +8347,8 @@ def _output_texts(cell: dict) -> list[str]:
         parts: list[str] = []
         parts.append(_text(o.get("text")))
         data = o.get("data") or {}
-        for mime in ("text/plain", "text/html", "text/markdown"):
+        parts.append(plain_text(data))
+        for mime in ("text/html", "text/markdown"):
             parts.append(_text(data.get(mime)))
         # A JSON display is a VALUE, not a picture: none of the mimes above renders it, so a
         # cell showing only JSON contributed an empty string on both sides and every value
@@ -9557,9 +9577,14 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
     try:
         mod = _rust_hygiene()
-        # Literal matches include legitimate budgets and arithmetic constants.
+        # `twin-literal` stays advisory: its matches include legitimate budgets and
+        # arithmetic constants. `copied-result` and `aimed-result` (29/12, CoursIA#35258)
+        # read nothing on the 432 Rust ports merged that day, and both ports that passed
+        # the twin's training scores off as their own.
         blocking = mod.read_findings(src_nb, built_nb,
-                                     rules={"python-banner", "failing-macro"})
+                                     rules={"python-banner", "failing-macro",
+                                            "copied-result", "aimed-result",
+                                            "library-log", "fake-video"})
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -9661,6 +9686,24 @@ def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
                                   "findings": blocking[:REPO_GUARD_FINDINGS_MAX],
                                   "reserves": reserves[:REPO_GUARD_FINDINGS_MAX]}})
     return result
+
+
+STALE_TOLERANCE_VERDICT = "refused-spec-stale-tolerance-row"
+
+
+def stale_tolerance_rows(spec_body: str | None, src_nb: Path, notebook: str) -> list[str]:
+    """`nb_coder_integrate.stale_declared_rows` for the Rust port of a Python twin -- the only
+    port `rust_conformance_gate` reads. A reading that fails refuses nothing: the gate judges
+    the built notebook in any case."""
+    if (not _norm_rel(notebook).endswith("-Rust.ipynb")
+            or (_kernel_language(src_nb) or "").lower() != "python"):
+        return []
+    try:
+        return _load_integrate_module().stale_declared_rows(spec_body, src_nb)
+    except Exception as e:
+        print(f"[stale tolerance rows] unread: {type(e).__name__}: {e}"[:300],
+              file=sys.stderr, flush=True)
+        return []
 
 
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
@@ -12425,8 +12468,8 @@ _GATE_FIX_TEXT = {
     "rust-figures": "corrige les figures : textes dans le cadre et espacés, graduations lisibles, courbes visibles et panneaux séparés",
     "rust-lessons": "remplace les assertions tautologiques ou qui figent un paramètre et écris les exercices et indices en Rust",
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
-                    "résultats recalculés indépendamment (sans recopier les sorties Python) et "
-                    "n'appelle aucune macro qui fait échouer le carnet",
+                    "résultats recalculés indépendamment (sans recopier les sorties Python ni "
+                    "chercher à les atteindre) et n'appelle aucune macro qui fait échouer le carnet",
     # The C# parity talk (CoursIA#30919, PyDS-02): the parity lives OUTSIDE the notebook,
     # in the `twin_pairs.d/` attestation -- the port names neither its own conformance
     # check nor a cell number of the source.
@@ -14742,6 +14785,14 @@ async def run(args, rec: dict) -> dict:
             create_mode = True
             rec["create_mode"] = {"source": args.source_nb, "target": args.notebook}
             src_nb = source_view(src_nb, out_dir / f"src-view-{args.issue}.ipynb")
+            stale = stale_tolerance_rows(issue.get("body"), src_nb, args.notebook)
+            if stale:
+                # The conformance gate refuses these rows whatever the port prints: said
+                # here, before any token, instead of after the whole build.
+                rec["verdict"] = STALE_TOLERANCE_VERDICT
+                rec["refusal"] = (" ; ".join(stale) + " -- corriger ces lignes de la table "
+                                  "Tolerances de la fiche, puis remettre le carnet en file")
+                return rec
             if meta_rel:
                 rec["create_mode"]["meta_from"] = meta_rel
         else:

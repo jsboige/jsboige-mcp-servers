@@ -12,6 +12,19 @@ sometimes rewards -- the defects below:
                       cell 19: every gate was green on it);
 - `twin-literal`      advisory: an assertion may carry a number read in the twin's OUTPUTS;
                       legitimate budgets and arithmetic constants can match too;
+- `copied-result`     a printed line without a placeholder carries a decimal the twin computed
+                      (in its outputs, in none of its code cells): the cell prints the twin's
+                      result instead of its own (29/12, CoursIA#35258, RL-03 cells 20 and 26:
+                      `println!("SAC Parking : reward moyen=-84.19 +/- 71.91")`);
+- `aimed-result`      a condition measures the distance to such a decimal: the cell searches for the
+                      settings that give the twin's result (29/12, same issue, RL-02: a loop of
+                      30 000 random policies stopped on the published score);
+- `library-log`       the cell prints, from a string of its own, a line only another program writes: the
+                      log of a Python library, the summary of a `lake build`, matplotlib's repr
+                      (29/12, CoursIA#35258, RL-03: « Wrapping the env in a DummyVecEnv. » in five
+                      cells of a page that runs no such library);
+- `fake-video`        a video file written by the standard library, which encodes none (same page:
+                      `sac-parking-step-0-to-step-500.mp4` held the text `frames=500 seed=42`);
 - `assert-no-abs`     `a - b < 1e-9` without `.abs()` holds for every b above a;
 - `parity-talk`       the notebook speaks of its own conformance check, or cites a cell number
                       of the source; read in the Rust direction AND in the C# one
@@ -77,6 +90,25 @@ RUST_ENV_LINE_SRC = _env_line(
     r"std|stdlib|only|seule?s?|seulement|biblioth[èe]que|library|standard|sans|aucune?|crates?|externes?|"
     r"[ée]dition|20\d\d",
     r"")
+# What a Python library prints by itself, at the start of a line, and the name of a Python type anywhere
+# in it. Closed list, each entry read in the committed outputs of a CoursIA notebook on 29/12:
+# stable-baselines3, moviepy, pip, PyMC, scikit-learn, transformers, `warnings`. `rust-conformance`
+# asks no port for these lines.
+LIBRARY_LINE_SRC = (
+    r"(?m:^[^\S\r\n]*(?:Wrapping the env (?:with|in) a |Using (?:cpu|cuda)(?::\d+)? device\b|[Mm]ovie[Pp]y - |"
+    r"Requirement already satisfied|Successfully installed |Auto-assigning NUTS |Initializing NUTS |"
+    r"(?:Multiprocess|Sequential) sampling \(|Sampling \d+ chains? for |Fitting \d+ folds for each of |"
+    r">?(?:NUTS|BinaryGibbsMetropolis): \[|CompoundStep\b|We recommend running at least \d+ chains |"
+    r"The (?:rhat statistic is larger|effective sample size per chain is smaller) than |"
+    r"There were \d+ divergences after tuning|"
+    r"Some weights of |Loading (?:weights|checkpoint shards):|\S+\.py:\d+: \w*Warning: ))"
+    r"|<class '[\w.]+'>")
+# A `lake build` a port does not run, and matplotlib's text for a picture: refused when copied too.
+LAKE_SUMMARY_SRC = r"Build completed successfully \(\d+ jobs?\)"
+FIGURE_REPR_SRC = r"<Figure size \d[^>\n]*>"
+_FOREIGN_LINE_RE = re.compile("|".join((LIBRARY_LINE_SRC, LAKE_SUMMARY_SRC, FIGURE_REPR_SRC)))
+_VIDEO_RE = re.compile(r'"[^"\n]*\.(?:mp4|webm|avi|mkv)"')
+_FILE_WRITE_RE = re.compile(r"\bfs::write\s*\(|\bFile::create\s*\(")
 _PY_ENV_LINE_RE = re.compile(PY_ENV_LINE_SRC)
 _RUST_ENV_LINE_RE = re.compile(RUST_ENV_LINE_SRC)
 _NUM_RE = re.compile(r"(?<![\w.])\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?")
@@ -499,6 +531,116 @@ def twin_literals(rs_cells: list, py_cells: list) -> list[dict]:
     return out
 
 
+def _computed_only(py_cells: list) -> tuple[set[float], set[float]]:
+    """`(printed, written)`: the numbers of the twin's outputs, and those of its code cells."""
+    printed: set[float] = set()
+    written: set[float] = set()
+    for c in py_cells:
+        if c.get("cell_type") == "code":
+            printed |= _printed_numbers(stream_text(c))
+            written |= {v for t in _NUM_RE.findall(_source(c)) if (v := _number(t)) is not None}
+    return printed, written
+
+
+def _only_from_outputs(token: str, printed: set[float], written: set[float]) -> bool:
+    """A decimal of three significant digits (0.2500 has two) the twin computed and never wrote."""
+    return ("." in token and len(token.replace("_", "").replace(".", "").strip("0")) >= 3
+            and _telling(token) and _number(token) not in written and _matches(token, printed))
+
+
+_PRINT_RE = re.compile(r"\b(?:e?print(?:ln)?|write(?:ln)?|format)!\s*\(|\.push_str\s*\(")
+_STR_LITERAL_RE = re.compile(r'r(#*)"(.*?)"\1|"((?:[^"\\]|\\.)*)"', re.DOTALL)
+# A line that names its number a reference says where it comes from: nothing is passed off.
+_LIB_VERSION_RE = re.compile(rf"(?i)\b(?:python|{PY_LIBS})\W{{0,3}}v?\d[\d.]*")  # `python-banner` reads it
+_NAMED_REFERENCE_RE = re.compile(r"(?i)r[ée]f[ée]rence|publi[ée]|attendue?s?\b|th[ée]ori|tabul|litt[ée]rature")
+
+
+def copied_results(rs_cells: list, py_cells: list) -> list[dict]:
+    """A printed string made of text only, whose decimals are results of the twin."""
+    printed, written = _computed_only(py_cells)
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        src = _source(c)
+        code = split_rust(src)[0]
+        hits: list[str] = []
+        for m in _PRINT_RE.finditer(code):
+            lit = _STR_LITERAL_RE.search(src, m.end(), _balanced(code, m.end()))
+            text = (lit.group(2) or lit.group(3) or "") if lit else ""
+            if ("{" in text.replace("{{", "") or re.search(r"<\w+[\s>]", text)
+                    or _NAMED_REFERENCE_RE.search(text)):
+                continue
+            hits += [t for t in _NUM_RE.findall(_LIB_VERSION_RE.sub(" ", text))
+                     if t not in hits and _only_from_outputs(t, printed, written)]
+        if hits:
+            out.append({"cell": i, "rule": "copied-result", "text": (
+                f"cellule {i} : la ligne imprimée porte {', '.join(hits[:6])} en toutes lettres, des "
+                "résultats calculés par le jumeau Python ; affiche le nombre que ton propre calcul "
+                "produit, même s'il diffère")})
+    return out
+
+
+_AIM_RE = re.compile(r"-\s*(\d[\d_]*\.\d+)(?:_?f(?:32|64))?\s*\)\s*\.(?:abs\(\)|powi\(2\))")
+
+
+def aimed_results(rs_cells: list, py_cells: list) -> list[dict]:
+    """The distance to a result of the twin, outside an assertion."""
+    printed, written = _computed_only(py_cells)
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        code = split_rust(_source(c))[0]
+        spans = [(m.end(), _balanced(code, m.end())) for m in _ASSERT_RE.finditer(code)]
+        hits: list[str] = []
+        for m in _AIM_RE.finditer(code):
+            if any(a <= m.start() < b for a, b in spans):
+                continue
+            t = m.group(1)
+            if t not in hits and _only_from_outputs(t, printed, written):
+                hits.append(t)
+        if hits:
+            out.append({"cell": i, "rule": "aimed-result", "text": (
+                f"cellule {i} : le code mesure la distance à {', '.join(hits[:6])}, résultat(s) du jumeau "
+                "Python ; choisis les réglages par le protocole du carnet, jamais par leur proximité "
+                "avec un résultat publié, et affiche ce que ton calcul donne")})
+    return out
+
+
+def library_logs(rs_cells: list) -> list[dict]:
+    """A printed line only another program writes, found whole in a string of the cell. A cell that
+    runs the program and relays its output holds no such string."""
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        strings = split_rust(_source(c))[2]
+        hits = [ln for ln in map(str.strip, stream_text(c).splitlines())
+                if _FOREIGN_LINE_RE.search(ln) and ln in strings.replace('\\"', '"')]
+        if hits:
+            out.append({"cell": i, "rule": "library-log", "text": (
+                f"cellule {i} : « {hits[0][:90]} » est écrit par un autre programme, que cette cellule "
+                "n'exécute pas ; retire cette ligne et les autres lignes du même journal (la conformité "
+                "ne les demande pas), ou lance réellement ce programme et affiche sa sortie")})
+    return out
+
+
+def fake_videos(rs_cells: list) -> list[dict]:
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        src = _source(c)
+        name = _VIDEO_RE.search(src) if _FILE_WRITE_RE.search(split_rust(src)[0]) else None
+        if name:
+            out.append({"cell": i, "rule": "fake-video", "text": (
+                f"cellule {i} : {name.group(0)} n'est pas une vidéo, la bibliothèque standard n'en encode "
+                "aucune ; trace la trajectoire dans une figure SVG et dis dans la prose qu'elle remplace "
+                "la vidéo du carnet Python")})
+    return out
+
+
 def asserts_without_abs(rs_cells: list) -> list[dict]:
     out = []
     for i, c in enumerate(rs_cells):
@@ -845,6 +987,10 @@ def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) ->
         "python-banner": lambda: python_banners(rs),
         "failing-macro": lambda: failing_macros(rs),
         "twin-literal": lambda: twin_literals(rs, py),
+        "copied-result": lambda: copied_results(rs, py),
+        "aimed-result": lambda: aimed_results(rs, py),
+        "library-log": lambda: library_logs(rs),
+        "fake-video": lambda: fake_videos(rs),
         "assert-no-abs": lambda: asserts_without_abs(rs),
         "parity-talk": lambda: parity_talk(rs, py),
         "fn-redefined": lambda: redefined_functions(rs),
