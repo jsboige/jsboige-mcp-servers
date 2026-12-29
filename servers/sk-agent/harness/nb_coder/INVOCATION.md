@@ -281,6 +281,25 @@ même exigence entre deux cellules d'un tour à l'autre. Quatre règles, depuis 
 Tests : `test_nb_coder_operator_cells.py`, `test_nb_coder_revise.py`,
 `test_nb_coder_gh_pin.py`, `test_nb_coder_verify.py`, `test_nb_coder_claim_release.py`.
 
+### Carnet opérateur (ms#2208)
+
+La dérive du jumeau source sur une reprise est mesurée par la révision elle-même
+(`resume_source_drift`, refus `source-drifted:<drift>` avant le noyau et le
+vérificateur — #2353) ; rien ici ne la devance.
+
+- **`--operator-notebook <notebook.ipynb>`** : sur un run de création neuf (`--source-nb`,
+  hors reprise), le carnet complet fourni par l'opérateur remplace le codeur. Admis seulement
+  si `verify_structure_create` répond `ok` contre le jumeau source à `origin/main` et si
+  son kernelspec et sa version de langage égalent les métadonnées canoniques de la cible
+  (absence de version comprise). Un écart est refusé avant réservation, claim ou jeton et
+  détaillé dans `operator_notebook_gap` ; les métadonnées sont recontrôlées au lancement.
+  `--max-stage` doit valoir au moins 2. Ensuite le harnais l'exécute en noyau neuf, passe les portes,
+  appelle le vérificateur indépendant et livre comme un build : `calls: []`, zéro tour coder
+  par défaut, `operator_notebook = {path, sha256, cells, code_cells}` dans la trace, ligne
+  « Carnet opérateur » dans le corps de la PR.
+
+Tests : `test_nb_coder_operator_notebook.py`, `test_nb_coder_preflight.py`.
+
 ### audit — vérification indépendante (producteur ≠ vérificateur)
 
 | clé | requis | sens |
