@@ -145,3 +145,76 @@ def test_no_prompt_offers_a_rust_port_the_provenance_note():
     assert "Bilan du carnet." in asked and "#26534" not in asked and NOTE not in asked
     other = D.creation_json_prompt(seg, 2, src_cells=twin)
     assert "#26534" in other and NOTE in other
+
+
+# ---- where the notebook stops ---------------------------------------------------------------------
+
+def picture(mime, blob, plain=None):
+    data = {mime: blob} if plain is None else {mime: blob, "text/plain": plain}
+    return {"output_type": "display_data", "data": data}
+
+
+def diff_of(tmp_path, V, left, right):
+    paths = []
+    for name, outputs in (("src", left), ("built", right)):
+        p = tmp_path / f"{name}.ipynb"
+        cell = {"cell_type": "code", "source": name, "outputs": outputs, "metadata": {},
+                "execution_count": 1}
+        p.write_text(json.dumps({"cells": [cell], "nbformat": 4, "nbformat_minor": 5}),
+                     encoding="utf-8")
+        paths.append(p)
+    return V.cell_diffs(*paths)
+
+
+def test_equal_texts_beside_two_pictures_are_said_equal(tmp_path):
+    """ICT-02 (6f3abaf8), cell 16: rejected for a blank line that neither text holds."""
+    pytest.importorskip("mcp")
+    V = load("nb_coder_verify")
+    said = {"output_type": "stream", "name": "stdout", "text": "retour : True\n"}
+    png = picture("image/png", "iVBORw0KGgo=", "<Figure size 1000x500 with 1 Axes>")
+    svg = picture("image/svg+xml", "<svg viewBox='0 0 1 1'/>")
+    row, = diff_of(tmp_path, V, [said, png], [said, svg])
+    assert row["src_text"] != row["built_text"] and row["texte_identique"] is True
+    blank = {"output_type": "stream", "name": "stdout", "text": "\n"}
+    row, = diff_of(tmp_path, V, [said, png], [said, blank, svg])
+    assert row["texte_identique"] is False
+
+
+def test_the_prompt_says_where_the_notebook_stops():
+    """ICT-15l (233c6524) and ICT-15-EnjeuBattery (a9e0d334): the harness's own annexes were
+    rejected as cells of the page."""
+    pytest.importorskip("mcp")
+    V = load("nb_coder_verify")
+    digest = [{"cell": 0, "n": 1, "types": ["stream"], "bytes": 1, "sha": "00000000"}]
+    diffs = [{"cell": 0, "kind": "edited", "texte_identique": True, "src_text": "a", "built_text": "b"}]
+    issue = {"title": "t", "body": "b"}
+    source = V.verify_prompt(issue, "SRC", "LA-VUE", {}, "", digest, digest, diffs,
+                             prior={"findings": []})
+    spec = V.verify_prompt(issue, "SRC", "LA-VUE", {}, "", mode="spec", built_outputs={"cells": []})
+    for prompt, annexes in ((source, ("## Annexe sorties — empreintes", "## Annexe différences",
+                                      "## Tour précédent", "## Faits mécaniques")),
+                            (spec, ("## Annexe sorties du LIVRABLE", "## Faits mécaniques"))):
+        assert prompt.count("## FIN DU LIVRABLE") == 1
+        end = prompt.index("## FIN DU LIVRABLE")
+        assert prompt.index("LA-VUE") < end
+        assert all(prompt.index(a) > end for a in annexes)
+
+
+def test_the_prompt_asks_for_a_case_before_calling_an_algorithm_wrong():
+    """ICT-15j (aae00a3d), three rounds: « la persistance n'est pas calculée » on a reduction that
+    printed the twin's own numbers."""
+    pytest.importorskip("mcp")
+    V = load("nb_coder_verify")
+    p = V.verify_prompt({"title": "t", "body": "b"}, "SRC", "BUILT", {}, "", [], [], [])
+    assert "un petit cas, écrit dans `detail`" in p
+    assert "la comparaison au jumeau est leur seconde voie" in p
+
+
+def test_the_prompt_says_that_the_kernel_has_run_the_page():
+    """MIMO-04 (7bf02bea): « `(s > 0.0) as usize` est interdit en Rust » on an executed cell."""
+    pytest.importorskip("mcp")
+    V = load("nb_coder_verify")
+    issue = {"title": "t", "body": "b"}
+    for p in (V.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], []),
+              V.verify_prompt(issue, "SRC", "BUILT", {}, "", mode="spec", built_outputs={"cells": []})):
+        assert "Une cellule à `ok: true` a compilé" in p
