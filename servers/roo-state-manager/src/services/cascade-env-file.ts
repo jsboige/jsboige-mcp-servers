@@ -89,7 +89,7 @@ export function writeSeatEnvAtomically(
                 // passé à create — c'est le seul moyen fiable de recopier.
                 chmodSync(tmp, originalMode);
             } catch {
-                /* préserver le mode est un mieux, pas le contrat : le contenu prima */
+                /* préserver le mode est un mieux, pas le contrat : le contenu primera */
             }
         }
         acl = preserveFileAcl(envPath, tmp, aclIo);

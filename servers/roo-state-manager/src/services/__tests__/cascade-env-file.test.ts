@@ -208,7 +208,7 @@ describe('writeSeatEnvAtomically — le .env ne passe jamais par un état tronqu
         const failingAcl: FileAclIo = {
             supported: true,
             read: () => ({ status: 'denied' }), // les droits ne peuvent pas être lus
-            applyExplicit: () => false,
+            apply: () => false,
         };
 
         const out = writeSeatEnvAtomically(envPath, 'NEW=1\n', failingAcl);
@@ -226,19 +226,16 @@ describe('writeSeatEnvAtomically — le .env ne passe jamais par un état tronqu
     test('#5876 : ACL non reproductible → la cible n est PAS remplacée non plus', () => {
         const { dir, envPath } = tempEnvDir();
         const original = fs.readFileSync(envPath, 'utf8');
-        // Les droits sont lus, mais la reproduction échoue (un `icacls` qui ne
-        // passe pas, une DACL exotique) : le verdict doit être `error`, et la
-        // cible doit rester ce qu'elle était.
+        // Les droits sont lus, mais la reproduction échoue (un `SetAccessControl`
+        // qui ne passe pas, une DACL exotique) : le verdict doit être `error`,
+        // et la cible doit rester ce qu'elle était.
         const uncooperativeAcl: FileAclIo = {
             supported: true,
             read: () => ({
                 status: 'ok',
-                rules: {
-                    rules: [{ principal: 'MYIA-PO-2024\\jsboi', rights: 'F', deny: false, inherited: false }],
-                    hasExplicit: true,
-                },
+                sddl: 'D:(A;;FA;;;S-1-5-21-1-2-3-1001)',
             }),
-            applyExplicit: () => false,
+            apply: () => false,
         };
 
         const out = writeSeatEnvAtomically(envPath, 'NEW=1\n', uncooperativeAcl);
