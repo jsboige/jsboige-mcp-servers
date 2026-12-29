@@ -165,6 +165,14 @@ export interface ClaudeParsingOptions {
     /** Longueur maximale du contenu avant troncature */
     maxContentLength?: number;
 
+    /**
+     * #5925 — borne des paramètres d'outil (l'input d'un `tool_use` peut être
+     * un fichier entier). Par défaut égale `maxContentLength` ; une lecture
+     * SANS borne de message le garde à 400 pour ne pas charger un fichier
+     * entier en mémoire.
+     */
+    maxToolInputLength?: number;
+
     /** Inclure les métadonnées étendues */
     includeExtendedMetadata?: boolean;
 }

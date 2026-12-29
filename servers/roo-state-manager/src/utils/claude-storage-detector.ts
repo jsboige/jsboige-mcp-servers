@@ -50,6 +50,12 @@ export class ClaudeStorageDetector {
     private static readonly CLAUDE_PROJECTS_DIR = 'projects';
     private static readonly CLAUDE_CONFIG_DIR = '.claude';
 
+    /**
+     * #5925 — the bound every message of a skeleton is cut at. The list and
+     * the skeleton cache keep it; only a `view` window is read again, uncapped.
+     */
+    public static readonly SKELETON_CONTENT_BOUND = 400;
+
     // Patterns pour détecter les noms de projets Claude
     // Format: {drive-letter}--{project-name} (e.g., d--roo-extensions, D--roo-extensions--worktree)
     // or {drive-letter}--{path-segments} (e.g., g--Mon-Drive-MyIA-Comptes-LivresAgit-s)
@@ -196,7 +202,8 @@ export class ClaudeStorageDetector {
     ): Promise<StoredConversation | null> {
         const {
             includeToolResults = true,
-            maxContentLength = 400,
+            maxContentLength = this.SKELETON_CONTENT_BOUND,
+            maxToolInputLength = maxContentLength,
             includeExtendedMetadata = false,
         } = options;
 
@@ -275,6 +282,7 @@ export class ClaudeStorageDetector {
             const sequence = await this.buildSequenceFromEntries(allEntries, {
                 includeToolResults,
                 maxContentLength,
+                maxToolInputLength,
             });
 
             // Extraire les métadonnées
@@ -296,6 +304,30 @@ export class ClaudeStorageDetector {
             console.error(`[ClaudeStorageDetector] Error analyzing conversation ${taskId}:`, error);
             return null;
         }
+    }
+
+    /**
+     * #5925 — read a Claude session WITHOUT the 400-char bound of the skeleton.
+     *
+     * The skeleton (and the store it feeds) keeps every message cut at 400
+     * chars — right for a list, wrong for a `view` that asks for the real text
+     * of a window. This reads the SAME entries (same file, same windowing,
+     * same order) with no bound on the message content, so the item at index i
+     * is the same message as in the skeleton.
+     *
+     * The tool inputs stay bounded: an input can be a whole file, and the
+     * point of this read is the message text, not the tool payloads.
+     */
+    public static async analyzeConversationUncut(
+        taskId: string,
+        projectPath: string,
+        options: ClaudeParsingOptions = {}
+    ): Promise<StoredConversation | null> {
+        return this.analyzeConversation(taskId, projectPath, {
+            ...options,
+            maxContentLength: Number.POSITIVE_INFINITY,
+            maxToolInputLength: options.maxToolInputLength ?? this.SKELETON_CONTENT_BOUND,
+        });
     }
 
     /**
@@ -440,6 +472,7 @@ export class ClaudeStorageDetector {
         const parseOptions = {
             includeToolResults: options.includeToolResults ?? true,
             maxContentLength: options.maxContentLength ?? 400,
+            maxToolInputLength: options.maxToolInputLength ?? options.maxContentLength ?? 400,
         };
         let buffer: ClaudeJsonlEntry[] = [];
         let entries = 0;
@@ -471,7 +504,7 @@ export class ClaudeStorageDetector {
      */
     private static async buildSequenceFromEntries(
         entries: ClaudeJsonlEntry[],
-        options: { includeToolResults: boolean; maxContentLength: number }
+        options: { includeToolResults: boolean; maxContentLength: number; maxToolInputLength: number }
     ): Promise<(MessageSkeleton | ActionMetadata)[]> {
         const sequence: (MessageSkeleton | ActionMetadata)[] = [];
 
@@ -520,7 +553,7 @@ export class ClaudeStorageDetector {
                                 status: 'success',
                                 parameters: this.boundToolInput(
                                     block.input ?? block.toolUse?.input ?? {},
-                                    options.maxContentLength
+                                    options.maxToolInputLength
                                 ),
                                 timestamp,
                             });

@@ -163,6 +163,149 @@ function findLatestTask(conversationCache: Map<string, StoredConversation>, work
      });
 }
 /**
+ * #5925 — the bound every message of a Claude skeleton is cut at
+ * (ClaudeStorageDetector.analyzeConversation). The list and the skeleton cache
+ * keep it; a `view` window is read again, uncapped.
+ */
+const SKELETON_CONTENT_BOUND = 400;
+
+/**
+ * #5925 — recognise the skeleton's cut by its own signature: 200 head chars,
+ * '...', 200 tail chars. The rows of the unified store keep that shape with no
+ * truncation flag, so the cut is otherwise invisible in the answer.
+ */
+function looksCutAtSkeletonBound(content: unknown): boolean {
+    if (typeof content !== 'string') return false;
+    const half = SKELETON_CONTENT_BOUND / 2;
+    return content.length === SKELETON_CONTENT_BOUND + 3
+        && content.substring(half, half + 3) === '...';
+}
+
+/** A message whose text is cut: the flag of the detector, or the cut's signature. */
+function isCutMessage(item: unknown): boolean {
+    if (!item || typeof item !== 'object' || !('role' in item)) return false;
+    const message = item as { isTruncated?: boolean; content?: string };
+    return message.isTruncated === true || looksCutAtSkeletonBound(message.content);
+}
+
+/**
+ * #5925 — key of a sequence item, used to align the cached window with the
+ * uncut read of the same transcript: timestamp + role (or tool identity).
+ */
+function sequenceItemKey(item: any): string {
+    if (item && typeof item === 'object' && 'role' in item) {
+        return `m|${item.timestamp ?? ''}|${item.role}`;
+    }
+    return `a|${item?.timestamp ?? ''}|${item?.type ?? ''}|${item?.name ?? ''}`;
+}
+
+/**
+ * #5925 — replace the cached (cut) contents of the window by the uncut ones.
+ *
+ * Both sequences are built from the same transcript, so the item at index i is
+ * the same message; when the file grew between the two reads the items are
+ * matched on their key instead, so a live session does not shift the window.
+ */
+function alignUncutWindow(
+    windowItems: StoredConversation['sequence'],
+    uncutItems: StoredConversation['sequence']
+): StoredConversation['sequence'] {
+    const sameShape = windowItems.length === uncutItems.length
+        && windowItems.every((item, index) => sequenceItemKey(item) === sequenceItemKey(uncutItems[index]));
+    if (sameShape) {
+        return windowItems.map((item, index) => mergeUncutItem(item, uncutItems[index]));
+    }
+    const queues = new Map<string, any[]>();
+    for (const uncut of uncutItems) {
+        const key = sequenceItemKey(uncut);
+        const queue = queues.get(key);
+        if (queue) queue.push(uncut);
+        else queues.set(key, [uncut]);
+    }
+    return windowItems.map(item => {
+        const queue = queues.get(sequenceItemKey(item));
+        const uncut = queue && queue.length > 0 ? queue.shift() : undefined;
+        return uncut ? mergeUncutItem(item, uncut) : item;
+    });
+}
+
+/** #5925 — take the real content of a message; the tool payloads stay bounded. */
+function mergeUncutItem(cached: any, uncut: any): any {
+    if (!cached || !uncut) return cached;
+    if (!('role' in cached) || !('role' in uncut)) return cached;
+    if (typeof uncut.content !== 'string' || uncut.content === cached.content) return cached;
+    return { ...cached, content: uncut.content, isTruncated: false };
+}
+
+/**
+ * #5925 — re-read the requested window of a LOCAL Claude session from its
+ * JSONL, without the 400-char bound.
+ *
+ * Returns null when the session has no local source (the machine that wrote
+ * it is another one) or when the read fails — the caller then says so instead
+ * of silently serving a cut text.
+ */
+async function rereadLocalClaudeWindow(
+    taskId: string,
+    windowItems: StoredConversation['sequence'],
+    knownProjectPath: string | null
+): Promise<{ sequence: StoredConversation['sequence'] | null; reason: string }> {
+    if (!taskId.startsWith('claude-')) {
+        return { sequence: null, reason: 'ce n\'est pas une session Claude' };
+    }
+    try {
+        const { ClaudeStorageDetector } = await import('../utils/claude-storage-detector.js');
+        let projectPath = knownProjectPath;
+        if (!projectPath) {
+            const locations = await ClaudeStorageDetector.detectStorageLocations();
+            const projectBasename = taskId.replace(/^claude-/, '');
+            // #1493: the project directory basename is a PREFIX of the id's
+            // basename (the session uuid follows it), never equal to it.
+            const candidates = locations
+                .filter(loc => projectBasename.startsWith(path.basename(loc.projectPath)))
+                .sort((a, b) => path.basename(b.projectPath).length - path.basename(a.projectPath).length);
+            if (candidates.length === 0) {
+                return { sequence: null, reason: 'aucun projet Claude local ne correspond' };
+            }
+            projectPath = candidates[0].projectPath;
+        }
+        const uncut = await ClaudeStorageDetector.analyzeConversationUncut(taskId, projectPath);
+        if (!uncut || (uncut.sequence ?? []).length === 0) {
+            return { sequence: null, reason: 'session locale illisible' };
+        }
+        return { sequence: alignUncutWindow(windowItems, uncut.sequence), reason: '' };
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { sequence: null, reason: `lecture impossible (${message})` };
+    }
+}
+
+/**
+ * #5925 — the answer says when a text is cut, and how to read the rest.
+ */
+function buildCutNotice(count: number, reason: string): string {
+    return [
+        `⚠️ ${count} message(s) de cette fenêtre sont tronquées (${SKELETON_CONTENT_BOUND} caractères — la borne du squelette).`,
+        `   Le texte intégral n'a pas pu être relu ici : ${reason}.`,
+        `   Pour le lire : re-appeler view sur cette session depuis la machine qui l'a écrite`,
+        `   (le fichier JSONL de la session), ou paginer la fenêtre (messageStart/messageEnd) pour en sortir.`,
+    ].join('\n');
+}
+
+/**
+ * #5925 — prepend a notice to the first text block of a result.
+ */
+function prependNotice(result: CallToolResult, notice: string): CallToolResult {
+    if (!result.content || result.content.length === 0) return result;
+    const first = result.content[0];
+    if (first.type !== 'text' || typeof first.text !== 'string') return result;
+    return {
+        ...result,
+        content: [{ ...first, text: `${notice}\n\n${first.text}` }, ...result.content.slice(1)],
+    };
+}
+
+/**
  * Graceful degradation when task files are not available locally.
  * Shows skeleton cache metadata with guidance on how to access full content.
  */
@@ -427,6 +570,8 @@ async function handleViewConversationTreeExecutionAsync(
     // This happens when scanDiskForNewTasks creates minimal skeletons for discovery
     // FIX #594: Throw explicit error instead of failing silently when lazy loading fails
     // #1244 Couche 2.7: Dispatch Roo vs Claude selon le prefix taskId / metadata.source
+    // #5925 — the local project of the session, kept for the uncut re-read below.
+    let localClaudeProjectPath: string | null = null;
     if ((!mainTask.sequence || mainTask.sequence.length === 0) && mainTask.metadata.messageCount > 0) {
         console.log(`[view] Lazy loading full skeleton for ${task_id} (messageCount: ${mainTask.metadata.messageCount})`);
 
@@ -470,6 +615,7 @@ async function handleViewConversationTreeExecutionAsync(
                 .filter(loc => projectBasename.startsWith(path.basename(loc.projectPath)))
                 .sort((a, b) => path.basename(b.projectPath).length - path.basename(a.projectPath).length);
             claudeProjectPath = candidates.length > 0 ? candidates[0].projectPath : null;
+            localClaudeProjectPath = claudeProjectPath;
             locationsChecked.push(...claudeLocations.map(loc => loc.projectPath));
 
             if (!claudeProjectPath) {
@@ -632,6 +778,31 @@ async function handleViewConversationTreeExecutionAsync(
         }
     }
 
+    // #5925 — `detail_level: 'full'` must give the REAL text of the requested
+    // window. The skeleton cache (and the store behind it) hold every message
+    // cut at 400 chars, so the seat that most needs its own last messages was
+    // the only one that could not read them. For a LOCAL Claude session the
+    // window is re-read from the session JSONL, uncapped; the cache and the
+    // list keep their 400 chars — only the requested window is read again.
+    let contentCutNotice: string | null = null;
+    if (detail_level === 'full') {
+        const windowItems = mainTask.sequence ?? [];
+        if (windowItems.some(isCutMessage)) {
+            const reread = await rereadLocalClaudeWindow(task_id, windowItems, localClaudeProjectPath);
+            if (reread.sequence) {
+                mainTask = { ...mainTask, sequence: reread.sequence };
+                skeletonMap.set(task_id, mainTask);
+            }
+            const stillCut = (mainTask.sequence ?? []).filter(isCutMessage);
+            if (stillCut.length > 0) {
+                contentCutNotice = buildCutNotice(
+                    stillCut.length,
+                    reread.reason || 'texte non relu'
+                );
+            }
+        }
+    }
+
     switch (view_mode) {
         case 'single':
             tasksToDisplay.push(mainTask);
@@ -677,6 +848,12 @@ async function handleViewConversationTreeExecutionAsync(
         ? getEffectiveSmartOutputLimit(args, detail_level, max_output_length)
         : max_output_length;
     let finalResult = applyHardCap(result, finalCap);
+
+    // #5925 — un texte encore coupe est annonce, avec la maniere de le lire.
+    if (contentCutNotice) {
+        finalResult = prependNotice(finalResult, contentCutNotice);
+        finalResult = applyHardCap(finalResult, finalCap);
+    }
 
     // #1244 Couche 2.6 — Injecter messageRange metadata si pagination explicite
     // #3280 — l'injection PRECEDE le cap final : la borne porte sur la sortie
