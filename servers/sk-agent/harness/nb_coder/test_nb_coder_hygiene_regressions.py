@@ -166,3 +166,43 @@ def test_the_gate_blocks_on_both_rules(tmp_path):
         _cell('std::fs::write("a.mp4", "x").unwrap();')]}), encoding="utf-8")
     gate = D.rust_hygiene_gate(src, dst)
     assert not gate["ok"] and gate["detail"]["cells"] == [0, 1]
+
+
+# --- paragraph-lost -----------------------------------------------------------------------------
+_KEPT = ("Les wrappers transforment un environnement sans changer son code source : durée limitée, "
+         "actions normalisées, observations aplaties, récompenses journalisées pendant toute la partie.")
+_READING = ("**Lecture chiffree — le round-trip sauvegarde et chargement.** Les trois gestes de la source se "
+            "lisent dans cet unique nombre : ecriture des poids, liberation de la memoire, reconstruction "
+            "depuis le disque ; le niveau obtenu reste celui d'une execution isolee et non repetee.")
+
+
+def _lost(twin, port):
+    cells = lambda texts: [{"cell_type": "markdown", "source": t} for t in texts]
+    return [f["cell"] for f in H.lost_paragraphs(cells(port), cells(twin))]
+
+
+def test_a_paragraph_missing_from_the_port_is_named():
+    kept = [_KEPT + f" Exemple numéro {w}." for w in ("premier", "second", "troisième")]
+    assert _lost(kept + [_READING], kept) == [3]
+
+
+def test_accents_do_not_hide_a_kept_paragraph():
+    plain = ("La regle etudiee reduit la variance estimee des echantillons repetes, controle la derive "
+             "observee, verifie la coherence generale et documente chaque resultat numerique obtenu.")
+    accented = ("La règle étudiée réduit la variance estimée des échantillons répétés, contrôle la dérive "
+                "observée, vérifie la cohérence générale et documente chaque résultat numérique obtenu.")
+    assert _lost([plain], [accented]) == []
+
+
+def test_a_paragraph_rewritten_under_its_own_title_is_kept():
+    kept = [_KEPT + f" Exemple numéro {w}." for w in ("premier", "second", "troisième")]
+    port = ("**Lecture chiffrée — le gradient, puis le round-trip sauvegarde et chargement.** Six lignes "
+            "confrontent la dérivée analytique à une différence finie, puis le score provient du fichier relu.")
+    assert _lost(kept + [_READING], kept + [port]) == []
+
+
+def test_a_one_word_title_does_not_vouch_for_its_paragraph():
+    kept = [_KEPT + f" Exemple numéro {w}." for w in ("premier", "second", "troisième")]
+    hint = ("**Indice** : dérivez une classe spécialisée, évaluez périodiquement le modèle courant, comptez "
+            "combien d'évaluations consécutives dépassent le seuil, interrompez ensuite l'apprentissage engagé.")
+    assert _lost(kept + [hint], kept + ["**Indice** : lisez la documentation."]) == [3]

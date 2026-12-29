@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 PY_LIBS = (r"numpy|matplotlib|networkx|scipy|pandas|pulp|nashpy|seaborn|scikit-learn|sklearn|"
@@ -1009,15 +1010,28 @@ def tracker_lines(rs_cells: list) -> list[dict]:
 
 def _long_words(text: str) -> set[str]:
     text = re.sub(r"\]\([^)]*\)|<!--.*?-->|https?://\S+|`[^`]*`", " ", text, flags=re.DOTALL)
+    # Accents folded: a port that writes « chiffrée » keeps the word the twin wrote « chiffree ».
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
     return {w.lower() for w in re.findall(r"[^\W\d_]{5,}", text)}
+
+
+def _bold_lead(paragraph: str) -> set[str]:
+    """Words of the bold title a paragraph opens with, empty when it says too little to
+    recognise the paragraph (`**Indice**`)."""
+    m = re.match(r"\s*(?:[-*>]\s+|\d+\.\s+)?\*\*(.+?)\*\*", paragraph, flags=re.DOTALL)
+    words = _long_words(m.group(1)) if m else set()
+    return words if len(words) >= 3 else set()
 
 
 def lost_paragraphs(rs_cells: list, py_cells: list) -> list[dict]:
     """Paragraphs of the twin whose words are mostly nowhere in the port's prose. Said only of
     a port that otherwise keeps the twin's prose (`PROSE_KEPT_SHARE`): one that rewrites it
-    throughout made a choice, not an omission."""
-    port = [_long_words(p) for c in rs_cells if c.get("cell_type") == "markdown"
-            for p in re.split(r"\n\s*\n", _source(c))]
+    throughout made a choice, not an omission. A paragraph rewritten under its own bold title is
+    kept too: a reading of the port's numbers shares few words with the twin's."""
+    prose = [p for c in rs_cells if c.get("cell_type") == "markdown"
+             for p in re.split(r"\n\s*\n", _source(c))]
+    port = [_long_words(p) for p in prose]
+    leads = [w for w in map(_bold_lead, prose) if w]
     lost, judged = [], 0
     for i, c in enumerate(py_cells):
         if c.get("cell_type") != "markdown":
@@ -1030,6 +1044,9 @@ def lost_paragraphs(rs_cells: list, py_cells: list) -> list[dict]:
             if len(words) < PARAGRAPH_MIN_WORDS:
                 continue
             judged += 1
+            lead = _bold_lead(par)
+            if lead and any(len(lead & q) >= PARAGRAPH_FOUND_SHARE * len(lead) for q in leads):
+                continue
             if max((len(words & q) / len(words) for q in port), default=0.0) < PARAGRAPH_FOUND_SHARE:
                 lost.append((i, " ".join(par.split())[:110]))
     if judged - len(lost) < PROSE_KEPT_SHARE * judged:
