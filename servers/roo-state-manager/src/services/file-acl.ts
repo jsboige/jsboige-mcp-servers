@@ -93,9 +93,14 @@ export interface FileAclIo {
     /** Les droits de `path`, ou la raison pour laquelle ils ne sont pas lisibles. */
     read(path: string): FileAclReadResult;
     /**
-     * Reporte les droits EXPLICITES de `source` sur `path` — `false` en cas
-     * d'échec. `protect` retire au passage l'héritage de `path` : le
-     * destination ne doit alors PLUS rien hériter du dossier.
+     * Reporte les droits de `source` sur `path` — `false` en cas d'échec.
+     *
+     * `protect` retire l'héritage de `path` ET applique alors TOUTES les
+     * règles de la source, y compris celles que la source héritait du dossier
+     * : la destination ne doit plus rien hériter, et doit porter les mêmes
+     * droits EFFECTIFS que la source. Sans `protect`, seules les règles
+     * EXPLICITES de la source sont posées — le destination reste dans le
+     * dossier, dont il garde l'héritage.
      */
     applyExplicit(path: string, source: FileAclRules, protect: boolean): boolean;
 }
@@ -165,18 +170,20 @@ export const windowsFileAclIo: FileAclIo = {
         return { status: 'ok', rules: parseIcaclsOutput(result.stdout, path) };
     },
     applyExplicit(path: string, source: FileAclRules, protect: boolean): boolean {
-        const explicit = source.rules.filter((r) => !r.inherited);
-        if (explicit.length === 0) return true;
         try {
-            // Une cible dont AUCUN droit n'est hérité est « protégée » : le
-            // temporaire doit l'être aussi, sinon il hériterait de droits que
-            // la cible n'a pas. `protect` force ce cas pour une destination qui
-            // vit ailleurs (une sauvegarde : elle ne doit rien hériter de plus).
-            if (protect || !source.rules.some((r) => r.inherited)) {
+            // `protect` : la destination ne doit PLUS rien hériter du dossier —
+            // elle reçoit alors TOUTES les règles de la source, y compris celles
+            // que la source héritait (sinon la destination n'aurait aucun droit
+            // là où la source en avait). C'est le cas d'une sauvegarde, qui vit
+            // dans un autre dossier, et d'un temporaire dont la cible est
+            // « protégée » (aucun droit hérité).
+            const rules = protect ? source.rules : source.rules.filter((r) => !r.inherited);
+            if (rules.length === 0) return true;
+            if (protect) {
                 const inheritance = runIcacls([path, '/inheritance:r']);
                 if (inheritance === null || inheritance.status !== 0) return false;
             }
-            for (const rule of explicit) {
+            for (const rule of rules) {
                 const arg = `${rule.principal}:(${rule.rights})`;
                 const args = rule.deny ? [path, '/deny', arg] : [path, '/grant:r', arg];
                 const applied = runIcacls(args);
@@ -193,6 +200,21 @@ export const windowsFileAclIo: FileAclIo = {
 export function sameFileAclRules(a: FileAclRules, b: FileAclRules): boolean {
     const key = (r: FileAclRule) =>
         `${r.principal}|${r.rights}|${r.deny ? 'deny' : 'allow'}|${r.inherited ? 'I' : 'E'}`;
+    const left = a.rules.map(key).sort();
+    const right = b.rules.map(key).sort();
+    return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+/**
+ * Les droits EFFECTIFS sont-ils les mêmes ? (l'héritage ignoré)
+ *
+ * C'est l'invariant qui compte pour la cible finale : ce qui compte est
+ * QUI PEUT QUOI, pas la façon dont la règle a été posée (héritée du dossier ou
+ * explicite). Une source dont les droits venaient du dossier et une
+ * destination qui les porte explicitement ont les mêmes droits effectifs.
+ */
+export function sameEffectiveFileAclRules(a: FileAclRules, b: FileAclRules): boolean {
+    const key = (r: FileAclRule) => `${r.principal}|${r.rights}|${r.deny ? 'deny' : 'allow'}`;
     const left = a.rules.map(key).sort();
     const right = b.rules.map(key).sort();
     return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -222,18 +244,36 @@ export function preserveFileAcl(
         return 'inherited';
     }
     if (source.status !== 'ok') return 'error';
+    const sourceHasInherited = source.rules.rules.some((r) => r.inherited);
     if (!source.rules.hasExplicit) {
         // La cible n'a que des droits hérités : le temporaire, né dans le même
-        // dossier, hérite des mêmes. On le vérifie quand même — l'héritage peut
-        // avoir changé entre la lecture et l'écriture.
+        // dossier, hérite des mêmes. On le vérifie — l'héritage peut avoir
+        // changé entre la lecture et l'écriture (le dossier a été resserré
+        // depuis). Auquel cas les droits de la cible sont reproduits
+        // EXPLICITEMENT sur le temporaire : ce sont eux qui doivent survivre,
+        // pas ceux du dossier du jour.
         const inherited = io.read(tempPath);
         if (inherited.status !== 'ok') return 'error';
-        return sameFileAclRules(source.rules, inherited.rules) ? 'inherited' : 'error';
+        if (sameEffectiveFileAclRules(source.rules, inherited.rules)) return 'inherited';
+        if (!io.applyExplicit(tempPath, source.rules, true)) return 'error';
+        const reproduced = io.read(tempPath);
+        if (reproduced.status !== 'ok') return 'error';
+        return sameEffectiveFileAclRules(source.rules, reproduced.rules) ? 'preserved' : 'error';
     }
-    if (!io.applyExplicit(tempPath, source.rules, !source.rules.rules.some((r) => r.inherited))) return 'error';
+    // La cible porte des droits EXPLICITES : ils sont reproduits sur le
+    // temporaire. Si la cible est « protégée » (aucun droit hérité), le
+    // temporaire doit l'être aussi — sinon il hériterait de droits que la
+    // cible n'a pas.
+    if (!io.applyExplicit(tempPath, source.rules, !sourceHasInherited)) return 'error';
     const applied = io.read(tempPath);
     if (applied.status !== 'ok') return 'error';
-    return sameFileAclRules(source.rules, applied.rules) ? 'preserved' : 'error';
+    if (sameFileAclRules(source.rules, applied.rules)) return 'preserved';
+    // Les droits effectifs diffèrent (le dossier a changé depuis la création
+    // de la cible) : on les reproduit explicitement, droits hérités compris.
+    if (!io.applyExplicit(tempPath, source.rules, true)) return 'error';
+    const reproduced = io.read(tempPath);
+    if (reproduced.status !== 'ok') return 'error';
+    return sameEffectiveFileAclRules(source.rules, reproduced.rules) ? 'preserved' : 'error';
 }
 
 /**
@@ -253,19 +293,13 @@ export function applySourceRestriction(
     const source = io.read(sourcePath);
     if (source.status === 'missing') return 'inherited';
     if (source.status !== 'ok') return 'error';
-    if (!source.rules.hasExplicit) return 'inherited';
     // La destination est dans un AUTRE dossier : elle perd son héritage, sinon
-    // elle hériterait de droits que la source n'a peut-être pas.
+    // elle hériterait de droits que la source n'a peut-être pas. Elle reçoit
+    // donc TOUS les droits de la source, y compris ceux que la source
+    // héritait du dossier — une sauvegarde de clés ne doit pas être plus
+    // ouverte que la cible qu'elle remplace.
     if (!io.applyExplicit(destinationPath, source.rules, true)) return 'error';
     const applied = io.read(destinationPath);
     if (applied.status !== 'ok') return 'error';
-    const explicitOf = (rules: FileAclRules) =>
-        rules.rules
-            .filter((r) => !r.inherited)
-            .map((r) => `${r.principal}|${r.rights}|${r.deny ? 'deny' : 'allow'}`)
-            .sort();
-    const left = explicitOf(source.rules);
-    const right = explicitOf(applied.rules);
-    const same = left.length === right.length && left.every((value, index) => value === right[index]);
-    return same ? 'preserved' : 'error';
+    return sameEffectiveFileAclRules(source.rules, applied.rules) ? 'preserved' : 'error';
 }
