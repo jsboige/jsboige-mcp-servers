@@ -1630,9 +1630,10 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			}
 		} catch (error) {
 			warnings.push(
-				`orphan_gc_purge_failed: the orphan purge stopped on a read of ${collection} ` +
-				`(${describeErrorWithCause(error)}) — nothing more was deleted by it; the cache points this ` +
-				`pass wrote stand and the purge is replanned on the next pass (#5885).`
+				`orphan_gc_purge_failed: the orphan purge did not run to completion — it stopped on ${collection} ` +
+				`(${describeErrorWithCause(error)}); a delete batch of up to 500 points may already have gone, and ` +
+				`neither orphan_files_purged nor points_deleted counts it. The cache points this pass wrote stand ` +
+				`and the purge is replanned on the next pass (#5885).`
 			);
 		}
 	}
