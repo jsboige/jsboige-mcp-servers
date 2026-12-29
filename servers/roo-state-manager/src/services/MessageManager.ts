@@ -1041,7 +1041,47 @@ export class MessageManager {
     if (this.inboxCache !== null && !(opts?.deep && this.inboxCachePartial)) {
       return { items: this.inboxCache, full: this.inboxFullCache };
     }
-    return rebuild;
+    if (!opts?.deep) return rebuild;
+    const first = await rebuild;
+    if (!this.inboxCachePartial) return first;
+    // #5897 — the awaited pass left the slice in place: it DEFERRED on the host
+    // G: scan lock (a neighbour scan holds it) or merged a truncated read. The
+    // deep caller asked for the whole pool, not the slice: wait for the lock
+    // and scan again. ONE rebuild budget for the whole read, counted from its
+    // start: a second full budget after a truncated pass would reach the 120 s
+    // tool timeout, and the caller would get an error instead of the slice.
+    return this.completeDeepInboxPool(files, first, now + this.rebuildBudgetMs);
+  }
+
+  /**
+   * #5897 — finish a deep read whose awaited pass left the cold-start slice in
+   * place (the host G: scan lock was held by a neighbour scan, so the pass
+   * DEFERRED and returned the slice; or it merged a truncated read). Retries
+   * the rebuild while it waits for the lock, until `deadline`: a deep caller
+   * waits for the full pool instead of being handed the slice.
+   *
+   * @param deadline End of the rebuild budget of the WHOLE deep read, first
+   *   pass included (epoch ms).
+   * @private
+   */
+  private async completeDeepInboxPool(
+    files: string[],
+    first: { items: MessageListItem[]; full: Map<string, Message> },
+    deadline: number
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+    let result = first;
+    while (this.inboxCachePartial && Date.now() < deadline) {
+      // Let any in-flight pass settle first: its cleanup clears the slot before
+      // this await resumes (the settle chain is attached at creation), so the
+      // new pass is never deduped into the deferred one.
+      if (this.inboxRebuildInFlight) await this.inboxRebuildInFlight.catch(() => undefined);
+      if (Date.now() >= deadline) break;
+      result = await this.startInboxRebuild(files, { waitForLockMs: deadline - Date.now(), deadlineAt: deadline });
+      // The lock answers "busy" at once, without waiting, when its file cannot be
+      // created at all: pause, so that this loop never spins until the deadline.
+      if (this.inboxCachePartial) await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return result;
   }
 
   /**
@@ -1104,18 +1144,23 @@ export class MessageManager {
    *
    * @private
    */
-  private startInboxRebuild(files: string[]): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+  private startInboxRebuild(
+    files: string[],
+    opts?: { waitForLockMs?: number; deadlineAt?: number }
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
     if (this.inboxRebuildInFlight) {
       return this.inboxRebuildInFlight;
     }
-    const pass = this.rebuildInboxCache(files);
+    const pass = this.rebuildInboxCache(files, opts);
     this.inboxRebuildInFlight = pass;
     // Settle a DERIVED chain, never `pass` itself: a background refresh that
     // rejects with nobody awaiting it is an unhandled rejection, which takes the
     // process down. Callers awaiting `pass` still observe the original rejection.
+    // `finally` (a reaction on `pass`, registered here, before any caller's
+    // await) clears the slot BEFORE the waiting caller resumes (#5897).
     void pass
-      .catch(err => { logger.error('Inbox cache rebuild failed', err); })
-      .then(() => { if (this.inboxRebuildInFlight === pass) this.inboxRebuildInFlight = null; });
+      .finally(() => { if (this.inboxRebuildInFlight === pass) this.inboxRebuildInFlight = null; })
+      .catch(err => { logger.error('Inbox cache rebuild failed', err); });
     return pass;
   }
 
@@ -1125,13 +1170,16 @@ export class MessageManager {
    *
    * @private
    */
-  private async rebuildInboxCache(files: string[]): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+  private async rebuildInboxCache(
+    files: string[],
+    opts?: { waitForLockMs?: number; deadlineAt?: number }
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
     // #4131 B16 — at most ONE RSM process per host scans the G: pool. Without
     // this, every process on the host rebuilds at once and the concurrent
     // reads stall on the same DriveFS (74 live processes on ai-01, 22-23/10).
     // Host-LOCAL lock (os.tmpdir), never the PG dashboard lock: these scans
     // run precisely when PG is not answering.
-    const releaseScanLock = await acquireGdriveScanLock('inbox-pool');
+    const releaseScanLock = await acquireGdriveScanLock('inbox-pool', opts?.waitForLockMs ? { waitMs: opts.waitForLockMs } : undefined);
     if (!releaseScanLock) {
       // Another process on this host is scanning. The lock is a THROTTLE on
       // concurrent G: scans, never a gate on correctness: handing back an empty
@@ -1169,10 +1217,10 @@ export class MessageManager {
       // there is nothing else to serve. One foreground caller cannot storm
       // DriveFS, and the background/reconcile passes stay serialized by the lock.
       logger.warn('Inbox rebuild proceeding WITHOUT the host scan lock — no cache to serve (#4131 B16)');
-      return await this.rebuildInboxCacheLocked(files);
+      return await this.rebuildInboxCacheLocked(files, opts?.deadlineAt);
     }
     try {
-      return await this.rebuildInboxCacheLocked(files);
+      return await this.rebuildInboxCacheLocked(files, opts?.deadlineAt);
     } finally {
       await releaseScanLock().catch(() => { /* release is best-effort; staleness covers a failure */ });
     }
@@ -1184,7 +1232,10 @@ export class MessageManager {
    *
    * @private
    */
-  private async rebuildInboxCacheLocked(files: string[]): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
+  private async rebuildInboxCacheLocked(
+    files: string[],
+    deadlineAt?: number
+  ): Promise<{ items: MessageListItem[]; full: Map<string, Message> }> {
     const now = Date.now();
 
     // Skip files that failed a recent read (negative cache): a cloud-only GDrive
@@ -1204,7 +1255,9 @@ export class MessageManager {
 
     logger.info(`Building inbox cache (${readableFiles.length} files${skippedCount ? `, ${skippedCount} skipped (negative cache)` : ''}, concurrency=${MessageManager.READ_CONCURRENCY})`);
 
-    const deadline = now + this.rebuildBudgetMs;
+    // #5897 — a waiting deep caller passes the deadline it is already bounded
+    // by, so lock wait + parse together stay within one rebuild budget.
+    const deadline = deadlineAt ?? now + this.rebuildBudgetMs;
     const { items, full, truncated } = await this.parseInboxFiles(readableFiles, deadline);
 
     if (truncated && this.inboxCache !== null) {
