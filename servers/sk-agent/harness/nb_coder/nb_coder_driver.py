@@ -9520,9 +9520,13 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
     try:
         mod = _rust_hygiene()
-        # Literal matches include legitimate budgets and arithmetic constants.
+        # `twin-literal` stays advisory: its matches include legitimate budgets and
+        # arithmetic constants. `copied-result` and `aimed-result` (29/12, CoursIA#35258)
+        # read nothing on the 432 Rust ports merged that day, and both ports that passed
+        # the twin's training scores off as their own.
         blocking = mod.read_findings(src_nb, built_nb,
-                                     rules={"python-banner", "failing-macro"})
+                                     rules={"python-banner", "failing-macro",
+                                            "copied-result", "aimed-result"})
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -12388,8 +12392,8 @@ _GATE_FIX_TEXT = {
     "rust-figures": "corrige les figures : textes dans le cadre et espacés, graduations lisibles, courbes visibles et panneaux séparés",
     "rust-lessons": "remplace les assertions tautologiques ou qui figent un paramètre et écris les exercices et indices en Rust",
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
-                    "résultats recalculés indépendamment (sans recopier les sorties Python) et "
-                    "n'appelle aucune macro qui fait échouer le carnet",
+                    "résultats recalculés indépendamment (sans recopier les sorties Python ni "
+                    "chercher à les atteindre) et n'appelle aucune macro qui fait échouer le carnet",
     # The C# parity talk (CoursIA#30919, PyDS-02): the parity lives OUTSIDE the notebook,
     # in the `twin_pairs.d/` attestation -- the port names neither its own conformance
     # check nor a cell number of the source.
