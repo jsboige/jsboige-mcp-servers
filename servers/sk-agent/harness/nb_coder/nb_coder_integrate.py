@@ -2849,6 +2849,8 @@ ENV_BANNER_LINE_SRC = (
     r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC
     + r"|" + _HYGIENE.PY_ENV_LINE_SRC + r"|" + _HYGIENE.RUST_ENV_LINE_SRC)
 ENV_BANNER_LINE_RE = re.compile(ENV_BANNER_LINE_SRC)
+LIBRARY_LINE_RE = re.compile(_HYGIENE.LIBRARY_LINE_SRC)
+LAKE_SUMMARY_RE = re.compile(_HYGIENE.LAKE_SUMMARY_SRC)
 # The skip every measure of a cell with a leading banner carries, right after `\A`:
 # leading blank lines, then at most ENV_BANNER_MAX_LINES banner lines (the rest of each
 # line, blank lines between and after them). The generator drops what this regex
@@ -3232,7 +3234,8 @@ def _figure_text(i: int, printed: str, py_full: str, rs_full: str, cs_out: dict 
     for ln in printed.replace("\r\n", "\n").split("\n"):
         s = ln.strip()
         if (re.search(r"\d", s) and s not in wanted and "\r" not in s and not DURATION_RE.search(s)
-                and not ENV_BANNER_LINE_RE.search(s) and not NONDETERMINISTIC_RE.search(s)):
+                and not ENV_BANNER_LINE_RE.search(s) and not NONDETERMINISTIC_RE.search(s)
+                and not LIBRARY_LINE_RE.search(s)):
             wanted.append(s)
     if not wanted:
         return {"measures": [], "missing": [], "note": "figure côté Python, aucune ligne chiffrée à comparer"}
@@ -4142,6 +4145,27 @@ def _declared_side_reasons(py_txt: str, rs_txt: str, rows: list[dict]) -> list[s
     return reasons
 
 
+def with_library_row(py_txt: str, rows: list[dict]) -> list[dict]:
+    """`rows`, plus one `absent_rust` row for the lines a Python library printed by itself.
+
+    The strict text demanded them of a port that runs no such library, so the port wrote them
+    out by hand and the page passed (29/12, CoursIA#35258, RL-03: the spec waived « Using cuda
+    device » and not the two « Wrapping the env … » lines below it). Nothing is added to a cell
+    judged by invariants or under a mask, nor to one that opens on an environment banner: the
+    reconciliation reads none of them."""
+    said = [lit for r in rows if _spec_one_row_kind(r) == "absent_rust" for lit in _declared_literals(r)]
+    lines: list[str] = []
+    for ln in py_txt.replace("\r", "\n").split("\n"):
+        lit = ln.split("`", 1)[0].strip()      # a backtick would end the literal
+        if LIBRARY_LINE_RE.search(ln) and lit not in lines and not any(_literal_hits(ln, s) for s in said):
+            lines.append(lit)
+    if (not lines or drop_leading_env_banner(py_txt)[1]
+            or any(_spec_one_row_kind(r) not in (*_DECLARED_SIDE_KINDS, "strict") for r in rows)):
+        return rows
+    return [*rows, {"quantity": ", ".join(f"`{ln}`" for ln in lines), "compare": "", "library": True,
+                    "tolerance": "absentes côté Rust : journal d'une bibliothèque Python"}]
+
+
 def stale_declared_rows(spec_body: str | None, py_nb: Path) -> list[str]:
     """The `absent_rust` / `rust_only` rows no port can satisfy, read on the Python twin
     ALONE -- so before a port is built. The conformance gate refuses such a row whatever the
@@ -4478,7 +4502,11 @@ def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
     # ordinary path names its noise (`bruit ignoré`): the trailing empty line
     # of a text ending in a line break counts there as here.
     blank_py, blank_rs = len(kept_py) - len(common_py), len(kept_rs) - len(common_rs)
-    reason = (f"lignes déclarées par la spec ({at}) : réconciliation de séquences -- "
+    # Who set the lines aside: the spec, the harness (`with_library_row`), or both.
+    auto = [r for r in rows if r.get("library")]
+    who = " ; ".join(([f"lignes déclarées par la spec ({at})"] if len(auto) < len(rows) else [])
+                     + (["journal d'une bibliothèque Python, reconnu par le harnais"] if auto else []))
+    reason = (f"{who} : réconciliation de séquences -- "
               f"absent côté Rust : {quote(always)} ({len(rm_py)} ligne(s) retirée(s) côté "
               f"Python) ; propres à Rust : {quote(only)} ({len(rm_rs)} ligne(s) retirée(s) "
               f"côté Rust) ; {len(common_py)} ligne(s) commune(s) identique(s) à l'octet près "
@@ -4488,8 +4516,7 @@ def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
         "id": mid,
         "description": (f"Sortie de la cellule {cell} : séquence identique au jumeau Python "
                         f"après réconciliation des lignes déclarées ({len(common_py)} lignes "
-                        f"communes comparées à l'octet près ; lignes d'un seul côté "
-                        f"déclarées par la spec ({at}))"),
+                        f"communes comparées à l'octet près ; lignes d'un seul côté : {who})"),
         "tolerance": 0, "reference": "python",
         "sides": {"python": {"cell": cell, "pattern": pat_py, "transform": "text"},
                   "rust": {"cell": cell, "pattern": pat_rs, "transform": "text"}}}
@@ -4846,6 +4873,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     streams = notebook_streams(py_path)
     tolerances = parse_spec_tolerances(spec_body)
     all_rows = parse_spec_tolerance_rows(spec_body)
+    for i in set(py_out) - set(rich):
+        rows_i = with_library_row(py_out[i], all_rows.get(i, []))
+        if rows_i:
+            all_rows[i] = rows_i
     measures: list[dict] = []
     divergences: list[dict] = []
     skipped: list[str] = []
@@ -4903,6 +4934,14 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
             continue
         if is_env_banner(py_out[i]):
             skipped.append(f"c{i}: bannière d'environnement (versions) côté Python, non mesurée")
+            continue
+        if all(LIBRARY_LINE_RE.search(ln) for ln in py_out[i].splitlines() if ln.strip()):
+            skipped.append(f"c{i}: journal d'une bibliothèque côté Python, non mesuré")
+            continue
+        # The journal of a `lake build` the port does not run (29/12: a merged page prints two of
+        # them, « SUCCESS » included). A spec that declares rows for the cell keeps the last word.
+        if LAKE_SUMMARY_RE.search(py_out[i]) and all(r.get("library") for r in all_rows.get(i, [])):
+            skipped.append(f"c{i}: journal d'un `lake build` côté Python, que le port ne lance pas, non mesuré")
             continue
         # Leading environment-banner lines (18/12, CoursIA#32577 c1): dropped from BOTH
         # sides, the rest compared as strictly as before. A banner that is the WHOLE

@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 
 HERE = Path(__file__).resolve().parent
 
@@ -119,3 +121,48 @@ def test_a_search_toward_a_result_of_the_twin_blocks(tmp_path):
     # an assertion on the same number is `twin-literal`, advisory: it steers nothing
     assert _rules(tmp_path, out, "assert!((moyenne - 465.1).abs() < 0.05);") == []
     assert _rules(tmp_path, out, "let ecart = (moyenne - cible).abs();") == []
+
+
+# ---- 29/12, CoursIA#35258, RL-03: approved, and nothing in it ran the library it quotes ----------
+
+def _cell(src, out=""):
+    return {"cell_type": "code", "source": src, "outputs": [{"output_type": "stream", "text": out}]}
+
+
+def _facade(src, out=""):
+    found = H.hygiene_findings({"cells": []}, {"cells": [_cell(src, out)]}, rules={"library-log", "fake-video"})
+    return [f["rule"] for f in found]
+
+
+@pytest.mark.parametrize("line", [
+    "Wrapping the env with a `Monitor` wrapper", "Using cuda device", "Initializing NUTS using jitter+adapt_diag...",
+    "Build completed successfully (3025 jobs).", "<Figure size 1000x380 with 2 Axes>", "NUTS: [mu, sigma]",
+    "The rhat statistic is larger than 1.01 for some parameters.", "type de retour : <class 'int'>"])
+def test_a_line_only_another_program_writes_is_refused_when_copied(line):
+    assert _facade(f'println!("{line}");', line + "\n") == ["library-log"]
+    # the usual detour: a whole recorded log in a raw string
+    assert _facade(f'let journal = r#"Lancement\n{line}"#; println!("{{}}", journal);',
+                   f"Lancement\n{line}\n") == ["library-log"]
+
+
+def test_a_log_relayed_from_a_real_run_is_not_a_copy():
+    run = ('let o = std::process::Command::new("lake").arg("build").output().unwrap(); let t = String::from_utf8(o.stdout)'
+           '.unwrap(); assert!(t.contains("Build completed successfully")); println!("{}", t);')
+    assert _facade(run, "Build completed successfully (3025 jobs).\n") == []
+    assert _facade('// Using cuda device\nprintln!("appareil : processeur");', "appareil : processeur\n") == []
+
+
+def test_a_video_written_by_the_standard_library_is_refused():
+    assert _facade('std::fs::write("sac.mp4", format!("frames={}", n)).unwrap();') == ["fake-video"]
+    assert _facade('println!("la source écrit sac.mp4");') == []           # named, not written
+    assert _facade('std::fs::write("courbe.svg", svg).unwrap();') == []
+
+
+def test_the_gate_blocks_on_both_rules(tmp_path):
+    src, dst = tmp_path / "src.ipynb", tmp_path / "dst.ipynb"
+    src.write_text(json.dumps({"cells": []}), encoding="utf-8")
+    dst.write_text(json.dumps({"cells": [
+        _cell('println!("Using cpu device");', "Using cpu device\n"),
+        _cell('std::fs::write("a.mp4", "x").unwrap();')]}), encoding="utf-8")
+    gate = D.rust_hygiene_gate(src, dst)
+    assert not gate["ok"] and gate["detail"]["cells"] == [0, 1]

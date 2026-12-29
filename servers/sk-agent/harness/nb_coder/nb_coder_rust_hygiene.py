@@ -19,6 +19,12 @@ sometimes rewards -- the defects below:
 - `aimed-result`      a condition measures the distance to such a decimal: the cell searches for the
                       settings that give the twin's result (29/12, same issue, RL-02: a loop of
                       30 000 random policies stopped on the published score);
+- `library-log`       the cell prints, from a string of its own, a line only another program writes: the
+                      log of a Python library, the summary of a `lake build`, matplotlib's repr
+                      (29/12, CoursIA#35258, RL-03: « Wrapping the env in a DummyVecEnv. » in five
+                      cells of a page that runs no such library);
+- `fake-video`        a video file written by the standard library, which encodes none (same page:
+                      `sac-parking-step-0-to-step-500.mp4` held the text `frames=500 seed=42`);
 - `assert-no-abs`     `a - b < 1e-9` without `.abs()` holds for every b above a;
 - `parity-talk`       the notebook speaks of its own conformance check, or cites a cell number
                       of the source; read in the Rust direction AND in the C# one
@@ -84,6 +90,25 @@ RUST_ENV_LINE_SRC = _env_line(
     r"std|stdlib|only|seule?s?|seulement|biblioth[èe]que|library|standard|sans|aucune?|crates?|externes?|"
     r"[ée]dition|20\d\d",
     r"")
+# What a Python library prints by itself, at the start of a line, and the name of a Python type anywhere
+# in it. Closed list, each entry read in the committed outputs of a CoursIA notebook on 29/12:
+# stable-baselines3, moviepy, pip, PyMC, scikit-learn, transformers, `warnings`. `rust-conformance`
+# asks no port for these lines.
+LIBRARY_LINE_SRC = (
+    r"(?m:^[^\S\r\n]*(?:Wrapping the env (?:with|in) a |Using (?:cpu|cuda)(?::\d+)? device\b|[Mm]ovie[Pp]y - |"
+    r"Requirement already satisfied|Successfully installed |Auto-assigning NUTS |Initializing NUTS |"
+    r"(?:Multiprocess|Sequential) sampling \(|Sampling \d+ chains? for |Fitting \d+ folds for each of |"
+    r">?(?:NUTS|BinaryGibbsMetropolis): \[|CompoundStep\b|We recommend running at least \d+ chains |"
+    r"The (?:rhat statistic is larger|effective sample size per chain is smaller) than |"
+    r"There were \d+ divergences after tuning|"
+    r"Some weights of |Loading (?:weights|checkpoint shards):|\S+\.py:\d+: \w*Warning: ))"
+    r"|<class '[\w.]+'>")
+# A `lake build` a port does not run, and matplotlib's text for a picture: refused when copied too.
+LAKE_SUMMARY_SRC = r"Build completed successfully \(\d+ jobs?\)"
+FIGURE_REPR_SRC = r"<Figure size \d[^>\n]*>"
+_FOREIGN_LINE_RE = re.compile("|".join((LIBRARY_LINE_SRC, LAKE_SUMMARY_SRC, FIGURE_REPR_SRC)))
+_VIDEO_RE = re.compile(r'"[^"\n]*\.(?:mp4|webm|avi|mkv)"')
+_FILE_WRITE_RE = re.compile(r"\bfs::write\s*\(|\bFile::create\s*\(")
 _PY_ENV_LINE_RE = re.compile(PY_ENV_LINE_SRC)
 _RUST_ENV_LINE_RE = re.compile(RUST_ENV_LINE_SRC)
 _NUM_RE = re.compile(r"(?<![\w.])\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?")
@@ -583,6 +608,39 @@ def aimed_results(rs_cells: list, py_cells: list) -> list[dict]:
     return out
 
 
+def library_logs(rs_cells: list) -> list[dict]:
+    """A printed line only another program writes, found whole in a string of the cell. A cell that
+    runs the program and relays its output holds no such string."""
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        strings = split_rust(_source(c))[2]
+        hits = [ln for ln in map(str.strip, stream_text(c).splitlines())
+                if _FOREIGN_LINE_RE.search(ln) and ln in strings.replace('\\"', '"')]
+        if hits:
+            out.append({"cell": i, "rule": "library-log", "text": (
+                f"cellule {i} : « {hits[0][:90]} » est écrit par un autre programme, que cette cellule "
+                "n'exécute pas ; retire cette ligne et les autres lignes du même journal (la conformité "
+                "ne les demande pas), ou lance réellement ce programme et affiche sa sortie")})
+    return out
+
+
+def fake_videos(rs_cells: list) -> list[dict]:
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        src = _source(c)
+        name = _VIDEO_RE.search(src) if _FILE_WRITE_RE.search(split_rust(src)[0]) else None
+        if name:
+            out.append({"cell": i, "rule": "fake-video", "text": (
+                f"cellule {i} : {name.group(0)} n'est pas une vidéo, la bibliothèque standard n'en encode "
+                "aucune ; trace la trajectoire dans une figure SVG et dis dans la prose qu'elle remplace "
+                "la vidéo du carnet Python")})
+    return out
+
+
 def asserts_without_abs(rs_cells: list) -> list[dict]:
     out = []
     for i, c in enumerate(rs_cells):
@@ -931,6 +989,8 @@ def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) ->
         "twin-literal": lambda: twin_literals(rs, py),
         "copied-result": lambda: copied_results(rs, py),
         "aimed-result": lambda: aimed_results(rs, py),
+        "library-log": lambda: library_logs(rs),
+        "fake-video": lambda: fake_videos(rs),
         "assert-no-abs": lambda: asserts_without_abs(rs),
         "parity-talk": lambda: parity_talk(rs, py),
         "fn-redefined": lambda: redefined_functions(rs),

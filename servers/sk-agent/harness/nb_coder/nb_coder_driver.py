@@ -3115,6 +3115,11 @@ RUST_NOTEBOOK_RULES = (
     "- Environnement : jamais de version de bibliothèque Python (numpy, matplotlib, networkx, pulp…) ni "
     "« Imports OK » dans une sortie Rust. Quand la source annonce son environnement, annonce celui de CE "
     "carnet (par exemple `Rust, bibliothèque standard seule ; graine 7`), sans copier sa bannière.\n"
+    "- Lignes d'un autre programme : journal d'une bibliothèque Python (`Using cpu device`, `Wrapping the "
+    "env…`, `Sampling 4 chains…`, `Requirement already satisfied`), avertissement Python, journal de "
+    "`lake build`, nom de type (`<class 'int'>`), `<Figure size …>`. Ne les imprime pas, et rien à leur "
+    "place : ni la conformité ni le vérificateur ne les demandent. Un fait que le journal établissait se "
+    "dit dans la prose, en nommant l'exécution Python d'où il vient.\n"
     "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
     "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
     "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
@@ -8275,6 +8280,20 @@ def _json_payload_text(payload) -> str:
         return str(payload)
 
 
+FIGURE_REPR_RE = re.compile(r"\s*(?:<Figure size \d[^>\n]*>\s*)+")
+
+
+def plain_text(data: dict) -> str:
+    """The `text/plain` of a display, empty when it only names the picture stored beside it.
+
+    Jupyter shows the picture and never that line, but both views rendered it as an output: the
+    critic asked a Rust port to print `<Figure size 1210x396 with 2 Axes>` (29/12, CoursIA#35257,
+    ICT-08b), and three other ports did."""
+    text = _text(data.get("text/plain"))
+    pictured = any(is_nontext_mime(mime) and _text(blob) for mime, blob in data.items())
+    return "" if pictured and FIGURE_REPR_RE.fullmatch(text) else text
+
+
 def _outputs_text(cell: dict) -> str:
     """What a cell DISPLAYS: streams, the text stubs of its rich data, its JSON values, and
     error tracebacks."""
@@ -8291,7 +8310,8 @@ def _output_texts(cell: dict) -> list[str]:
         parts: list[str] = []
         parts.append(_text(o.get("text")))
         data = o.get("data") or {}
-        for mime in ("text/plain", "text/html", "text/markdown"):
+        parts.append(plain_text(data))
+        for mime in ("text/html", "text/markdown"):
             parts.append(_text(data.get(mime)))
         # A JSON display is a VALUE, not a picture: none of the mimes above renders it, so a
         # cell showing only JSON contributed an empty string on both sides and every value
@@ -9526,7 +9546,8 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
         # the twin's training scores off as their own.
         blocking = mod.read_findings(src_nb, built_nb,
                                      rules={"python-banner", "failing-macro",
-                                            "copied-result", "aimed-result"})
+                                            "copied-result", "aimed-result",
+                                            "library-log", "fake-video"})
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
