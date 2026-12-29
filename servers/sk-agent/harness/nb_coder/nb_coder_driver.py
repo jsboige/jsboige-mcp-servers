@@ -2223,6 +2223,109 @@ def _cells_before_surplus_closers(s: str) -> dict | None:
     return None
 
 
+# What may follow an answer whose last closers are missing: its fence, or the end of the tool
+# markup the model believed it was writing (one or more further parameters included).
+_ANSWER_TAIL_RE = re.compile(
+    r"\s*(?:```\s*)?\Z"
+    r"|\s*</atem:parameter>\s*"
+    r'(?:<atem:parameter\b[^<>]*>.*?</atem:parameter>\s*)*'
+    r"(?:</atem:(?:invoke|function_calls)>\s*)*(?:<\|(?:eom|eot)\|>\s*)*\Z", re.S)
+_CELL_ONLY_AT_TOP = ("addressed", "contested")
+
+
+def _with_missing_closers(s: str) -> tuple[str, int] | None:
+    """(`s` from its first character with the missing `]` / `}` written, where the reading
+    stopped) or None when nothing is missing, or when `s` ends inside a string.
+
+    The scan stops at the first `<` or backtick outside a string: neither exists in JSON. A
+    closer that does not match the innermost opener closes it first when the next one matches:
+    `[{"idx": 1]` has one reading, `[{"idx": 1}]`."""
+    out, stack, i, n = [], [], 0, len(s)
+    added = False
+    while i < n:
+        c = s[i]
+        if c in "<`":
+            break
+        if c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                j += 2 if s[j] == "\\" else 1
+            if j >= n:
+                return None
+            out.append(s[i:j + 1])
+            i = j + 1
+            continue
+        if c in "{[":
+            stack.append("}" if c == "{" else "]")
+        elif c in "}]":
+            if not stack:
+                return None
+            if stack[-1] != c:
+                if len(stack) < 2 or stack[-2] != c:
+                    return None
+                out.append(stack.pop())
+                added = True
+            stack.pop()
+            if not stack:
+                out.append(c)
+                i += 1
+                break
+        out.append(c)
+        i += 1
+    if not stack and not added:
+        return None
+    return "".join(out).rstrip() + "".join(reversed(stack)), i
+
+
+def close_answer(text: str) -> dict | None:
+    """The answer object of `text` when all it lacks is closing brackets, else None.
+
+    Measured 29/12 over every run kept on ai-01: 43 answers were sent back to the model for
+    their format, 40 of them on « Expecting ',' delimiter », and in most the decoder stopped
+    on the very last brace. Muse opens `{"cells": [`, then closes the list as if it were the
+    parameter of a tool call and never writes the last `}`. Each cost a second answer of 100
+    to 190 s, and CoursIA#35258 (RL-03) lost its grain because the second one was identical.
+
+    Nothing is guessed about the content: the text must end there (its fence, or closing tool
+    markup, nothing else), and the closed text must decode. A cell cut inside a string, a
+    comma waiting for a next cell or prose after the object stay refused. A parameter written
+    after the cells (`addressed`, `notes`) is read under its own name; `addressed` and
+    `contested` swallowed by a last cell that was never closed go back to the top level."""
+    starts = [m.end() for m in re.finditer(r"```json\s*", text)][-1:] + [0]
+    for start in starts:
+        k = text.find("{", start)
+        if k < 0:
+            continue
+        closed = _with_missing_closers(text[k:])
+        if closed is None:
+            continue
+        body, stop = closed
+        tail = text[k + stop:]
+        if not _ANSWER_TAIL_RE.match(tail):
+            continue
+        try:
+            obj = _loads_answer(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or not obj:
+            continue
+        if "<atem:" in text[:k] + tail and not _cell_list(obj.get("cells")):
+            continue        # a genuine call with a broken argument is not an answer
+        for name, value in _ATEM_PARAM_RE.findall(tail):
+            if name in obj:
+                continue
+            try:
+                obj[name] = _loads_answer(value.strip())
+            except json.JSONDecodeError:
+                obj[name] = value.strip()
+        if _cell_list(obj.get("cells")):
+            for key in _CELL_ONLY_AT_TOP:
+                if key not in obj and isinstance(obj["cells"][-1].get(key), list):
+                    obj[key] = obj["cells"][-1].pop(key)
+        return obj
+    return None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -7812,7 +7915,8 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
                           timeout_defers: bool = False) -> tuple[dict | None, dict]:
     """Parse a model answer; if it does not decode, ONE format-repair turn, then give up.
 
-    The repair sends the decoder's own error back on the same conversation and asks for the
+    An answer that only lacks its last closing brackets is closed here, without a call
+    (`close_answer`). The repair sends the decoder's own error back on the same conversation and asks for the
     same content re-emitted. It is skipped when there is nothing to repair: an error envelope
     or a gate refusal (no answer at all), an empty answer, or a truncated one (see
     `looks_truncated`). Returns (parsed, env): the repair's env when it parsed, the original
@@ -7824,8 +7928,28 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     verdicts and leave it off."""
     text = env.get("response") or ""
     obj, err = parse_json_report(text)
-    if obj is not None or env.get("error") or not text.strip() or looks_truncated(env):
+    if obj is not None or env.get("error") or not text.strip():
         return obj, env
+
+    def closed_by_reader(answer: dict) -> dict | None:
+        # An answer that reached its cap may have been cut right after a brace: closing it
+        # would drop the cells still to come without a word. One that ends on neither a
+        # fence nor a brace is closed only when its own usage says it stopped by itself.
+        comp = (usage_fields(answer).get("usage") or {}).get("completion_tokens")
+        capped = bool(max_tokens) and comp is not None and comp >= max_tokens
+        measured = bool(max_tokens) and comp is not None
+        if capped or (looks_truncated(answer) and not measured):
+            return None
+        return close_answer(answer.get("response") or "")
+
+    obj = closed_by_reader(env)
+    if obj is not None:
+        rec.setdefault("format_repairs", []).append(
+            {"stage": stage, "error": err[:400], "ok": True, "closed_by_reader": True,
+             "error_after": "", "failure": ""})
+        return obj, env
+    if looks_truncated(env):
+        return None, env
     rconv = env.get("conversation_id") or conv
     # No conversation to continue: the model would not see the answer it must re-emit.
     prev = "" if rconv else f"\n\nRéponse à reprendre :\n{text}"
@@ -7834,10 +7958,13 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     env2 = await sk_call_retry(session, args, rec, f"{stage}-format", prompt, rconv,
                                max_tokens=max_tokens)
     obj2, err2 = parse_json_report(env2.get("response") or "")
+    if obj2 is None and not env2.get("error"):
+        obj2 = closed_by_reader(env2)
+    # `raw_tail`: without it the 40 repairs above could be counted, not read.
     rec.setdefault("format_repairs", []).append(
         {"stage": stage, "error": err[:400], "ok": obj2 is not None,
          "error_after": err2[:400] if obj2 is None else "",
-         "failure": call_failure(env2) or gate_refusal(env2)})
+         "failure": call_failure(env2) or gate_refusal(env2), "raw_tail": text[-400:]})
     # A gate refusal, a provider 429 or a cut transport on the repair call is a deferral,
     # and the caller reads it from env: handing back the ORIGINAL (unparsed, error-less)
     # answer would name the grain `unparsed` — a failure — for a refusal that says retry.
