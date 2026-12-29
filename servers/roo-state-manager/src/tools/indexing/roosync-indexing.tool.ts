@@ -3222,13 +3222,23 @@ export async function handleRooSyncIndexing(
                 // rawVariants: flag every raw name under this server's prefix whose tool
                 // part is absent from allToolDefinitions. Detection lives at render time;
                 // counting is unchanged.
-                const SERVER_TOOL_PREFIX = 'mcp__roo-state-manager__';
+                // #5914 (#2190, step 4): the server is split into two entry points, so the
+                // same tools are served under `mcp__vibesync__*` and
+                // `mcp__vibe-conversations__*` once a seat has switched. The prefix is read
+                // from the raw name itself: one list of server prefixes, the tool part is
+                // what follows the prefix the raw name carries.
+                const SERVER_TOOL_PREFIXES = [
+                    'mcp__vibesync__',
+                    'mcp__vibe-conversations__',
+                    'mcp__roo-state-manager__',
+                ] as const;
                 const knownServerToolNames = new Set(allToolDefinitions.map((d) => d.name));
                 const unknownServerToolCounts: Record<string, number> = {};
                 for (const rawMap of Object.values(rawVariants)) {
                     for (const [rawName, rawCount] of Object.entries(rawMap)) {
-                        if (!rawName.startsWith(SERVER_TOOL_PREFIX)) continue;
-                        if (knownServerToolNames.has(rawName.slice(SERVER_TOOL_PREFIX.length))) continue;
+                        const serverPrefix = SERVER_TOOL_PREFIXES.find((prefix) => rawName.startsWith(prefix));
+                        if (!serverPrefix) continue;
+                        if (knownServerToolNames.has(rawName.slice(serverPrefix.length))) continue;
                         unknownServerToolCounts[rawName] = (unknownServerToolCounts[rawName] || 0) + rawCount;
                     }
                 }
