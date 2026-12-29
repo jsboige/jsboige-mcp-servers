@@ -11,7 +11,7 @@ import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { classifySearchError, formatClassifiedError, isNetworkErrorLike, isTimeoutLikeError } from './search-error-classifier.js';
 import { getQdrantClient } from '../../services/qdrant.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
-import { resolveWorkspace } from '../../utils/workspace-resolver.js';
+import { getCachedRoots, resolveWorkspace } from '../../utils/workspace-resolver.js';
 import { listWsWriterPopulationPaths } from '../../services/code-index/git-visible.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
@@ -2040,6 +2040,59 @@ async function probeHashLadder(qdrant: any, root: string): Promise<HashLadder> {
 }
 
 /**
+ * #5875 (1): a workspace is a PATH, and the ws-* collection name is a hash of the
+ * ABSOLUTE path. A short name ("roo-extensions") hashed to a ws-* name that never
+ * existed; its on-disk signature was null (content-match could accept nothing);
+ * and the collection_not_found reply sent the reader to re-index. Refuse at once.
+ */
+export function isAbsoluteWorkspacePath(workspace: string): boolean {
+	const w = workspace.trim();
+	return isAbsolute(w) || /^[A-Za-z]:[\\/]/.test(w) || w.startsWith('\\\\');
+}
+
+/**
+ * #5875 (1): known local roots (MCP roots cache, WORKSPACE_PATH) whose last
+ * segment equals the short name the caller passed — offered as a suggestion.
+ */
+async function knownLocalRootsWithName(shortName: string): Promise<string[]> {
+	try {
+		// A call with no explicit workspace populates the MCP roots cache when the
+		// client answers listRoots(); a client without roots throws — caught below.
+		await resolveWorkspace();
+	} catch {
+		/* no roots, no env — nothing to suggest */
+	}
+	const known = [
+		...getCachedRoots(),
+		...(process.env.WORKSPACE_PATH ? [process.env.WORKSPACE_PATH] : []),
+	];
+	const wanted = shortName.trim().toLowerCase();
+	return [...new Set(known)].filter(root => {
+		const last = root.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop();
+		return last !== undefined && last.toLowerCase() === wanted;
+	});
+}
+
+async function buildNonAbsoluteWorkspaceRefusal(workspace: string): Promise<CallToolResult> {
+	const matching = await knownLocalRootsWithName(workspace);
+	return {
+		isError: true,
+		content: [{
+			type: 'text',
+			text: JSON.stringify({
+				status: 'workspace_not_absolute',
+				message: `workspace "${workspace}" is not an absolute path — no search was run. The collection name is a hash of the absolute path, so a short name or relative path can never resolve a collection.`,
+				hint: matching.length > 0
+					? `Pass the absolute path. Known local root(s) with this name: ${matching.map(r => `"${r}"`).join(', ')}.`
+					: 'Pass the absolute path of the workspace, e.g. "D:/Dev/roo-extensions" or "/home/user/roo-extensions".',
+				known_matching_roots: matching,
+				workspace,
+			}, null, 2)
+		}]
+	};
+}
+
+/**
  * #4879: codebase_search bounded by {@link codebaseSearchDeadlineMs}. The
  * unbounded search keeps running after the deadline (no cancellation) — its
  * own Qdrant/embedding timeouts end it; its late result is dropped.
@@ -2099,6 +2152,14 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			isError: true,
 			content: [{ type: 'text', text: 'Le paramètre "workspace" est requis. Passez le chemin absolu du workspace, ex: "C:/dev/roo-extensions" ou "/home/user/project". L\'auto-détection n\'a pas pu résoudre le workspace (MCP roots indisponibles, WORKSPACE_PATH non configuré).' }]
 		};
+	}
+
+	// #5875 (1): refuse a short name / relative path before hashing it — the
+	// collection name is a hash of the absolute path, no signature can be read on
+	// disk for a relative name, and collection_not_found would send the reader to
+	// re-index instead of naming the one thing to fix.
+	if (!isAbsoluteWorkspacePath(workspace)) {
+		return await buildNonAbsoluteWorkspaceRefusal(workspace);
 	}
 
 	// Limiter le nombre de résultats
