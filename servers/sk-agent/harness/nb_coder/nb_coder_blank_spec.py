@@ -116,7 +116,18 @@ SEED = re.compile(
 DRAW = re.compile(
     r"\b(?:np\.random|numpy\.random|random|rng|torch)\.(?:rand\w*|choice\w*|shuffle|normal|uniform|"
     r"integers|sample|permutation|random\w*|gauss|binomial|poisson|exponential|beta|gamma|"
-    r"multinomial|dirichlet|standard_normal|triangular)\b|\bdefault_rng\(|\bRandomState\(")
+    r"multinomial|dirichlet|standard_normal|triangular)\b|\bdefault_rng\(|\bRandomState\("
+    # 29/12, CoursIA#35258: seeds held in a variable, generators named `rng_a`, gym spaces.
+    r"|\brandom\.Random\(|\baction_space\.sample\(|\breset\(\s*seed\s*="
+    r"|\b\w*rng\w*\.(?:random|integers|choice|shuffle|permutation|normal|standard_normal|uniform|dirichlet|"
+    r"multinomial|poisson|binomial|exponential|gauss|sample|randint|randrange)\(")
+# The training of a neural network. Its scores hang on the draws, the initial weights and the
+# floating-point kernels of the library: the same seed does not give them to a twin. The two
+# specs that asked for them at strict equality got them (29/12, CoursIA#35258): RL-02 searched
+# 30 000 random policies for the one that scores 465.1, RL-03 printed the scores as text.
+TRAINING = re.compile(
+    r"\.learn\(|\b(?:\w*optim\w*|opt)\.step\(|\bMLP(?:Classifier|Regressor)\(|"
+    r"\b(?:PPO|A2C|DQN|SAC|DDPG|TD3|HER)\(\s*[\"']|\b(?:SFTTrainer|Trainer)\(|\bmodel\.compile\(")
 FIGURE_CODE = re.compile(r"\bplt\.|\.plot\(|\bsns\.")
 
 # Libraries the std (Rust) does not carry, and the BCL for a C# `from_scratch` accrétion ONLY. Each
@@ -511,6 +522,11 @@ def detect_alea(nb: dict) -> dict:
     return {"cells": sorted(draws), "seeds": seeds}
 
 
+def detect_training(nb: dict) -> list[int]:
+    """Cells that train a neural network: what they measure is not reproducible in a twin."""
+    return [i for i, c in code_cells(nb) if TRAINING.search(COMMENT_LINE.sub("", cell_source(c)))]
+
+
 def _has_image(cell: dict) -> bool:
     return any(k.startswith("image/") for o in cell.get("outputs", []) or [] for k in (o.get("data") or {}))
 
@@ -575,13 +591,30 @@ def alea_bullet(alea: dict, lang: Lang | None = None) -> str:
             "reproduit à l'identique, ou cellule jugée sur invariants déclarés).")
 
 
+def training_bullet(cells: list[int]) -> str | None:
+    if not cells:
+        return None
+    return (f"Entraînement (mesuré) : {_cells(cells)} de la source entraîne{'' if len(cells) == 1 else 'nt'} un "
+            "réseau de neurones ; ses scores dépendent des poids initiaux et des tirages de la bibliothèque, et ne "
+            "sont pas demandés. Le carnet entraîne SA PROPRE politique ou son propre modèle et imprime ce qu'il "
+            "mesure, sous le nom de la méthode réellement codée : un algorithme annoncé (SAC, PPO…) est "
+            "implémenté, réseau et mise à jour compris, et le problème garde la difficulté de la source (une "
+            "politique au hasard y échoue). Sont refusés : un score "
+            "du carnet Python écrit en toutes lettres dans une sortie, et une recherche (politique, graine, "
+            "paramètre) dont le critère est de retomber sur ce score. Chaque cellule qui affiche un score, ici ou "
+            "plus bas, porte UNE ligne « invariants » dans la table `## Tolerances` — et aucune autre ligne pour la "
+            "même cellule, sinon elle reste jugée à l'égalité stricte.")
+
+
 def figure_bullet(figs: list[int], lang: Lang) -> str:
     if not figs:
         return ("Figures (mesuré) : la source ne trace aucune figure (aucune sortie `image/*` dans ses cellules "
                 "exécutées, ni `plt.` dans le code d'une cellule non exécutée).")
     verb = "trace" if len(figs) == 1 else "tracent"
-    checks = ("les valeurs qu'elle trace sont imprimées et vérifiées par une propriété vraie pour toute entrée "
-              "ou une valeur retrouvée par une seconde voie." if lang.key == "rust" else
+    # 29/12, CoursIA#35257: « les valeurs sont imprimées » made the port add lines the source does
+    # not print, and `rust-conformance` compares the printed text line by line.
+    checks = ("les valeurs qu'elle trace se lisent dans la figure (graduations chiffrées, étiquettes `<text>`) ; "
+              "la cellule n'ajoute aucune ligne imprimée à celles de la source." if lang.key == "rust" else
               "les valeurs qu'elle trace sont imprimées et assertées.")
     return (f"Figures (mesuré) : {_cells(figs)} {verb} (sortie `image/*` d'une cellule exécutée, ou `plt.` "
             "dans le code d'une cellule non exécutée) ; "
@@ -885,7 +918,8 @@ def _rust_acceptance() -> str:
         "celui du carnet Rust, par exemple « Rust, bibliothèque standard seule ; graine 7 ». Aucun nombre lu dans "
         "une sortie Python ne devient un `assert!` : vérifie une propriété vraie pour toute entrée ou une valeur "
         "retrouvée par une seconde voie (recomptage, formule fermée). Changer une graine, taille ou budget ne doit "
-        "jamais faire paniquer une cellule ; un écart se teste avec `.abs()`, jamais une expression contre "
+        "jamais faire paniquer une cellule (valeurs strictement positives : une taille ou un budget nul "
+        "n'est pas un cas à traiter) ; un écart se teste avec `.abs()`, jamais une expression contre "
         "elle-même. Le carnet ne parle pas de sa vérification : ni « registre de conformité », ni numéro de "
         "cellule de la source, ni commentaire « comme en Python ». La fidélité au jumeau tient en au plus UNE "
         "phrase de conclusion.")
@@ -912,6 +946,8 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     # for Rust (std) as before. A standard C# twin states its libraries in the « Bibliothèques NuGet » section.
     gap = no_equivalent_bullet(detect_no_equivalent(nb), lang) if (lang.key == "rust" or from_scratch) else None
     measured = [alea_bullet(detect_alea(nb), lang), figure_bullet(detect_figures(nb), lang)]
+    training = training_bullet(detect_training(nb))
+    measured += [training] if training else []
     measured += [gap] if gap else []
     measured.append(siblings_bullet(siblings(m.folder_names, spec["target"], lang), lang, folder))
     if lang.key == "rust" and m.csharp_on_ref:

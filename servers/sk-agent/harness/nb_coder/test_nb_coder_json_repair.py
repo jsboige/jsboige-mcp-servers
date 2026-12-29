@@ -279,3 +279,87 @@ def test_no_repair_turn_when_there_is_nothing_to_repair(monkeypatch, env):
     calls = _fake(monkeypatch, [])
     _, out, rec = _repair(env)
     assert calls == [] and out is env and "format_repairs" not in rec
+
+
+# ---------------------------------------------------------------- closers missing at the end
+# CoursIA#35258 (RL-03), 29/12: the cells 32-39 came back whole, twice, with the list closed
+# as if it were a tool parameter and the last `}` never written.
+TWO = ('{"idx": 32, "source": "print(\\"{a}]\\")"}, '
+       '{"idx": 33, "source": "comparez les récompenses."}')
+AS_A_PARAMETER = ('{"cells": [' + TWO + ']</atem:parameter>\n'
+                  '<atem:parameter name="notes">Cellules 32-33 livrées.</atem:parameter>\n'
+                  '</atem:invoke>\n</atem:function_calls>')
+
+
+def test_a_list_closed_as_a_tool_parameter_is_read_without_a_second_call(monkeypatch):
+    calls = _fake(monkeypatch, [])
+    env = {"response": AS_A_PARAMETER, "conversation_id": "c-1",
+           "usage": {"completion_tokens": 2700}}
+    obj, out, rec = _repair(env, max_tokens=32768)
+    assert calls == [] and out is env
+    assert [c["idx"] for c in obj["cells"]] == [32, 33]
+    assert obj["cells"][0]["source"] == 'print("{a}]")'
+    assert obj["notes"] == "Cellules 32-33 livrées."
+    (fr,) = rec["format_repairs"]
+    assert fr["ok"] is True and fr["closed_by_reader"] is True and "colonne" in fr["error"]
+
+
+@pytest.mark.parametrize("body", [
+    '{"cells": [' + TWO + ']',            # the object is not closed
+    '{"cells": [' + TWO,                  # neither the list nor the object
+    '{"cells": [' + TWO[:-1] + ']}',      # the last cell is not closed, the rest is
+])
+def test_each_missing_closer_is_written(body):
+    for text in (FENCE + "json\n" + body + "\n" + FENCE, body):
+        assert [c["idx"] for c in d.close_answer(text)["cells"]] == [32, 33]
+
+
+def test_the_accounting_of_a_revision_leaves_the_cell_that_swallowed_it():
+    text = ('{"cells": [{"idx": 5, "source": "x = 1", "addressed": [{"cell": 5, "how": "y"}], '
+            '"contested": []}')
+    assert d.close_answer(text) == {"cells": [{"idx": 5, "source": "x = 1"}],
+                                    "addressed": [{"cell": 5, "how": "y"}], "contested": []}
+
+
+def test_a_list_parameter_after_the_cells_is_read_as_a_list():
+    text = ('{"cells": [{"idx": 5, "source": "x"}]</atem:parameter>\n<atem:parameter '
+            'name="addressed">[{"cell": 5, "how": "y"}]</atem:parameter>\n</atem:invoke>')
+    assert d.close_answer(text)["addressed"] == [{"cell": 5, "how": "y"}]
+
+
+@pytest.mark.parametrize("text", [
+    GOOD,                                                 # nothing is missing
+    '{"cells": [{"idx": 0, "source": "cut',               # inside a string
+    '{"cells": [{"idx": 0, "source": "a"},',              # a next cell was coming
+    '{"cells": [{"idx": 0, "source": "a"}] puis le reste',  # prose, not the end
+    BAD_QUOTE,
+    _call("read_file", path='{"path": "a/b"'),            # a genuine call, broken
+])
+def test_an_answer_that_lacks_more_than_closers_is_not_closed(text):
+    assert d.close_answer(text) is None
+
+
+def test_an_answer_at_its_cap_is_never_closed_by_the_reader(monkeypatch):
+    # Cut right after the brace of a cell: the text looks complete, the usage says it is not.
+    body = '{"cells": [{"idx": 0, "source": "a"}'
+    calls = _fake(monkeypatch, [{"response": GOOD, "conversation_id": "c-1"}])
+    _, _, rec = _repair({"response": body, "conversation_id": "c-1",
+                         "usage": {"completion_tokens": 4096}}, max_tokens=4096)
+    assert len(calls) == 1 and "closed_by_reader" not in rec["format_repairs"][0]
+
+
+def test_an_answer_ending_on_its_list_needs_its_usage_to_be_closed(monkeypatch):
+    body = '{"cells": [{"idx": 0, "source": "a"}]'
+    calls = _fake(monkeypatch, [])
+    obj, _, _ = _repair({"response": body}, max_tokens=4096)
+    assert obj is None                                    # cut or not: unknown
+    obj, _, _ = _repair({"response": body, "usage": {"completion_tokens": 30}}, max_tokens=4096)
+    assert obj == {"cells": [{"idx": 0, "source": "a"}]} and calls == []
+
+
+def test_the_repaired_answer_is_closed_too_and_the_first_one_is_kept_readable(monkeypatch):
+    _fake(monkeypatch, [{"response": AS_A_PARAMETER, "conversation_id": "c-1"}])
+    obj, _, rec = _repair({"response": BAD_QUOTE, "conversation_id": "c-1"})
+    assert [c["idx"] for c in obj["cells"]] == [32, 33]
+    (fr,) = rec["format_repairs"]
+    assert fr["ok"] is True and fr["raw_tail"] == BAD_QUOTE[-400:]

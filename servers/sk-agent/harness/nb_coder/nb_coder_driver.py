@@ -2260,6 +2260,109 @@ def _cells_before_surplus_closers(s: str) -> dict | None:
     return None
 
 
+# What may follow an answer whose last closers are missing: its fence, or the end of the tool
+# markup the model believed it was writing (one or more further parameters included).
+_ANSWER_TAIL_RE = re.compile(
+    r"\s*(?:```\s*)?\Z"
+    r"|\s*</atem:parameter>\s*"
+    r'(?:<atem:parameter\b[^<>]*>.*?</atem:parameter>\s*)*'
+    r"(?:</atem:(?:invoke|function_calls)>\s*)*(?:<\|(?:eom|eot)\|>\s*)*\Z", re.S)
+_CELL_ONLY_AT_TOP = ("addressed", "contested")
+
+
+def _with_missing_closers(s: str) -> tuple[str, int] | None:
+    """(`s` from its first character with the missing `]` / `}` written, where the reading
+    stopped) or None when nothing is missing, or when `s` ends inside a string.
+
+    The scan stops at the first `<` or backtick outside a string: neither exists in JSON. A
+    closer that does not match the innermost opener closes it first when the next one matches:
+    `[{"idx": 1]` has one reading, `[{"idx": 1}]`."""
+    out, stack, i, n = [], [], 0, len(s)
+    added = False
+    while i < n:
+        c = s[i]
+        if c in "<`":
+            break
+        if c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                j += 2 if s[j] == "\\" else 1
+            if j >= n:
+                return None
+            out.append(s[i:j + 1])
+            i = j + 1
+            continue
+        if c in "{[":
+            stack.append("}" if c == "{" else "]")
+        elif c in "}]":
+            if not stack:
+                return None
+            if stack[-1] != c:
+                if len(stack) < 2 or stack[-2] != c:
+                    return None
+                out.append(stack.pop())
+                added = True
+            stack.pop()
+            if not stack:
+                out.append(c)
+                i += 1
+                break
+        out.append(c)
+        i += 1
+    if not stack and not added:
+        return None
+    return "".join(out).rstrip() + "".join(reversed(stack)), i
+
+
+def close_answer(text: str) -> dict | None:
+    """The answer object of `text` when all it lacks is closing brackets, else None.
+
+    Measured 29/12 over every run kept on ai-01: 43 answers were sent back to the model for
+    their format, 40 of them on « Expecting ',' delimiter », and in most the decoder stopped
+    on the very last brace. Muse opens `{"cells": [`, then closes the list as if it were the
+    parameter of a tool call and never writes the last `}`. Each cost a second answer of 100
+    to 190 s, and CoursIA#35258 (RL-03) lost its grain because the second one was identical.
+
+    Nothing is guessed about the content: the text must end there (its fence, or closing tool
+    markup, nothing else), and the closed text must decode. A cell cut inside a string, a
+    comma waiting for a next cell or prose after the object stay refused. A parameter written
+    after the cells (`addressed`, `notes`) is read under its own name; `addressed` and
+    `contested` swallowed by a last cell that was never closed go back to the top level."""
+    starts = [m.end() for m in re.finditer(r"```json\s*", text)][-1:] + [0]
+    for start in starts:
+        k = text.find("{", start)
+        if k < 0:
+            continue
+        closed = _with_missing_closers(text[k:])
+        if closed is None:
+            continue
+        body, stop = closed
+        tail = text[k + stop:]
+        if not _ANSWER_TAIL_RE.match(tail):
+            continue
+        try:
+            obj = _loads_answer(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or not obj:
+            continue
+        if "<atem:" in text[:k] + tail and not _cell_list(obj.get("cells")):
+            continue        # a genuine call with a broken argument is not an answer
+        for name, value in _ATEM_PARAM_RE.findall(tail):
+            if name in obj:
+                continue
+            try:
+                obj[name] = _loads_answer(value.strip())
+            except json.JSONDecodeError:
+                obj[name] = value.strip()
+        if _cell_list(obj.get("cells")):
+            for key in _CELL_ONLY_AT_TOP:
+                if key not in obj and isinstance(obj["cells"][-1].get(key), list):
+                    obj[key] = obj["cells"][-1].pop(key)
+        return obj
+    return None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -3152,9 +3255,15 @@ RUST_NOTEBOOK_RULES = (
     "- Environnement : jamais de version de bibliothèque Python (numpy, matplotlib, networkx, pulp…) ni "
     "« Imports OK » dans une sortie Rust. Quand la source annonce son environnement, annonce celui de CE "
     "carnet (par exemple `Rust, bibliothèque standard seule ; graine 7`), sans copier sa bannière.\n"
+    "- Lignes d'un autre programme : journal d'une bibliothèque Python (`Using cpu device`, `Wrapping the "
+    "env…`, `Sampling 4 chains…`, `Requirement already satisfied`), avertissement Python, journal de "
+    "`lake build`, nom de type (`<class 'int'>`), `<Figure size …>`. Ne les imprime pas, et rien à leur "
+    "place : ni la conformité ni le vérificateur ne les demandent. Un fait que le journal établissait se "
+    "dit dans la prose, en nommant l'exécution Python d'où il vient.\n"
     "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
     "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
-    "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
+    "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule (valeurs strictement "
+    "positives : une taille ou un budget nul n'est pas un cas à traiter) ; un écart se teste avec "
     "`.abs()`, jamais une expression contre elle-même ni un résultat contre son propre calcul réécrit "
     "(`let r = a / b; assert!((r - a / b).abs() < 1e-12)` ne peut pas échouer).\n"
     "- Prose : tout nombre mesuré que le texte cite se lit dans une sortie de CE carnet. Un nombre que le "
@@ -3552,6 +3661,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
                 t, n = _text(src_cells[i].get("source")), 0
                 if i != footer:
                     t, n = strip_coord_refs(t)
+                elif rust:              # its conventions refuse the footer note (6f3abaf8, 29/12)
+                    t = "\n".join(ln for ln in t.split("\n") if not PROVENANCE_RE.search(ln))
                 stripped += n
                 if t.strip():
                     parts.append(f"<cellule {i} — prose à recopier>\n{t[:2500]}")
@@ -3568,8 +3679,10 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
             if stripped:
                 prose += (f"({stripped} ligne(s) du jumeau portant une référence de "
                           "coordination — Epic, lane, « voir #N » — ont été retirées de cette "
-                          "prose : ne les rétablis pas. La provenance ne vit qu'en note de pied "
-                          "de la dernière cellule, sous la forme `> Carnet issu de l'EPIC #N.`)\n")
+                          "prose : ne les rétablis pas."
+                          + (")\n" if rust else
+                             " La provenance ne vit qu'en note de pied de la dernière cellule, "
+                             "sous la forme `> Carnet issu de l'EPIC #N.`)\n"))
         if cparts:
             comments = ("\n\nCOMMENTAIRES DE LECTURE DU JUMEAU — pour les cellules de CODE de "
                         "cette tranche : reporte chacun d'eux, dans le même ordre et au même "
@@ -6133,7 +6246,7 @@ def apply_repairs(nb_path: Path, payload: dict, allow_markdown: bool = False,
     return rep
 
 
-def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
+def md_repair_prompt(failing: list[dict], conventions: str = "", rust: bool = False) -> str:
     """One PROSE repair round for markdown cells carrying foreign-script corruption
     (17/11 #27104: Cyrillic/CJK hallucinated inside regenerated French prose — the
     gate catches the script class; the twin's own prose is the authority, so the
@@ -6162,9 +6275,10 @@ def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
         "prose française (réécris la cellule en recopiant la prose du jumeau Python fournie, "
         "en n'adaptant QUE les termes propres au code), et/ou une référence de coordination "
         "(Epic, lane, « voir #N ») ou une remarque sur les fichiers que tu as reçus (« arbre "
-        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas — seule exception, la note "
-        "de pied de la DERNIÈRE cellule sous la forme exacte `> Carnet issu de l'EPIC #N.`. "
-        "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
+        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas"
+        + (". " if rust else " — seule exception, la note de pied de la DERNIÈRE cellule sous la "
+           "forme exacte `> Carnet issu de l'EPIC #N.`. ")
+        + "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
         + "\n\n".join(blocks)
         + (f"\n\nConventions de livraison (imposées) :\n{conventions}\n" if conventions else "")
         + "\nRends UNIQUEMENT un bloc ```json :\n"
@@ -6226,7 +6340,9 @@ async def repair_markdown_defects(sk, args, rec: dict, scratch: Path, src_cells:
     if not detail_md:
         return conv
     env = await sk_call_retry(sk, args, rec, "2.6-mdrepair",
-                              md_repair_prompt(detail_md, conventions), conv)
+                              md_repair_prompt(detail_md, conventions, rust=_norm_rel(
+                                  getattr(args, "notebook", None) or "").endswith("-Rust.ipynb")),
+                              conv)
     conv = env.get("conversation_id") or conv
     part, env = await parse_or_repair(sk, args, rec, "2.6-mdrepair", env, conv)
     entry = {"asked": len(detail_md),
@@ -7836,7 +7952,8 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
                           timeout_defers: bool = False) -> tuple[dict | None, dict]:
     """Parse a model answer; if it does not decode, ONE format-repair turn, then give up.
 
-    The repair sends the decoder's own error back on the same conversation and asks for the
+    An answer that only lacks its last closing brackets is closed here, without a call
+    (`close_answer`). The repair sends the decoder's own error back on the same conversation and asks for the
     same content re-emitted. It is skipped when there is nothing to repair: an error envelope
     or a gate refusal (no answer at all), an empty answer, or a truncated one (see
     `looks_truncated`). Returns (parsed, env): the repair's env when it parsed, the original
@@ -7848,8 +7965,28 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     verdicts and leave it off."""
     text = env.get("response") or ""
     obj, err = parse_json_report(text)
-    if obj is not None or env.get("error") or not text.strip() or looks_truncated(env):
+    if obj is not None or env.get("error") or not text.strip():
         return obj, env
+
+    def closed_by_reader(answer: dict) -> dict | None:
+        # An answer that reached its cap may have been cut right after a brace: closing it
+        # would drop the cells still to come without a word. One that ends on neither a
+        # fence nor a brace is closed only when its own usage says it stopped by itself.
+        comp = (usage_fields(answer).get("usage") or {}).get("completion_tokens")
+        capped = bool(max_tokens) and comp is not None and comp >= max_tokens
+        measured = bool(max_tokens) and comp is not None
+        if capped or (looks_truncated(answer) and not measured):
+            return None
+        return close_answer(answer.get("response") or "")
+
+    obj = closed_by_reader(env)
+    if obj is not None:
+        rec.setdefault("format_repairs", []).append(
+            {"stage": stage, "error": err[:400], "ok": True, "closed_by_reader": True,
+             "error_after": "", "failure": ""})
+        return obj, env
+    if looks_truncated(env):
+        return None, env
     rconv = env.get("conversation_id") or conv
     # No conversation to continue: the model would not see the answer it must re-emit.
     prev = "" if rconv else f"\n\nRéponse à reprendre :\n{text}"
@@ -7858,10 +7995,13 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     env2 = await sk_call_retry(session, args, rec, f"{stage}-format", prompt, rconv,
                                max_tokens=max_tokens)
     obj2, err2 = parse_json_report(env2.get("response") or "")
+    if obj2 is None and not env2.get("error"):
+        obj2 = closed_by_reader(env2)
+    # `raw_tail`: without it the 40 repairs above could be counted, not read.
     rec.setdefault("format_repairs", []).append(
         {"stage": stage, "error": err[:400], "ok": obj2 is not None,
          "error_after": err2[:400] if obj2 is None else "",
-         "failure": call_failure(env2) or gate_refusal(env2)})
+         "failure": call_failure(env2) or gate_refusal(env2), "raw_tail": text[-400:]})
     # A gate refusal, a provider 429 or a cut transport on the repair call is a deferral,
     # and the caller reads it from env: handing back the ORIGINAL (unparsed, error-less)
     # answer would name the grain `unparsed` — a failure — for a refusal that says retry.
@@ -8312,6 +8452,20 @@ def _json_payload_text(payload) -> str:
         return str(payload)
 
 
+FIGURE_REPR_RE = re.compile(r"\s*(?:<Figure size \d[^>\n]*>\s*)+")
+
+
+def plain_text(data: dict) -> str:
+    """The `text/plain` of a display, empty when it only names the picture stored beside it.
+
+    Jupyter shows the picture and never that line, but both views rendered it as an output: the
+    critic asked a Rust port to print `<Figure size 1210x396 with 2 Axes>` (29/12, CoursIA#35257,
+    ICT-08b), and three other ports did."""
+    text = _text(data.get("text/plain"))
+    pictured = any(is_nontext_mime(mime) and _text(blob) for mime, blob in data.items())
+    return "" if pictured and FIGURE_REPR_RE.fullmatch(text) else text
+
+
 def _outputs_text(cell: dict) -> str:
     """What a cell DISPLAYS: streams, the text stubs of its rich data, its JSON values, and
     error tracebacks."""
@@ -8328,7 +8482,8 @@ def _output_texts(cell: dict) -> list[str]:
         parts: list[str] = []
         parts.append(_text(o.get("text")))
         data = o.get("data") or {}
-        for mime in ("text/plain", "text/html", "text/markdown"):
+        parts.append(plain_text(data))
+        for mime in ("text/html", "text/markdown"):
             parts.append(_text(data.get(mime)))
         # A JSON display is a VALUE, not a picture: none of the mimes above renders it, so a
         # cell showing only JSON contributed an empty string on both sides and every value
@@ -8482,6 +8637,8 @@ LINK_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
 PROSE_COUNT_ROW_RE = re.compile(r"^\s+(\S.*?)\s{2}\((\d+)\)\s{2}(.*)$")
 REPO_GUARD_TIMEOUT_S = 180
 REPO_GUARD_FINDINGS_MAX = 12
+READING_FINDINGS_MAX = 24       # one local touch each, handed over together
+READING_SAME_MAX = 3            # seven labels under one title are one defect
 
 
 def dead_link_hits(built_cells: list, repo: Path, rel: str) -> list[dict]:
@@ -9460,6 +9617,7 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         if conf is not None:
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
+            gates.append(rust_reading_gate(src_nb, built_nb))
             gates.extend(rust_figures_gates(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb"):
         # 27/12 (CoursIA lot 29, #35034): the 14 gates and the CI had passed a merged
@@ -9557,9 +9715,7 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
     try:
         mod = _rust_hygiene()
-        # Literal matches include legitimate budgets and arithmetic constants.
-        blocking = mod.read_findings(src_nb, built_nb,
-                                     rules={"python-banner", "failing-macro"})
+        blocking = mod.read_findings(src_nb, built_nb, rules=mod.BLOCKING_RULES)
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -9567,6 +9723,27 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in blocking})[:10],
                        "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+def rust_reading_gate(src_nb: Path, built_nb: Path) -> dict:
+    """The defects of a Rust port a program reads but does not decide on (`READING_RULES`):
+    never a delivery blocker. The reviser receives them with the findings of a round it pays
+    anyway (`reading_findings`), the PR body publishes what remains.
+
+    29/12, on the 21 ports built in thirty hours: 10 spoke of their own conformance check, 6
+    carried a ticket in their first cells, 5 had lost a paragraph of the source. The rules had
+    read all of it at the first build and nobody was told: the verifier found them again, a
+    few at a time, and each batch was paid a round."""
+    try:
+        mod = _rust_hygiene()
+        found = mod.read_findings(src_nb, built_nb, rules=mod.READING_RULES)
+    except Exception as e:
+        return {"gate": "rust-reading", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "rust-reading", "ok": True,
+            "detail": {"measured": True, "advisory": True, "total": len(found),
+                       "cells": sorted({f["cell"] for f in found})[:10],
+                       "findings": found[:READING_FINDINGS_MAX]}}
 
 
 # The C# parity talk is CONSULTATIVE in this first version: the C# ports are frozen
@@ -9661,6 +9838,24 @@ def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
                                   "findings": blocking[:REPO_GUARD_FINDINGS_MAX],
                                   "reserves": reserves[:REPO_GUARD_FINDINGS_MAX]}})
     return result
+
+
+STALE_TOLERANCE_VERDICT = "refused-spec-stale-tolerance-row"
+
+
+def stale_tolerance_rows(spec_body: str | None, src_nb: Path, notebook: str) -> list[str]:
+    """`nb_coder_integrate.stale_declared_rows` for the Rust port of a Python twin -- the only
+    port `rust_conformance_gate` reads. A reading that fails refuses nothing: the gate judges
+    the built notebook in any case."""
+    if (not _norm_rel(notebook).endswith("-Rust.ipynb")
+            or (_kernel_language(src_nb) or "").lower() != "python"):
+        return []
+    try:
+        return _load_integrate_module().stale_declared_rows(spec_body, src_nb)
+    except Exception as e:
+        print(f"[stale tolerance rows] unread: {type(e).__name__}: {e}"[:300],
+              file=sys.stderr, flush=True)
+        return []
 
 
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
@@ -12425,8 +12620,8 @@ _GATE_FIX_TEXT = {
     "rust-figures": "corrige les figures : textes dans le cadre et espacés, graduations lisibles, courbes visibles et panneaux séparés",
     "rust-lessons": "remplace les assertions tautologiques ou qui figent un paramètre et écris les exercices et indices en Rust",
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
-                    "résultats recalculés indépendamment (sans recopier les sorties Python) et "
-                    "n'appelle aucune macro qui fait échouer le carnet",
+                    "résultats recalculés indépendamment (sans recopier les sorties Python ni "
+                    "chercher à les atteindre) et n'appelle aucune macro qui fait échouer le carnet",
     # The C# parity talk (CoursIA#30919, PyDS-02): the parity lives OUTSIDE the notebook,
     # in the `twin_pairs.d/` attestation -- the port names neither its own conformance
     # check nor a cell number of the source.
@@ -12605,6 +12800,8 @@ def gate_repair_findings(rec: dict) -> list[dict]:
     cell's complete outputs on both sides -- the texts themselves stay in the gate's
     record (`detail.full`), never in a persisted finding."""
     out: list[dict] = []
+    rust_port = any(g.get("gate") == "rust-hygiene" for g in rec.get("gates") or []
+                    if isinstance(g, dict))
     for g in rec.get("gates") or []:
         if g.get("ok") or g.get("gate") in _GATE_NON_REPAIRABLE:
             continue
@@ -12639,6 +12836,8 @@ def gate_repair_findings(rec: dict) -> list[dict]:
         if hits:
             # one finding per offending cell, WITH the offending excerpt (#28104/#27742)
             fix = _GATE_FIX_TEXT[g["gate"]]
+            if g["gate"] == "coord-refs" and rust_port:
+                fix = fix.split(" Seule exception :", 1)[0]
             for h in hits:
                 if isinstance(h, dict):
                     out.append({"cell": h.get("cell"), "severity": "major",
@@ -12656,6 +12855,30 @@ def gate_repair_findings(rec: dict) -> list[dict]:
                     "detail": f"porte {g.get('gate')} en échec — "
                               f"{_GATE_FIX_TEXT.get(g.get('gate'), 'corrige la cellule pour satisfaire la porte')}"
                               f" ; détail porte : {detail}"})
+    return out
+
+
+def reading_findings(rec: dict) -> list[dict]:
+    """What the gates of a Rust port read without blocking, shaped for the reviser: the findings
+    of `rust-reading` and the reserves of the figure and lesson gates, recorded until 29/12 where
+    no one looked. `minor`: they neither keep a round open nor trigger a drain call. The
+    verifier never sees them as its own."""
+    out: list[dict] = []
+    seen: dict = {}
+    for g in rec.get("gates") or []:
+        detail = g.get("detail") if isinstance(g, dict) else None
+        if not isinstance(detail, dict):
+            continue
+        found = (detail.get("findings") if g.get("gate") == "rust-reading"
+                 else detail.get("reserves")) or []
+        for f in found:
+            if not isinstance(f, dict):
+                continue
+            key = (f.get("cell"), f.get("rule"))
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] <= READING_SAME_MAX:
+                out.append({"cell": f.get("cell"), "severity": "minor",
+                            "detail": f"relevé automatique ({f.get('rule')}) — {f.get('text')}"})
     return out
 
 
@@ -12985,6 +13208,9 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         if not findings:
             entry["result"] = "no-findings"          # nothing actionable: the reject stands
             break
+        reading = reading_findings(rec)
+        if reading:
+            entry["reading_in"] = len(reading)
         backup = built_path.with_name(f"{built_path.stem}.r{rnd}{built_path.suffix}")
         shutil.copy2(built_path, backup)
         entry["draft_backup"] = str(backup)
@@ -13027,7 +13253,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                              max_tokens=answer_cap,
                                              timeout_defers=True)
 
-            part, env = await ask(findings, f"6-revise+{rnd}")
+            part, env = await ask(findings + reading, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
             depth = max(0, int(getattr(args, "revise_bisect_depth", REVISE_BISECT_DEPTH)
                                or 0))
@@ -14742,6 +14968,14 @@ async def run(args, rec: dict) -> dict:
             create_mode = True
             rec["create_mode"] = {"source": args.source_nb, "target": args.notebook}
             src_nb = source_view(src_nb, out_dir / f"src-view-{args.issue}.ipynb")
+            stale = stale_tolerance_rows(issue.get("body"), src_nb, args.notebook)
+            if stale:
+                # The conformance gate refuses these rows whatever the port prints: said
+                # here, before any token, instead of after the whole build.
+                rec["verdict"] = STALE_TOLERANCE_VERDICT
+                rec["refusal"] = (" ; ".join(stale) + " -- corriger ces lignes de la table "
+                                  "Tolerances de la fiche, puis remettre le carnet en file")
+                return rec
             if meta_rel:
                 rec["create_mode"]["meta_from"] = meta_rel
         else:

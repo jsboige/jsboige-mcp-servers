@@ -765,3 +765,41 @@ def test_no_grain_tag_tool_is_an_absent_verdict_not_a_zero(tmp_path):
     body = tmp_path / "body.md"
     body.write_text("x", encoding="utf-8")
     assert bs.grain_tag_verdict(tmp_path / "absent.py", body) is None
+
+
+# ---- 29/12, CoursIA#35258: a training nobody can replay ------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    "rng = random.Random(graine)", "a = env.action_space.sample()", "obs, _ = env.reset(seed=SEED + ep)",
+    "x = rng_demo.integers(0, 5)", "y = self.rng.random()"])
+def test_a_draw_whose_seed_or_generator_is_a_variable_is_read(line):
+    assert bs.detect_alea(notebook(code(line)))["cells"] == [0]
+
+
+@pytest.mark.parametrize("line", [
+    "model = PPO('MlpPolicy', env)", 'agent = SAC("MlpPolicy", env, verbose=0)', "model.learn(10_000)",
+    "optimizer.step()", "opt.step()", "clf = MLPClassifier((8,))"])
+def test_a_training_cell_is_read(line):
+    assert bs.detect_training(notebook(code("import numpy"), code(line))) == [1]
+
+
+@pytest.mark.parametrize("line", [
+    "obs, r, done, _, _ = env.step(a)", "# model.learn(10_000)", "loss.backward()",  # a gradient alone trains nothing
+    "reg = LogisticRegression().fit(X, y)"])
+def test_what_trains_no_network_is_not_a_training_cell(line):
+    assert bs.detect_training(notebook(code(line))) == []
+
+
+def test_the_training_bullet_refuses_the_two_shortcuts_and_names_the_row():
+    text = bs.training_bullet([5, 9])
+    assert "les cellules 5, 9 de la source entraînent" in text
+    assert "en toutes lettres" in text and "retomber sur ce score" in text
+    assert "« invariants » dans la table `## Tolerances`" in text
+    assert "la cellule 5 de la source entraîne un" in bs.training_bullet([5])
+    assert bs.training_bullet([]) is None
+
+
+def test_the_rust_figure_clause_asks_for_no_added_line():
+    # `rust-conformance` compares the printed text: a line the source does not print is a divergence
+    text = bs.figure_bullet([3], bs.LANGS["rust"])
+    assert "n'ajoute aucune ligne imprimée" in text and "sont imprimées" not in text

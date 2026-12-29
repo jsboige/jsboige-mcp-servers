@@ -213,7 +213,7 @@ def svg_findings(svg, cell):
     view = _frame(root)
     if not view:
         return []
-    texts, shapes, beyond, hatched = [], [], [], []
+    texts, shapes, beyond, hatched, negative = [], [], [], [], []
     # Drawn at another place or cut on purpose: nothing there is read against the image edge.
     NOT_DRAWN = ('defs', 'symbol', 'marker', 'mask', 'clipPath', 'pattern')
 
@@ -236,6 +236,8 @@ def svg_findings(svg, cell):
                 texts.append({'s': s, 'box': (min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)), 'pos': _point(matrix, x, y), 'anchor': anchor, 'upright': matrix[1] == 0})
         elif tag in ('rect', 'line', 'circle', 'polyline', 'path'):
             shapes.append((tag, e, matrix))
+            if tag == 'rect' and drawn and min(_number(e.get('width')), _number(e.get('height'))) < 0:
+                negative.append((e.get('width'), e.get('height')))
         if drawn and tag in ('rect', 'line', 'circle', 'ellipse', 'polyline', 'polygon', 'path'):
             box = _shape_box(tag, e, matrix)
             if box:
@@ -391,6 +393,10 @@ def svg_findings(svg, cell):
     if hatched:
         runs, triangles = sum(r for r, _ in hatched), sum(t for _, t in hatched)
         out.append(_finding(cell, 'fond-peint-a-moitie', f"{len(hatched)} fond(s) de grille : {triangles} des {runs} rectangles se referment en diagonale (`M x y H x' V y' Z` : Z rejoint le point de départ, c'est un triangle, la moitié du rectangle est peinte) ; ferme chacun par ses quatre côtés : `M x y H x' V y' H x Z`"))
+    if negative:
+        # 29/12, CoursIA#35258 (ICT-04b): a bar chart without a single bar, three rounds long.
+        w, h = negative[0]
+        out.append(_finding(cell, 'rectangle-negatif', f"{len(negative)} rectangle(s) de taille négative (largeur {w}, hauteur {h}), que le navigateur ne dessine pas ; l'axe vertical d'un SVG descend : pose `y` au sommet de la barre et prends pour hauteur la distance positive jusqu'à la ligne de base"))
     if beyond:
         far = max(beyond, key=lambda s: s[0])
         out.append(_finding(cell, 'forme-hors-cadre', f"{len(beyond)} élément(s) dépassent l'image : le bord {far[1]} de l'un atteint {far[2]:.0f} là où elle s'arrête à {far[3]:.0f}, le navigateur le coupe ; accorde la largeur des panneaux, leur pas et celle de l'image (marge + n × largeur + (n − 1) × écart + marge = largeur de l'image)"))
@@ -577,10 +583,13 @@ def _recomputed(code, full, start, sides):
     text = same[0]
     calls = set(re.findall(rf'({_NAME})(?=\()', text))
     signs = re.search(r'[\w)\]][-+*/%]', re.sub(r'(?<![\w.])\d[\d_.]*[eE][-+]', '', text))
-    if not signs and not calls - {'len', 'lock', 'unwrap', 'borrow', 'get', 'clone', 'copied', 'cloned', 'iter'}: return None
+    # `let apres = TOTAL; assert_eq!(apres, TOTAL)`: a name given another name, then read back. It
+    # tells nothing (29/12, CoursIA#35258, RL-03: the replay buffer of a page that has none).
+    bare = re.fullmatch(rf'&?{_NAME}|\d[\d_.]*', text)
+    if not bare and not signs and not calls - {'len', 'lock', 'unwrap', 'borrow', 'get', 'clone', 'copied', 'cloned', 'iter'}: return None
     moving = set(re.findall(rf'\bmut\s+({_NAME})', code))
     if set(re.findall(_NAME, text)) & moving or '&mut' in text or re.search(r'(?i)rng|rand|now|elapsed|next', text): return None
-    return calls <= _ARITHMETIC
+    return False if bare else calls <= _ARITHMETIC
 
 
 def lesson_findings(source, nb):

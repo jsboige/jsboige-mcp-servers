@@ -1830,3 +1830,109 @@ def test_the_gate_surfaces_an_unreadable_row_on_equal_outputs(tmp_path):
                                       spec_ref="#33156")
     assert gate["ok"] is False and gate["detail"]["cells"] == [1]
     assert _UNREADABLE in gate["detail"]["findings"][0]["text"]
+
+
+# =============================================================================
+# 29/12, CoursIA#35257 (ICT-01): the twin had moved a folder, the `absent_rust` row still
+# named the old path. The gate refused it 2 h 52 after the launch, on two identical outputs.
+
+def test_a_row_no_port_can_satisfy_is_read_on_the_twin_alone(tmp_path):
+    wt = _repo(tmp_path, _cell_text(["Fichier : nouveau/chemin.lean", "sorry : 0"]),
+               _cell_text(["x"]))
+    row = "| 1 | `Fichier : ancien/chemin.lean` | **absentes côté Rust** | sortie Python 1 |\n"
+    assert nbci.stale_declared_rows(_spec(row), wt / PY) == [
+        "cellule 1 : absent_rust : « Fichier : ancien/chemin.lean » est absent côté Python"]
+    # the gate agrees on ANY port, a perfect one included
+    same = _repo(tmp_path / "same", _cell_text(["Fichier : nouveau/chemin.lean", "sorry : 0"]),
+                 _cell_text(["Fichier : nouveau/chemin.lean", "sorry : 0"]))
+    assert nbci.build_conformance_entry(same, RS, PY, spec_body=_spec(row))["divergences"]
+
+
+@pytest.mark.parametrize("row", [_ROW_ABSENT, _ROW_RUSTONLY, _ROW_GAP_LINE_4, _ROW_PREFIX])
+def test_a_row_that_waits_for_the_port_is_not_stale(tmp_path, row):
+    """What depends on the Rust side is not judged before the port exists."""
+    wt = _repo(tmp_path, _cell_text(_COPIED_PY), _cell_text(["x"]))
+    assert nbci.stale_declared_rows(_spec(row), wt / PY) == []
+
+
+@pytest.mark.parametrize("row, want", [
+    ("| 1 | 2 lignes de chargement | **absentes côté Rust** | sortie Python 1 |\n",
+     "absent_rust : la ligne ne nomme aucun littéral entre backticks"),
+    ("| 1 | 1 ligne propre à Rust (`ligne commune 1`) | propres à Rust | sortie Rust |\n",
+     "rust_only : « ligne commune 1 » apparaît côté Python (1 ligne(s))"),
+])
+def test_a_row_without_a_literal_or_printed_by_the_twin_is_stale(tmp_path, row, want):
+    wt = _repo(tmp_path, _cell_text(["ligne commune 1", "ligne commune 2"]), _cell_text(["x"]))
+    assert nbci.stale_declared_rows(_spec(row), wt / PY) == [f"cellule 1 : {want}"]
+
+
+def test_stale_rows_of_a_cell_the_gate_does_not_measure_are_not_judged(tmp_path):
+    row = "| 1 | `jamais imprime` | **absentes côté Rust** | sortie Python 1 |\n"
+    wt = _repo(tmp_path, _cell_text(["<object at 0x7f3a2b1c4d50>"]), _cell_text(["x"]))
+    assert nbci.stale_declared_rows(_spec(row), wt / PY) == []
+    assert nbci.stale_declared_rows(None, wt / PY) == []
+
+
+# =============================================================================
+# 29/12, CoursIA#35258 (RL-03 c16): the spec waived « Using cuda device », the strict text went on
+# asking for the two « Wrapping the env … » lines, and the port wrote them out by hand.
+
+_SB3 = ["Using cuda device", "Wrapping the env with a `Monitor` wrapper", "Wrapping the env in a DummyVecEnv."]
+_ROW_CUDA = "| 1 | `Using cuda device` | **absentes côté Rust** | sortie Python 1 |\n"
+
+
+@pytest.mark.parametrize("spec", [None, _spec(_ROW_CUDA)], ids=["no-row", "row-for-one-line"])
+def test_no_port_is_asked_for_the_log_of_a_library(tmp_path, spec):
+    wt = _repo(tmp_path, _cell_text(_SB3 + ["pas : 5000"]), _cell_text(["pas : 5000"]))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#35258")
+    assert b["divergences"] == [] and [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]
+    assert "journal d'une bibliothèque Python, reconnu par le harnais" in b["spec_masked"][0]["reason"]
+    assert ("déclarées par la spec" in b["spec_masked"][0]["reason"]) is bool(spec)
+    _assert_checker_reads_back(wt, b)
+
+
+def test_a_port_that_copies_the_log_is_refused(tmp_path):
+    wt = _repo(tmp_path, _cell_text(_SB3 + ["pas : 5000"]), _cell_text(_SB3[1:] + ["pas : 5000"]))
+    found = nbci.conformance_divergences(wt / PY, wt / RS)
+    assert len(found) == 1 and "« Wrapping the env in a DummyVecEnv. » apparaît côté Rust" in found[0]["text"]
+
+
+def test_the_rest_of_the_cell_stays_strict(tmp_path):
+    wt = _repo(tmp_path, _cell_text(_SB3 + ["pas : 5000"]), _cell_text(["pas : 4000"]))
+    assert "5000" in nbci.conformance_divergences(wt / PY, wt / RS)[0]["text"]
+
+
+def test_a_cell_made_of_library_lines_alone_is_not_measured(tmp_path):
+    wt = _repo(tmp_path, _cell_text(_SB3), _cell_text(["politique entraînée"]))
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == [] and b["entry"]["measures"] == []
+    assert b["skipped"] == ["c1: journal d'une bibliothèque côté Python, non mesuré"]
+
+
+def test_a_cell_the_reconciliation_does_not_read_keeps_its_rows():
+    masked = [{"quantity": "le score", "tolerance": "non comparée", "compare": "sortie Python 1"}]
+    assert nbci.with_library_row("Using cpu device\nscore 3\n", masked) == masked
+    assert nbci.with_library_row("score 3\n", []) == []
+
+
+def test_the_name_of_a_python_type_is_not_asked_of_a_port(tmp_path):
+    wt = _repo(tmp_path, _cell_text(["action : 1", "type : <class 'int'>"]), _cell_text(["action : 1"]))
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == [] and [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]
+    _assert_checker_reads_back(wt, b)
+
+
+_LAKE = ["Lancement de `lake build Conway`...", "Build completed successfully (8804 jobs).", "SUCCESS : 0 sorry"]
+
+
+def test_the_journal_of_a_lake_build_is_not_asked_of_a_port(tmp_path):
+    wt = _repo(tmp_path, _cell_text(_LAKE), _cell_text(["2 fichiers Lean lus"]))
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == [] and b["entry"]["measures"] == []
+    assert b["skipped"] == ["c1: journal d'un `lake build` côté Python, que le port ne lance pas, non mesuré"]
+
+
+def test_a_spec_row_on_a_lake_cell_keeps_the_last_word(tmp_path):
+    row = "| 1 | `SUCCESS : 0 sorry` | **absentes côté Rust** | sortie Python 1 |\n"
+    wt = _repo(tmp_path, _cell_text(_LAKE), _cell_text(["2 fichiers Lean lus"]))
+    assert nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(row), spec_ref="#35258")["divergences"]

@@ -278,6 +278,24 @@ def test_one_round_that_approves(monkeypatch, tmp_path):
     assert calls["kernels"] == 1 and calls["stops"] == 1
 
 
+def test_what_the_gates_read_rides_with_the_round_it_did_not_open(monkeypatch, tmp_path):
+    """29/12, CoursIA#35257: ten ports out of twenty-one spoke of their own conformance check, the
+    harness had read it at the first build and told nobody. The reviser receives it with the
+    verifier's findings; the verifier is not told it said so, and an approval still ends the loop."""
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    rec = _rejected_rec()
+    rec["gates"] = [{"gate": "rust-reading", "ok": True, "detail": {
+        "measured": True, "advisory": True, "total": 1, "cells": [2],
+        "findings": [{"cell": 2, "rule": "parity-talk", "text": "cellule 2 : « comme en Python »"}]}}]
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert "relevé automatique (parity-talk) — cellule 2 : « comme en Python »" in calls["sk"][0]["prompt"]
+    (r,) = rec["revisions"]
+    assert (r["findings_in"], r["majors_in"], r["reading_in"]) == (2, 1, 1)
+    assert calls["verify"][0]["findings"] == FINDINGS and rec["verdict"] == "verify-approved"
+    assert len(calls["sk"]) == 1
+
+
 def test_two_rounds_chain_their_findings(monkeypatch, tmp_path):
     built = _nb(tmp_path)
     second = [{"cell": 1, "severity": "major", "detail": "toujours 0.5"}]
