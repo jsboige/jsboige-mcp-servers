@@ -143,6 +143,31 @@
  * paid once per session; the reply it bounds was up to 47 KB at each read. The first
  * draft (jsboige-mcp-servers PR #2211) asked for four parameters and +948.
  * FROZEN_TOTAL follows: 41 615 → 41 913 (+298).
+ *
+ * DELIBERATE LOWER — roo-extensions#5727, 2026-12-23: `messageEnd` moves from
+ * `.positive()` to `.min(1)` because `zodToJsonSchema(..., { target: 'openApi3' })`
+ * emitted the draft-04 boolean `exclusiveMinimum: true`, which the Anthropic API
+ * rejects — the whole `roosync_dashboard` tool was dropped from the session
+ * ("schema/properties/messageEnd/exclusiveMinimum must be number"). Now
+ * `{"type":"integer","minimum":1}`: inputSchema 5 165 → 5 141 (-24), everything else
+ * unchanged. FROZEN_TOTAL follows: 41 913 → 41 889 (-24).
+ *
+ * DELIBERATE RAISE — roo-extensions#5342 (bounded `inbox` read, messaging family),
+ * 2026-12-26, by the coordinator's GO of 2026-12-25 18:02Z: `roosync_messages` publishes
+ * one more read parameter, `maxChars` (same name and meaning as the dashboard family),
+ * with the truncation pointer stated in its description. Measured: description
+ * unchanged (260), inputSchema 2 989 → 3 177 (+188), properties 33 → 34. The schema is
+ * paid once per session; the reply it bounds was up to 98 KB of JSON on a default read
+ * and 424 KB on `deep:true` over 1 000 messages. FROZEN_TOTAL follows: 41 889 → 42 077
+ * (+188).
+ *
+ * DELIBERATE RAISE — roo-extensions#5844, 2026-12-27, by the coordinator's written
+ * checklist (ai-01, DM `ai01-web1-5844-default-source-20261227`): the default of
+ * `conversation_browser.source` moves from `roo` to `all`, and "the descriptor and
+ * docs/TOOL-CONTRACT-NOTES.md say the default". `source` carried no description; it
+ * now reads `[list] Default: all (roo + claude).` Measured: description unchanged
+ * (239), inputSchema 4 846 → 4 898 (+52: `,"description":"[list] Default: all (roo + claude)."`),
+ * properties unchanged (57). FROZEN_TOTAL follows: 42 077 → 42 129 (+52).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -163,26 +188,26 @@ interface FrozenCeilings {
  * except `roosync_dashboard`, raised for roo-extensions#5295 and #5342, the four lot-1 tools,
  * the four lot-2 tools, the two lot-3 tools, the three lot-4 tools, the four lot-5
  * tools and the six lot-6 tools lowered for roo-extensions#5341, and
- * `conversation_browser` raised for roo-extensions#5234 (see header).
+ * `conversation_browser` raised for roo-extensions#5234 and #5844 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
     claudish_traffic: { description: 393, inputSchema: 1273, properties: 6 },
     codebase_search: { description: 387, inputSchema: 668, properties: 5 },
-    conversation_browser: { description: 239, inputSchema: 4846, properties: 57 },
+    conversation_browser: { description: 239, inputSchema: 4898, properties: 57 },
     export_data: { description: 400, inputSchema: 1656, properties: 21 },
     read_vscode_logs: { description: 64, inputSchema: 359, properties: 3 },
     roosync_baseline: { description: 86, inputSchema: 1794, properties: 19 },
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5165, properties: 27 },
+    roosync_dashboard: { description: 321, inputSchema: 5141, properties: 27 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
     roosync_inventory: { description: 353, inputSchema: 1144, properties: 10 },
     roosync_mcp_management: { description: 177, inputSchema: 857, properties: 9 },
-    roosync_messages: { description: 260, inputSchema: 2989, properties: 33 },
+    roosync_messages: { description: 260, inputSchema: 3177, properties: 34 },
     roosync_search: { description: 173, inputSchema: 1356, properties: 15 },
     roosync_storage_management: { description: 208, inputSchema: 1049, properties: 9 },
 };
@@ -191,10 +216,11 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
  * the #5341 lot-1, lot-2, lot-3, lot-4, lot-5 and lot-6 lowerings, plus the #5234
- * raise of `conversation_browser` and the #5342 raise of `roosync_dashboard` (see
- * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
+ * raise of `conversation_browser`, the #5844 raise of `conversation_browser` and the #5342
+ * raise of `roosync_dashboard` (see header). Asserted with equality: re-derive it in
+ * the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 41_913;
+const FROZEN_TOTAL = 42_129;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
@@ -330,5 +356,30 @@ describe('drift guard — tools/list serves allToolDefinitions from this same so
         expect(source).toContain("import { allToolDefinitions } from './tool-definitions.js';");
         expect(source).toContain('server.setRequestHandler(ListToolsRequestSchema');
         expect(source).toContain('tools: allToolDefinitions');
+    });
+});
+
+describe('published schema — exclusiveMinimum must be a number (roo-extensions#5727)', () => {
+    it('no served inputSchema carries a boolean exclusiveMinimum', () => {
+        const offenders: string[] = [];
+        const walk = (node: unknown, path: string): void => {
+            if (Array.isArray(node)) {
+                node.forEach((child, i) => walk(child, `${path}[${i}]`));
+                return;
+            }
+            if (node && typeof node === 'object') {
+                for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+                    if (key === 'exclusiveMinimum' && typeof value !== 'number') {
+                        offenders.push(`${path}.exclusiveMinimum = ${JSON.stringify(value)}`);
+                    }
+                    walk(value, `${path}.${key}`);
+                }
+            }
+        };
+        for (const tool of allToolDefinitions) walk(tool.inputSchema, tool.name);
+        expect(
+            offenders,
+            'the Anthropic API rejects a non-numeric exclusiveMinimum and drops the whole tool from the session'
+        ).toEqual([]);
     });
 });

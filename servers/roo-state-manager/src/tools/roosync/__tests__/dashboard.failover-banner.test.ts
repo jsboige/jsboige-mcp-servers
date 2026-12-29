@@ -9,7 +9,73 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { stripFailoverNotice, stripLeadingPreamble, stripSummaryPreamble } from '../dashboard.js';
+import { stripFailoverNotice, stripLeadingPreamble, stripSummaryPreamble, stripTrailingSessionNotice } from '../dashboard.js';
+
+// Verbatim notice from workspace-claudish archive 2026-12-22T11-58-09.
+const SESSION_NOTICE = "[claudish] You are serving this session as Qwen prepaid (`qwen-token-plan@deepseek-v4.1-flash-1214`) — the 3rd fallback of the `sonnet` cascade, for this request only. The nominal Sonnet model did not serve this request (HTTP 429 on the nominal attempt). The 1st and 2nd fallbacks did not serve this request either. This substitution recorded no failure state; it says nothing about the availability of any model beyond this request. Capability is roughly equivalent to the nominal Sonnet model's.";
+
+describe('#5106 trailing session notice', () => {
+  it('removes the archived glued notice', () => {
+    expect(stripTrailingSessionNotice(`- Suite planifiée.${SESSION_NOTICE}`)).toBe('- Suite planifiée.');
+  });
+  it('removes the notice on its own line with trailing blanks', () => {
+    expect(stripTrailingSessionNotice(`Résumé\n${SESSION_NOTICE}\n\n`)).toBe('Résumé');
+  });
+  it('keeps a backtick quotation in the middle', () => {
+    const text = `Exemple : \`[claudish] You are serving this session as …\` puis la suite.`;
+    expect(stripTrailingSessionNotice(text)).toBe(text);
+  });
+  it('keeps a quoted notice at the end', () => {
+    const text = `Exemple : \`\`${SESSION_NOTICE}\`\``;
+    expect(stripTrailingSessionNotice(text)).toBe(text);
+  });
+  it('keeps ordinary following text and notice-free summaries byte for byte', () => {
+    for (const text of [`Résumé ${SESSION_NOTICE} Suite ordinaire.`, 'Résumé sans notice  \n']) {
+      expect(stripTrailingSessionNotice(text)).toBe(text);
+    }
+  });
+});
+
+// One fixture per ending of claudish `SERVING_NOTICE_SEGMENT` (packages/cli/src/fork/failover.ts),
+// shaped as `buildStreamNoticeText` / `buildWalkNoticeText` write them. The fourth ending
+// ("equivalent to the nominal X model's") is SESSION_NOTICE above.
+const SERVING_HEAD = '[claudish] You are serving this session as GLM-4.6 (`zai@glm-4.6`) — the 2nd fallback for the Sonnet role, because the nominal Sonnet model and Terra ahead of you are also temporarily exhausted. Remaining fallbacks: DeepSeek Flash. ';
+const SERVING_NOTICES: Array<[string, string]> = [
+  ['weaker than the nominal', `${SERVING_HEAD}Capability note: GLM-4.6 is weaker than the nominal Sonnet model; the inherited context may reflect the nominal's stronger output.`],
+  ['weaker than the nominal, typographic apostrophe', `${SERVING_HEAD}Capability note: GLM-4.6 is weaker than the nominal Sonnet model; the inherited context may reflect the nominal’s stronger output.`],
+  ['stronger than the nominal', `${SERVING_HEAD}Capability note: GLM-4.6 is stronger than the nominal Sonnet model.`],
+  ['roughly equivalent, armed cascade', `${SERVING_HEAD}Capability is roughly equivalent; continue the work as normal.`],
+  ['roughly equivalent to the nominal (walk)', SESSION_NOTICE],
+];
+
+describe('#5106 every ending of the serving notice', () => {
+  it.each(SERVING_NOTICES)('removes a glued notice: %s', (_name, notice) => {
+    expect(stripTrailingSessionNotice(`- Suite planifiée.${notice}`)).toBe('- Suite planifiée.');
+  });
+  it('keeps a notice the operator note follows', () => {
+    const text = `Corps.\n${SERVING_HEAD}Capability is roughly equivalent; continue the work as normal. Note opérateur.`;
+    expect(stripTrailingSessionNotice(text)).toBe(text);
+  });
+});
+
+describe('#5106 the status goes through stripFailoverNotice too', () => {
+  const STATUS_BODY = '## État\n\n- Siège sain.';
+  const BANNER = '**[claudish] Failover model active.**\n\n`sonnet` is being served by **Terra** (`cx@gpt-6.1-terra`) — the 1st fallback.\n\nThe nominal model is restored automatically as the cascade of budget substitutions clears.';
+
+  it('strips a serving notice glued to a status', () => {
+    expect(stripFailoverNotice(`${STATUS_BODY}${SESSION_NOTICE}`).content).toBe(STATUS_BODY);
+  });
+  it('strips both notices whichever comes last', () => {
+    expect(stripFailoverNotice(`${STATUS_BODY}${SESSION_NOTICE}\n\n${BANNER}`).content).toBe(STATUS_BODY);
+    expect(stripFailoverNotice(`${STATUS_BODY}\n\n${BANNER}\n\n${SESSION_NOTICE}`).content).toBe(STATUS_BODY);
+  });
+  it('is idempotent and leaves a quoted notice in prose alone', () => {
+    const once = stripFailoverNotice(`${STATUS_BODY}${SESSION_NOTICE}`).content;
+    expect(stripFailoverNotice(once).content).toBe(once);
+    const quoted = `- Exemple : \`\`${SESSION_NOTICE}\`\``;
+    expect(stripFailoverNotice(quoted).content).toBe(quoted);
+  });
+});
 
 const EM = '—'; // em dash, as the hub emits it
 

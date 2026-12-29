@@ -105,6 +105,20 @@ Clean up a conversation thread.
 
 Check/install LibreOffice for document conversion.
 
+#### `unit_tests_workflow(repo, path, functions?, ref?, model?, reviewer?, timeout?, test_dir?)`
+
+Write the missing unit tests of a Python file that has just been committed. A small
+self-hosted model writes them (`model`, a model entry of this configuration, default
+`frognano-4b`); execution decides what is kept. Each delivered test passes twice on
+the real code, in a sandbox without network, and fails on at least one modified
+version of the function. Nothing is written in the repository: the answer carries the
+file and where to put it. The tests that failed on the real code are read by the agent
+`reviewer` (default `analyst`); only those it does not set aside come back in
+`to_review`, where a defect of the function sometimes shows.
+
+Needs on the seat: Docker (the sandbox image is built at the first call). The harness
+is [`harness/unit_tests`](harness/unit_tests/README.md), standard library only.
+
 ### Deprecated Aliases (backward compat)
 
 These still work but delegate to `call_agent`:
@@ -137,9 +151,11 @@ Round 2: (deeper analysis building on Round 1)
 Agents: `optimist`, `devils-advocate`, `pragmatist`, `synthesizer-dt`
 Max rounds: 8
 
-### Background trio core (`sk_agent_trio.py`, roo-extensions#5436 — milestone 1)
+### Background trio (`sk_agent_trio.py`, roo-extensions#5436)
 
-A reusable agent core, not yet exposed as an MCP tool: `sk_agent_trio.TrioRunner`
+Use `trio_submit(task, writers, synthesizer, max_tokens, max_chars, corpus?, call_timeout_s?)` with three configured agent IDs and a synthesizer ID. It returns a job ID immediately; `trio_status(job_id)` reports progress and `trio_result(job_id)` returns the full trace when ready, or a typed error otherwise. Jobs and traces are held in memory and disappear on server restart; only the 20 most recently finished jobs are kept (an older one answers `unknown_job`, and running jobs are never evicted). `call_timeout_s` bounds each agent call (default 600 s). No live pilot should run before its pre-registration.
+
+The reusable `sk_agent_trio.TrioRunner`
 takes an adapter and a `TrioConfig` (3 writers, 1 synthesizer, an explicit
 `SynthesisBound(max_tokens, max_chars)`, optional corpus) and runs:
 
@@ -162,8 +178,8 @@ yields a typed error (`TrioError` payload in `errors`, `status: "error"`,
 (asyncio task), observed with `job.wait(timeout)` / `runner.status(job_id)`.
 `make_call_agent_adapter(sk_agent.call_agent)` is the production seam over the
 existing `call_agent` JSON envelope; `TrioRunner(..., trace_path=...)` writes
-the trace as LF JSON atomically. MCP tool wiring and `run_conversation`
-integration are the next step.
+the trace as LF JSON atomically. The MCP tools return the in-memory trace;
+`run_conversation` integration is not included.
 
 ## Configuration
 
@@ -261,6 +277,7 @@ current behaviour exactly (no ceiling change, global budget, sampling-only
 | `extra_body` | `{}` | Generic vLLM passthrough merged into the request `extra_body`. Model keys override sampling-derived keys (`top_k`/`min_p`/`repetition_penalty` — per-model is more specific than server-wide); `chat_template_kwargs` is deep-merged, so the code-injected `enable_thinking` keeps winning on its key without clobbering other keys. |
 | `default_headers` | `null` (= none) | #4740 — extra HTTP headers sent with every request to this model, passed to `AsyncOpenAI(default_headers=…)`. Used by the `nb-*` entries for the claudish lane/seat attribution (`{"x-claudish-lane": "nb-coder", "X-Claudish-Machine": "<seat>"}`, claudish#1055 g4 §2), without which the lane budget, stop and per-lane table stay inert. Names must be HTTP tokens and values strings without CR/LF; a malformed value leaves **that model** out of the pool (fail closed: no traffic without its declared attribution), the other models stay up. #5531 — a **thinking-off** model (`thinking: false`, the default) also gets `x-claudish-no-failover: 1` on its pooled client (claudish#1839): the nominal serves, or the hub refuses 429 `[No-failover refusal]` instead of failing over to a model that answers `end_turn` with 0 output tokens. An operator-declared header of the same name wins; the pin is not written into the config. |
 | `max_retries` | `null` (= 1) | #4849 — OpenAI client retry count for this model, passed to `AsyncOpenAI(max_retries=…)` (the shared `embeddings` endpoint accepts the same field). `0` disables the automatic replay: vLLM abandons the decode as soon as the client disconnects, so an identical retry restarts from zero under the same budget and load — it only doubles the wall time. Must be an int >= 0; a malformed value leaves **that model** out of the pool (fail closed), the other models stay up. |
+| `fallback_model` | `""` (= none) | #5531 — model id to replay the call on **once** when the hub refuses a pinned (`x-claudish-no-failover: 1`) request: HTTP 429 carrying `[No-failover refusal]`. The result names the substitution in `fallback_from` / `fallback_reason`, and `model_used` names the model that answered. Empty keeps today's behaviour (the 429 reaches the caller); an ordinary 429 without that marker never triggers it, nor does a model whose pin an operator header turned off. One replay only — no chaining. |
 
 Example — the notebook-auditor case: a local model under parallel load that
 bumps into the 300 s client budget, with a raised thinking budget:
@@ -577,7 +594,7 @@ Each agent has its own collection: `{prefix}-{collection}` (e.g., `sk-agent-anal
 
 `models[].base_url` and `mcps[].env` values may reference the sk-agent process environment as `${VAR}` (and, for MCP env only, `${VAR:-default}` — default used when `VAR` is unset or empty). The config entry still wins over the inherited environment for its key; only the placeholder is resolved. An unset `VAR` without default is passed through literally and logged as a warning. This is how one config file serves both the container and the host without publishing seat-specific endpoints (vllm#63, #4814).
 
-**Seat `.env` (#5673).** A `.env` file beside the config (`<directory of SK_AGENT_CONFIG>/.env`, never committed) is read at startup by `sk_agent_dotenv.py` — from `load_config()` (hence the server) and by `run_benchmark.py`, `sync_from_template.py` and the nb_coder driver. It fills **only** the variables absent from the process environment; an exported variable keeps priority (even when empty), and without a `.env` nothing changes. `python migrate_secrets_to_dotenv.py` moves the clear-text keys of a seat config into that `.env`: dry-run by default (names and counts only, never a value), `--apply` to write — models, `embeddings` and `qdrant` drop the literal `api_key` for an `api_key_env` variable, an MCP `env` secret becomes a `${VAR}` placeholder (a setting such as `PYTHONPATH` stays in its entry: the `.env` fills the whole process), identical values share one variable, and an existing `.env` entry holding another value stops the run without writing. `sync_from_template.py` keeps those bindings instead of writing the template's `YOUR_*` placeholders.
+**Seat `.env` (#5673).** A `.env` file beside the config (`<directory of SK_AGENT_CONFIG>/.env`, never committed) is read at startup by `sk_agent_dotenv.py` — from `load_config()` (hence the server) and by `run_benchmark.py`, `sync_from_template.py` and the nb_coder driver. It fills **only** the variables absent from the process environment; an exported variable keeps priority (even when empty), and without a `.env` nothing changes. A stale `.env` can therefore replace a working key: when a `.env` value differs from the plaintext `api_key` of a `models[]`, `embeddings` or `qdrant` entry naming it, the loader logs one warning per variable name, and `diagnostics` returns the same names in `dotenv_shadowed_keys` (names only, never a value) - check it before restarting a host. `python migrate_secrets_to_dotenv.py` moves the clear-text keys of a seat config into that `.env`: dry-run by default (names and counts only, never a value), `--apply` to write — models, `embeddings` and `qdrant` drop the literal `api_key` for an `api_key_env` variable, an MCP `env` secret becomes a `${VAR}` placeholder (a setting such as `PYTHONPATH` stays in its entry: the `.env` fills the whole process), identical values share one variable, and an existing `.env` entry holding another value stops the run without writing. `sync_from_template.py` keeps those bindings instead of writing the template's `YOUR_*` placeholders.
 
 ## Requirements
 

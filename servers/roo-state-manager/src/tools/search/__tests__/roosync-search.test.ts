@@ -279,6 +279,9 @@ describe('roosync_search', () => {
 			expect(first).toMatch(/SEMANTIC DEGRADED/i);
 			expect(first).toMatch(/text search/i);
 			expect(first).toMatch(/diagnose/i);
+			// #5823: the banner says what an empty text page means — not absence.
+			expect(first).toMatch(/NOT evidence of absence/);
+			expect(first).toMatch(/conversation_browser/);
 
 			// Block 1: structured payload stays parseable with #1496 metadata intact
 			const payload = JSON.parse(getTextContent(result, 1));

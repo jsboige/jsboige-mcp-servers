@@ -29,6 +29,7 @@ const {
     mockGetInboxStats,
     mockCleanupExpiredMessages,
     mockSendExpiryReminders,
+    mockGetSeatDaemonState,
 } = vi.hoisted(() => ({
     mockGetMessageManager: vi.fn(),
     mockGetLocalMachineId: vi.fn(() => 'myia-po-2025'),
@@ -41,6 +42,11 @@ const {
     mockGetInboxStats: vi.fn(),
     mockCleanupExpiredMessages: vi.fn(() => 0),
     mockSendExpiryReminders: vi.fn(() => 0),
+    mockGetSeatDaemonState: vi.fn((_daemon: string): string | undefined => undefined),
+}));
+
+vi.mock('../../../../src/services/seat-daemon-lock.js', () => ({
+    getSeatDaemonState: mockGetSeatDaemonState,
 }));
 
 vi.mock('../../../../src/services/MessageManager.js', () => ({
@@ -369,6 +375,21 @@ describe('roosync_manage', () => {
     });
 
     describe('action=stats', () => {
+        it('says a daemon is held by another process instead of never started', async () => {
+            mockGetInboxStats.mockResolvedValue({ total: 0, unread: 0, read: 0, by_priority: {}, by_sender: {} });
+            mockGetSeatDaemonState.mockImplementation((daemon: string) => daemon === 'auto-archive' ? 'collision' : 'owner');
+
+            const json = JSON.parse((await roosyncManage({ action: 'stats', format: 'json' })).content[0].text);
+            expect(json.rotation.running).toBe(false);
+            expect(json.rotation_seat_state).toBe('collision');
+            expect(json.channel_reconcile_seat_state).toBe('owner');
+
+            const markdown = (await roosyncManage({ action: 'stats' })).content[0].text;
+            expect(markdown).toContain('Rotation : tenue par un autre process de ce siège');
+            expect(markdown).not.toContain('Reconcile PG : tenu par un autre process');
+            mockGetSeatDaemonState.mockReset();
+        });
+
         it('returns inbox statistics', async () => {
             mockGetInboxStats.mockResolvedValue({
                 total: 15, unread: 3, read: 12,
@@ -444,7 +465,9 @@ describe('roosync_manage', () => {
             const parsed = JSON.parse(result.content[0].text);
             expect(parsed.pool_files).toEqual({ total: 0, d0_7: 0, d7_30: 0, d30_90: 0, d90_plus: 0, undated: 0 });
             expect(parsed.rotation).toEqual({ running: false, config: null, lastRun: null });
+            expect(parsed.rotation_seat_state).toBeNull();
             expect(parsed.channel_reconcile).toEqual({ running: false, config: null, lastRun: null });
+            expect(parsed.channel_reconcile_seat_state).toBeNull();
         });
     });
 

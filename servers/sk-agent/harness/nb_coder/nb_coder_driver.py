@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Copied verbatim from jsboige/vllm @ 7a09e1caec22441d9402ab25a222206c8905bfe1
+# Copied from jsboige/vllm @ 7a09e1caec22441d9402ab25a222206c8905bfe1; verbatim until
+# jsboige-mcp-servers#2509 (28/12) changed the GitHub transport below (gh, GhOutput,
+# GhTimeout, github_transport_failed) -- no longer a verbatim copy since.
 # original path: myia_vllm/scripts/adoption/nb_coder/nb_coder_driver.py
 # Source of truth is THIS tree since the 22/11 cutover (#4781): fix bugs here. The
 # jsboige/vllm copy is frozen at the SHA above: never re-copy it over this tree.
@@ -174,24 +176,135 @@ def normalize_sources(nb_path: Path) -> int:
     return n
 
 
-def _gh_once(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
+class GhOutput(str):
+    """One `gh` answer: the text callers read, and the error stream kept apart.
+
+    Measured 28/12 on gh 2.91.0: an HTTP refusal prints the body GitHub chose on stdout
+    and gh's own line on stderr (`gh: Not Found (HTTP 404)`); a transport failure prints
+    on stderr alone. The body can quote anything -- "no such host" included -- so the
+    value alone cannot say how the call ended. `err` is stderr, the part gh writes
+    itself."""
+    err: str = ""
+
+    def __new__(cls, body: str, err: str = "") -> "GhOutput":
+        out = super().__new__(cls, body)
+        out.err = err or ""
+        return out
+
+
+class GhTimeout(subprocess.TimeoutExpired):
+    """`gh` outlived its budget. Still a TimeoutExpired: every catcher of that class
+    (claim guard, token mint, worktree) keeps its own handling.
+
+    The request may have reached GitHub and only its answer be late, so nothing replays
+    a call that ended here: a write sent twice is what the transport retry exists to
+    prevent. The main handler names it (GITHUB_TIMEOUT_VERDICT)."""
+
+    def __init__(self, args: list[str], timeout: float | None):
+        super().__init__(["gh", *args], timeout)
+        # two leading words only (`api repos/<owner>/<repo>/pulls`, `pr list`): the rest
+        # of a write's command line is a title, a body file, a head -- not for a trace.
+        self.call = " ".join(str(a) for a in args[:2])
+
+
+# A `gh` call outlived its budget (ms#2509 review, 28/12). A named deferral: the
+# scheduler waits the ordinary backoff with the claim kept. It used to surface as
+# `crashed:TimeoutExpired` -- a run failure that released the claim and the worktree of
+# a grain nothing had judged. Same name in nb_coder_scheduler.py, which lists it in
+# DEFERRED_VERDICT_PREFIXES.
+GITHUB_TIMEOUT_VERDICT = "deferred-by-github-timeout"
+
+
+def _gh_once(args: list[str], token: str | None = None,
+             timeout: int = 60) -> tuple[int, GhOutput]:
     env = {**os.environ}
     if token:
         env["GH_TOKEN"] = token
-    p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, env=env)
-    return p.returncode, (p.stdout or p.stderr).strip()
+    try:
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise GhTimeout(args, timeout) from exc
+    err = (p.stderr or "").strip()
+    return p.returncode, GhOutput((p.stdout or p.stderr).strip(), err)
 
 
 def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
     """REST-only GitHub calls (GraphQL bucket is fleet-shared).
 
     Once the run holds a paid build (`arm_github_wait`), a drained bucket is waited out and
-    the call repeated: GitHub refused it before doing anything, so a write is safe too."""
+    the call repeated: GitHub refused it before doing anything, so a write is safe too.
+
+    A transport that died BEFORE the request reached GitHub is repeated too (28/12:
+    `gh api repos/jsboige/CoursIA/pulls` died on "net/http: TLS handshake timeout" and
+    the grain ended `pr-create-failed` on a build the critic had approved and pushed).
+    Only the failures that send nothing are replayed: the handshake and the dial never
+    reached the server, so a write cannot be duplicated by the retry. How the call ended
+    is read on stderr alone (GhOutput). A call that outlives its budget raises GhTimeout
+    and is never repeated here."""
     rc, out = _gh_once(args, token, timeout)
+    for attempt in range(1, GH_TRANSPORT_RETRIES + 1):
+        if rc == 0 or not github_transport_failed(out):
+            break
+        print(f"[nb_coder] GitHub transport failed ({out[:120]}), "
+              f"retrying {attempt}/{GH_TRANSPORT_RETRIES}", file=sys.stderr, flush=True)
+        time.sleep(GH_TRANSPORT_RETRY_S * attempt)
+        rc, out = _gh_once(args, token, timeout)
     while rc != 0 and github_rate_limited(out) and wait_github_refill(out, token):
         rc, out = _gh_once(args, token, timeout)
     return rc, out
+
+
+# A transport that failed BEFORE the request reached GitHub: nothing was written, so the
+# call can be repeated without risk of a duplicate. Measured 28/12 on po-2025: a PR
+# creation died on "net/http: TLS handshake timeout" (the TLS handshake with
+# api.github.com, 120 s of timeout) and the run ended `pr-create-failed` -- the build was
+# approved, sealed and pushed, and the delivery was lost to the network.
+#
+# Only failures that send NOTHING are listed. "connection reset by peer" and "EOF" are
+# NOT: they can arrive after the server read the request, and replaying those could
+# create the same PR twice.
+#
+# What gh 2.91.0 prints on this seat (po-2025, Windows; measured 28/12, stdout empty and
+# rc=1 each time):
+#   * a stalled TLS handshake (10 s): `net/http: TLS handshake timeout` -- the incident;
+#   * a refused dial: `dial tcp 127.0.0.1:9: connectex: No connection could be made
+#     because the target machine actively refused it.` -- Windows says "actively
+#     refused", the Unix wording is "connect: connection refused";
+#   * a name that does not resolve: `error connecting to <host>` then `check your internet
+#     connection or https://githubstatus.com` (gh internal/ghcmd/cmd.go printError, on a
+#     *net.DNSError: the name never resolved, so no connection was opened). The raw
+#     "no such host" text is what an older gh printed.
+# The first pattern set (ms#2509) matched the Go-level wording of the last two only.
+_GH_TRANSPORT_RE = re.compile(
+    r"TLS handshake timeout|dial tcp .*(i/o timeout|timeout)|"
+    r"no such host|connection refused|actively refused|"
+    r"error connecting to \S+\s+check your internet connection or ",
+    re.I)
+GH_TRANSPORT_RETRIES = 3
+GH_TRANSPORT_RETRY_S = 5
+
+# An answer that carries an HTTP status comes from a server (GitHub's, a proxy's): the
+# request reached one. Never replayed, whatever else the text says.
+_GH_HTTP_STATUS_RE = re.compile(
+    r"\(HTTP \d{3}\)|HTTP/\d(?:\.\d)? \d{3}\b|\bHTTP [1-5]\d{2}\b|"
+    r"[\"']?status[\"']?\s*[:=]\s*[\"']?[1-5]\d{2}",
+    re.I)
+
+
+def github_transport_failed(text: str) -> bool:
+    """True when the call died before GitHub saw it: replaying it is safe, writes included.
+
+    A GhOutput is judged on its stderr alone: its stdout is whatever came back, and a
+    refusal body that quotes a network failure is still an answer (ms#2509 review). A
+    plain str -- the text without its stream -- is refused as soon as it carries an HTTP
+    status."""
+    how = getattr(text, "err", None)
+    if how is not None:
+        text = how
+    if _GH_HTTP_STATUS_RE.search(text or ""):
+        return False
+    return bool(_GH_TRANSPORT_RE.search(text or ""))
 
 
 # GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
@@ -1738,7 +1851,10 @@ def series_canonical_meta(repo: Path, rel: str) -> dict:
         try:
             meta = json.loads(sib.read_text(encoding="utf-8")).get("metadata", {})
             if meta.get("kernelspec") or meta.get("language_info"):
-                return meta
+                # Only these two, as --meta-from and meta_for_kernel do: the rest of a
+                # sibling's metadata is its own, its stable `coursia.id` first. Copied, the
+                # id step found one "already carried" and the port shipped its sibling's.
+                return {k: meta[k] for k in ("kernelspec", "language_info") if k in meta}
         except Exception:
             continue
     return {}
@@ -2085,6 +2201,28 @@ def atem_answer(text: str) -> dict | None:
     return None
 
 
+_SURPLUS_CLOSERS_RE = re.compile(r"[\s\]\}]*\Z")
+
+
+def _cells_before_surplus_closers(s: str) -> dict | None:
+    """The `{"cells": [...]}` object opening `s` when only closing brackets follow it, else None.
+
+    Measured 25/12 on CoursIA#34725 (SERRE-26): the stage-2 build closed its answer object,
+    then wrote `]}`, and its format repair did the same. Dropping closers loses nothing; any
+    other trailing text keeps the answer refused."""
+    decoder = json.JSONDecoder(strict=False)
+    for text in (s, _escape_lone_backslashes(s)):
+        try:
+            obj, end = decoder.raw_decode(text)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(obj, dict) and _cell_list(obj.get("cells"))
+                and _SURPLUS_CLOSERS_RE.match(text, end)):
+            return obj
+        return None
+    return None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -2121,7 +2259,8 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
         obj = atem_answer(text)
         return (obj, "") if obj is not None else (None, ATEM_CALL_ERROR)
     err = ""
-    for cand in _json_candidates(text):
+    cands = _json_candidates(text)
+    for cand in cands:
         try:
             obj = _loads_answer(cand)
         except json.JSONDecodeError as exc:
@@ -2131,6 +2270,11 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
                        f"près de : {cand[lo:exc.pos + 80]!r}")
             continue
         if isinstance(obj, dict):
+            return obj, ""
+    # Only once no candidate decodes as written.
+    for cand in cands:
+        obj = _cells_before_surplus_closers(cand)
+        if obj is not None:
             return obj, ""
     return None, err or "aucun objet JSON dans la réponse"
 
@@ -3220,7 +3364,50 @@ PORT_CONTENT_RULES = (
     "d'affichage vide, `new PlotSvg(...);` posé en instruction (le point-virgule n'affiche "
     "rien : `display(...)`), un formateur sans `SetPreferredMimeTypesFor`, ou la seule "
     "longueur du SVG imprimée avec l'excuse « formateur non disponible ». Le formateur est "
-    "disponible dans tout noyau C# du dépôt.\n")
+    "disponible dans tout noyau C# du dépôt.\n"
+    # 27/12, CoursIA lot 29 (#34983, #34985): two C# ports wrote one `<rect>` per mesh of a
+    # decision-boundary grid -- 11.6 Mo executed each, 10.2 Mo and 10.1 Mo of it SVG, 115 221
+    # and 120 032 `<rect>` -- for figures their Python twin draws in notebooks of 0.9 Mo and
+    # 0.6 Mo. Merged, one class is one `<path>`: MLC-07 re-executed the same day with its runs
+    # merged and the grid of the source (300 x 300) weighs 688 495 bytes instead of 12 157 197,
+    # text outputs identical. That first merge closed each run after one H and one V
+    # (`M x0 y H x1 V y' Z`): a triangle, half of every run painted, the background hatched with
+    # white. The repo's coordinator read it on the rendered figure; the size gate and a structure
+    # measure that took each run's bounding box for its area had passed it. The same review found
+    # the three-panel figures drawing 470-wide panels at a 450 step in a 1 350 image, the third
+    # cut by 70 px. Comparing the rendered figures with the source's own then found no axis
+    # graduated at all. Final MLC-07 (#35034): 777 955 bytes, 16 `<path>` of 9 469 runs closed
+    # on four sides, 8 panels painted whole, every axis graduated as matplotlib's AutoLocator
+    # graduates it. `figure-geometry` (C#) and `rust-figures` (Rust) read subpaths as polygons
+    # and shapes against the image now; `notebook-size` stops a build that weighs too much.
+    "- GRILLE : une figure à fond de grille (frontière de décision, carte de prédictions, "
+    "carte de chaleur) se dessine en FONDANT les mailles : sur chaque ligne, les mailles "
+    "voisines de même classe (même couleur) forment UN rectangle, et tous les rectangles "
+    "d'une classe sont écrits dans UN seul `<path fill=\"…\" fill-opacity=\"…\" "
+    "shape-rendering=\"crispEdges\" d=\"M{x0} {y}H{x1}V{y'}H{x0}Z M…\"/>` (un seul élément par "
+    "classe, son `d` est la concaténation des rectangles de la classe). Chaque rectangle est "
+    "fermé par ses QUATRE côtés, `M x0 y H x1 V y' H x0 Z` : refermé après un seul H et un "
+    "seul V (`M x0 y H x1 V y' Z`), le sous-tracé se referme en diagonale, c'est un triangle "
+    "-- le fond est peint à moitié, hachuré de blanc (mesuré 27/12 : chaque panneau peint "
+    "89 300 px² sur 178 600). Les panneaux tiennent dans l'image : marge + n × largeur + "
+    "(n − 1) × écart + marge = largeur de l'image (mesuré 27/12 : trois panneaux de 470 au "
+    "pas de 450 dans 1 350, le troisième coupé de 70 px). Les axes se lisent comme ceux de "
+    "la source : chaque axe porte ses graduations chiffrées (le même pas qu'elle, sinon le "
+    "plus petit pas de 1, 2, 2,5 ou 5 fois une puissance de 10 qui laisse au plus 9 "
+    "intervalles) et son nom ; une figure aux axes nus n'est pas la jumelle de la sienne "
+    "(mesuré 27/12 : les sept figures d'un portage avaient des axes sans graduation, la "
+    "source graduait les siennes). Le nom de l'axe vertical, tourné, reste à 15 px au moins "
+    "du bord gauche de l'image (mesuré 27/12 : « x2 » posé à 8 px du bord le touche au "
+    "rendu). JAMAIS un `<rect>` "
+    "par maille (mesuré 27/12, lot C# 29 : deux carnets de 11,6 Mo, dont plus de 10 Mo de "
+    "SVG et 115 000 à 120 000 éléments `<rect>`, pour quatre et deux figures ; le premier "
+    "réécrit avec cette fusion, grille de la source, pèse 0,66 Mo, sorties texte "
+    "identiques). La grille "
+    "garde la résolution de la source (`np.linspace(…, 300)`, `np.meshgrid(…)`) : baisser "
+    "la résolution pour gagner de la place change la figure. La porte `notebook-size` "
+    "arrête un carnet exécuté plus lourd que 2 Mo (ou que le double de son jumeau "
+    "Python) ; la porte `figure-geometry` un fond peint à moitié ou une forme qui dépasse "
+    "l'image.\n")
 
 
 # The shared port doctrine stays, minus its copied-output comparison instructions and
@@ -7648,6 +7835,15 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
 
 PM_READ_TIMEOUT_S = 300
 
+# A kernel start is the one papermill call the driver must not cap on its own: the
+# server's budget for it is the kernel's own `kernel_start_timeout` (600 s on this seat)
+# plus its transport margin, so the client's flat 300 s expired while the server was
+# still starting the kernel. The transport then died and the whole grain ended
+# `crashed:ExceptionGroup: ... I/O operation on closed pipe` (28/12, 09:30Z, po-2025:
+# SL-09, and the four grains of the 07:28Z cohort). The client's cap has to sit above
+# the server's budget, or the client always gives up first.
+KERNEL_START_READ_TIMEOUT_S = 900
+
 
 def pm_read_timeout_s(payload: dict) -> int:
     """The client waits past the server's own budget: for one cell, the MCP's transport
@@ -7660,10 +7856,12 @@ def pm_read_timeout_s(payload: dict) -> int:
     return max(PM_READ_TIMEOUT_S, asked + 60)
 
 
-async def pm_call(session: ClientSession, tool: str, payload: dict) -> dict:
+async def pm_call(session: ClientSession, tool: str, payload: dict,
+                  read_timeout_s: int | None = None) -> dict:
     try:
         res = await session.call_tool(tool, payload,
-                                      read_timeout_seconds=timedelta(seconds=pm_read_timeout_s(payload)))
+                                      read_timeout_seconds=timedelta(
+                                          seconds=read_timeout_s or pm_read_timeout_s(payload)))
         raw = "\n".join(getattr(c, "text", "") for c in res.content)
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
@@ -7877,7 +8075,8 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
         return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
-        r = await pm_call(pm, "manage_kernel", payload)
+        r = await pm_call(pm, "manage_kernel", payload,
+                          read_timeout_s=KERNEL_START_READ_TIMEOUT_S)
         kid = r.get("kernel_id")
         if kid:
             if attempt > 1:
@@ -8134,7 +8333,13 @@ def is_nontext_mime(mime) -> bool:
 
 def nontext_payloads(cell: dict) -> list[tuple[str, str]]:
     """`(mime, payload-as-text)` of every non-text payload of a cell's outputs — a figure, a
-    PDF — in output order, each output's mimes sorted: the order every consumer shares."""
+    PDF — in output order, each output's mimes sorted: the order every consumer shares.
+
+    Only a TEXT payload is a blob to fingerprint. An ipywidgets view is a JSON OBJECT under a
+    non-text mime (`application/vnd.jupyter.widget-view+json`: a model_id, random per run):
+    `_text` let the dict through and `nontext_marker`'s `.encode()` killed the whole 2-build
+    stage of App-19-WFC (CoursIA#35241, 28/12, AttributeError: 'dict' object has no attribute
+    'encode'). A non-str payload is skipped, never hashed: a random model_id is no figure."""
     rows: list[tuple[str, str]] = []
     for o in cell.get("outputs") or []:
         if not isinstance(o, dict) or o.get("output_type") == "stream":
@@ -8143,7 +8348,7 @@ def nontext_payloads(cell: dict) -> list[tuple[str, str]]:
         for mime in (sorted(data) if isinstance(data, dict) else []):
             if is_nontext_mime(mime):
                 blob = _text(data.get(mime))
-                if blob:
+                if isinstance(blob, str) and blob:
                     rows.append((mime, blob))
     return rows
 
@@ -8376,6 +8581,33 @@ def split_gates(gates: list) -> tuple[list[str], list[str]]:
     passed = [g for g in gates if isinstance(g, dict) and g.get("ok")]
     return ([g["gate"] for g in passed if measured(g)],
             [g["gate"] for g in passed if not measured(g)])
+
+
+def advisory_gate_lines(gates: list) -> list[str]:
+    """The markdown lines that PUBLISH the findings of the gates which measure without
+    blocking (the C# parity talk, 24/12). A consultative gate keeps ok: True, so without
+    this the PR body would claim it "OK" and the motif would vanish from the report."""
+    lines = []
+    for g in gates or []:
+        if not isinstance(g, dict):
+            continue
+        d = g.get("detail")
+        if not isinstance(d, dict) or not d.get("advisory"):
+            continue
+        found = d.get("findings") or []
+        if not found:
+            continue
+        lines.append(f"- **Constat consultatif** (`{g.get('gate')}`, non bloquant) : "
+                     f"{len(found)} occurrence(s) — "
+                     + " ; ".join(f"cellule {f.get('cell')} : {(f.get('text') or '').strip()[:120]}"
+                                  for f in found[:6]))
+    return lines
+
+
+def advisory_gate_block(gates: list) -> str:
+    """The same publication, as one block ready to be concatenated into a PR body."""
+    lines = advisory_gate_lines(gates)
+    return ("\n".join(lines) + "\n") if lines else ""
 
 
 def uncommented_code_gate(repo: Path, built_nb: Path) -> dict:
@@ -8844,6 +9076,216 @@ def unmeasured_output_hits(built_cells: list, src_cells: list) -> list[tuple[int
             and not (i < len(src_cells) and _unmeasured_line(src_cells[i]))]
 
 
+# 27/12, CoursIA lot 29 (#34983, #34985): two C# ports wrote one `<rect>` per mesh of a
+# decision-boundary grid -- 11.6 Mo executed each (12 157 197 and 12 120 637 bytes), 10.2 Mo
+# and 10.1 Mo of it SVG, 115 221 and 120 032 `<rect>` -- for figures their Python twin
+# draws in notebooks of 0.9 Mo and 0.6 Mo. Measured the same day on CoursIA main
+# (dd42ca5e42c5, 3 066 notebooks): no Rust notebook exceeds 0.77 Mo (426), and 7 of 731 C#
+# notebooks exceed 2 Mo (2.7 to 5.9 Mo) beside Python twins of 0.14 to 0.65 Mo. The ceiling
+# is 2 Mo; it follows a twin that is itself heavier (raster images in its outputs), so a
+# faithful port of a heavy twin is not refused. MLC-07 re-executed the same day with its grid
+# runs merged (one `<path>` per class, grid of the source): 12 157 197 -> 688 495 bytes.
+NOTEBOOK_SIZE_MAX_BYTES = 2 * 1024 * 1024
+NOTEBOOK_SIZE_TWIN_FACTOR = 2
+# From this many `<rect>` in one cell a grid background is what weighs: the finding then
+# says so. Measured on lot 29: the grids hold 7 203 to 80 002 per cell; the axes and frames
+# of the same notebooks 2 to 17.
+_GRID_RECT_MIN = 500
+# A code cell is named in the finding from this weight of outputs on (measured on lot 29:
+# the grids 1294 Ko to 6838 Ko of SVG, a stream line a few bytes).
+_SIZE_CELL_MIN_BYTES = 16 * 1024
+
+
+def _svg_text(out: dict) -> str:
+    data = out.get("data") if isinstance(out, dict) else None
+    if not isinstance(data, dict):
+        return ""
+    svg = data.get("image/svg+xml")
+    return _text(svg) if isinstance(svg, (str, list)) else ""
+
+
+def notebook_size_gate(src_nb: Path, built_nb: Path) -> dict:
+    """`notebook-size`: an executed port does not weigh more than max(2 Mo, 2 x its Python
+    twin). Judged on the file the kernel wrote. When it fails, one finding per heaviest CODE
+    cell, saying how much of it is SVG and how many `<rect>` it holds: the idiom measured on
+    lot 29 is named in the remedy (`_GATE_FIX_TEXT`), never guessed from the count alone.
+
+    Never an empty finding list while cells can be named. When the cells hold a quarter of
+    the file at least beside the outputs of their code (a huge source, a piece of data
+    written into a cell, an attachment), the cells that weigh there are named whatever
+    their type, and the finding says that the weight is not in the outputs -- the remedy
+    of the outputs does not reach it. A file whose cells do not carry its weight says so
+    (`note`)."""
+    size = built_nb.stat().st_size
+    twin = src_nb.stat().st_size if src_nb.is_file() else 0
+    limit = max(NOTEBOOK_SIZE_MAX_BYTES, NOTEBOOK_SIZE_TWIN_FACTOR * twin)
+    detail = {"measured": True, "bytes": size, "limit": limit, "twin_bytes": twin,
+              "cells": [], "findings": []}
+    if size > limit:
+        try:
+            nb = json.loads(built_nb.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            nb = {}
+        heavy = []
+        for i, c in enumerate((nb or {}).get("cells") or []):
+            if not isinstance(c, dict):
+                continue
+            whole = len(json.dumps(c, ensure_ascii=False).encode("utf-8"))
+            if c.get("cell_type") != "code":
+                heavy.append({"cell": i, "type": str(c.get("cell_type")), "bytes": 0, "whole": whole,
+                              "svg_bytes": 0, "rects": 0})
+                continue
+            outs = c.get("outputs") or []
+            svg = "".join(_svg_text(o) for o in outs if isinstance(o, dict))
+            heavy.append({"cell": i, "type": "code",
+                          "bytes": len(json.dumps(outs, ensure_ascii=False).encode("utf-8")),
+                          "whole": whole, "svg_bytes": len(svg.encode("utf-8")),
+                          "rects": svg.count("<rect")})
+        weighed = sorted((h for h in heavy if h["bytes"]), key=lambda h: (-h["bytes"], h["cell"]))
+        # A cell of a few bytes of output is not where the weight is acted on: named from
+        # _SIZE_CELL_MIN_BYTES on, the heaviest first; never an empty finding list.
+        named = ([h for h in weighed if h["bytes"] >= _SIZE_CELL_MIN_BYTES][:REPO_GUARD_FINDINGS_MAX]
+                 or weighed[:1])
+        for h in heavy:
+            h["beside"] = h["whole"] - h["bytes"]
+        # what the cells hold beside the outputs of their code: their source, a piece of
+        # data written into them, attachments. Named when they hold a quarter of the file
+        # at least (a long source beside a heavy figure is not where the weight is), each
+        # cell when that is where its own weight is; the least output of a code cell is
+        # then not named for it (it says nothing of the weight).
+        beside = [h for h in heavy if h["beside"] >= _SIZE_CELL_MIN_BYTES and h["beside"] > h["bytes"]]
+        if 4 * sum(h["beside"] for h in beside) < size:
+            beside = []
+        beside.sort(key=lambda h: (-h["beside"], h["cell"]))
+        if beside and (not named or beside[0]["beside"] > named[0]["bytes"]):
+            named = [h for h in named if h["bytes"] >= _SIZE_CELL_MIN_BYTES]
+        named = (named + [h for h in beside if h not in named])[:REPO_GUARD_FINDINGS_MAX]
+        detail["cells"] = [h["cell"] for h in named]
+        detail["findings"] = [{"cell": h["cell"], "text": _size_cell_text_elsewhere(h) if h in beside
+                               else _size_cell_text(h)} for h in named]
+        if not named or 2 * sum(h["whole"] for h in heavy) < size:
+            detail["note"] = (f"les cellules du carnet exécuté pèsent "
+                              f"{sum(h['whole'] for h in heavy) // 1024} Ko ensemble pour un "
+                              f"fichier de {size // 1024} Ko : le poids est hors des cellules "
+                              f"(métadonnées du carnet)")
+    return {"gate": "notebook-size", "ok": size <= limit, "detail": detail}
+
+
+def _size_cell_text_elsewhere(h: dict) -> str:
+    text = f"cellule {h['cell']} ({h['type']}) : {h['whole'] // 1024} Ko dans la cellule"
+    if h["type"] == "code":
+        text += f", dont {h['bytes'] // 1024} Ko de sorties"
+    return text + (" : le poids est dans la source de la cellule ou dans une pièce jointe, "
+                   "pas dans les sorties")
+
+
+def _size_cell_text(h: dict) -> str:
+    text = f"cellule {h['cell']} : {h['bytes'] // 1024} Ko de sorties"
+    if h["svg_bytes"] >= 1024:
+        text += f", dont {h['svg_bytes'] // 1024} Ko de SVG"
+    if h["rects"]:
+        text += f", {h['rects']} éléments `<rect>`"
+    if h["rects"] >= _GRID_RECT_MIN:
+        text += " : un fond de grille écrit maille par maille pèse ce poids là"
+    return text
+
+
+# 27/12, CoursIA lot 29 (#34984, MLC-04b): the port pinned the culture in its first cell
+# with `CultureInfo.CurrentCulture` / `CurrentUICulture` and printed its computed values with
+# a decimal comma where its Python twin prints them with a point -- the independent verifier
+# rejected it. Replayed with this gate on the refused build (27/12): 46 values at the comma,
+# 38 of them printed by the twin at the point, in 6 cells out of 15 compared. The two other
+# builds of the lot pin `CultureInfo.DefaultThreadCurrentCulture` / `DefaultThreadCurrentUICulture`
+# and print their computed values at the point (60 and 11, read the same day on the executed
+# files); one notebook against two, the cause is not measured apart.
+# A number of the port at the comma whose digits the twin prints at the point, in the SAME
+# cell, is the culture of the thread; anything else at a comma is prose and is not judged.
+# A number is judged wherever it stands, before a point of prose as before a space (« La
+# moyenne vaut 3,14. »). A number grouped by thousands is compared digit to digit without
+# its separator: `1 234,56` (the space narrow or not) and `1.234,56` on the port's side,
+# `1 234.56` and `1,234.56` on the twin's. A comma that separates thousands (`1,234.56`,
+# `1,000 000`) is not a decimal comma. Review of 27/12 on ms#2484: the first pattern,
+# closed by `(?![\d.,])`, let a number followed by a point escape.
+_GROUP_SEP = " \u00a0\u202f"      # space, no-break space, narrow no-break space
+_COMMA_NUMBER_RE = re.compile(
+    rf"(?<![\d.,])(?:\d{{1,3}}(?:[{_GROUP_SEP}.]\d{{3}})+|\d+),\d+(?!\d|[.,]\d)")
+_POINT_NUMBER_RE = re.compile(
+    rf"(?<![\d.,])(?:\d{{1,3}}(?:[{_GROUP_SEP},]\d{{3}})+\.\d+|\d+\.\d+)(?!\d|[.,]\d)")
+_CULTURE_MAX_SHOWN = 3
+
+
+def _at_point(token: str, decimal: str, groups: str) -> str:
+    """A number read on either side, without its thousands separators: the same digits and
+    the same decimal part, to be compared."""
+    head, dec = token.rsplit(decimal, 1)
+    return re.sub(rf"[{groups}]", "", head) + "." + dec
+
+
+def _printed_text(c: dict) -> str:
+    """What a code cell PRINTS (stdout and results); stderr is left out -- it carries the
+    compiler warnings, whose coordinates are not numbers of the notebook."""
+    parts = []
+    for o in c.get("outputs") or []:
+        if not isinstance(o, dict):
+            continue
+        if o.get("output_type") == "stream" and o.get("name") != "stderr":
+            parts.append(_text(o.get("text")))
+        elif o.get("output_type") == "execute_result":
+            parts.append(_text((o.get("data") or {}).get("text/plain")))
+    return "\n".join(parts)
+
+
+def culture_decimal_gate(src_nb: Path, built_nb: Path) -> dict:
+    """`culture-decimal`: a number the port prints with a decimal comma where its Python
+    twin prints the same digits with a point, in the same cell. Judged on the file the
+    kernel wrote. A cell of the port is paired with the cell of the SAME INDEX of its twin:
+    true of every port that passes before the verifier, which compares cells one by one.
+    A cell is compared when the twin's is a code cell that prints text; a port whose cells
+    are not aligned with its twin's, or whose twin was never executed, compares nothing --
+    `measured` is then False: nothing compared is not an agreement (never a finding
+    either)."""
+    src_cells, built_cells = _cells(src_nb), _cells(built_nb)
+    hits = []
+    compared = 0
+    for i, c in enumerate(built_cells):
+        if not isinstance(c, dict) or c.get("cell_type") != "code" or i >= len(src_cells):
+            continue
+        twin_cell = src_cells[i]
+        twin_text = (_printed_text(twin_cell)
+                     if isinstance(twin_cell, dict) and twin_cell.get("cell_type") == "code" else "")
+        if not twin_text:
+            continue
+        compared += 1
+        printed = _printed_text(c)
+        commas = list(dict.fromkeys(m.group(0) for m in _COMMA_NUMBER_RE.finditer(printed)))
+        if not commas:
+            continue
+        twin = {_at_point(m.group(0), ".", f"{_GROUP_SEP},")
+                for m in _POINT_NUMBER_RE.finditer(twin_text)}
+        bad = [(x, _at_point(x, ",", f"{_GROUP_SEP}.")) for x in commas]
+        bad = [(x, y) for x, y in bad if y in twin]
+        if bad:
+            hits.append({"cell": i, "count": len(bad), "shown": bad[:_CULTURE_MAX_SHOWN]})
+    detail = {"measured": compared > 0,      # nothing compared is not an agreement
+              "compared": compared,
+              "cells": [h["cell"] for h in hits][:10],
+              "findings": [{"cell": h["cell"], "text": _culture_cell_text(h)}
+                           for h in hits][:REPO_GUARD_FINDINGS_MAX]}
+    if not compared:
+        detail["note"] = ("aucune cellule comparée : aucune cellule de code du port ne "
+                          "répond à une cellule de code du jumeau Python qui imprime du texte")
+    return {"gate": "culture-decimal", "ok": not hits, "detail": detail}
+
+
+def _culture_cell_text(h: dict) -> str:
+    at_comma = ", ".join(f"« {a} »" for a, _ in h["shown"])
+    at_point = ", ".join(f"« {b} »" for _, b in h["shown"])
+    more = f" ({h['count']} au total)" if h["count"] > len(h["shown"]) else ""
+    return (f"cellule {h['cell']} : {at_comma}{more} à virgule décimale, que le jumeau "
+            f"imprime au point : {at_point} — la culture du fil d'exécution est celle de la "
+            f"machine, pas la culture invariante")
+
+
 def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
               canon_version: str | None = None, repo: Path | None = None,
               rel: str | None = None, scratch: Path | None = None,
@@ -8955,6 +9397,10 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                            "text": f"cellule {i} : la sortie déclare une "
                                                    f"mesure non faite — « {line} »"}
                                           for i, line in um_hits][:REPO_GUARD_FINDINGS_MAX]}})
+    if create_mode and (_kernel_language(src_nb) or "").lower() == "python":
+        # 27/12 (lot 29): an executed port heavier than its ceiling never reaches the
+        # verifier with it -- the finding names the cells that weigh, the remedy the idiom.
+        gates.append(notebook_size_gate(src_nb, built_nb))
     if create_mode and repo is not None and rel and scratch is not None \
             and (repo / "scripts").is_dir():
         gates += repo_guard_gates(repo, rel, built_nb, scratch)
@@ -8978,6 +9424,11 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
             gates.extend(rust_figures_gates(src_nb, built_nb))
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb"):
+        # 27/12 (CoursIA lot 29, #35034): the 14 gates and the CI had passed a merged
+        # background closed on the diagonal (half of every panel painted) and three-panel
+        # figures wider than their image; the repo's coordinator read both on the render.
+        gates.append(csharp_figure_gate(built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -8993,6 +9444,18 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                                        f"une figure ({mime}), ce carnet "
                                                        f"n'en affiche aucune"}
                                               for i, mime in fl_hits][:REPO_GUARD_FINDINGS_MAX]}})
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (_kernel_language(src_nb) or "").lower() == "python":
+        # 27/12 (CoursIA lot 29, #34984): a C# port that prints computed values at the
+        # decimal comma is rejected by the verifier on every float. Rust prints a float
+        # with a point whatever the culture: charged on C# ports only.
+        gates.append(culture_decimal_gate(src_nb, built_nb))
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (_kernel_language(src_nb) or "").lower() == "python":
+        # The parity talk, C# direction (CoursIA#30919, PyDS-02): a C# port that names
+        # its own conformance check, or cites a cell number of the source, is the same
+        # defect as the Rust one (rust_hygiene_gate) -- it was measured nowhere in C#.
+        gates.append(csharp_hygiene_gate(src_nb, built_nb))
     return gates
 
 
@@ -9069,14 +9532,81 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
                        "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
 
 
+# The C# parity talk is CONSULTATIVE in this first version: the C# ports are frozen
+# until 9 January 2027 in this project, but the harness is shared with the seats that
+# still produce C# twins, and a blocking gate would fail their deliveries on a motif
+# they cannot yet correct. The findings are measured and published all the same
+# (gate detail, PR body); this one line turns the gate blocking.
+CSHARP_HYGIENE_BLOCKING = False
+
+
+def csharp_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
+    """The parity talk of a C# port of a Python notebook: the port that names its own
+    conformance check, or cites a cell number of the source (CoursIA#30919, PyDS-02).
+
+    CONSULTATIVE for now (CSHARP_HYGIENE_BLOCKING): the finding is measured and
+    published, never a silent pass and never a delivery blocker. An instrument failure
+    is explicitly unmeasured, like every other gate here."""
+    try:
+        mod = _rust_hygiene()
+        findings = mod.read_csharp_findings(src_nb, built_nb, rules={"parity-talk"})
+    except Exception as e:
+        return {"gate": "csharp-hygiene", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "csharp-hygiene",
+            "ok": True if not CSHARP_HYGIENE_BLOCKING else not findings,
+            "detail": {"measured": True,
+                       "blocking": CSHARP_HYGIENE_BLOCKING,
+                       "advisory": not CSHARP_HYGIENE_BLOCKING,
+                       "cells": sorted({f["cell"] for f in findings})[:10],
+                       "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+def _figures_module():
+    """`nb_coder_figures.py`, beside this file: renderer-free checks on executed figures."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# 27/12, CoursIA lot 29 (#35034): the two figure rules charged on a C# port. Measured the
+# same day on every executed C# and Rust notebook of CoursIA (732 and 426 notebooks, 467 and
+# 301 SVG outputs): a background closed on the diagonal in 1 notebook -- MLC-07's first merge,
+# none once corrected -- and a shape past the image in 10 (14 cells; 9 and 12 cells once MLC-07
+# is corrected) and in 2 Rust notebooks (2 cells).
+# `axes-sans-graduations` is charged on C# since 27/12 (the CoursIA coordinator's call on
+# #34983/#34984: a named vertical axis with no number is blocking; tick steps unlike the
+# source's are not). On the same corpus it reads on 6 C# notebooks (10 cells) with a curve,
+# and the scatter and grid backgrounds it now also reads add none of them.
+# The other rules of `nb_coder_figures` -- a text past the image or overlapping, read from an
+# ESTIMATED text width -- would read on 33 and 33 notebooks: not charged here.
+CSHARP_FIGURE_RULES = ("fond-peint-a-moitie", "forme-hors-cadre", "axes-sans-graduations")
+
+
+def csharp_figure_gate(built_nb: Path) -> dict:
+    """`figure-geometry` (C#): a grid background whose runs close on the diagonal (a triangle
+    each, half the panel painted), a shape past the image (the browser cuts it), a named
+    vertical axis with no numeric graduation. Judged on the file the kernel wrote, on the SVG
+    it holds; a checker crash is explicitly unmeasured."""
+    try:
+        mod = _figures_module()
+        built = json.loads(built_nb.read_text(encoding="utf-8"))
+        found = [f for f in mod.figure_findings(built) if f.get("rule") in CSHARP_FIGURE_RULES]
+    except Exception as e:
+        return {"gate": "figure-geometry", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "figure-geometry", "ok": not found,
+            "detail": {"measured": True, "cells": sorted({f["cell"] for f in found})[:10],
+                       "findings": found[:REPO_GUARD_FINDINGS_MAX]}}
+
+
 def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
     """Measure figures and lesson defects; a checker crash is explicitly unmeasured."""
-    import importlib.util
     try:
-        spec = importlib.util.spec_from_file_location(
-            "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _figures_module()
         source = json.loads(src_nb.read_text(encoding="utf-8"))
         built = json.loads(built_nb.read_text(encoding="utf-8"))
         groups = [mod.figure_findings(built), mod.lesson_findings(source, built)]
@@ -9219,10 +9749,33 @@ def strip_kernel_extension_banner(nb_path: Path) -> dict:
     return {"ok": True, "removed": removed}
 
 
+# The CoursIA tree moved its probe-banner tool on 27/12 22:44:05Z (2a5e395025, #34140:
+# `notebook_tools/` got an `environnement/` sub-folder). A harness pinned before the move
+# kept the old path, recorded `strip tool absent` and handed the banner to the verify:
+# lot 35 (C# twins of Serre100), 5 grains out of 5 rejected twice on 28/12. Newest first,
+# oldest as the fallback; a worktree on either side of the move resolves one.
+STRIP_TOOL_CANDIDATES = (
+    "scripts/notebook_tools/environnement/strip_probe_banner.py",
+    "scripts/notebook_tools/strip_probe_banner.py",
+)
+
+
+def strip_tool_path(wt_path: Path) -> Path:
+    """The repo's probe-banner tool inside the worktree: the first candidate that is a
+    file, else the first candidate (so the record still names a path that was looked
+    for and `strip_dotnet_banner` still reports `absent`)."""
+    for rel in STRIP_TOOL_CANDIDATES:
+        p = wt_path / rel
+        if p.is_file():
+            return p
+    return wt_path / STRIP_TOOL_CANDIDATES[0]
+
+
 def strip_dotnet_banner(tool: Path, nb_path: Path) -> dict:
     """Post-execution hygiene the CoursIA issues mandate verbatim: any .NET Interactive
     re-execution injects a probeAddresses JS banner into cell outputs, and
-    `scripts/notebook_tools/strip_probe_banner.py --apply <nb>` must run BEFORE commit
+    `<strip_tool_path(worktree)> --apply <nb>` (the repo's strip_probe_banner.py; see
+    STRIP_TOOL_CANDIDATES for where it lives) must run BEFORE commit
     (the canonical-kernel criterion). 17/11 #27104 blank pass: the verify rejected the
     banner as a MAJOR finding. The tool lives in the CoursIA tree (the worktree carries
     it); a missing tool or failure is RECORDED, not fatal — the verify stays the judge
@@ -10325,6 +10878,38 @@ def set_aside_own_commits(repo: Path, branch: str, since: str) -> dict:
     return {"ok": True, "branch": branch, "kept": kept, "head": head, "commits": len(authors)}
 
 
+def keep_reset_dropped(repo: Path, branch: str) -> dict | None:
+    """Before `checkout -B <branch>`, keep what it would drop under a ref of its own
+    (ms#2213: a `--verify-from` resume dropped an operator's hand-made reseal attestation).
+
+    None = nothing to drop: no such branch, or HEAD already holds all of it. Else
+    {"ok": True, "kept", "commits"}, the commits reachable from `<branch>-preserved-<head>`.
+    Every dropped commit is listed, the previous attempt's own included: the trace does not
+    record which commits a run made, so author and subject are what tell a hand-made one
+    apart. {"ok": False, "reason"} = git could not read the branch, or would not write the
+    ref (one of that name holding another commit is never moved): the caller must not
+    reset."""
+    rc, head = _git(repo, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
+    if rc != 0:
+        return {"ok": False, "reason": f"branch unreadable: {head[:160]}"}
+    if not head:
+        return None
+    rc, out = _git(repo, "log", "--format=%h %an: %s", f"HEAD..{head}")
+    if rc != 0:
+        return {"ok": False, "reason": f"log unreadable: {out[:160]}"}
+    if not out:
+        return None
+    kept = f"{branch}-preserved-{head[:10]}"
+    ref = f"refs/heads/{kept}"
+    rc, msg = _git(repo, "update-ref", ref, head, "")     # "": only if it does not exist
+    if rc != 0:
+        # an earlier resume that stopped after this write left it at the same head
+        at_rc, at = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+        if at_rc != 0 or at != head:
+            return {"ok": False, "reason": f"{kept} not written: {msg[:160]}"}
+    return {"ok": True, "kept": kept, "commits": out.splitlines()}
+
+
 def leave_kept_branch(wt_path: Path, branch: str, head: str) -> dict | None:
     """Detach the grain's worktree at `head` when it stands on commits set aside.
 
@@ -10916,6 +11501,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             return
     else:
         revision_nb = None
+    if pr_resume:
+        # ms#2213: the branch may hold commits this resume does not replay (an operator's
+        # hand-made reseal attestation). A revision needs no such step: it proved above
+        # that the branch already sits at HEAD.
+        preserved = keep_reset_dropped(wt_path, branch)
+        if preserved:
+            entry["preserved"] = preserved
+            if not preserved["ok"]:
+                entry["error"] = (f"`checkout -B {branch}` could drop commits that cannot be "
+                                  f"kept ({preserved['reason']}): branch not reset")
+                rec["verdict"], rec["pr"] = "pr-branch-failed", entry
+                return
+            # their subjects are in the trace: a redirected stdout may not encode them
+            print(f"[stage5] {len(preserved['commits'])} commit(s) of {branch} not carried "
+                  f"over by this resume, kept on {preserved['kept']}", flush=True)
     rc, out = _git(wt_path, "checkout", "-B" if pr_resume or pr_revision else "-b", branch)
     if rc != 0:
         entry["error"] = out[:300]
@@ -11139,6 +11739,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             entry["error"] = str(exc)
             rec["verdict"], rec["pr"] = "pr-revision-read-failed", entry
             return
+        n_revised = len(pr_revision["cells"])
         cell_text = ", ".join(f"{c['idx']} ({c['cell_type']})" for c in pr_revision["cells"])
         gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
         repo_guards = (entry.get("integration") or {}).get("guards") or []
@@ -11146,7 +11747,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                                  for g in repo_guards if isinstance(g, dict)) or "non mesurées"
         composed = entry.get("revision_notebook") or {}
         section = (f"\n\n## Révision après livraison — {utcnow()}\n\n"
-                   f"- Cellules opérateur : {cell_text}.\n"
+                   f"- Cellules opérateur : {n_revised} — indices (base 0) {cell_text}.\n"
                    f"- Carnet poussé : la tête livrée `{pr_revision['head_sha'][:12]}` avec les "
                    f"seules cellules révisées remplacées (markdown tenu de la livraison : "
                    f"{len(composed.get('kept_delivered') or [])} ; cellules de code non révisées "
@@ -11158,6 +11759,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                    f"- Gates : {', '.join(gates_ok) or 'aucune'} OK ; "
                    f"non mesurées : {', '.join(gates_unmeasured) or 'aucune'}.\n"
                    f"- Gardes dépôt (codes de sortie) : {repo_summary}.\n")
+        for _line in advisory_gate_lines(rec.get("gates") or []):
+            section += _line + "\n"
         rebased = pr_revision.get("head_rebased")
         if rebased:
             # ms#2271: a revision that started from the live head says so in the PR itself.
@@ -11165,6 +11768,11 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                         f"{len(rebased.get('commits') or [])} commit(s) de {rebased.get('author')} "
                         f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
                         f"{', '.join(rebased.get('files') or [])}).\n")
+        conf = (entry.get("integration") or {}).get("conformance") or {}
+        if conf.get("stale_vs_spec"):
+            # ms#2304: `with_fresh_conformance` only rewrites the lines of an entry this run
+            # wrote; a kept entry that the spec has moved past is said here.
+            section += "\n".join(conformance_pr_lines(conf)) + "\n"
         body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
         body_file.write_text(with_fresh_conformance(body, entry.get("integration")) + section,
                              encoding="utf-8")
@@ -11176,7 +11784,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             rec["verdict"], rec["pr"] = "pr-revision-patch-failed", entry
             return
         comment = (f"[DELIVERED] lane {args.lane} -- PR #{number} -- paths: {nb_rel}\n\n"
-                   f"Révision après livraison : cellules {cell_text}. Vérificateur : "
+                   f"Révision après livraison : {n_revised} cellule(s) — indices (base 0) "
+                   f"{cell_text}. Vérificateur : "
                    f"{(rec.get('verify') or {}).get('verdict')} ; commit {entry['head_sha']}.")
         rc, output = gh(["api", f"repos/{slug}/issues/{args.issue}/comments", "-f",
                          f"body={comment}"], token, timeout=120)
@@ -11225,7 +11834,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         + (f" ; **non mesurés** (outil indisponible, la CI de la PR tranche) : "
            f"{', '.join(gates_unmeasured)}" if gates_unmeasured else "")
         + ".\n"
-        f"- **Vérification indépendante** : `{(rec.get('verify') or {}).get('verdict')}` par "
+        + advisory_gate_block(rec.get("gates") or [])
+        + f"- **Vérification indépendante** : `{(rec.get('verify') or {}).get('verdict')}` par "
         f"`{args.verifier_agent}`, {len(findings)} constat(s). Modèle "
         f"`{(rec.get('verify') or {}).get('model_used')}`.\n"
         f"- **Modèle servi** : {identity_line((rec.get('verify') or {}).get('identity'))}.\n"
@@ -11780,6 +12390,12 @@ _GATE_FIX_TEXT = {
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
                     "résultats recalculés indépendamment (sans recopier les sorties Python) et "
                     "n'appelle aucune macro qui fait échouer le carnet",
+    # The C# parity talk (CoursIA#30919, PyDS-02): the parity lives OUTSIDE the notebook,
+    # in the `twin_pairs.d/` attestation -- the port names neither its own conformance
+    # check nor a cell number of the source.
+    "csharp-hygiene": "le carnet ne parle ni de son propre contrôle de conformité ni d'un "
+                      "numéro de cellule de la source : retire la mention (la parité se vit "
+                      "hors du carnet, dans l'attestation `twin_pairs.d/`)",
     "machine-path": "un chemin local de machine (absolu) figure dans la cellule : remplace-le "
                     "par un chemin relatif au dépôt ou par un littéral de données",
     "svg-display": "la cellule doit AFFICHER une figure vectorielle SVG (sortie réelle), pas "
@@ -11878,6 +12494,51 @@ _GATE_FIX_TEXT = {
                    "`display(new PlotSvg(svg.ToString()));`. Jamais une méthode d'affichage "
                    "vide, jamais la seule longueur du SVG, jamais `new PlotSvg(...);` posé en "
                    "instruction, jamais d'excuse « formateur non disponible »",
+    # 27/12, CoursIA lot 29 (#34983, #34985): one `<rect>` per mesh of a decision-boundary
+    # grid, 11.6 Mo executed each. The remedy is the idiom, not a lighter grid.
+    "notebook-size": "le carnet exécuté dépasse son plafond de taille (2 Mo ; le double du "
+                     "jumeau Python quand celui-ci pèse plus) : allège les sorties des "
+                     "cellules nommées sans retirer aucune figure ni aucun résultat. Quand "
+                     "une cellule nommée est dite « dans la cellule », le poids est dans sa "
+                     "source ou dans une pièce jointe, pas dans ses sorties : fais comme le "
+                     "jumeau Python, qui tient sous le plafond (une donnée lue où il la lit, "
+                     "jamais recopiée dans une cellule). Pour "
+                     "une figure à fond de grille (frontière de décision, carte de "
+                     "prédictions), jamais un `<rect>` par maille : sur chaque ligne, "
+                     "fusionne les mailles voisines de même classe en UN rectangle, et "
+                     "écris tous les rectangles d'une classe dans UN seul `<path fill=\"#D73027\" "
+                     "shape-rendering=\"crispEdges\" d=\"M…H…V…H…Z…\"/>` (un `d` = la "
+                     "concaténation des rectangles de la classe, chacun fermé par ses quatre "
+                     "côtés `M x0 y H x1 V y' H x0 Z`) ; la grille garde la "
+                     "résolution de la source (règle GRILLE)",
+    # 27/12, CoursIA lot 29 (#35034), read on the rendered figures by the repo's coordinator:
+    # a merged background closed after one H and one V (a triangle per run, half the panel
+    # painted), and three-panel figures wider than their image. Neither the 14 gates nor
+    # the CI had seen either.
+    "figure-geometry": "corrige la géométrie des figures SVG. Un fond de grille ferme chacun "
+                       "de ses rectangles par ses quatre côtés : `M x0 y H x1 V y' H x0 Z` ; "
+                       "`M x0 y H x1 V y' Z` referme en diagonale, c'est un triangle, la "
+                       "moitié du rectangle est peinte. Aucune forme ne dépasse l'image, le "
+                       "navigateur la coupe : accorde la largeur des panneaux, leur pas et "
+                       "celle de l'image (marge + n × largeur + (n − 1) × écart + marge = "
+                       "largeur de l'image). Chaque axe porte ses graduations chiffrées : une "
+                       "figure dont l'axe vertical est nommé sans aucun nombre ne se lit pas "
+                       "(règle `axes-sans-graduations`). Les sorties ne se retouchent jamais à "
+                       "la main : une figure ne revient juste que par la ré-exécution",
+    # 27/12, CoursIA lot 29 (#34984): 42 computed values printed at the decimal comma by a
+    # port that pinned `CultureInfo.CurrentCulture` alone. The two ports of the lot that
+    # pin `DefaultThreadCurrentCulture` print at the point.
+    "culture-decimal": "des valeurs calculées sont imprimées avec une virgule décimale là où "
+                       "le jumeau Python imprime un point : la culture du fil d'exécution "
+                       "est celle de la machine. Dans la PREMIÈRE cellule de code, pose "
+                       "`CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;` "
+                       "et `CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;` "
+                       "— ne les remplace pas par `CultureInfo.CurrentCulture = …` et "
+                       "`CurrentUICulture = …` seuls : le carnet du lot 29 qui les posait seuls a "
+                       "imprimé ses valeurs à virgule — et "
+                       "chaque cellule qui utilise `CultureInfo` porte `using System.Globalization;`. "
+                       "Les sorties ne se retouchent jamais à la main : les valeurs ne "
+                       "reviennent au point que par la ré-exécution",
 }
 
 
@@ -12029,8 +12690,9 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     gate (its `## Tolerances` table downgrades the strict rule per cell)."""
     if args.max_stage >= 3 and rec.get("verdict") == "built-executed-ok" and built_path.is_file():
         if kname.startswith(".net"):
-            rec["banner_strip"] = strip_dotnet_banner(
-                wt_path / "scripts" / "notebook_tools" / "strip_probe_banner.py", built_path)
+            rec["banner_strip"] = strip_dotnet_banner(strip_tool_path(wt_path), built_path)
+            if "absent" in str(rec["banner_strip"].get("error", "")):
+                rec["banner_strip"]["looked_for"] = list(STRIP_TOOL_CANDIDATES)
         rec["ext_banner_strip"] = strip_kernel_extension_banner(built_path)
         rel = _norm_rel(getattr(args, "notebook", None) or "")
         if create_mode and rel:
@@ -15211,6 +15873,22 @@ def main() -> int:
     try:
         rec = asyncio.run(run_revision(args, rec)
                           if (args.revise_from or args.verify_from) else run(args, rec))
+    except GhTimeout as exc:
+        # A gh call outlived its budget (ms#2509 review, 28/12). Its request may have
+        # reached GitHub, so it is not replayed. A named deferral: the grain waits the
+        # ordinary backoff with its claim, where the same TimeoutExpired was a `crashed:`
+        # verdict -- a run failure that released a build nothing had judged. A relaunch
+        # whose delivery branch was already pushed is stopped by _refuse_held_branch
+        # before any spend.
+        rec["gh_timeout"] = {"call": exc.call, "timeout_s": exc.timeout,
+                             "stages": sorted(rec.get("stages") or {}),
+                             "stage5_steps": [s.get("name") for s in rec.get("stage5_steps") or []
+                                              if isinstance(s, dict)],
+                             # the frames alone: the exception's own text repeats the
+                             # whole command line, a write's title included
+                             "traceback_tail": "".join(traceback.format_tb(
+                                 exc.__traceback__))[-1500:]}
+        rec["verdict"] = GITHUB_TIMEOUT_VERDICT
     except Exception as exc:  # a trace is always written: a dead harness must not look like a quiet one
         # Keep what was already paid for, and keep WHY (F4, vllm#441). Rebuilding rec here threw
         # away the calls, the last stage and the plan: a stage-5 crash produced the same

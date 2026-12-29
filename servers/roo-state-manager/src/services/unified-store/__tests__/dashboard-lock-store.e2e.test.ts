@@ -241,8 +241,9 @@ describe.skipIf(!E2E_ENABLED)('roosync_dashboard_locks e2e (#5403) â€” chemin rÃ
   const url = E2E_URL;
   const KEY = `e2e-lock-wrapper-${process.pid}-${Date.now()}`;
   const TTL_MS = 60_000;
-  const holderC = JSON.stringify({ machineId: 'e2e-c', workspace: 'e2e', pid: 333, acquiredAt: new Date().toISOString() });
-  const holderD = JSON.stringify({ machineId: 'e2e-d', workspace: 'e2e', pid: 444, acquiredAt: new Date().toISOString() });
+  // Beacon identity includes acquiredAt: two holders must not share a timestamp.
+  const holderC = JSON.stringify({ machineId: 'e2e-c', workspace: 'e2e', pid: 333, acquiredAt: '2026-12-12T19:07:30.000Z' });
+  const holderD = JSON.stringify({ machineId: 'e2e-d', workspace: 'e2e', pid: 444, acquiredAt: '2026-12-12T19:07:31.000Z' });
   const raw = new Client({ connectionString: url });
   const savedEnv = {
     url: process.env.UNIFIED_STORE_PG_URL,

@@ -186,12 +186,15 @@ BORN_HERE = [
     "nb_coder/nb_coder_figures.py",
     "nb_coder/nb_coder_front_matter.py",
     "nb_coder/nb_coder_rust_hygiene.py",
+    "nb_coder/test_nb_coder_csharp_hygiene.py",
+    "nb_coder/test_nb_coder_culture_decimal.py",
     "nb_coder/test_nb_coder_dotenv.py",
     "nb_coder/test_nb_coder_engine_unreachable.py",
     "nb_coder/test_nb_coder_figures.py",
     "nb_coder/test_nb_coder_front_matter.py",
     "nb_coder/test_nb_coder_hygiene_regressions.py",
     "nb_coder/test_nb_coder_mcp_plugin.py",
+    "nb_coder/test_nb_coder_notebook_size.py",
     "nb_coder/test_nb_coder_post_delivery.py",
     "nb_coder/test_nb_coder_push_hook.py",
     "nb_coder/test_nb_coder_revise_not_rejected.py",
@@ -204,7 +207,10 @@ BORN_HERE = [
 
 
 def test_every_copied_file_carries_the_provenance_header():
-    files = [p for ext in ("*.py", "*.ps1", "*.md") for p in HARNESS.rglob(ext)]
+    # unit_tests was copied later, from another commit: its README carries that one.
+    assert "jsboige/vllm @ " in (HARNESS / "unit_tests" / "README.md").read_text(encoding="utf-8")
+    files = [p for ext in ("*.py", "*.ps1", "*.md") for p in HARNESS.rglob(ext)
+             if HARNESS / "unit_tests" not in p.parents]
     assert files, "harness copy is missing"
     missing = sorted(p.relative_to(HARNESS).as_posix() for p in files
                      if SHA not in p.read_text(encoding="utf-8"))

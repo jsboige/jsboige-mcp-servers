@@ -3,7 +3,7 @@
  */
 
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import type { StoredConversation } from '../../services/unified-store/types.js';
+import type { Harness, StoredConversation } from '../../services/unified-store/types.js';
 import { SkeletonCacheService } from '../../services/skeleton-cache.service.js';
 import {
     getConversationListPgReader,
@@ -560,12 +560,28 @@ export const listConversationsTool = {
     ): Promise<CallToolResult> => {
         // Profiling removed (#832) — was emitting ~1131 lines of timing noise during tests
 
-        const source = args.source || 'roo';
+        // roo-extensions#5844 — the default is `all`: a seat whose conversations
+        // are Claude sessions (nothing in the Roo/Zoo task dirs) rendered 0 rows
+        // for a `list` that named no source, and the caller had no way to know
+        // the default had excluded them (measured on ai-01 after ms#2463, 26/12).
+        // An explicit `source: 'roo'` keeps the #5830 meaning — Roo/Zoo only.
+        const source = args.source || 'all';
         // #5234 — the synthetic condensation summaries live in the Roo/Zoo task
         // directories: asking for them reads the same tiers as `source: 'roo'`.
         const includeCondensation = source === 'condensation';
         const includeRoo = source === 'roo' || source === 'all' || includeCondensation;
         const includeClaude = source === 'claude' || source === 'all';
+        // roo-extensions#5830 — the PG tier honours `source` in ITS WHERE, so
+        // the allow-list must be handed down: the tier used to contribute every
+        // row it read, and a `source: 'roo'` list rendered Claude conversations
+        // on a PG seat (measured on two seats, 26/12). The mapping mirrors the
+        // local tiers: the Roo/Zoo task directories are the `source: 'roo'`
+        // population (the dual-write maps a zoo-code task to harness 'zoo'),
+        // Claude's own sessions to harness 'claude'. `source: 'all'` asks for
+        // everything, so no allow-list rides the query.
+        const pgHarnessAllowList: Harness[] | undefined = source === 'all'
+            ? undefined
+            : includeClaude ? ['claude'] : ['roo', 'zoo'];
 
         let allSkeletons: StoredConversation[] = [];
 
@@ -601,8 +617,15 @@ export const listConversationsTool = {
                 evictGoneLocalTasksInBackground(conversationCache);
             }
 
+            // roo-extensions#5830 — the cache is SHARED: it holds Claude sessions
+            // too (background services load them, `view`/`tree` write them back).
+            // When the caller did not ask for Claude (explicit `source: 'roo'`,
+            // or `'condensation'`), drop those entries with the archives' own
+            // predicate; `source: 'all'` keeps them (`source: 'claude'` does not
+            // read this block at all: it scans Claude directly below).
             allSkeletons = Array.from(conversationCache.values()).filter(skeleton =>
-                skeleton.metadata
+                skeleton.metadata &&
+                (includeClaude || !isClaudeTaskId(skeleton.taskId))
             );
         }
 
@@ -611,17 +634,37 @@ export const listConversationsTool = {
 
         // Include Claude Code sessions
         if (includeClaude) {
-            // PERF: Timeout wrapper (5s) prevents Claude session scan from blocking list responses
-            // Claude sessions can be 2GB+ across 200+ JSONL files — scan must not block foreground tools
-            try {
-                const claudePromise = scanClaudeSessions(args.workspace, workspaceMatchStrategy);
-                const claudeTimeout = new Promise<StoredConversation[]>((_, reject) =>
-                    setTimeout(() => reject(new Error('Claude session scan timeout (5s)')), 5000)
-                );
-                const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
-                allSkeletons = allSkeletons.concat(claudeSkeletons);
-            } catch (claudeError) {
-                console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
+            // roo-extensions#5844 — the local scan only ever stamps its rows
+            // `machineId: os.hostname()` (see scanClaudeSessions below), and the
+            // machineId filter is an exact lowercase match: a request that names
+            // ANOTHER seat's machineId would throw every scanned row away. The
+            // scan still cost up to its 5 s timeout (measured on myia-web1: the
+            // `/reprise` recipe with `machineId: myia-ai-01` took 5.1 s and found
+            // nothing locally) — so skip it. The shared cache, Tier 3 archives
+            // and the PG tier still serve that other seat's rows.
+            const requestedMachine = args.machineId?.trim().toLowerCase();
+            const scansOtherSeat = !!requestedMachine && requestedMachine !== os.hostname().toLowerCase();
+            if (!scansOtherSeat) {
+                // PERF: Timeout wrapper (5s) prevents Claude session scan from blocking list responses
+                // Claude sessions can be 2GB+ across 200+ JSONL files — scan must not block foreground tools
+                try {
+                    const claudePromise = scanClaudeSessions(args.workspace, workspaceMatchStrategy);
+                    const claudeTimeout = new Promise<StoredConversation[]>((_, reject) =>
+                        setTimeout(() => reject(new Error('Claude session scan timeout (5s)')), 5000)
+                    );
+                    const claudeSkeletons = await Promise.race([claudePromise, claudeTimeout]);
+                    // roo-extensions#5830 — `source: 'all'` reads both the shared cache
+                    // (which already holds the Claude skeletons background services
+                    // loaded) and this scan, so the same session enters twice here.
+                    // roo-extensions#5856 — every scanned session is appended, cache
+                    // copy or not: the cache is add-only and its copy can be older
+                    // than the file. Which copy is served is decided once over the
+                    // merged tiers (most recent `lastActivity` wins — see
+                    // `keepMostRecentPerTaskId`, below), never by the tier order.
+                    allSkeletons = allSkeletons.concat(claudeSkeletons);
+                } catch (claudeError) {
+                    console.warn('⚠️ list_conversations: Claude session scan failed or timed out, using Roo-only:', claudeError instanceof Error ? claudeError.message : claudeError);
+                }
             }
         }
 
@@ -696,15 +739,18 @@ export const listConversationsTool = {
 
                     for (const [taskId, skeleton] of scsCache.entries()) {
                         const dataSource = (skeleton as any).metadata?.dataSource;
-                        if (dataSource !== 'gdrive-archive' || conversationCache.has(taskId)) {
+                        // roo-extensions#5856 — a stub is appended even when the
+                        // cache or the disk scan already holds its id: the
+                        // per-id arbitration right after this block decides
+                        // which copy is served.
+                        if (dataSource !== 'gdrive-archive') {
                             continue;
                         }
                         // #1747 follow-up — Tier 3 must honor `source` like Tiers 1/2
                         // (same derivation as the row builder's summary.source):
                         // claude-* archives were served as noise on source=roo and
                         // vice-versa, breaking SDDD sweeps that ask for isolation.
-                        const isClaudeArchive = taskId.startsWith('claude-');
-                        if (isClaudeArchive ? !includeClaude : !includeRoo) {
+                        if (isClaudeTaskId(taskId) ? !includeClaude : !includeRoo) {
                             continue;
                         }
                         archiveSkeletons.push(skeleton);
@@ -737,12 +783,26 @@ export const listConversationsTool = {
             };
         }
 
+        // roo-extensions#5856 — one row per id over the tiers just merged
+        // (shared cache, Claude disk scan, Tier 3 archive stubs): the row with
+        // the most recent `lastActivity` wins. Before, the tier order alone
+        // decided (the cache's copy over a fresher scan or stub, a stub over a
+        // fresher scan), so a session that had moved on since the cache loaded
+        // it was served, and sorted, at its old rank. It runs before the
+        // filters and the counts below, which therefore see distinct ids. The
+        // unseated rows are kept for the content filter alone (review P1).
+        const deduped = keepMostRecentPerTaskId(allSkeletons);
+        allSkeletons = deduped.kept;
+        const displacedByTaskId = deduped.displacedByTaskId;
+
         // Tier PG (unified store) — opt-in behind UNIFIED_STORE_CONVERSATION_READ_PG.
         //
         // ADDITIVE, like Tier 3: it contributes only taskIds no earlier tier
         // produced, and every filter below (workspace, dates, machineId,
-        // pendingSubtaskOnly, contentPattern) applies to its rows unchanged. With
-        // the gate off, `getConversationListPgReader()` returns null and this
+        // pendingSubtaskOnly, contentPattern) applies to its rows unchanged.
+        // `source` is the exception that rides the query itself (#5830): no
+        // filter below re-derives it, so it must be bound in the SQL WHERE.
+        // With the gate off, `getConversationListPgReader()` returns null and this
         // block is a single env-var read — the previous behavior, exactly.
         //
         // Why it exists (measured 2026-09-07, same question, machine po-2025):
@@ -786,6 +846,7 @@ export const listConversationsTool = {
                         : {}),
                     ...(pgStartDate ? { startDate: pgStartDate } : {}),
                     ...(pgEndDate ? { endDate: pgEndDate } : {}),
+                    ...(pgHarnessAllowList ? { harness: pgHarnessAllowList } : {}),
                 },
                 alreadyPresent,
             );
@@ -907,7 +968,19 @@ export const listConversationsTool = {
             const matchingTasks: StoredConversation[] = [];
             for (const skeleton of allSkeletons) {
                 try {
-                    const match = await matchesContentPattern(skeleton, args.contentPattern);
+                    let match = await matchesContentPattern(skeleton, args.contentPattern);
+                    if (!match) {
+                        // roo-extensions#5856 review P1 — the row kept for its date
+                        // can carry fewer messages than the row it unseated (the
+                        // Claude disk scan injects only the first and last
+                        // messages). The content filter still reads the unseated
+                        // rows of that id; the kept row is what is served (its
+                        // date, its preview and its rank stay its own).
+                        for (const displaced of displacedByTaskId.get(skeleton.taskId) ?? []) {
+                            match = await matchesContentPattern(displaced, args.contentPattern);
+                            if (match) break;
+                        }
+                    }
                     if (match) {
                         // #4104 — le contexte du match voyage avec le skeleton
                         // jusqu'au nœud : la réponse devient auto-évidente.
@@ -1934,6 +2007,73 @@ async function extractClaudeJsonlMetadata(filePath: string, fileSize: number): P
     }
 
     return result;
+}
+
+/**
+ * roo-extensions#5830 — the ONE predicate that tells a Claude Code session from a
+ * Roo/Zoo task: the `claude-` prefix `scanClaudeSessions` builds (and that the
+ * archives tier already used, #1747). The shared local cache also holds Claude
+ * sessions (loaded by background services, written back by view/tree), so the
+ * `includeRoo` block must apply the same predicate instead of serving the whole
+ * cache: before, a `source: 'roo'` list rendered Claude sessions on a seat whose
+ * cache held them (2nd leak, after ms#2463 fixed the PG tier).
+ */
+function isClaudeTaskId(taskId: string): boolean {
+    return taskId.startsWith('claude-');
+}
+
+/**
+ * roo-extensions#5856 — one row per taskId over the tiers the list merges in
+ * memory (shared cache, Claude disk scan, Tier 3 archive stubs): the row with
+ * the most recent `metadata.lastActivity` wins.
+ *
+ * - a row whose date is missing or cannot be read never unseats the row in
+ *   place (a readable date unseats an unreadable one);
+ * - on equal dates the first row read stays, so the tier order holds.
+ *
+ * The first occurrence keeps its position: the order of the distinct ids is
+ * that of the tiers. The PG tier is outside this rule on purpose — it stays
+ * additive (#4151 S1: a local skeleton carries the sequence, a PG row does
+ * not); its loader drops an id the earlier tiers produced before this tool
+ * sees the row.
+ *
+ * The unseated rows are kept apart per taskId (`displacedByTaskId`, in the
+ * order they were read): the winner may carry fewer messages than the row it
+ * unseated — the Claude disk scan injects only the first and last messages
+ * into `sequence` — and the content filter must still read the longest
+ * sequence known for that id (review P1). They stay out of the list itself and
+ * are never copied into the winner: its preview is read from its own sequence.
+ */
+interface MostRecentPerTaskId {
+    kept: StoredConversation[];
+    displacedByTaskId: Map<string, StoredConversation[]>;
+}
+
+function keepMostRecentPerTaskId(skeletons: StoredConversation[]): MostRecentPerTaskId {
+    const latest = new Map<string, { skeleton: StoredConversation; ts: number }>();
+    const displacedByTaskId = new Map<string, StoredConversation[]>();
+    const displace = (taskId: string, row: StoredConversation) => {
+        const rows = displacedByTaskId.get(taskId);
+        if (rows) rows.push(row);
+        else displacedByTaskId.set(taskId, [row]);
+    };
+    for (const skeleton of skeletons) {
+        const raw = skeleton?.metadata?.lastActivity;
+        const ts = typeof raw === 'string' ? Date.parse(raw) : NaN;
+        const incumbent = latest.get(skeleton.taskId);
+        if (incumbent === undefined) {
+            latest.set(skeleton.taskId, { skeleton, ts });
+        } else if (!Number.isNaN(ts) && (Number.isNaN(incumbent.ts) || ts > incumbent.ts)) {
+            displace(skeleton.taskId, incumbent.skeleton);
+            latest.set(skeleton.taskId, { skeleton, ts });
+        } else {
+            displace(skeleton.taskId, skeleton);
+        }
+    }
+    return {
+        kept: Array.from(latest.values(), entry => entry.skeleton),
+        displacedByTaskId,
+    };
 }
 
 // --- Claude session scan cache ---

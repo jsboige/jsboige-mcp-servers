@@ -322,6 +322,17 @@ def test_series_canonical_meta_follows_the_target_tag(tmp_path):
     assert D.series_canonical_meta(tmp_path, "S/A-09-Lean.ipynb") == {}  # no such sibling
 
 
+def test_series_canonical_meta_never_lends_the_sibling_identity(tmp_path):
+    (tmp_path / "S").mkdir()
+    sibling = {"cells": [], "nbformat": 4, "nbformat_minor": 5,
+               "metadata": {**_RS["metadata"], "coursia": {"id": "nb-0000000000"}}}
+    _write(tmp_path / "S/A-01-Rust.ipynb", sibling)
+    meta = D.series_canonical_meta(tmp_path, "S/A-02-Rust.ipynb")
+    assert meta["kernelspec"]["name"] == "rust"
+    assert "coursia" not in meta
+    assert set(meta) <= {"kernelspec", "language_info"}
+
+
 # ------------------------------------------- declared kernel = executed kernel (22/11 #27996)
 # CoursIA#27996: a Rust port whose --meta-from was the C# twin (the porting reference)
 # shipped `.net-csharp` metadata while --kernel-override rust executed every cell — all

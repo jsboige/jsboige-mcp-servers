@@ -21,6 +21,8 @@ function isSplitHead(chunk: { original_chunk_id?: string; chunk_index?: number }
 }
 
 type PointStruct = Schemas['PointStruct'];
+/** #5670: a point as reported after it was written — its vector is in Qdrant, not kept here. */
+export type IndexedPoint = Omit<PointStruct, 'vector'>;
 
 const COLLECTION_NAME = process.env.QDRANT_COLLECTION_NAME || 'roo_tasks_semantic_index';
 
@@ -2022,7 +2024,7 @@ export function throwIfIndexingAborted(options: IndexTaskProgressOptions | undef
     );
 }
 
-export async function indexTask(taskId: string, taskPath: string, source: 'roo' | 'claude-code' | 'zoo-code' = 'roo', metadata?: { workspace?: string; title?: string }, options?: IndexTaskProgressOptions): Promise<PointStruct[]> {
+export async function indexTask(taskId: string, taskPath: string, source: 'roo' | 'claude-code' | 'zoo-code' = 'roo', metadata?: { workspace?: string; title?: string }, options?: IndexTaskProgressOptions): Promise<IndexedPoint[]> {
     console.log(`Starting granular indexing for task: ${taskId} (source: ${source})`);
     // #4352 loop instrumentation (ai-01 queue 08/11): the leader-indexes-nothing
     // incident (0 point / 70× embedding_timeout, all last_attempt_written: 0)
@@ -2229,7 +2231,12 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
         // nothing, and every retry restarted from zero (39 sessions dead-lettered on ai-01,
         // 25/10). Now a timeout keeps what was written, and the pre-flight dedup above lets
         // the next attempt resume after it.
-        const indexedPoints: PointStruct[] = [];
+        // #5670: no vector is kept past its window. Holding them all until the end of the pass
+        // took the leader from 0.6 to 1.4 GB on a 29 015 sub-chunk session (ai-01, 24/12).
+        const indexedPoints: IndexedPoint[] = [];
+        // Identical contents share one vector: it is released after its LAST use.
+        const lastUse = new Map<string, number>();
+        subChunksToEmbed.forEach((entry, index) => lastUse.set(entry.contentHash, index));
         // #4352 (a4): sub-chunks left without a vector. They used to be skipped silently and
         // the task resolved — then marked indexed by the caller, holes included, never retried.
         // (`embedFailures` itself is declared at function scope — see the g5 follow-up note
@@ -2344,7 +2351,7 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
                         { taskId, pointsCount: pointsToIndex.length, alreadyWritten: indexedPoints.length, service: 'VectorIndexer.indexTask' }
                     );
                 }
-                indexedPoints.push(...pointsToIndex);
+                for (const { id, payload } of pointsToIndex) indexedPoints.push({ id, payload });
                 // #4861: record what was confirmed WRITTEN, per owning task_id
                 // (overflow child units keep their synthetic `taskId#unit-N` ids,
                 // matching B2's grouping). Ledger writes never throw — a skipped
@@ -2381,6 +2388,10 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
                 // the budget the fix must not charge.
                 stats.pointsIndexed = indexedPoints.length;
                 options?.onProgress?.(); // #4352 g5: one more acknowledged window
+            }
+
+            for (const { contentHash } of window) {
+                if (lastUse.get(contentHash)! < start + UPSERT_WINDOW_SUBCHUNKS) cachedResults.delete(contentHash);
             }
         }
 

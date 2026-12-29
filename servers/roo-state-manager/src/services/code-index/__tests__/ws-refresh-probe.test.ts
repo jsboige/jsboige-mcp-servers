@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error The independent Node CLI is plain JavaScript.
-import { divergenceSince, evaluateRefresh, formatVerdict } from '../../../../scripts/probe-ws-refresh.mjs';
+import { busyMsAfter, divergenceSince, evaluateRefresh, formatVerdict } from '../../../../scripts/probe-ws-refresh.mjs';
 
 const indexed = 'a'.repeat(40);
 const middle = 'b'.repeat(40);
@@ -59,6 +59,30 @@ describe('independent ws-refresh probe', () => {
   test('missing indexed head in reflog is undetermined, never green or no-progress', () => {
     expect(evaluateRefresh({ ...base, reflog: `${head}\tHEAD@{2026-12-22T11:00:00Z}\n` })).toEqual({ code: 3, reason: 'indexed-head-not-in-reflog' });
     expect(evaluateRefresh({ ...base, state: null })).toEqual({ code: 3, reason: 'missing-indexed-head-or-head' });
+  });
+  // #5655: passes run one at a time, so a workspace queued behind another's
+  // catch-up is not stalled. Divergence at 11:55, allowed delay 6 min, now 12:10.
+  describe('time the loop spent on other workspaces', () => {
+    const since = Date.parse('2026-12-22T11:55:00Z');
+    const later = { ...base, now: now + 600_000, lease: { pid: 123, timestamp: now + 600_000 } };
+    const inFlight = { run_started_at: '2026-12-22T11:50:00Z' };
+    const run = (from: string, to: string) => ({ run_started_at: null, last_run: { started_at: from, finished_at: to } });
+
+    test('counts only what overlaps the wait', () => {
+      expect(busyMsAfter([inFlight], since, later.now)).toBe(900_000);
+      expect(busyMsAfter([run('2026-12-22T11:50:00Z', '2026-12-22T12:00:00Z')], since, later.now)).toBe(300_000);
+      expect(busyMsAfter([run('2026-12-22T11:00:00Z', '2026-12-22T11:30:00Z')], since, later.now)).toBe(0);
+      expect(busyMsAfter([null, {}, { last_run: null }], since, later.now)).toBe(0);
+    });
+
+    test('a queued workspace stays within delay; an idle loop does not excuse it', () => {
+      expect(evaluateRefresh(later)).toEqual({ code: 2, reason: 'no-progress' });
+      expect(evaluateRefresh({ ...later, others: [inFlight] })).toEqual({ code: 0, reason: 'within-delay' });
+      expect(evaluateRefresh({ ...later, others: [run('2026-12-22T11:55:00Z', '2026-12-22T12:05:00Z')] }))
+        .toEqual({ code: 0, reason: 'within-delay' });
+      expect(evaluateRefresh({ ...later, others: [run('2026-12-22T11:00:00Z', '2026-12-22T11:30:00Z')] }))
+        .toEqual({ code: 2, reason: 'no-progress' });
+    });
   });
   test('a recent first move is within the allowed delay', () => {
     const reflog = `${head}\tHEAD@{2026-12-22T11:59:00Z}\n${indexed}\tHEAD@{2026-12-22T10:00:00Z}\n`;

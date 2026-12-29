@@ -51,7 +51,16 @@ Paths are relative to `servers/roo-state-manager/`.
   - `list` lets a caller pick a session from its output alone — `ago`, `sizeHuman`,
     `workspaceShort`, `machineId`, pagination;
   - `summarize` reports exact numbers without render noise (no `<style>` block).
+- `source` (#5844): `list` defaults to `all` — Roo/Zoo tasks and Claude sessions
+  together. `source: "roo"` keeps the Roo/Zoo-only listing (#5830), `"claude"` the
+  Claude-only one. A `machineId` naming another seat skips the local Claude scan
+  (its rows are only ever stamped with this seat's hostname); the shared cache,
+  Tier 3 archives and the PG tier still serve that seat's rows.
+- `pg_tier.contributed` counts the rows the PG tier added BEFORE the filters run
+  (`rows_read` is what its query returned); a row counted there may be absent from
+  the response — `pg_tier` is a diagnostic of the tier, not a count of results.
 - `per_page` (#1245): integers 1-9 are floored to 10 at runtime; the schema accepts 1-100.
+  `per_page: 1` therefore returns 10 rows — the floor is the documented behaviour, not a clamp to hide.
 - `per_page`, `messageStart`, `messageEnd` (#4002): bounded — NaN, 0 or floats are
   rejected loudly at runtime, and NaN can no longer bypass the `start > end` guard.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
@@ -213,7 +222,7 @@ Paths are relative to `servers/roo-state-manager/`.
   with its age first. #5057: a plain `read` of `global` (`section:"all"`) serves an index
   of all blocks (lane, question count, age, size — a question line opens with a bold
   `**Q-…**` id) plus the caller's own block (behind a shared server, pass `machineId` and
-  `workspace`). Blocks are capped (4 KB each, 64 KB for the pinned table by default —
+  `workspace`). Blocks are capped (4 KB each, 128 KB for the pinned table by default —
   `ROOSYNC_PINNED_BLOCK_MAX_BYTES`, `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose
   block already exceeds the block cap may
   rewrite it up to its current size; refusals name the numbers.
@@ -294,6 +303,25 @@ Paths are relative to `servers/roo-state-manager/`.
 - `ws_refresh_status` (#4736 P4): read-only — whether the HEAD-poll refresh loop
   is armed in this host, its announced delay, and the persisted per-seat state;
   never writes.
+- Refresh loop, several workspaces (#5655): `WS_INDEX_REFRESH_WORKSPACE` and
+  `WS_INDEX_REFRESH_HASH_PREFIX` each take a `;`-separated list, paired by
+  position (unequal lengths or a workspace listed twice arm nothing). One host
+  lease, one pass after the other, one state file per workspace; with two or
+  more, `ws_refresh_status` reports them under `workspaces` and its top-level
+  `state` is null. `announced_delay_s` is taken at each workspace's last success;
+  the independent probe adds the time the loop spent on the others since the
+  commit (`run_started_at` marks the pass in flight). The state follows its
+  workspace when the list changes shape on a best-effort basis: a record that
+  cannot be read or moved stays in its old file, and an open `[DEGRADED]` it
+  holds must then be closed by hand.
+- Refresh loop, supplement (`WS_INDEX_REFRESH_SUPPLEMENT`, #5821): `off` (default) |
+  `own` (also `true`) | `takeover`. Armed, the same loop runs one more check per
+  workspace for the `sup-` collection (Zoo blind spots), each with its own state file
+  (`supplement-refresh-state*.json`), log label `[SupRefresh]` and escalation ids
+  `sup-refresh-degraded-…`/`sup-refresh-repaired-…`. `own` refreshes only a `sup-`
+  this seat already writes (or an absent one); a foreign sentinel is logged and left
+  alone — `takeover` is the named ownership decision that moves it. `ws_refresh_status`
+  reports `supplement_refresh: { mode, state }` (or `workspaces` with several).
 - `index_code_supplement` and `index_code_ws` have an INVERTED `dry_run`: omitting it
   means `dry_run=TRUE`; those actions write to Qdrant only when `dry_run` is explicitly
   false. The schema value stays `false` so the other actions keep their meaning
@@ -372,6 +400,26 @@ Paths are relative to `servers/roo-state-manager/`.
   priority on `inbox` is honoured — it used to be rejected as bulk-only, and that
   rejection produced retry loops. `before_date` and `tag` are the two parameters that
   stay bulk-only.
+- `per_page` (roo-extensions#5710): on `inbox`, alone it returns page 1. `page` alone is
+  ignored: it needs `per_page`. When both `per_page` and `limit` are given, `per_page` wins.
+- `maxChars` (roo-extensions#5342): the bound of an `inbox` read, same parameter and same
+  meaning as the dashboard family: character budget of the rows served — markdown default
+  8000, JSON no default, `0` = no limit. The read is cut at WHOLE rows only, never inside a
+  row or the JSON. A cut read carries a `truncation` block before `messages` (JSON) or a
+  notice before the table (markdown): rows served, rows in the selection, how many unread
+  rows are not shown, and the exact `page` / `per_page` call that returns the next slice
+  (`resume`). Without `page` / `per_page` / `limit` the read serves 100 rows. With
+  `status:"unread"`, marking messages read shrinks the selection and shifts the list: a
+  `resume` pointer followed after that skips rows or lands on an empty page — in that case
+  make the same call again instead of following it. The JSON block carries that warning as a
+  field: `resume_stable` is `false` on an `unread` selection, `true` otherwise. It is only
+  relative: on `status:"all"` too, a message that arrives or is archived between two calls
+  shifts the rows, so a pointer is exact only on a stable selection. An empty page
+  over a non-empty selection is itself a cut read and carries the block (`served_rows: 0`, the
+  unread rows not shown, `resume` back to `page: 1`); it never reads as an empty inbox.
+  The JSON budget is counted on the compact size of each row while the output is indented:
+  the rendered reply can therefore exceed `maxChars` — the budget bounds the rows served,
+  not the bytes on the wire.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
@@ -385,7 +433,9 @@ Paths are relative to `servers/roo-state-manager/`.
   amending an existing message is naturally convergent on an identical retry.
 - `deep` (#3292): on `inbox`, scan the ENTIRE pool instead of the cold-start recent
   slice. Default false: about 100 most recent messages are served synchronously and the
-  rest hydrate in the background.
+  rest hydrate in the background. `deep` decides how much is SCANNED, never how many
+  rows are PRINTED (#5342): without `limit` or `page` it serves the same 100 rows as the
+  plain read, with the truncation pointer; an explicit `limit` / `per_page` is honoured.
 - `from`, `subject_contains` (#3351): inbox and bulk filters, case-insensitive
   substrings.
 - `before_date` (#3351, #3996): bulk only (`bulk_mark_read`, `bulk_archive`), rejected on
@@ -654,12 +704,41 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   pointing at the source, not a data/config copy.
 - Source ranks above the copies that quote the query vocabulary verbatim: data/config
   files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under
-  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95). `score` reports the
-  demoted score and `min_score` filters on it, so a demoted hit can fall under the
-  threshold.
+  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95;
+  the pattern also covers the Python test names `test_*.py` and `*_test.py`). Archived
+  documents take the archive malus, ×0.7, wherever they sit — a path segment `archive`
+  or `_archive` (since #5820 PR 2; was `docs/archive/` alone; segment-exact, so
+  `archives/` and `archive-configuration/` are not in the class). `score`
+  reports the demoted score and `min_score` filters on it, so a demoted hit can fall
+  under the threshold.
+- The candidate lot is a fixed size, whatever the page asked (#5820): the vector query
+  retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix`
+  (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the
+  one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493). Before,
+  the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a
+  target whose raw rank sat below the quoting tests, docs or copies never reached the
+  re-ranking at all. The lot only feeds the re-ranking above — maluses, block-overlap
+  merge, per-file cap — and only the requested page is returned. That re-ranking walks
+  the sorted lot only as far as the page needs (since #5820 PR 2): the page is the one a
+  walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged`
+  count the hits the walk examined — echoes past a full page are not looked at, so not
+  counted.
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
+- How `workspace` becomes a collection, in this order: its own path-hash ladder (every
+  spelling), then the ladders of its GIT ANCESTORS (#5825 — the main worktree of a linked
+  worktree, the superproject of a submodule, nearest first), then its own content-match,
+  then the ancestors' content-match. A worktree or a submodule of an indexed repository
+  is therefore served from the ancestor's collection, restricted to the requested
+  checkout's subtree: `collection_resolved_by: "git-ancestor"` plus a `workspace_redirect`
+  block naming the served checkout, the git relationship and the path prefix. Results'
+  `file_path` stay relative to the REQUESTED `workspace` (the prefix is stripped), and the
+  corpus is the ancestor's — files that exist only in this checkout's branch are not in it.
+  A plain subdirectory of a repository is not an ancestor: pass the repository root.
+- `collection_not_found` lists `git_ancestors_tried` when the checkout has ancestors that
+  resolved nothing either; the hint then names the two repairs (index the ancestor at its
+  path, or give this checkout its own collection with `index_code_ws` + `bootstrap:true`).
 
 ---
 
@@ -760,6 +839,14 @@ runs instead.
 - `reset_circuit_breaker`: resets the embeddings circuit breaker if armed — `diagnose`
   action only (#2634); the reset reports the previous state (see
   `services/task-indexer/VectorIndexer.ts`).
+- `action: "semantic"` degrades to text when the embedding or vector backend is down, and the
+  response then ALWAYS leads with a readable `⚠️ SEMANTIC DEGRADED` banner (#4287, #4438, #4880);
+  the structured block follows with `semantic_degraded: true`, `fallback_used: true`,
+  `fallback_reason` (#1496) and `circuit_*` when a breaker short-circuited the search. Before
+  roo-extensions#5823 the embedding-breaker short-circuit returned the bare payload (0 results,
+  `fallback_used: true` buried in the JSON, no banner). Text mode matches titles and first
+  instructions only: an empty or off-topic page under the banner is NOT evidence of absence —
+  use `conversation_browser` or Grep for message content, or retry once the breaker has expired.
 - Secrets are masked at the exit of the tool (roo-extensions#5699), with the masker of the
   dashboards and the messages: `<redacted…>` in a result means the source carried a value
   of that form, or a value this server holds in its environment.

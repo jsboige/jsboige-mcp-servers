@@ -152,7 +152,7 @@ from sk_agent_config import (
     expand_env_placeholders,
     is_self_referential_mcp,
 )
-from sk_agent_dotenv import load_config_dotenv
+from sk_agent_dotenv import load_config_dotenv, shadowed_key_names
 from sk_context_condensation import (
     CondensationConfig,
     CondensationMetrics,
@@ -160,6 +160,7 @@ from sk_context_condensation import (
     ContextCondenser,
 )
 from sk_conversations import ConversationRunner, build_run_conversation_description
+from sk_agent_trio import TrioConfig, TrioError, TrioRunner, make_call_agent_adapter
 from sk_agent_specs import (
     SpecError,
     apply_mcp_delta,
@@ -303,6 +304,14 @@ try:
 except ImportError:
     HAS_NB_CODER_PLUGIN = False
 
+# Unit tests written by a small model and kept only when they detect a change.
+try:
+    from unit_tests_plugin import review_answer, run_unit_tests_workflow
+
+    HAS_UNIT_TESTS_PLUGIN = True
+except ImportError:
+    HAS_UNIT_TESTS_PLUGIN = False
+
 # Optional: vector memory support
 try:
     from semantic_kernel.memory import SemanticTextMemory, VolatileMemoryStore
@@ -364,6 +373,72 @@ CLAUDISH_SERVED_MODEL_HEADER = "x-claudish-served-model"
 # another model. Sent on thinking-off calls only (roo-extensions#5531).
 CLAUDISH_NO_FAILOVER_HEADER = "x-claudish-no-failover"
 CLAUDISH_NO_FAILOVER_VALUE = "1"
+# #5531: the marker the hub puts in the error body of the refusal it sends
+# to a pinned (no-failover) request (HTTP 429, claudish#1839).
+CLAUDISH_NO_FAILOVER_REFUSAL_MARKER = "[No-failover refusal]"
+
+
+def _exception_text(exc: BaseException) -> str:
+    """Best-effort full text of an exception: str + body/message/response."""
+    parts: list[str] = [str(exc)]
+    for attr in ("message", "body"):
+        value = getattr(exc, attr, None)
+        if value:
+            parts.append(value if isinstance(value, str) else repr(value))
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            parts.append(str(response.text))
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+def _is_no_failover_refusal(exc: BaseException) -> bool:
+    """True when `exc` is the hub's 429 refusal of a no-failover pin (#5531).
+
+    Both halves are required: HTTP 429 (or a 429 status in the message when
+    the SDK/agent layer wrapped the error without a status_code) AND the
+    hub's `[No-failover refusal]` marker. An ordinary 429 (quota, rate) has
+    no marker and never triggers the fallback.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    text = _exception_text(exc)
+    if status is not None and status != 429:
+        return False
+    if status is None and "429" not in text:
+        return False
+    return CLAUDISH_NO_FAILOVER_REFUSAL_MARKER.lower() in text.lower()
+
+
+def _model_sends_no_failover_pin(model_cfg: Any) -> bool:
+    """True when this model's pooled client actually sends the pin (#5531).
+
+    Resolved through `_pool_default_headers`: an operator-declared header of
+    the same name (e.g. "0") wins, and then no pin is sent — so a refusal
+    cannot have been caused by it.
+    """
+    headers = _pool_default_headers(model_cfg)
+    value = next(
+        (
+            v
+            for k, v in headers.items()
+            if k.lower() == CLAUDISH_NO_FAILOVER_HEADER
+        ),
+        None,
+    )
+    return isinstance(value, str) and value.strip() == CLAUDISH_NO_FAILOVER_VALUE
+
+
+def _model_fallback_reason(fallback_from: str, fallback_to: str) -> str:
+    """Envelope reason of a call replayed on `fallback_model` (#5531)."""
+    return (
+        f"model '{fallback_from}' refused by the hub (429 "
+        f"{CLAUDISH_NO_FAILOVER_REFUSAL_MARKER}); ran once on fallback_model "
+        f"'{fallback_to}'"
+    )
 
 
 def _pool_default_headers(model_cfg: Any) -> dict[str, str]:
@@ -376,8 +451,12 @@ def _pool_default_headers(model_cfg: Any) -> dict[str, str]:
     reasons anyway — hub log 21/12 22:48Z -> 22/12 20:26Z: 38 of 66
     thinking-off sk-agent requests served by k3.1-pro ended `end_turn` with
     `output_tokens: 0` (HTTP 200, no text, no tool call).
-    `x-claudish-no-failover: 1` (claudish#1839) pins the nominal: the request
-    is served or refused, and sk-agent's own fallback applies.
+    `x-claudish-no-failover: 1` (claudish#1839) pins the nominal: the hub
+    either serves the request or refuses it with HTTP 429 carrying
+    `[No-failover refusal]`. sk-agent does NOT fail over on its own: that
+    429 reaches the caller as an error, unless the model entry names a
+    `fallback_model` — then call_agent replays the call once on that entry
+    (#5531).
 
     Declared headers (#4740: lane/seat attribution) are kept; an operator's
     explicit header of the same name wins (matched case-insensitively).
@@ -3042,6 +3121,35 @@ class SKAgentManager:
         floor = model_cfg.request_timeout_s + CALL_CEILING_MARGIN_S
         return max(timeout, floor)
 
+    def _no_failover_fallback(
+        self, exc: BaseException, attempted_model: str | None
+    ) -> str | None:
+        """Model id to replay a hub no-failover refusal on, or None (#5531).
+
+        A fallback applies only when ALL hold: the error is the hub's
+        `429 [No-failover refusal]`, the model that ran actually sent the
+        `x-claudish-no-failover: 1` pin, and its entry names a
+        `fallback_model` that is another, enabled, pooled model. One replay
+        only — call_agent never chains fallbacks.
+        """
+        if not attempted_model or not _is_no_failover_refusal(exc):
+            return None
+        model_cfg = self.config.get_model(attempted_model)
+        if model_cfg is None or not _model_sends_no_failover_pin(model_cfg):
+            return None
+        fallback = getattr(model_cfg, "fallback_model", "") or ""
+        if not isinstance(fallback, str):
+            return None
+        fallback = fallback.strip()
+        if not fallback or fallback == attempted_model:
+            return None
+        fallback_cfg = self.config.get_model(fallback)
+        if fallback_cfg is None or not getattr(fallback_cfg, "enabled", True):
+            return None
+        if fallback not in getattr(self, "_services", {}):
+            return None
+        return fallback
+
     # -----------------------------------------------------------------------
     # Unified call_agent
     # -----------------------------------------------------------------------
@@ -3135,8 +3243,15 @@ class SKAgentManager:
                 "status": STATUS_ERROR,
             }
 
+        # #5531: the model this call actually runs on. `attempt_override`
+        # starts as the caller's pin and is replaced ONCE by the entry's
+        # `fallback_model` when the hub refuses a no-failover request; the
+        # caller's pin (`model_override`) stays untouched for the envelope.
+        attempt_override: str | None = model_override
+        attempt_model: str | None = None
+
         async def _execute() -> dict[str, Any]:
-            nonlocal options, spec_effective, spec_model_used
+            nonlocal options, spec_effective, spec_model_used, attempt_model
 
             # options.continue resumes a PAUSED epoch only (#4742 C3).
             # Without one there is nothing committed to resume: continuing
@@ -3227,7 +3342,7 @@ class SKAgentManager:
                         self.config,
                         spec,
                         base_cfg,
-                        call_model_override=model_override,
+                        call_model_override=attempt_override,
                         call_system_prompt=system_prompt,
                         call_mcp_overrides=mcp_overrides,
                         needs_vision=needs_vision,
@@ -3300,7 +3415,7 @@ class SKAgentManager:
                     effective_prompt = (
                         f"<system-override>\n{system_prompt}\n</system-override>\n\n{prompt}"
                     )
-                handler_model_override = model_override
+                handler_model_override = attempt_override
 
             # Per-call model_override: create temporary agent with different model
             # Also handles mcp_overrides (with or without model_override)
@@ -3310,6 +3425,17 @@ class SKAgentManager:
 
             # Determine if we need a temporary agent (model_override or mcp_overrides)
             agent_cfg = next((a for a in self.config.agents if a.id == resolved_id), None)
+
+            # #5531: the model this attempt actually runs on — read by
+            # call_agent's no-failover fallback when the attempt raises.
+            attempt_model = (
+                spec_model_used
+                if spec_active
+                else (
+                    attempt_override
+                    or (agent_cfg.model if agent_cfg else "")
+                )
+            ) or None
 
             # Rejected config entry (#1748 review item 2): refuse THIS agent by
             # name — covers the agent_spec path whose base preset was rejected.
@@ -3336,7 +3462,7 @@ class SKAgentManager:
             gate_model_ref = (
                 spec_model_used
                 if spec_active
-                else (model_override or (agent_cfg.model if agent_cfg else None))
+                else (attempt_override or (agent_cfg.model if agent_cfg else None))
             )
             if isinstance(gate_model_ref, str) and gate_model_ref:
                 gate_model_cfg = self.config.get_model(gate_model_ref)
@@ -3372,24 +3498,24 @@ class SKAgentManager:
                         return refusal
 
             needs_temp_agent = (not spec_active) and (
-                bool(model_override) or bool(mcp_overrides)
+                bool(attempt_override) or bool(mcp_overrides)
             )
 
             if needs_temp_agent:
                 # Resolve model
-                if model_override:
-                    override_model_cfg = self.config.get_model(model_override)
+                if attempt_override:
+                    override_model_cfg = self.config.get_model(attempt_override)
                     if not override_model_cfg or not override_model_cfg.enabled:
                         return {
                             "error": (
-                                f"Model override '{model_override}' not found "
+                                f"Model override '{attempt_override}' not found "
                                 "or disabled"
                             ),
                             "error_code": "invalid_options_model",
                         }
                     override_service = self._services.get(override_model_cfg.id)
                     if not override_service:
-                        return {"error": f"Model override '{model_override}' service not available"}
+                        return {"error": f"Model override '{attempt_override}' service not available"}
                 else:
                     # Use agent's default model service
                     default_model = self.config.get_model(agent_cfg.model) if agent_cfg else None
@@ -3438,8 +3564,8 @@ class SKAgentManager:
 
                 # Sanitize name for SK ChatCompletionAgent (alphanumeric + _- only)
                 name_suffix = resolved_id
-                if model_override:
-                    name_suffix += f"-{model_override}"
+                if attempt_override:
+                    name_suffix += f"-{attempt_override}"
                 if mcp_overrides:
                     name_suffix += f"-mcp{len(effective_mcps)}"
                 safe_suffix = _sanitize_agent_name(name_suffix)
@@ -3455,12 +3581,12 @@ class SKAgentManager:
                     instructions=temp_instructions,
                     plugins=temp_plugins,
                 )
-                effective_id = f"{resolved_id}[{model_override}]" if model_override else resolved_id
+                effective_id = f"{resolved_id}[{attempt_override}]" if attempt_override else resolved_id
                 model_used_override = override_model_cfg.id
                 log.info(
                     "Agent override: %s (model=%s, mcps=%s)",
                     resolved_id,
-                    model_override or agent_cfg.model if agent_cfg else "unknown",
+                    attempt_override or agent_cfg.model if agent_cfg else "unknown",
                     effective_mcps,
                 )
                 # system_prompt already baked into temp_instructions, don't double-inject
@@ -3549,6 +3675,24 @@ class SKAgentManager:
             agent_spec=agent_spec,
         )
 
+        async def _run_once() -> dict[str, Any]:
+            if effective_timeout is not None and effective_timeout > 0:
+                # #4085: wait_for cannot fire while the loop is frozen — arm
+                # the faulthandler watchdog alongside the normal ceiling. The
+                # dump only fires if the error has NOT come back by ceiling +
+                # grace (healthy timeouts cancel it in the finally below).
+                _arm_freeze_dump(effective_timeout)
+                try:
+                    return await asyncio.wait_for(_execute(), timeout=effective_timeout)
+                finally:
+                    _disarm_freeze_dump()
+            return await _execute()
+
+        # #5531: one replay at most on the entry's `fallback_model`. Bound
+        # before the try so every handler reads a defined value.
+        fallback_from_model: str | None = None
+        fallback_to_model: str | None = None
+
         async with conv_lock:
             try:
                 # #4844: per-call capture scope — while _execute runs, the
@@ -3557,23 +3701,51 @@ class SKAgentManager:
                 # client is shared per model, concurrent calls stay isolated).
                 capture = ClaudishHeaderCapture()
                 capture_token = _claudish_capture_ctx.set(capture)
-                if effective_timeout is not None and effective_timeout > 0:
-                    # #4085: wait_for cannot fire while the loop is frozen — arm
-                    # the faulthandler watchdog alongside the normal ceiling. The
-                    # dump only fires if the error has NOT come back by ceiling +
-                    # grace (healthy timeouts cancel it in the finally below).
-                    _arm_freeze_dump(effective_timeout)
+                while True:
                     try:
-                        result = await asyncio.wait_for(_execute(), timeout=effective_timeout)
-                    finally:
-                        _disarm_freeze_dump()
-                else:
-                    result = await _execute()
+                        result = await _run_once()
+                        break
+                    except Exception as e:
+                        # #5531: the hub refused the no-failover pin with a
+                        # 429 — replay ONCE on the entry's `fallback_model`.
+                        # Any other failure, or a second refusal, propagates
+                        # to the typed handlers below: no loop.
+                        fallback = (
+                            None
+                            if fallback_to_model is not None
+                            else self._no_failover_fallback(e, attempt_model)
+                        )
+                        if fallback is None:
+                            raise
+                        fallback_from_model = attempt_model or ""
+                        fallback_to_model = fallback
+                        log.warning(
+                            "call_agent fallback: model '%s' refused by the hub "
+                            "(429 %s); replaying once on '%s'",
+                            fallback_from_model,
+                            CLAUDISH_NO_FAILOVER_REFUSAL_MARKER,
+                            fallback,
+                        )
+                        await self._rollback_turn(conv_id)
+                        attempt_override = fallback
+                        attempt_model = None
+                        # #3797: the replay's ceiling is the fallback model's,
+                        # not the one computed for the model that refused.
+                        effective_timeout = self._effective_call_timeout(
+                            timeout,
+                            agent_id=agent_id,
+                            attachment=attachment,
+                            options=options,
+                            model_id=model_id,
+                            model_override=fallback,
+                            agent_spec=agent_spec,
+                        )
 
                 # Post-process: inject override info into result
                 if model_override and "error" not in result:
                     result["model_override"] = model_override
-                    result["model_used"] = model_override
+                    if fallback_to_model is None:
+                        result["model_used"] = model_override
                 if spec_active and "error" not in result:
                     result["agent_spec_applied"] = True
                     result["effective_config"] = spec_effective
@@ -3609,13 +3781,26 @@ class SKAgentManager:
                             agent_id,
                             used_base,
                         )
+                # #5531: a call replayed on the model's `fallback_model` says
+                # so — in the existing fallback_from/fallback_reason fields,
+                # and model_used names the model that actually answered.
+                if fallback_to_model is not None:
+                    reason = _model_fallback_reason(
+                        fallback_from_model or "", fallback_to_model
+                    )
+                    if result.get("fallback_reason"):
+                        reason = f"{result['fallback_reason']}; {reason}"
+                    result["fallback_from"] = fallback_from_model or ""
+                    result["fallback_reason"] = reason
+                    if "error" not in result:
+                        result["model_used"] = fallback_to_model
                 return self._apply_turn_envelope(result, conv_id)
             except asyncio.TimeoutError:
                 # #4742: the interrupted turn is rolled back under the
                 # lock (a resumed turn keeps its paused epoch), and the
                 # error names the conversation so the caller can retry.
                 await self._rollback_turn(conv_id)
-                return {
+                timed_out: dict[str, Any] = {
                     "error": f"call_agent timed out after {effective_timeout}s",
                     "timeout": effective_timeout,
                     "conversation_id": conv_id,
@@ -3623,6 +3808,13 @@ class SKAgentManager:
                     "round_index": self._epoch_rounds(conv_id),
                     "status": STATUS_ERROR,
                 }
+                # #5531: the replay timed out, not the model that refused.
+                if fallback_to_model is not None:
+                    timed_out["fallback_from"] = fallback_from_model or ""
+                    timed_out["fallback_reason"] = _model_fallback_reason(
+                        fallback_from_model or "", fallback_to_model
+                    )
+                return timed_out
             except asyncio.CancelledError:
                 await self._rollback_turn(conv_id)
                 raise
@@ -3666,9 +3858,15 @@ class SKAgentManager:
                 # Logged: a broad catch must not swallow a bug silently — the
                 # traceback is what separates an endpoint 500 from a KeyError.
                 log.exception("call_agent failed (agent=%s): %s", agent_id, e)
-                return self._apply_turn_envelope(
-                    {"error": str(e)}, conv_id
-                )
+                payload: dict[str, Any] = {"error": str(e)}
+                # #5531: a failed replay still names the fallback it took —
+                # the error is the fallback model's, not the pinned one's.
+                if fallback_to_model is not None:
+                    payload["fallback_from"] = fallback_from_model or ""
+                    payload["fallback_reason"] = _model_fallback_reason(
+                        fallback_from_model or "", fallback_to_model
+                    )
+                return self._apply_turn_envelope(payload, conv_id)
             finally:
                 # A rollback mark never outlives its call (#4742 C2).
                 self._turn_marks.pop(conv_id, None)
@@ -5021,6 +5219,82 @@ def _update_tool_descriptions(config: SKAgentConfig):
 # ---------------------------------------------------------------------------
 
 
+# A finished job holds its full trace (task, corpus, ten calls): only the most
+# recently finished ones are kept. Running jobs are never evicted.
+_TRIO_MAX_FINISHED_JOBS = 20
+_trio_jobs = {}
+
+
+def _evict_finished_trio_jobs() -> None:
+    finished = sorted(
+        (job for job in _trio_jobs.values() if job.done()),
+        key=lambda job: job.finished_at or "",
+    )
+    for job in finished[: max(len(finished) - _TRIO_MAX_FINISHED_JOBS, 0)]:
+        del _trio_jobs[job.job_id]
+
+
+@mcp_server.tool()
+@track_usage
+async def trio_submit(
+    task: str,
+    writers: list[str],
+    synthesizer: str,
+    max_tokens: int,
+    max_chars: int,
+    corpus: str = "",
+    call_timeout_s: float = 600,
+    panel_max_tokens: int | None = None,
+) -> str:
+    """Start a background trio using configured agent IDs and explicit synthesis bounds.
+
+    panel_max_tokens caps the output of each writer and critique call; unset,
+    each agent runs under its own cap (a reasoning model can spend it all
+    before writing an answer).
+    """
+    try:
+        config = TrioConfig.from_agents(
+            writers, synthesizer, max_tokens=max_tokens, max_chars=max_chars,
+            corpus=corpus, call_timeout_s=call_timeout_s,
+            panel_max_tokens=panel_max_tokens,
+        )
+        # The same bound reaches the agent call, not only the trio's own wait.
+        adapter_options = {}
+        if config.call_timeout_s is not None and math.isfinite(config.call_timeout_s):
+            adapter_options["timeout_s"] = math.ceil(config.call_timeout_s)
+        runner = TrioRunner(make_call_agent_adapter(call_agent, **adapter_options), config)
+        job = runner.submit(task)
+        _evict_finished_trio_jobs()
+        _trio_jobs[job.job_id] = job
+        return json.dumps(job.status())
+    except TrioError as exc:
+        return json.dumps(exc.to_payload())
+
+
+@mcp_server.tool()
+@track_usage
+async def trio_status(job_id: str) -> str:
+    """Return the state of a background trio job."""
+    job = _trio_jobs.get(job_id)
+    if job is None:
+        return json.dumps({"error_code": "unknown_job", "error": "Unknown trio job", "job_id": job_id})
+    return json.dumps(job.status())
+
+
+@mcp_server.tool()
+@track_usage
+async def trio_result(job_id: str) -> str:
+    """Return the complete trace once a trio job has finished, without waiting."""
+    job = _trio_jobs.get(job_id)
+    if job is None:
+        return json.dumps({"error_code": "unknown_job", "error": "Unknown trio job", "job_id": job_id})
+    if not job.done():
+        return json.dumps({"error_code": "job_not_ready", "error": "Trio job is not finished", **job.status()})
+    if job.result is None:
+        return json.dumps(job.error or {"error_code": "job_cancelled", "error": "Trio job cancelled"})
+    return json.dumps(job.result, ensure_ascii=False)
+
+
 @mcp_server.tool()
 @track_usage
 async def call_agent(
@@ -5566,7 +5840,9 @@ async def review_pr(
         f"To read a file as this PR leaves it, pass "
         f"ref=refs/pull/{pr_number}/head to read_file: its default ref is the "
         "default branch, and the ids on the `index` lines of a diff are blob "
-        "ids, not commits."
+        "ids, not commits. Use this same PR ref for every file in the PR's "
+        "repository, including files unchanged by the PR; for a different "
+        "repository, use its default branch."
     )
     if tier == 1:
         fetch_line = (
@@ -5740,6 +6016,10 @@ async def review_pr(
             # #5531: a completion with completion_tokens=0 and no tool call
             # names the agent that produced it.
             "empty_agent",
+            # #5531: a call replayed on the model's `fallback_model` names the
+            # model that refused and the one that served.
+            "fallback_from",
+            "fallback_reason",
         ):
             if key in result:
                 forwarded[key] = result[key]
@@ -5876,6 +6156,9 @@ async def review_pr(
         "served_model_variants",
         "failover_notice",
         "failover_notice_variants",
+        # #5531: a review replayed on the model's `fallback_model` says so.
+        "fallback_from",
+        "fallback_reason",
     ):
         if key in forwarded:
             payload[key] = forwarded[key]
@@ -5958,6 +6241,83 @@ async def nb_coder_workflow(
 
     envelope = await run_nb_coder_workflow(step, merged, timeout)
     return json.dumps(envelope, indent=2, ensure_ascii=False)
+
+
+@mcp_server.tool()
+@track_usage
+async def unit_tests_workflow(
+    repo: str,
+    path: str,
+    functions: str = "",
+    ref: str = "HEAD",
+    model: str = "frognano-4b",
+    reviewer: str = "analyst",
+    timeout: int = 0,
+    test_dir: str = "",
+) -> str:
+    """Write the missing unit tests of one Python file, on a small self-hosted model.
+
+    Call it right after committing a script that has no test. The code is read at
+    a commit of a local clone and nothing is written in the repository: the answer
+    carries the test file and where to put it. Every delivered test passes on the
+    real code, twice, in a sandbox without network, and fails on at least one
+    modified version of the function; what the model writes and execution refuses
+    is not delivered. No token of the calling lane is spent on writing the tests.
+
+    Suited to functions that compute or parse. Functions that mostly drive a
+    network, a subprocess or a third-party library are skipped.
+
+    Args:
+        repo: Local clone on this host.
+        path: Python file, relative to the repository.
+        functions: Comma-separated names. Empty = every function that no test names.
+        ref: Commit to read. Uncommitted changes are not seen.
+        model: Model entry of this server's configuration that writes the tests.
+        reviewer: Agent that reads the tests that failed on the real code and keeps
+            the probable defects, then corrects the false names of the delivered
+            tests. Empty = return them all, unread.
+        timeout: Wall-clock cap in seconds for writing the tests. 0 = 3600. Count 20 s to
+            1 min per function; the reviewer adds a few minutes.
+        test_dir: Directory of the test file, relative to the repository. Empty = next
+            to the module. The file finds the module by its own path: do not move it.
+            It needs pytest; `unittest discover` finds nothing in it.
+
+    Returns:
+        JSON string: {ok, sha, path, test_file, text, functions: [{function,
+        status, killed, mutants, tests, survivors}], to_review: [{function, test,
+        kind, error, code, verdict, reason}], review: {models, failed_tests,
+        set_aside, delivered_tests, renamed}, tokens_out, seconds}, and
+        `incomplete: true` when a function asked for has no record (listed with
+        status `not-run` and a `reason`, for instance engine-down). `to_review`
+        holds the tests that failed on the real code and that the reviewer did not
+        set aside (DEFECT = the function probably has a bug), and the delivered
+        tests that record a wrong behaviour (BUG). Reproduce either before
+        reporting it. The reviewer misses some. Or a typed error: unit_tests_*.
+    """
+    if not HAS_UNIT_TESTS_PLUGIN:
+        return json.dumps({
+            "error": "unit_tests_plugin_absent",
+            "detail": "the unit tests module is not importable on this server",
+        }, indent=2, ensure_ascii=False)
+    await _get_manager()
+    entry = _config.get_model(model) if _config else None
+    if entry is None or not entry.enabled or entry.base_url_error:
+        return json.dumps({
+            "error": "unit_tests_model_unavailable",
+            "detail": (entry.base_url_error if entry else "")
+                      or f"no enabled model entry {model!r} in this configuration",
+        }, indent=2, ensure_ascii=False)
+    answer = await run_unit_tests_workflow(
+        repo, path, [n.strip() for n in functions.split(",") if n.strip()], ref,
+        {"base_url": entry.base_url, "model": entry.model_id, "api_key": entry.resolve_api_key()},
+        timeout=timeout, test_dir=test_dir)
+    if reviewer:
+        async def ask(prompt: str) -> dict:
+            return json.loads(await call_agent(
+                prompt=prompt, agent=reviewer, mcp_overrides='{"replace": []}', timeout=600))
+
+        answer = await review_answer(answer, ask, producer=entry.model_id)
+    return json.dumps(answer, indent=2, ensure_ascii=False)
 
 
 @mcp_server.tool()
@@ -6321,6 +6681,10 @@ async def diagnostics() -> str:
             result["config_file"] = f"parse_error: {exc}"
     else:
         result["config_file"] = "missing"
+
+    # #5673: names whose .env value would replace a different plaintext key at
+    # the next start. Names only, never a value.
+    result["dotenv_shadowed_keys"] = shadowed_key_names(config_path)
 
     # Config provenance (#4289): compare the config the manager SERVES
     # (loaded once at init, never re-read) with the one on DISK (read just

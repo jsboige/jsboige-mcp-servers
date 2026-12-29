@@ -140,8 +140,11 @@ vi.mock('../../../services/unified-store/conversation-list-store.js', () => ({
 import * as fs from 'fs/promises';
 const mockedFs = vi.mocked(fs);
 
+import path from 'path';
+
 // Import du module après les mocks
 import { listConversationsTool } from '../list-conversations.tool.js';
+import { ClaudeStorageDetector } from '../../../utils/claude-storage-detector.js';
 
 describe('list-conversations', () => {
   const mockConversationCache = new Map();
@@ -1264,6 +1267,123 @@ describe('list-conversations', () => {
   });
 
   // ============================================================
+  // roo-extensions#5830 — the PG tier honours `source`.
+  //
+  // The bug (measured on two PG seats, 26/12): `list` with `source: 'roo'`
+  // rendered Claude conversations. The PG tier received the machine and the
+  // window, never the source, and its rows were concatenated as they were —
+  // so a caller asking for Roo got the mixed population, silently.
+  //
+  // The mock below behaves like the SQL WHERE on the `harness` column: it
+  // returns only the rows whose harness is in the allow-list it is handed.
+  // Before the fix the tool handed no allow-list down, so the Claude row came
+  // through a `source: 'roo'` list — the assertion below goes red.
+  // ============================================================
+  describe('handler - PG tier honours `source` (roo-extensions#5830)', () => {
+    const pgRow = (taskId: string, harness: 'roo' | 'zoo' | 'claude') => ({
+      taskId,
+      harness,
+      metadata: {
+        lastActivity: '2026-12-26T10:00:00.000Z',
+        createdAt: '2026-12-26T09:00:00.000Z',
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        machineId: 'myia-web1',
+        dataSource: 'unified-store-pg',
+        source: harness === 'claude' ? 'claude-code' : harness === 'zoo' ? 'zoo-code' : 'roo',
+      },
+      sequence: [],
+    });
+
+    const store = [pgRow('roo-task', 'roo'), pgRow('zoo-task', 'zoo'), pgRow('claude-task', 'claude')];
+
+    beforeEach(() => {
+      mockGetConversationListPgReader.mockReturnValue({ isNull: () => false } as any);
+      mockLoadPgConversationTier.mockReset();
+      // The SQL's behaviour: `harness = ANY($5::text[])` — no allow-list means
+      // every row, an allow-list means the rows it names.
+      mockLoadPgConversationTier.mockImplementation(async (filters: { harness?: string[] } = {}) => {
+        const allowed = filters.harness?.length ? new Set(filters.harness) : null;
+        const skeletons = allowed ? store.filter(row => allowed.has(row.harness)) : [...store];
+        return {
+          status: 'ready',
+          rows_read: skeletons.length,
+          truncated: false,
+          skeletons,
+          epoch1970_filtered: 0,
+        };
+      });
+    });
+
+    afterEach(() => {
+      mockGetConversationListPgReader.mockReturnValue(null);
+      mockLoadPgConversationTier.mockReset();
+      mockLoadPgConversationTier.mockResolvedValue({
+        status: 'ready', rows_read: 0, truncated: false, skeletons: [], epoch1970_filtered: 0,
+      });
+    });
+
+    it('source: roo renders the Roo and Zoo rows, and NO claude row', async () => {
+      const result = await listConversationsTool.handler({ source: 'roo' }, new Map());
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+
+      const sources = conversations.map((c: any) => c.source);
+      expect(sources).toContain('roo');
+      expect(sources).toContain('zoo');
+      expect(sources).not.toContain('claude');
+    });
+
+    it('source: claude renders the claude rows, and NO roo/zoo row', async () => {
+      const result = await listConversationsTool.handler({ source: 'claude' }, new Map());
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+
+      const sources = conversations.map((c: any) => c.source);
+      expect(sources).toContain('claude');
+      expect(sources).not.toContain('roo');
+      expect(sources).not.toContain('zoo');
+    });
+
+    it('the allow-list is handed to the PG tier: roo → roo+zoo, claude → claude', async () => {
+      await listConversationsTool.handler({ source: 'roo' }, new Map());
+      expect(mockLoadPgConversationTier).toHaveBeenCalledWith(
+        expect.objectContaining({ harness: ['roo', 'zoo'] }),
+        expect.anything(),
+      );
+
+      mockLoadPgConversationTier.mockClear();
+      await listConversationsTool.handler({ source: 'claude' }, new Map());
+      expect(mockLoadPgConversationTier).toHaveBeenCalledWith(
+        expect.objectContaining({ harness: ['claude'] }),
+        expect.anything(),
+      );
+    });
+
+    it('source: all asks for everything — NO allow-list rides the query', async () => {
+      await listConversationsTool.handler({ source: 'all' }, new Map());
+      const [filters] = mockLoadPgConversationTier.mock.calls[0] as [{ harness?: string[] }];
+      expect(filters).not.toHaveProperty('harness');
+
+      const result = await listConversationsTool.handler({ source: 'all' }, new Map());
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+      expect(conversations.map((c: any) => c.source).sort()).toEqual(['claude', 'roo', 'zoo']);
+    });
+
+    it('the default source (no argument) is all (#5844) — NO allow-list rides the query', async () => {
+      const result = await listConversationsTool.handler({}, new Map());
+      const [filters] = mockLoadPgConversationTier.mock.calls[0] as [{ harness?: string[] }];
+      expect(filters).not.toHaveProperty('harness');
+
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+      expect(conversations.map((c: any) => c.source).sort()).toEqual(['claude', 'roo', 'zoo']);
+    });
+  });
+
+  // ============================================================
   // #3174 — sizeWarning names both bounds (usability, successor of #3171)
   // The warning is the only guidance a caller gets BEFORE paying for a view call.
   // It was recommending max_output_length alone; messageStart/messageEnd is the bound
@@ -1567,6 +1687,508 @@ describe('list-conversations', () => {
           }
         });
       }
+    });
+  });
+
+  // ============================================================
+  // roo-extensions#5830 — the `includeRoo` block served the WHOLE shared cache.
+  //
+  // Second leak of `source: 'roo'` (after ms#2463 fixed the PG tier): the local
+  // cache also holds Claude sessions — background services load them, view/tree
+  // write them back — and `list` with `source: 'roo'` (the default) rendered
+  // them. Measured on ai-01, 26/12: 20/20 rows `source: "claude"` on pages 1 and 8.
+  //
+  // The fix applies the archives' own predicate (the `claude-` prefix) to the
+  // cache block, and stops `source: 'all'` from appending a scanned Claude
+  // session the cache already holds.
+  // ============================================================
+  describe('handler - local cache honours `source` (roo-extensions#5830)', () => {
+    const CLAUDE_ID = 'claude-proj5830--sessabc';
+    const ROO_ID = '20261226-100000-roo-task';
+
+    const cacheEntry = (taskId: string, over: Record<string, unknown> = {}) => ({
+      taskId,
+      metadata: {
+        lastActivity: '2026-12-26T10:00:00.000Z',
+        createdAt: '2026-12-26T09:00:00.000Z',
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        workspace: '/dev/roo-extensions',
+        ...over,
+      },
+    });
+
+    // The shared cache as a real seat holds it: one Claude session (loaded by
+    // background services, metadata.source = 'claude-code') next to one Roo task.
+    const sharedCache = () => new Map<string, any>([
+      [CLAUDE_ID, cacheEntry(CLAUDE_ID, { title: 'cached claude title', source: 'claude-code', dataSource: 'claude' })],
+      [ROO_ID, cacheEntry(ROO_ID, { title: 'roo task title', source: 'roo' })],
+    ]);
+
+    afterEach(() => {
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      mockedFs.readdir.mockReset();
+    });
+
+    it('source: roo (the default) renders the Roo entry only — no claude-* cache entry', async () => {
+      const result = await listConversationsTool.handler({ source: 'roo' }, sharedCache());
+      const _response = JSON.parse(result.content[0].text as string);
+      const taskIds = (_response.conversations ?? _response).map((c: any) => c.taskId);
+
+      expect(taskIds).toContain(ROO_ID);
+      expect(taskIds).not.toContain(CLAUDE_ID);
+      expect(_response.pagination.total_count).toBe(1);
+    });
+
+    it('source: condensation reads the same block: the _cond-* summary is served, the claude-* entry is not', async () => {
+      // Checked for the #5830 review: `condensation` reads the same includeRoo
+      // block, but its own filter (only `_cond-*` rows survive) already kept a
+      // Claude session out — this test pins that no regression reopens it.
+      const cache = sharedCache();
+      const COND_ID = '_cond-workspace-roo-extensions-2026-12-26T10-00-00';
+      cache.set(COND_ID, cacheEntry(COND_ID, { title: 'condensation summary' }));
+
+      const result = await listConversationsTool.handler({ source: 'condensation' }, cache);
+      const _response = JSON.parse(result.content[0].text as string);
+      const taskIds = (_response.conversations ?? _response).map((c: any) => c.taskId);
+
+      expect(taskIds).toEqual([COND_ID]);
+    });
+
+    it('source: all lists a session the cache holds and the Claude scan also finds exactly once', async () => {
+      const actualFs = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      const tmpDir = await actualFs.mkdtemp(path.join(actualOs.tmpdir(), 'rsm-5830-'));
+      try {
+        // One Claude session on disk: scanClaudeSessions builds the SAME taskId
+        // the cache holds (`claude-<projectName>--<uuid>`).
+        const jsonlPath = path.join(tmpDir, 'sessabc.jsonl');
+        await actualFs.writeFile(
+          jsonlPath,
+          JSON.stringify({
+            type: 'user',
+            cwd: '/dev/roo-extensions',
+            message: { role: 'user', content: 'scan first message' },
+          }) + '\n',
+          'utf8'
+        );
+        // The scan derives the skeleton's lastActivity from the file mtime: make
+        // it OLDER than the cache entry's lastActivity so the duplicate sorts
+        // AFTER the cache copy. Before the fix the skeletonMap kept the last of
+        // the two, so the scan copy overwrote the cache copy — the assertion on
+        // firstUserMessage below went red.
+        await actualFs.utimes(
+          jsonlPath,
+          new Date('2026-12-26T09:00:00.000Z'),
+          new Date('2026-12-26T09:30:00.000Z')
+        );
+        vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([
+          { projectPath: tmpDir, projectName: 'proj5830' } as any,
+        ]);
+        // Harmless when the tool reads the real fs (the file is really there);
+        // needed when its fs is the mocked module.
+        mockedFs.readdir.mockResolvedValue(['sessabc.jsonl'] as any);
+
+        // Earlier tests in this file already called the Claude scan (empty seat)
+        // and primed its 5-minute result cache; move the clock past the TTL so
+        // THIS call really scans the temp session.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date(Date.now() + 10 * 60_000));
+        let result: Awaited<ReturnType<typeof listConversationsTool.handler>>;
+        try {
+          result = await listConversationsTool.handler({ source: 'all' }, sharedCache());
+        } finally {
+          vi.useRealTimers();
+        }
+        const _response = JSON.parse(result.content[0].text as string);
+        const rows = (_response.conversations ?? _response).filter((c: any) => c.taskId === CLAUDE_ID);
+
+        expect(rows).toHaveLength(1); // not listed twice
+        expect(_response.pagination.total_count).toBe(2);
+        // The cache copy is the one kept: it has the most recent lastActivity
+        // (#5856 — the rule is the date, not the tier; the scan's is older here).
+        expect(rows[0].firstUserMessage).toBe('cached claude title');
+      } finally {
+        await actualFs.rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  // ============================================================
+  // roo-extensions#5856 (follow-up of #5830, asked by ai-01 on the
+  // 26/12 measure comment) — in `source: 'all'`, when the same id
+  // comes from two tiers, the row with the most recent `lastActivity`
+  // wins.
+  //
+  // Measured on the code before the fix (this block, red run 27/12):
+  // the cache copy beat a fresher disk scan and a fresher archive stub
+  // (both were skipped when the cache held the id), and a session the
+  // scan found that the archive tier also held was served as the
+  // archive stub — the row builder keeps the LAST row read for an id —
+  // even when the scan had read a later date.
+  // ============================================================
+  describe('handler - same id from two tiers: the most recent lastActivity wins (roo-extensions#5856)', () => {
+    const CLAUDE_ID = 'claude-proj5856--sessnew';
+    const SCAN_FIRST_MESSAGE = 'scan first message';
+    const ARCHIVE_FIRST_MESSAGE = 'archive stub first message';
+    const CACHE_TITLE = 'cached claude title';
+    const AT_1000 = '2026-12-26T10:00:00.000Z';
+    const AT_1030 = '2026-12-26T10:30:00.000Z';
+
+    const cacheEntry = (taskId: string, over: Record<string, unknown> = {}) => ({
+      taskId,
+      metadata: {
+        createdAt: '2026-12-26T09:00:00.000Z',
+        lastActivity: AT_1000,
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        workspace: '/dev/roo-extensions',
+        title: CACHE_TITLE,
+        source: 'claude-code',
+        dataSource: 'claude',
+        ...over,
+      },
+    });
+    const claudeCache = (taskId: string = CLAUDE_ID, over: Record<string, unknown> = {}) =>
+      new Map<string, any>([[taskId, cacheEntry(taskId, over)]]);
+
+    // A Tier 3 stub as `archiveToStub` builds it: body not resident, previews pre-extracted.
+    const archiveStub = (taskId: string, over: Record<string, unknown> = {}) => ({
+      taskId,
+      sequence: [],
+      metadata: {
+        createdAt: '2026-12-26T09:00:00.000Z',
+        lastActivity: AT_1000,
+        messageCount: 5,
+        actionCount: 0,
+        totalSize: 0,
+        machineId: 'myia-po-2025',
+        dataSource: 'gdrive-archive',
+        hydrated: false,
+        ...over,
+      },
+      _stubFirstUserMessage: ARCHIVE_FIRST_MESSAGE,
+    });
+    const setArchives = (...stubs: any[]) => {
+      mockImmediateCache.mockReturnValue(new Map(stubs.map(stub => [stub.taskId, stub])));
+    };
+
+    const rowsOf = (response: any, taskId: string = CLAUDE_ID) => {
+      const list = Array.isArray(response) ? response : (response.conversations ?? response);
+      return list.filter((c: any) => c.taskId === taskId);
+    };
+
+    beforeEach(() => {
+      // Re-wire after vi.restoreAllMocks() in afterEach may have cleared implementations.
+      mockGetCache.mockResolvedValue(new Map());
+      mockImmediateCache.mockReturnValue(new Map());
+      mockAwaitFreshness.mockResolvedValue(true);
+      mockGetInstance.mockReturnValue({ getCache: mockGetCache, getCacheImmediate: mockImmediateCache, awaitFreshnessWithBudget: mockAwaitFreshness, getCacheAgeMs: mockGetCacheAge, isLoadInProgress: mockIsLoadInProgress, tier3KnowsMachine: mockTier3KnowsMachine, isCacheFreshWithoutLoad: mockIsCacheFreshWithoutLoad, triggerBackgroundRefresh: mockTriggerBackgroundRefresh, isTier3IndexLoaded: mockIsTier3IndexLoaded, getLastBackgroundRefreshError: mockGetLastBackgroundRefreshError, hasLoadAttempted: mockHasLoadAttempted });
+      mockGetConversationListPgReader.mockReturnValue(null);
+    });
+
+    afterEach(() => {
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      mockedFs.readdir.mockReset();
+    });
+
+    // The scan keeps its result 5 minutes; each call below moves the clock one
+    // step further than the previous one, so every call really scans.
+    let scanClockShiftMs = 20 * 60_000;
+
+    /** One Claude session on disk; its mtime is the date the scan will read. Returns the cleanup. */
+    const writeScannedSession = async (mtime: string) => {
+      const actualFs = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      const tmpDir = await actualFs.mkdtemp(path.join(actualOs.tmpdir(), 'rsm-5856-'));
+      const jsonlPath = path.join(tmpDir, 'sessnew.jsonl');
+      await actualFs.writeFile(
+        jsonlPath,
+        JSON.stringify({
+          type: 'user',
+          cwd: '/dev/roo-extensions',
+          message: { role: 'user', content: SCAN_FIRST_MESSAGE },
+        }) + '\n',
+        'utf8'
+      );
+      await actualFs.utimes(jsonlPath, new Date(mtime), new Date(mtime));
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([
+        { projectPath: tmpDir, projectName: 'proj5856' } as any,
+      ]);
+      // Harmless when the tool reads the real fs (the file is really there);
+      // needed when its fs is the mocked module.
+      mockedFs.readdir.mockResolvedValue(['sessnew.jsonl'] as any);
+      return () => actualFs.rm(tmpDir, { recursive: true, force: true });
+    };
+
+    const listWithScan = async (cache: Map<string, any>, args: Record<string, unknown> = {}) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(Date.now() + scanClockShiftMs));
+      scanClockShiftMs += 10 * 60_000;
+      try {
+        const result = await listConversationsTool.handler({ source: 'all', ...args }, cache);
+        return JSON.parse(result.content[0].text as string);
+      } finally {
+        vi.useRealTimers();
+      }
+    };
+
+    it('source: all — a disk scan fresher than the cache copy wins: one row, the scan\'s date and preview', async () => {
+      const cleanup = await writeScannedSession(AT_1030);
+      try {
+        const response = await listWithScan(claudeCache(CLAUDE_ID, { lastActivity: AT_1000 }));
+        const rows = rowsOf(response);
+        expect(rows).toHaveLength(1);
+        expect(response.pagination.total_count).toBe(1);
+        expect(rows[0].metadata.lastActivity).toBe(AT_1030);
+        expect(rows[0].firstUserMessage).toBe(SCAN_FIRST_MESSAGE);
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('source: all — equal lastActivity keeps the tier order: the cache row stays', async () => {
+      const cleanup = await writeScannedSession(AT_1000);
+      try {
+        const rows = rowsOf(await listWithScan(claudeCache(CLAUDE_ID, { lastActivity: AT_1000 })));
+        expect(rows).toHaveLength(1);
+        expect(rows[0].metadata.lastActivity).toBe(AT_1000);
+        expect(rows[0].firstUserMessage).toBe(CACHE_TITLE);
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('source: all — a session the scan finds fresher than its archive stub: one row, the scan\'s', async () => {
+      const cleanup = await writeScannedSession(AT_1030);
+      try {
+        setArchives(archiveStub(CLAUDE_ID, { lastActivity: AT_1000 }));
+        const response = await listWithScan(new Map(), { includeArchives: true });
+        const rows = rowsOf(response);
+        expect(rows).toHaveLength(1);
+        expect(response.pagination.total_count).toBe(1);
+        expect(rows[0].metadata.lastActivity).toBe(AT_1030);
+        expect(rows[0].firstUserMessage).toBe(SCAN_FIRST_MESSAGE);
+        expect(rows[0].tier).toBeUndefined(); // served as the local session it is
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('source: claude with archives reads the same merge: the fresher scan is served, not the stub', async () => {
+      const cleanup = await writeScannedSession(AT_1030);
+      try {
+        setArchives(archiveStub(CLAUDE_ID, { lastActivity: AT_1000 }));
+        const response = await listWithScan(new Map(), { source: 'claude', includeArchives: true });
+        const rows = rowsOf(response);
+        expect(rows).toHaveLength(1);
+        expect(response.pagination.total_count).toBe(1);
+        expect(rows[0].metadata.lastActivity).toBe(AT_1030);
+        expect(rows[0].firstUserMessage).toBe(SCAN_FIRST_MESSAGE);
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('source: all — an archive stub fresher than the cache copy wins', async () => {
+      // An id the disk scan never produces: this pair is cache × archive only.
+      const ARCHIVED_ID = 'claude-proj5856--archived';
+      setArchives(archiveStub(ARCHIVED_ID, { lastActivity: AT_1030 }));
+      const result = await listConversationsTool.handler(
+        { source: 'all', includeArchives: true },
+        claudeCache(ARCHIVED_ID, { lastActivity: AT_1000 })
+      );
+      const rows = rowsOf(JSON.parse(result.content[0].text as string), ARCHIVED_ID);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].metadata.lastActivity).toBe(AT_1030);
+      expect(rows[0].firstUserMessage).toBe(ARCHIVE_FIRST_MESSAGE);
+      expect(rows[0].tier).toBe('archive');
+    });
+
+    it('a row whose lastActivity cannot be read never unseats a dated one; a dated row unseats it', async () => {
+      const DATED_IN_CACHE = 'claude-proj5856--dated-in-cache';
+      const UNDATED_IN_CACHE = 'claude-proj5856--undated-in-cache';
+      const cache = new Map<string, any>([
+        [DATED_IN_CACHE, cacheEntry(DATED_IN_CACHE, { lastActivity: AT_1000 })],
+        [UNDATED_IN_CACHE, cacheEntry(UNDATED_IN_CACHE, { lastActivity: undefined })],
+      ]);
+      setArchives(
+        archiveStub(DATED_IN_CACHE, { lastActivity: undefined }),
+        archiveStub(UNDATED_IN_CACHE, { lastActivity: AT_1030 }),
+      );
+      const result = await listConversationsTool.handler({ source: 'all', includeArchives: true }, cache);
+      const rows = JSON.parse(result.content[0].text as string).conversations;
+      // The dated cache row stays: an undated stub does not unseat it.
+      const kept = rowsOf(rows, DATED_IN_CACHE);
+      expect(kept).toHaveLength(1);
+      expect(kept[0].firstUserMessage).toBe(CACHE_TITLE);
+      // A dated stub DOES unseat a cache row whose date cannot be read.
+      const unseated = rowsOf(rows, UNDATED_IN_CACHE);
+      expect(unseated).toHaveLength(1);
+      expect(unseated[0].firstUserMessage).toBe(ARCHIVE_FIRST_MESSAGE);
+    });
+
+    // Review P1 (ai-01, 27/12) — witness asked: cache copy with X in the middle
+    // at 10:00, scan at 10:30 without X, contentPattern: "X" → one row, dated 10:30.
+    it('contentPattern reads the sequence of the row the date unseated; the row served stays the most recent', async () => {
+      const X = 'MIDDLE-NEEDLE-5856';
+      const cleanup = await writeScannedSession(AT_1030); // the scan sees only the first/last messages
+      try {
+        const cache = claudeCache(CLAUDE_ID, { lastActivity: AT_1000 });
+        // The cache copy carries the whole sequence — X sits in the middle only.
+        (cache.get(CLAUDE_ID) as any).sequence = [
+          { role: 'user', content: 'opening question' },
+          { role: 'assistant', content: `the ${X} sits here` },
+          { role: 'assistant', content: 'closing answer' },
+        ];
+        const response = await listWithScan(cache, { contentPattern: X });
+        const rows = rowsOf(response);
+        expect(rows).toHaveLength(1);
+        expect(response.pagination.total_count).toBe(1);
+        // The served row is the one the date chose: the scan's, dated 10:30, with its own preview.
+        expect(rows[0].metadata.lastActivity).toBe(AT_1030);
+        expect(rows[0].firstUserMessage).toBe(SCAN_FIRST_MESSAGE);
+        // The match context comes from the unseated row's sequence.
+        expect(rows[0].contentMatch?.field).toBe('sequence');
+        expect(rows[0].contentMatch?.snippet).toContain(X);
+      } finally {
+        await cleanup();
+      }
+    });
+  });
+
+  // ============================================================
+  // roo-extensions#5844 — `list` used to default `source` to 'roo', so a seat
+  // whose conversations are Claude sessions (nothing in the Roo/Zoo task dirs)
+  // rendered 0 rows when the caller named no source — the `/reprise` recipe.
+  // The default is now 'all'; an explicit `source: 'roo'` keeps #5830's meaning.
+  // And a request scoped to ANOTHER seat's machineId no longer runs the local
+  // Claude scan: its rows are only ever stamped with this seat's hostname, so
+  // the scan could only spend its 5 s timeout (measured: 5.1 s on web1).
+  // ============================================================
+  describe('handler - default source is all; another seat skips the local Claude scan (roo-extensions#5844)', () => {
+    const CLAUDE_ID = 'claude-proj5844--sessabc';
+    const ROO_ID = '20261227-100000-roo-task';
+
+    const cacheEntry = (taskId: string, over: Record<string, unknown> = {}) => ({
+      taskId,
+      metadata: {
+        lastActivity: '2026-12-27T09:00:00.000Z',
+        createdAt: '2026-12-27T08:00:00.000Z',
+        messageCount: 3,
+        actionCount: 0,
+        totalSize: 100,
+        workspace: '/dev/roo-extensions',
+        ...over,
+      },
+    });
+
+    beforeEach(() => {
+      // No PG seat in these witnesses: the local cache / Claude scan is the tier under test.
+      mockGetConversationListPgReader.mockReturnValue(null);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      mockedFs.readdir.mockReset();
+    });
+
+    it('the recipe without `source` returns the Claude session it used to hide (default all)', async () => {
+      const actualFs = await vi.importActual<typeof import('fs/promises')>('fs/promises');
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      const tmpDir = await actualFs.mkdtemp(path.join(actualOs.tmpdir(), 'rsm-5844-'));
+      try {
+        const jsonlPath = path.join(tmpDir, 'sessabc.jsonl');
+        await actualFs.writeFile(
+          jsonlPath,
+          JSON.stringify({
+            type: 'user',
+            cwd: '/dev/roo-extensions',
+            message: { role: 'user', content: 'scan first message' },
+          }) + '\n',
+          'utf8'
+        );
+        await actualFs.utimes(
+          jsonlPath,
+          new Date('2026-12-27T08:30:00.000Z'),
+          new Date('2026-12-27T09:30:00.000Z')
+        );
+        vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([
+          { projectPath: tmpDir, projectName: 'proj5844' } as any,
+        ]);
+        mockedFs.readdir.mockResolvedValue(['sessabc.jsonl'] as any);
+
+        // Past the 5-minute scan-result TTL: earlier tests in this file primed
+        // it (the #5830 witness included), so this call really scans the temp file.
+        const base = Date.now();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        // The #5856 tests above also advance the scan cache clock; move past them.
+        vi.setSystemTime(new Date(base + 120 * 60_000));
+        // The `/reprise` recipe: machineId + workspace, NO `source`.
+        const result = await listConversationsTool.handler(
+          { machineId: actualOs.hostname(), workspace: '/dev/roo-extensions', workspacePathMatch: 'normalized' },
+          new Map()
+        );
+        vi.useRealTimers();
+        const _response = JSON.parse(result.content[0].text as string);
+        const rows = (_response.conversations ?? _response) as any[];
+
+        expect(rows).toHaveLength(1);
+        expect(rows[0].taskId).toBe(CLAUDE_ID);
+        expect(rows[0].source).toBe('claude');
+      } finally {
+        vi.useRealTimers();
+        await actualFs.rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('the default lists Roo tasks AND cached Claude sessions; explicit `source: roo` keeps #5830', async () => {
+      const cache = () => new Map<string, any>([
+        [CLAUDE_ID, cacheEntry(CLAUDE_ID, { title: 'cached claude title', source: 'claude-code', dataSource: 'claude' })],
+        [ROO_ID, cacheEntry(ROO_ID, { title: 'roo task title', source: 'roo' })],
+      ]);
+      const ids = (result: Awaited<ReturnType<typeof listConversationsTool.handler>>) => {
+        const _response = JSON.parse(result.content[0].text as string);
+        return ((_response.conversations ?? _response) as any[]).map(r => r.taskId).sort();
+      };
+
+      expect(ids(await listConversationsTool.handler({}, cache()))).toEqual([ROO_ID, CLAUDE_ID].sort());
+      expect(ids(await listConversationsTool.handler({ source: 'roo' }, cache()))).toEqual([ROO_ID]);
+    });
+
+    it('a machineId naming another seat does not run the local Claude scan', async () => {
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      const base = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(base + 130 * 60_000));
+      const result = await listConversationsTool.handler(
+        { machineId: `${actualOs.hostname()}-other-seat`, source: 'all' },
+        new Map()
+      );
+      vi.useRealTimers();
+      const _response = JSON.parse(result.content[0].text as string);
+
+      expect(_response.conversations ?? _response).toEqual([]);
+      expect(ClaudeStorageDetector.detectStorageLocations).not.toHaveBeenCalled();
+    });
+
+    it('the same call scoped to THIS seat does run the scan — the skip is the machineId comparison', async () => {
+      const actualOs = await vi.importActual<typeof import('os')>('os');
+      vi.mocked(ClaudeStorageDetector.detectStorageLocations).mockResolvedValue([]);
+      const base = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(base + 140 * 60_000));
+      await listConversationsTool.handler(
+        { machineId: actualOs.hostname(), source: 'all' },
+        new Map()
+      );
+      vi.useRealTimers();
+
+      expect(ClaudeStorageDetector.detectStorageLocations).toHaveBeenCalled();
     });
   });
 });

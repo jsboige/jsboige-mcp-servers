@@ -116,6 +116,27 @@ def test_when_the_second_read_fails_too_the_first_error_is_reported():
     assert err.startswith("Invalid \\escape") and "colonne" in err
 
 
+def test_surplus_closers_after_the_cells_object_are_dropped():
+    # CoursIA#34725, 25/12: the SERRE-26 build closed its answer object, then wrote `]}`.
+    text = (FENCE + 'json\n{\n  "cells": [\n    {"idx": 0, "source": "print(1)"}\n  ],\n'
+            '  "notes": "tables {:>N}"\n    }\n  ]\n}\n' + FENCE)
+    assert d.parse_json_report(text) == (
+        {"cells": [{"idx": 0, "source": "print(1)"}], "notes": "tables {:>N}"}, "")
+    # A lone backslash on top of the surplus closers is still read.
+    latex = FENCE + 'json\n{"cells": [{"idx": 0, "source": "' + r"a\;" + '"}]}\n]}\n' + FENCE
+    assert d.parse_json_block(latex)["cells"][0]["source"] == r"a\;"
+
+
+@pytest.mark.parametrize("body", [
+    '{"cells": [{"idx": 0}]}\n{"cells": [{"idx": 1}]}',  # a second object would be lost
+    '{"cells": [{"idx": 0}]}, {"idx": 1}]}',  # closed early, with a cell still to come
+    '{"notes": "n"}\n]}',  # not the cells contract
+])
+def test_anything_else_after_the_object_stays_refused(body):
+    obj, err = d.parse_json_report(FENCE + "json\n" + body + "\n" + FENCE)
+    assert obj is None and err.startswith("Extra data")
+
+
 def test_a_json_list_is_not_an_answer():
     obj, err = d.parse_json_report('[{"idx": 0}]')
     assert obj is None and "list" in err

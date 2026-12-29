@@ -11,7 +11,7 @@ import * as path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { getSharedStatePath } from './shared-state-path.js';
-import { getLocalMachineId } from './message-helpers.js';
+import { getLocalMachineId, parseMachineWorkspace, normalizeWorkspaceId } from './message-helpers.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getMessageManager } from '../services/MessageManager.js';
 import { tryLoadRooSyncConfig } from '../config/roosync-config.js';
@@ -457,6 +457,104 @@ export function validateSendMessageRecipient(
   };
 }
 
+// ============================================================================
+// #5411 — mention-notification policy (priority from the source message tag,
+// workspace-aware self-mention guard)
+// ============================================================================
+
+/** Priority classes a mention notification can take (#5411). */
+export type MentionNotificationPriority = 'HIGH' | 'MEDIUM';
+
+/** Source tags that raise a mention notification to HIGH (#5411). */
+const MENTION_HIGH_TAGS: ReadonlySet<string> = new Set(['ERROR', 'BLOCKED', 'ASK']);
+
+/** Source tags that lower a mention notification to MEDIUM (#5411). */
+const MENTION_MEDIUM_TAGS: ReadonlySet<string> = new Set(['TASK', 'PROPOSAL', 'WARN', 'REPLY']);
+
+/** Source tags that send NO mention message at all (#5411). */
+const MENTION_SILENT_TAGS: ReadonlySet<string> = new Set(['ACK', 'INFO', 'DONE', 'IDLE']);
+
+/**
+ * #5411 — derive the mention-notification priority from the source message tags.
+ *
+ * - `HIGH`   : ERROR, BLOCKED, ASK, WAKE-* (prefix) ;
+ * - `MEDIUM` : TASK, PROPOSAL, WARN, REPLY ;
+ * - `null`   : ACK, INFO, DONE, IDLE — no mention message is sent.
+ *
+ * Only the tags named above decide: HIGH wins over MEDIUM, MEDIUM over the
+ * silent class. Any other tag (CLAIMED, audience tags such as
+ * `claude-interactive`) is ignored, so it never lifts a DONE back to HIGH.
+ * A message carrying none of the named tags keeps the pre-#5411 HIGH.
+ *
+ * Comparison is case-insensitive: canonical tags are persisted uppercase
+ * (#4003) but free-form tags (WAKE-*) pass through `normalizeDashboardTag`
+ * verbatim, in whatever spelling the lane wrote.
+ */
+export function mentionNotificationPriority(
+  sourceTags: readonly string[] | undefined
+): MentionNotificationPriority | null {
+  const tags = (sourceTags ?? []).map(t => t.trim().toUpperCase());
+  if (tags.some(t => MENTION_HIGH_TAGS.has(t) || t.startsWith('WAKE-'))) return 'HIGH';
+  if (tags.some(t => MENTION_MEDIUM_TAGS.has(t))) return 'MEDIUM';
+  if (tags.some(t => MENTION_SILENT_TAGS.has(t))) return null;
+  return 'HIGH';
+}
+
+/** The run of `[...]` markers that opens a title line, markdown prefix included. */
+const LEADING_MARKERS_RE = /^[\s#>*_-]*(?:\[[^\]\n]*\][\s*_:—–-]*)+/;
+/** A `[TAG]` marker, any casing. */
+const TAG_MARKER_RE = /\[([A-Za-z][A-Za-z0-9_-]{1,30})\]/g;
+/** A `[WAKE-*]` opening a line or a heading — the wake-listener contract. */
+const WAKE_LINE_RE = /^\s{0,3}(?:#{1,3}\s+)?\[(WAKE-[A-Za-z0-9_-]{1,30})\]/gim;
+
+/**
+ * #5411 — the tags that classify a source dashboard message: the structured
+ * `tags` array, the markers that open its title line (the whole title line when
+ * it does not open with one), and any line-leading `[WAKE-*]`. Markers quoted
+ * further in the title or in the body (« [DONE] fixed the [ERROR] ») and code
+ * blocks do not count.
+ */
+export function collectMentionSourceTags(
+  tags: readonly string[] | undefined,
+  content: string
+): string[] {
+  const prose = content.replace(/```[\s\S]*?```/g, '');
+  const title = prose.split('\n').find(line => line.trim() !== '') ?? '';
+  const head = title.match(LEADING_MARKERS_RE)?.[0] ?? title;
+  return [
+    ...(tags ?? []),
+    ...Array.from(head.matchAll(TAG_MARKER_RE), m => m[1]),
+    ...Array.from(prose.matchAll(WAKE_LINE_RE), m => m[1])
+  ];
+}
+
+/**
+ * #5411 — workspaces written as `@<mention>:<workspace>` in the content. The v1
+ * @-pattern stops at the colon, so the parsed mention never carries them.
+ */
+function workspacesNamedAfter(content: string, mentions: ParsedMention[]): string[] {
+  const names = new Set<string>();
+  for (const mention of mentions) {
+    const escaped = mention.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`${escaped}:([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?)`, 'g');
+    for (const m of content.matchAll(re)) names.add(m[1]);
+  }
+  return [...names];
+}
+
+/**
+ * Options added to the mention senders by #5411. All optional: absent options
+ * keep the pre-#5411 behavior (HIGH priority, no self-mention guard).
+ */
+export interface MentionNotificationOptions {
+  /** Source message tags driving the notification priority (#5411). */
+  sourceTags?: readonly string[];
+  /** Machine of the author lane — v1 self-mention guard (#5411). */
+  authorMachineId?: string;
+  /** Workspace of the author lane — v1 self-mention guard (#5411). */
+  authorWorkspaceId?: string;
+}
+
 /**
  * Envoie des notifications RooSync automatiques quand un message mentionne d'autres machines/agents
  *
@@ -466,15 +564,28 @@ export function validateSendMessageRecipient(
  * @param mentions Liste des mentions détectées
  * @param dashboardKey Clé du dashboard (ex: workspace-roo-extensions)
  * @param contentExcerpt Extrait du contenu du message (pour la notification)
+ * @param options #5411 — tags source (priorité) et machine auteure (garde anti-auto-mention)
  * @issue #1363
  */
 export async function sendMentionNotificationsAsync(
   messageId: string,
   mentions: ParsedMention[],
   dashboardKey: string,
-  contentExcerpt: string
+  contentExcerpt: string,
+  options?: MentionNotificationOptions
 ): Promise<void> {
   try {
+    // #5411 — the priority derives from the source message tags; the silent
+    // class (ACK, INFO, DONE, IDLE) sends no mention message at all.
+    const priority = mentionNotificationPriority(options?.sourceTags);
+    if (priority === null) {
+      logger.debug('Mention notification skipped — silent source tag class (#5411)', {
+        messageId,
+        sourceTags: options?.sourceTags ?? []
+      });
+      return;
+    }
+
     // Grouper les mentions par machine pour envoyer un seul message par machine
     const mentionsByMachine = new Map<string, ParsedMention[]>();
 
@@ -508,7 +619,27 @@ export async function sendMentionNotificationsAsync(
         continue;
       }
 
-      const subject = `[MENTION] Nouveau message dashboard mentionnant @${machine}`;
+      // #5411 — a lane mentioning its OWN machine must not notify the entire
+      // machine; only the OTHER workspaces it names (`@machine:workspace`)
+      // are notified. A mention of another machine is unaffected.
+      let recipients = [machine];
+      if (
+        options?.authorMachineId !== undefined &&
+        parseMachineWorkspace(machine).machineId ===
+          parseMachineWorkspace(options.authorMachineId).machineId
+      ) {
+        const ownWorkspace = normalizeWorkspaceId(options.authorWorkspaceId ?? '');
+        recipients = workspacesNamedAfter(contentExcerpt, machineMentions)
+          .filter(ws => normalizeWorkspaceId(ws) !== ownWorkspace)
+          .map(ws => `${machine}:${ws}`);
+        if (recipients.length === 0) {
+          logger.debug('Mention notification skipped — lane mentions its own machine (#5411)', {
+            messageId,
+            machine
+          });
+        }
+      }
+
       const mentionList = machineMentions
         .map(m => `- @${m.target}${m.type === 'agent' ? ' (agent)' : ''}`)
         .join('\n');
@@ -524,31 +655,33 @@ ${mentionList}
 **Extrait:**
 ${contentExcerpt.substring(0, 200)}${contentExcerpt.length > 200 ? '...' : ''}`;
 
-      try {
-        // Appel fire-and-forget: on ne blockera pas le flux principal
-        const messageManager = getMessageManager();
+      for (const recipient of recipients) {
+        try {
+          // Appel fire-and-forget: on ne blockera pas le flux principal
+          const messageManager = getMessageManager();
 
-        // Envoyer le message RooSync de notification
-        await messageManager.sendMessage(
-          getLocalMachineId(),
-          machine,
-          subject,
-          body,
-          'HIGH',
-          ['mention', 'notification']
-        );
+          // Envoyer le message RooSync de notification
+          await messageManager.sendMessage(
+            getLocalMachineId(),
+            recipient,
+            `[MENTION] Nouveau message dashboard mentionnant @${recipient}`,
+            body,
+            priority,
+            ['mention', 'notification']
+          );
 
-        logger.debug('Mention notification sent via RooSync', {
-          messageId,
-          machine,
-          mentionCount: machineMentions.length
-        });
-      } catch (error) {
-        logger.debug('Failed to send mention notification (non-critical)', {
-          error: String(error),
-          messageId,
-          machine
-        });
+          logger.debug('Mention notification sent via RooSync', {
+            messageId,
+            recipient,
+            mentionCount: machineMentions.length
+          });
+        } catch (error) {
+          logger.debug('Failed to send mention notification (non-critical)', {
+            error: String(error),
+            messageId,
+            recipient
+          });
+        }
       }
     }
   } catch (error) {
@@ -610,6 +743,7 @@ export function resolveMentionTarget(mention: Mention): UserId {
  * @param targets      UserIds résolus via `resolveMentionTarget`
  * @param dashboardKey Clé du dashboard source (ex: workspace-roo-extensions)
  * @param excerpt      Extrait du contenu (tronqué à 200 chars)
+ * @param options      #5411 — source tags driving the notification priority
  * @issue #1363 (feature), #1472 (workspace-loss fix)
  */
 export async function sendStructuredMentionNotificationsAsync(
@@ -617,9 +751,21 @@ export async function sendStructuredMentionNotificationsAsync(
   messageId: string,
   targets: UserId[],
   dashboardKey: string,
-  excerpt: string
+  excerpt: string,
+  options?: Pick<MentionNotificationOptions, 'sourceTags'>
 ): Promise<void> {
   try {
+    // #5411 — same tag-driven priority as the v1 path; the silent class
+    // (ACK, INFO, DONE, IDLE) sends no mention message at all.
+    const priority = mentionNotificationPriority(options?.sourceTags);
+    if (priority === null) {
+      logger.debug('Structured mention notification skipped — silent source tag class (#5411)', {
+        messageId,
+        sourceTags: options?.sourceTags ?? []
+      });
+      return;
+    }
+
     // Dédupliquer par (machineId, workspace). Un message mentionnant 2 workspaces
     // sur une même machine produit 2 notifs distinctes (une par target précis).
     // Clé qualifiée = permet à MessageManager.sendMessage de comparer correctement
@@ -634,8 +780,33 @@ export async function sendStructuredMentionNotificationsAsync(
 
     const messageManager = getMessageManager();
     const from = `${fromUserId.machineId}:${fromUserId.workspace}`;
+    const fromParsed = parseMachineWorkspace(from);
 
     for (const [qualifiedTarget, _target] of byTarget) {
+      // #5411 — workspace-aware self-mention guard: a lane mentioning its own
+      // machine must not notify the ENTIRE machine. A structured target always
+      // names a workspace, so a same-machine target remains eligible ONLY when
+      // it explicitly names another workspace (#1472). A bare/empty workspace
+      // half would resolve machine-wide, and the author's own workspace is the
+      // author itself (MessageManager refuses that send too — anti-auto-message).
+      const toParsed = parseMachineWorkspace(qualifiedTarget);
+      if (toParsed.machineId === fromParsed.machineId) {
+        const machineWide = !toParsed.workspaceId;
+        const ownWorkspace =
+          normalizeWorkspaceId(toParsed.workspaceId ?? '') ===
+          normalizeWorkspaceId(fromParsed.workspaceId ?? '');
+        if (machineWide || ownWorkspace) {
+          logger.debug('Structured mention notification skipped — self mention (#5411)', {
+            messageId,
+            from,
+            target: qualifiedTarget,
+            machineWide,
+            ownWorkspace
+          });
+          continue;
+        }
+      }
+
       const subject = `[MENTION] Dashboard ${dashboardKey} → ${qualifiedTarget}`;
       const body = `Un message dashboard mentionne votre userId.
 
@@ -654,7 +825,7 @@ ${excerpt.substring(0, 200)}${excerpt.length > 200 ? '...' : ''}`;
           qualifiedTarget,
           subject,
           body,
-          'HIGH',
+          priority,
           ['mention', 'notification', 'v3']
         );
 

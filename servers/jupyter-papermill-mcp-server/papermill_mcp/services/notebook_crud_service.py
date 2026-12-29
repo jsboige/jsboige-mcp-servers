@@ -1123,3 +1123,58 @@ class NotebookCRUDService:
         except Exception as e:
             logger.error(f"Error setting coursia id of notebook {path}: {e}")
             raise
+
+    async def set_notebook_metadata(
+        self,
+        path: Union[str, Path],
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set dotted members under ``metadata``, changing no other byte.
+
+        Only those members change: the cells, the outputs and every other byte
+        of the file are written back as they were read (roo-extensions#5714).
+        A ``dry_run`` reports the members a real call would write, and rewrites
+        nothing.
+
+        Args:
+            path: Path to the notebook file
+            set: Dotted path under ``metadata`` -> value, or None to remove it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``would_change``, ``created`` (the members added),
+            ``dry_run``, ``before`` and ``after`` (per key)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If a key is reserved or a member cannot be spliced
+                without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            # Tolerate an invalid ``set`` here: FileUtils raises the refusal.
+            keys = sorted(set) if isinstance(set, dict) else set
+            logger.info(
+                f"Setting metadata of notebook: {path} -> {resolved_path} "
+                f"(keys={keys}, dry_run={dry_run})"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.set_notebook_metadata(
+                    resolved_path, set, dry_run=dry_run
+                )
+
+            logger.info(
+                f"Metadata of {path}: changed={result['changed']} "
+                f"created={result['created']}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error setting metadata of notebook {path}: {e}")
+            raise

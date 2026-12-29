@@ -10,7 +10,8 @@
  *   - mapRowToSkeleton: marker dataSource, harness -> source, empty sequence,
  *     and NO fabricated per-role counts
  *   - loadPgConversationTier: dedup against the tiers already loaded, the
- *     `truncated` flag when the cap is reached, and graceful degradation
+ *     `truncated` flag when the cap is reached, the harness allow-list handed
+ *     down unchanged (roo-extensions#5830), and graceful degradation
  *     (a throwing reader yields status 'failed', never an exception)
  *   - loadPgConversationBody (#2191, the `view` body load): same gate, the
  *     cold-pool init, paging, user/assistant mapping, and null on every
@@ -328,6 +329,14 @@ describe('loadPgConversationTier', () => {
     await loadPgConversationTier({ machineId: 'myia-po-2025' }, new Set());
     expect(mockListConversations).toHaveBeenCalledWith({
       machineId: 'myia-po-2025',
+      limit: DEFAULT_PG_LIST_LIMIT,
+    });
+  });
+
+  test('roo-extensions#5830 — hands the harness allow-list down to the reader', async () => {
+    await loadPgConversationTier({ harness: ['roo', 'zoo'] }, new Set());
+    expect(mockListConversations).toHaveBeenCalledWith({
+      harness: ['roo', 'zoo'],
       limit: DEFAULT_PG_LIST_LIMIT,
     });
   });
@@ -698,6 +707,38 @@ describe('PgUnifiedStoreReader.listConversations — SQL shape', () => {
     await reader.listConversations({});
     call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
     expect((call[1] as unknown[])[0]).toBeNull();
+  });
+
+  test('roo-extensions#5830 — the harness allow-list rides the WHERE, parameterized, BEFORE the cap', async () => {
+    mockQuery.mockResolvedValue({ rows: [] });
+    await makeReader().listConversations({ harness: ['roo', 'zoo'] });
+
+    const call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
+    const sql = String(call[0]);
+    // Bound parameter, never a literal — the harness values are data, not SQL.
+    expect(sql).toMatch(/\$5::text\[\] IS NULL OR harness = ANY\(\$5::text\[\]\)/);
+    expect(sql).not.toMatch(/'roo'/);
+    expect(sql).not.toMatch(/'claude'/);
+    // Inside the CTE's WHERE, i.e. before the LIMIT that spends the cap: a row
+    // of another harness must not consume the budget (the tier reads at most
+    // 5 000 rows, so a filter applied afterwards could answer 0 while the store
+    // holds matching rows — the #2428 reason, applied to the source filter).
+    expect(sql.indexOf('harness = ANY($5::text[])')).toBeLessThan(sql.indexOf('LIMIT $2'));
+    expect((call[1] as unknown[])[4]).toEqual(['roo', 'zoo']);
+  });
+
+  test('control roo-extensions#5830 — an absent or empty allow-list means NO harness filter', async () => {
+    mockQuery.mockResolvedValue({ rows: [] });
+    const reader = makeReader();
+
+    await reader.listConversations({});
+    let call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
+    expect((call[1] as unknown[])[4]).toBeNull();
+
+    mockQuery.mockClear();
+    await reader.listConversations({ harness: [] });
+    call = mockQuery.mock.calls.find(c => String(c[0]).includes('FROM conversations'))!;
+    expect((call[1] as unknown[])[4]).toBeNull();
   });
 
   test('a null pool THROWS rather than rendering a silently empty tier', async () => {

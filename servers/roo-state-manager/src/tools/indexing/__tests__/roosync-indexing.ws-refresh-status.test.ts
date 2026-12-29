@@ -154,6 +154,31 @@ describe('ws_refresh_status — HANDLER boundary (#4736 P4)', () => {
 		});
 	});
 
+	test('several watched workspaces are each reported with their own state (#5655)', async () => {
+		process.env.WS_INDEX_REFRESH_WORKSPACE = 'C:\\dev\\roo-extensions;C:\\dev\\claudish';
+		process.env.WS_INDEX_REFRESH_HASH_PREFIX = 'd:\\dev\\roo-extensions;d:\\dev\\claudish';
+		mockReadState.mockImplementation((path: string) =>
+			path.includes('claudish') ? { ...SAMPLE_STATE, announced_delay_s: 400 } : SAMPLE_STATE);
+		const result: any = await runHandler({ action: 'ws_refresh_status' });
+		const payload = JSON.parse(result.content[0].text);
+		expect(payload.workspaces.map((w: any) => [w.workspace, w.hash_path_prefix, w.announced_delay_s])).toEqual([
+			['C:\\dev\\roo-extensions', 'd:\\dev\\roo-extensions', 162],
+			['C:\\dev\\claudish', 'd:\\dev\\claudish', 400],
+		]);
+		// No single state speaks for a host that watches two.
+		expect(payload.state).toBeNull();
+		expect(payload.announced_delay_s).toBeNull();
+		expect(payload.config_error).toBeUndefined();
+		expect(mockReadState).not.toHaveBeenCalledWith(mockDefaultStatePath());
+	});
+
+	test('unpaired lists are named instead of silently reporting nothing (#5655)', async () => {
+		process.env.WS_INDEX_REFRESH_WORKSPACE = 'C:\\dev\\a;C:\\dev\\b';
+		const result: any = await runHandler({ action: 'ws_refresh_status' });
+		const payload = JSON.parse(result.content[0].text);
+		expect(payload.config_error).toMatch(/2 workspace\(s\) pour 1/);
+	});
+
 	test('poll_seconds is reported CLAMPED like the loop runs it (ms#1782, same-push)', async () => {
 		// The loop clamps (Math.max(10, parseInt||120)) in initializeWsRefreshLoop —
 		// the status must report the cadence that actually runs, not the raw env.

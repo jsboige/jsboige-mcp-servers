@@ -1,8 +1,9 @@
 /** Independent, read-only ws-refresh liveness and progress probe (#5524). */
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'dotenv';
 
@@ -21,8 +22,23 @@ export function divergenceSince(reflog, indexedHead, currentHead) {
   return entries[index - 1].ms;
 }
 
+/**
+ * Time after `since` the loop spent on other watched workspaces (#5655): passes
+ * run one at a time, so a queued workspace is not late for it. Reads the pass in
+ * flight (`run_started_at`), else the last finished one.
+ */
+export function busyMsAfter(others, since, now) {
+  return others.reduce((total, other) => {
+    const inFlight = Date.parse(other?.run_started_at ?? '');
+    const start = Number.isFinite(inFlight) ? inFlight : Date.parse(other?.last_run?.started_at ?? '');
+    const end = Number.isFinite(inFlight) ? now : Date.parse(other?.last_run?.finished_at ?? '');
+    const busy = end - Math.max(start, since);
+    return busy > 0 ? total + busy : total;
+  }, 0);
+}
+
 /** Return a machine-readable verdict without modifying the workspace or state. */
-export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleMs, factor, isAlive }) {
+export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleMs, factor, isAlive, others = [] }) {
   if (!armed) return result(0, 'disabled');
   if (!lease) return result(2, 'no-lease');
   if (!Number.isInteger(lease.pid) || lease.pid <= 0 || !Number.isFinite(lease.timestamp)) return result(2, 'invalid-lease');
@@ -33,7 +49,7 @@ export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleM
   if (!Number.isFinite(state.announced_delay_s) || state.announced_delay_s <= 0) return result(3, 'missing-announced-delay');
   const since = divergenceSince(reflog, state.indexed_head, head);
   if (since === null) return result(3, 'indexed-head-not-in-reflog');
-  if (now - since > factor * state.announced_delay_s * 1000) return result(2, 'no-progress');
+  if (now - since - busyMsAfter(others, since, now) > factor * state.announced_delay_s * 1000) return result(2, 'no-progress');
   return result(0, 'within-delay');
 }
 
@@ -58,20 +74,31 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
 
-export function main(args = process.argv.slice(2)) {
-  const serverRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const envPath = args[0] ?? join(serverRoot, '.env');
-  const factor = args[1] === undefined ? 3 : Number(args[1]);
-  if (!Number.isFinite(factor) || factor <= 0) return result(3, 'invalid-factor');
-  let env;
-  try { env = parse(readFileSync(envPath)); } catch { return result(3, 'unreadable-env'); }
-  if (env.WS_INDEX_REFRESH_ENABLED !== 'true') return result(0, 'disabled');
-  const workspace = env.WS_INDEX_REFRESH_WORKSPACE;
-  if (!workspace || !env.WS_INDEX_REFRESH_HASH_PREFIX) return result(3, 'incomplete-config');
-  const dir = join(homedir(), '.roo-state-manager');
-  const leasePath = join(dir, 'ws-refresh-loop.lock');
-  const lease = readJson(leasePath);
-  const state = readJson(join(dir, 'ws-refresh-state.json'));
+/** Same path as wsRefreshStatePathFor in ws-refresh-targets.ts (#5655). */
+export function statePathFor(workspace, watched, legacyPath) {
+  if (watched <= 1) return legacyPath;
+  const full = resolve(workspace);
+  const key = process.platform === 'win32' ? full.toLowerCase() : full;
+  const digest = createHash('sha1').update(key).digest('hex').slice(0, 8);
+  return join(dirname(legacyPath), `ws-refresh-state.${basename(key)}-${digest}.json`);
+}
+
+/** The worst code wins (a fault over undetermined over green); one line per workspace. */
+export function combineVerdicts(verdicts) {
+  if (verdicts.length === 1) return verdicts[0];
+  const worst = [2, 3, 0].map(code => verdicts.find(v => v.code === code)).find(Boolean);
+  return {
+    code: worst.code,
+    reason: worst.reason,
+    message: verdicts.map(v => `${v.message} workspace=${v.workspace}`).join('\n'),
+  };
+}
+
+function splitList(value) {
+  return (value ?? '').split(';').map(entry => entry.trim()).filter(Boolean);
+}
+
+function probeWorkspace(workspace, state, others, leasePath, lease, factor) {
   let head = null;
   let reflog = '';
   try {
@@ -81,8 +108,28 @@ export function main(args = process.argv.slice(2)) {
     }
   } catch { /* Missing HEAD/reflog is reported as undetermined, never green. */ }
   // Keep this threshold in sync with WS_REFRESH_LEASE_STALE_MS in ws-refresh-loop.ts.
-  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive });
-  return { ...verdict, message: formatVerdict(verdict, leasePath, lease, state, head) };
+  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive, others });
+  return { ...verdict, workspace, message: formatVerdict(verdict, leasePath, lease, state, head) };
+}
+
+export function main(args = process.argv.slice(2)) {
+  const serverRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const envPath = args[0] ?? join(serverRoot, '.env');
+  const factor = args[1] === undefined ? 3 : Number(args[1]);
+  if (!Number.isFinite(factor) || factor <= 0) return result(3, 'invalid-factor');
+  let env;
+  try { env = parse(readFileSync(envPath)); } catch { return result(3, 'unreadable-env'); }
+  if (env.WS_INDEX_REFRESH_ENABLED !== 'true') return result(0, 'disabled');
+  const workspaces = splitList(env.WS_INDEX_REFRESH_WORKSPACE);
+  const prefixes = splitList(env.WS_INDEX_REFRESH_HASH_PREFIX);
+  if (!workspaces.length || workspaces.length !== prefixes.length) return result(3, 'incomplete-config');
+  const dir = join(homedir(), '.roo-state-manager');
+  const leasePath = join(dir, 'ws-refresh-loop.lock');
+  const lease = readJson(leasePath);
+  const legacyPath = join(dir, 'ws-refresh-state.json');
+  const states = workspaces.map(workspace => readJson(statePathFor(workspace, workspaces.length, legacyPath)));
+  return combineVerdicts(workspaces.map((workspace, i) =>
+    probeWorkspace(workspace, states[i], states.filter((_, j) => j !== i), leasePath, lease, factor)));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

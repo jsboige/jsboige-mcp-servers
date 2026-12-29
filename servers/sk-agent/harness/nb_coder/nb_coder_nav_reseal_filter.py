@@ -21,7 +21,11 @@ is never written, the commit has nothing to seal, and the guard
 This module decides — purely on bytes, no model, no write — whether the ONLY
 difference between the twin at HEAD and the blob of the pair's latest
 attestation is one of the four canonical shapes the generator itself produces
-for a Rust port, and nothing else:
+for a Rust **or C#** port, and nothing else (v2, 2026-12-26: the four shapes
+are those of v1; the port language is now a parameter, Rust by default. The
+C# half is measured on lot 28, CoursIA#34946..34949: the approved grain ended
+red on ``twin-parity-changed`` because ``nav_filter_assess`` answered « not a
+Rust port (C#) », and the lane resealed by hand):
 
   1. ``extended-nav-bar`` — one existing nav-bar line of a markdown cell has
      exactly `` | [<label>](<target>.ipynb)`` appended before its line ending
@@ -56,11 +60,13 @@ for a Rust port, and nothing else:
 Bounds that make the filter narrower than the question "does the diff look
 like a link?":
 
-  * target = the Rust sister of THIS twin: basename only, same folder,
-    ``<stem>-Rust.ipynb`` (or ``<base>-Rust.ipynb`` for a ``-Python`` twin);
-  * label = a Rust label: bare ``Rust`` or ``<word> Rust`` (the generator
-    mirrors a folder convention: ``jumeau Rust``, ``Version Rust``, …); no
-    other language, no bracket/pipe/newline;
+  * target = the <Lang> sister of THIS twin: basename only, same folder,
+    ``<stem>-Rust.ipynb`` or ``<stem>-CSharp.ipynb`` (or ``<base>-<Lang>.ipynb``
+    for a ``-Python`` twin), for the ONE language asked for (Rust or C#);
+  * label = a <Lang> label of that language: bare ``Rust``/``C#`` or
+    ``<word> Rust``/``<word> C#`` (the generator mirrors a folder convention:
+    ``jumeau Rust``, ``Version C#``, …); the other language, no bracket/pipe/
+    newline;
   * every non-source key of every cell is equal (id, metadata, outputs,
     execution_count, attachments), non-markdown cell sources are equal, the
     cell count and order are equal, top-level keys other than ``cells``
@@ -75,7 +81,9 @@ the attested content -- same git blob as the attestation, or the same
 content after a notebook-metadata-only change of the twin (kernelspec fix
 of a whole series, CoursIA#31140; the comparison base is then the parent's
 twin, and ``build_reason`` names it) -- a stale attestation is refused as
-``base périmée`` -- and that the target exists at HEAD.
+``base périmée`` -- that the attested blob itself reads back with the
+attested content (refused as ``blob attesté illisible`` /
+``attestation incohérente``, #2265) -- and that the target exists at HEAD.
 
 The caller writes nothing itself: on ``ok`` it hands the narrow machine reason
 of ``build_reason`` to the repo's own organ (``check_twin_parity.py --update
@@ -92,9 +100,12 @@ import re
 from pathlib import Path
 
 FILTER_ID = "auto:nav_filter"
-FILTER_VERSION = "v1"
+FILTER_VERSION = "v2"  # v2 (2026-12-26): same four shapes, port language becomes Rust OR C#
 RUST_LANG = "Rust"
-TARGET_SUFFIX = "-Rust.ipynb"
+CSHARP_LANG = "C#"
+# The port languages this filter admits, with the suffix their sister carries.
+LANG_SUFFIXES = {"Rust": "-Rust.ipynb", "C#": "-CSharp.ipynb"}
+TARGET_SUFFIX = LANG_SUFFIXES[RUST_LANG]  # Rust default, kept for v1 callers
 
 # Mirrored from nb_coder_integrate (same harness): a nav bar line the generator
 # extends, never a prose line, a list item or a table row (those get a sibling
@@ -111,46 +122,64 @@ LIST_ITEM_RE = re.compile(r"^(?P<indent>\s*)(?P<bullet>[-*+])\s+")
 BLOCKQUOTE_RE = re.compile(r"^\s*(?:>\s*)*")
 POINTER_RE = re.compile(
     r"^\*\*(?P<cap>[^*]+)\*\* → \[(?P<stem>[^\]]+)\]\((?P<tgt>[^)]+)\) "
-    r"— le même carnet, porté en Rust\.$")
+    r"— le même carnet, porté en (?P<lang>Rust|C#)\.$")
 MARKER_FREE_RE = re.compile(
-    r"^\*\*Jumeau Rust\*\* : \[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)$")
+    r"^\*\*Jumeau (?P<lang>Rust|C#)\*\* : \[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)$")
 FORBIDDEN_LABEL_RE = re.compile(r"[\[\]()|*`<>\n\r]")
 
 # The nav-table-row shape (3): mirrored from nb_coder_integrate's _table_block /
 # _table_nav_row (`TABLE_SEP_RE`, `UNESCAPED_PIPE_RE`, `_split_row`), and the two
-# relation strings the generator writes in the last free column.
+# relation strings the generator writes in the last free column, per language.
 TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
-TABLE_RELATIONS = ("même carnet, porté en Rust", "carnet d'origine, en Rust")
+TABLE_RELATIONS = {
+    lang: (f"même carnet, porté en {lang}", f"carnet d'origine, en {lang}")
+    for lang in LANG_SUFFIXES
+}
 
 
 # ------------------------------------------------------------------ names
 
-def sister_names(twin_rel: str) -> list[str]:
-    """Basenames the Rust sister of the Python twin may carry."""
+def _lang(lang: str | None) -> str:
+    """The port language under decision: ``Rust`` (default) or ``C#``."""
+    lang = lang or RUST_LANG
+    if lang not in LANG_SUFFIXES:
+        raise ValueError(f"langue non admise : {lang!r}")
+    return lang
+
+
+def sister_names(twin_rel: str, lang: str = RUST_LANG) -> list[str]:
+    """Basenames the <lang> sister of the Python twin may carry."""
+    suffix = LANG_SUFFIXES[_lang(lang)]
     stem = Path(twin_rel.replace("\\", "/")).stem
-    names = [f"{stem}{TARGET_SUFFIX}"]
+    names = [f"{stem}{suffix}"]
     if stem.endswith("-Python"):
-        names.append(f"{stem[:-len('-Python')]}{TARGET_SUFFIX}")
+        names.append(f"{stem[:-len('-Python')]}{suffix}")
     return names
 
 
-def is_rust_sister(twin_rel: str, target_name: str) -> bool:
-    """True when ``target_name`` (a basename) is the Rust sister of the twin."""
+def is_lang_sister(twin_rel: str, target_name: str, lang: str = RUST_LANG) -> bool:
+    """True when ``target_name`` (a basename) is the <lang> sister of the twin."""
     if not target_name or "/" in target_name or "\\" in target_name:
         return False
-    return target_name in sister_names(twin_rel)
+    return target_name in sister_names(twin_rel, lang)
 
 
-def label_ok(label: str) -> bool:
-    """A Rust label the generator may mirror: ``Rust`` or ``<word> Rust``."""
+def is_rust_sister(twin_rel: str, target_name: str) -> bool:
+    """Rust default of ``is_lang_sister`` (kept for the v1 callers/tests)."""
+    return is_lang_sister(twin_rel, target_name, RUST_LANG)
+
+
+def label_ok(label: str, lang: str = RUST_LANG) -> bool:
+    """A <lang> label the generator may mirror: ``Rust``/``C#`` or ``<word> Rust``/``<word> C#``."""
+    lang = _lang(lang)
     if not label or len(label) > 60 or FORBIDDEN_LABEL_RE.search(label):
         return False
-    if label == RUST_LANG:
+    if label == lang:
         return True
-    if not label.endswith(" " + RUST_LANG):
+    if not label.endswith(" " + lang):
         return False
-    return bool(label[: -len(" " + RUST_LANG)].strip())
+    return bool(label[: -len(" " + lang)].strip())
 
 
 # ------------------------------------------------------------------ hashes
@@ -199,7 +228,8 @@ def _is_nav_bar_line(line: str) -> bool:
     return True
 
 
-def _extended_bar_ok(old_line: str, new_line: str, target_name: str) -> bool:
+def _extended_bar_ok(old_line: str, new_line: str, target_name: str,
+                     lang: str = RUST_LANG) -> bool:
     old_eol = old_line[len(old_line.rstrip("\r\n")):]
     new_eol = new_line[len(new_line.rstrip("\r\n")):]
     if old_eol != new_eol:
@@ -213,10 +243,10 @@ def _extended_bar_ok(old_line: str, new_line: str, target_name: str) -> bool:
     if not m:
         return False
     label, tgt = m.group(1), m.group(2)
-    return tgt == target_name and label_ok(label) and _is_nav_bar_line(old_line)
+    return tgt == target_name and label_ok(label, lang) and _is_nav_bar_line(old_line)
 
 
-def _pointer_line_ok(line: str, target_name: str) -> str | None:
+def _pointer_line_ok(line: str, target_name: str, lang: str = RUST_LANG) -> str | None:
     """Label of a canonical final-pointer line, or None."""
     text = line.rstrip("\r\n")
     m = BLOCKQUOTE_RE.match(text)
@@ -225,7 +255,7 @@ def _pointer_line_ok(line: str, target_name: str) -> str | None:
     if m2:
         body = body[m2.end():]
     pm = POINTER_RE.match(body)
-    if not pm:
+    if not pm or pm.group("lang") != lang:
         return None
     if pm.group("tgt") != target_name:
         return None
@@ -236,30 +266,31 @@ def _pointer_line_ok(line: str, target_name: str) -> str | None:
     # The generator capitalizes the first letter of its label: undone here, except when the
     # label is the language alone. « **Rust** » read back as `rust` was refused, so the twin
     # the harness had just linked could not be sealed (22/12, CoursIA#33574).
-    label = cap if cap == RUST_LANG else cap[:1].lower() + cap[1:]
-    if not label_ok(label):
+    label = cap if cap == lang else cap[:1].lower() + cap[1:]
+    if not label_ok(label, lang):
         return None
     if label[:1].upper() + label[1:] != cap:
         return None
     return label
 
 
-def _marker_free_line_ok(line: str, target_name: str) -> str | None:
+def _marker_free_line_ok(line: str, target_name: str, lang: str = RUST_LANG) -> str | None:
     """Label of the marker-free twin link line, or None."""
     m = MARKER_FREE_RE.match(line.rstrip("\r\n"))
-    if not m or m.group("tgt") != target_name:
+    if not m or m.group("tgt") != target_name or m.group("lang") != lang:
         return None
     label = m.group("label")
-    return label if label == target_name[:-len(".ipynb")] or label_ok(label) else None
+    return label if label == target_name[:-len(".ipynb")] or label_ok(label, lang) else None
 
 
-def _marker_free_pair(new: list[str], target_name: str) -> dict | None:
+def _marker_free_pair(new: list[str], target_name: str,
+                      lang: str = RUST_LANG) -> dict | None:
     """Shape 4 decision for two inserted lines: the link and one empty line, in
     either order (a diff may credit the blank line on either side of the link)."""
     for blank, link in ((new[0], new[1]), (new[1], new[0])):
         if blank.strip("\r\n"):
             continue
-        lab = _marker_free_line_ok(link, target_name)
+        lab = _marker_free_line_ok(link, target_name, lang)
         if lab is not None:
             return {"form": "added-marker-free-link", "label": lab}
     return None
@@ -286,12 +317,12 @@ def _split_row(line: str) -> list[str]:
     return [c.strip() for c in UNESCAPED_PIPE_RE.split(body)]
 
 
-def _table_row_shape(row: str, target_name: str) -> dict | None:
+def _table_row_shape(row: str, target_name: str, lang: str = RUST_LANG) -> dict | None:
     """Generator layout of ONE inserted nav-table row, or None.
 
     ``_table_nav_row`` writes ``| `` + `` | ``.join(out) + `` |\\n`` with the link
     ``[<stem>](<target>)`` in the nav row's link column; with a marker column
-    (``→ <Cap(label)>``, label a Rust label); without one, the link label itself
+    (``→ <Cap(label)>``, label a <lang> label); without one, the link label itself
     carries ``→ <stem>`` and no marker cell exists; the relation, when written,
     sits in the last free column (no other free column is filled)."""
     body = row.rstrip("\r\n")
@@ -312,8 +343,8 @@ def _table_row_shape(row: str, target_name: str) -> dict | None:
             return None
         marker_col = markers[0]
         cap = cells[marker_col][len("→ "):]
-        label = cap[:1].lower() + cap[1:]
-        if not label_ok(label) or label[:1].upper() + label[1:] != cap:
+        label = cap if cap == lang else cap[:1].lower() + cap[1:]
+        if not label_ok(label, lang) or label[:1].upper() + label[1:] != cap:
             return None
     elif len(arrowed) == 1 and not plain:
         link_col, marker_col, label = arrowed[0], None, None
@@ -323,7 +354,7 @@ def _table_row_shape(row: str, target_name: str) -> dict | None:
     free = [k for k in range(len(cells)) if k not in (link_col, marker_col)]
     filled = [k for k in free if cells[k]]
     if filled:
-        if len(filled) != 1 or filled[0] != free[-1] or cells[filled[0]] not in TABLE_RELATIONS:
+        if len(filled) != 1 or filled[0] != free[-1] or cells[filled[0]] not in TABLE_RELATIONS[lang]:
             return None
     return {"form": "added-nav-table-row", "label": label, "link_col": link_col,
             "marker_col": marker_col, "n_cells": len(cells)}
@@ -365,13 +396,13 @@ def _table_context_ok(new_lines: list[str], j_prev: int, shape: dict) -> bool:
 
 
 def _table_row_region(new_lines, j_prev: int, j_row: int, new: list[str],
-                      target_name: str) -> dict | None:
+                      target_name: str, lang: str = RUST_LANG) -> dict | None:
     """Shape 3 decision for one inserted row (new[-1]); j_prev = index in
     new_lines of the line just BEFORE the inserted row, j_row = index of the
     inserted row itself."""
     if new_lines is None:
         return None
-    shape = _table_row_shape(new[-1], target_name)
+    shape = _table_row_shape(new[-1], target_name, lang)
     if shape is None or not _table_context_ok(new_lines, j_prev, shape):
         return None
     after = j_row + 1
@@ -382,31 +413,31 @@ def _table_row_region(new_lines, j_prev: int, j_row: int, new: list[str],
 
 def _classify_region(old: list[str], new: list[str],
                      target_name: str, new_lines: list[str] | None = None,
-                     j1: int = 0) -> dict | None:
+                     j1: int = 0, lang: str = RUST_LANG) -> dict | None:
     """Classify one diff region; None when it is not a canonical shape."""
     # A — one bar line rewritten: `<old> | [label](target)`
     if len(old) == 1 and len(new) == 1:
-        if _extended_bar_ok(old[0], new[0], target_name):
+        if _extended_bar_ok(old[0], new[0], target_name, lang):
             return {"form": "extended-nav-bar", "label": None}
         return None
     if len(old) == 0:
         # B — one pointer line inserted (list item)
         if len(new) == 1:
-            lab = _pointer_line_ok(new[0], target_name)
+            lab = _pointer_line_ok(new[0], target_name, lang)
             if lab is not None:
                 return {"form": "added-final-pointer", "label": lab}
             # C — one nav table row inserted right after a real table's last row
-            return _table_row_region(new_lines, j1 - 1, j1, new, target_name)
+            return _table_row_region(new_lines, j1 - 1, j1, new, target_name, lang)
         # B — blank blockquote line + pointer paragraph (sibling line; the
         # observed 32559 shape is pointer then blank: both orders admitted)
         if len(new) == 2:
             for blank, ptr in ((new[0], new[1]), (new[1], new[0])):
                 if not _blank_quote_line_ok(blank):
                     continue
-                lab = _pointer_line_ok(ptr, target_name)
+                lab = _pointer_line_ok(ptr, target_name, lang)
                 if lab is not None:
                     return {"form": "added-final-pointer", "label": lab}
-            return _marker_free_pair(new, target_name)
+            return _marker_free_pair(new, target_name, lang)
         return None
     # generator quirk: host line lacking its trailing newline gets one added
     # before the insertion (``_insert_list_item`` / ``_insert_sibling_line``,
@@ -414,18 +445,18 @@ def _classify_region(old: list[str], new: list[str],
     if len(old) == 1 and len(new) >= 2 and new[0] == old[0] + "\n":
         rest = new[1:]
         if len(rest) == 1:
-            lab = _pointer_line_ok(rest[0], target_name)
+            lab = _pointer_line_ok(rest[0], target_name, lang)
             if lab is not None:
                 return {"form": "added-final-pointer", "label": lab}
-            return _table_row_region(new_lines, j1, j1 + 1, new, target_name)
+            return _table_row_region(new_lines, j1, j1 + 1, new, target_name, lang)
         if len(rest) == 2:
             for blank, ptr in ((rest[0], rest[1]), (rest[1], rest[0])):
                 if not _blank_quote_line_ok(blank):
                     continue
-                lab = _pointer_line_ok(ptr, target_name)
+                lab = _pointer_line_ok(ptr, target_name, lang)
                 if lab is not None:
                     return {"form": "added-final-pointer", "label": lab}
-            return _marker_free_pair(rest, target_name)
+            return _marker_free_pair(rest, target_name, lang)
     return None
 
 
@@ -447,12 +478,19 @@ def _regions(old_lines: list[str], new_lines: list[str]) -> list[tuple[list[str]
 # ------------------------------------------------------------------ filter
 
 def filter_nav_only_change(base_text: str, head_text: str, *,
-                           twin_rel: str, target_name: str) -> dict:
-    """The whole decision: is head = base + canonical Rust-sister nav shapes?
+                           twin_rel: str, target_name: str,
+                           lang: str | None = None) -> dict:
+    """The whole decision: is head = base + canonical <lang>-sister nav shapes?
+
+    ``lang``: the port language, ``Rust`` (default, v1 acceptance set) or
+    ``C#`` (v2). The four shapes, the bounds and the refusal of any other
+    change are the same for both; only the sister suffix (``-Rust.ipynb`` /
+    ``-CSharp.ipynb``), the label language and the relation text follow it.
 
     Returns ``{"ok", "why", "forms", "cells", "labels"}``.  Never raises on a
     malformed notebook: a parse failure is a refusal.
     """
+    lang = _lang(lang)
     res = {"ok": False, "why": "", "forms": [], "cells": [], "labels": []}
 
     def no(why: str) -> dict:
@@ -461,8 +499,8 @@ def filter_nav_only_change(base_text: str, head_text: str, *,
 
     if base_text == head_text:
         return no("aucune différence")
-    if not is_rust_sister(twin_rel, target_name):
-        return no(f"cible « {target_name} » n'est pas la sœur Rust de « {twin_rel} »")
+    if not is_lang_sister(twin_rel, target_name, lang):
+        return no(f"cible « {target_name} » n'est pas la sœur {lang} de « {twin_rel} »")
     try:
         base = json.loads(base_text)
         head = json.loads(head_text)
@@ -499,7 +537,7 @@ def filter_nav_only_change(base_text: str, head_text: str, *,
         if not regions:
             return no(f"cellule {i} : différence de source non localisée")
         for old, new, j1 in regions:
-            got = _classify_region(old, new, target_name, ht_lines, j1)
+            got = _classify_region(old, new, target_name, ht_lines, j1, lang)
             if got is None:
                 return no(f"cellule {i} : différence non canonique "
                           f"(ancien {len(old)} ligne(s) -> nouveau {len(new)})")
@@ -532,8 +570,9 @@ def build_reason(result: dict, *, twin_rel: str, target_name: str,
     the attested blob, except after a drift of the twin since the seal whose
     parent's twin still carries the ATTESTED CONTENT (``content_python_sha``,
     canonicalised, its top-level ``metadata`` excepted): the reason then names
-    the parent's blob and the content actually measured, and does not claim
-    the attested blob was read (this path does not open it)."""
+    the parent's blob and the content actually measured.  The attested blob is
+    read back on that path too (its content must equal ``content_python_sha``,
+    #2265) -- it is verified coherent, not compared against."""
     forms = "+".join(result.get("forms") or [])
     labels = ", ".join(result.get("labels") or [])
     cells = ",".join(str(c) for c in result.get("cells") or [])
@@ -545,7 +584,7 @@ def build_reason(result: dict, *, twin_rel: str, target_name: str,
                 f"contenu identique au content_python_sha attesté "
                 f"{attested_content_sha[:12]} — hors métadonnées de premier niveau, "
                 f"à canonicalisation près ; blob attesté {attested_git_sha[:12]} "
-                "non relu)")
+                "relu, contenu vérifié égal au content_python_sha)")
     return (
         f"{FILTER_ID} {FILTER_VERSION} — insertion canonique {forms} de "
         f"[{target_name}] dans le jumeau Python {twin_rel} "

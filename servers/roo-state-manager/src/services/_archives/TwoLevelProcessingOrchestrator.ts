@@ -33,9 +33,9 @@ import {
   CacheAntiLeakConfig,
   DisplayPreset,
   DisplayPresetType
-} from '../interfaces/UnifiedToolInterface.js';
-import { CacheAntiLeakManager } from './CacheAntiLeakManager.js';
-import { StateManagerError } from '../types/errors.js';
+} from '../../interfaces/UnifiedToolInterface.js';
+import { CacheAntiLeakManager } from '../CacheAntiLeakManager.js';
+import { StateManagerError } from '@vibesync/core/types/errors';
 
 /**
  * Tâche de processing avec métadonnées

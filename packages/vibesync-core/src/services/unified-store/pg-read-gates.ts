@@ -40,7 +40,11 @@ import {
   isPgFlagExplicitlyOff,
   isPgFlagExplicitlyOn,
 } from './pg-flags.js';
-import { getBackfillMarkerState, type BackfillScope } from './pg-backfill-marker.js';
+import {
+  formatBackfillFileCopyNotice,
+  getBackfillMarkerState,
+  type BackfillScope,
+} from './pg-backfill-marker.js';
 
 /**
  * True when the operator turned the shared dual-write gate OFF.
@@ -141,4 +145,40 @@ export function isHarmonizationReadPgEnabled(): boolean {
 /** The harmonization write-primary gate (`UNIFIED_STORE_HARMONIZATION_PG_PRIMARY`). */
 export function isHarmonizationPgPrimaryEnabled(): boolean {
   return resolvePrimaryGate('UNIFIED_STORE_HARMONIZATION_PG_PRIMARY', 'harmonization');
+}
+
+/**
+ * The #5859 file-copy warning line for a READ served to a caller.
+ *
+ * `formatBackfillFileCopyNotice` (pg-backfill-marker.ts) is the gate-blind
+ * building block: a seat with a PG URL whose scope is unproven after a FAILED
+ * marker lookup. The marker only routes the DEFAULT read. While the READ gate
+ * of the scope is open — `*_READ_PG` explicit, or `*_PG_PRIMARY`, which
+ * implies it — the read goes to PostgreSQL whatever that lookup said, and a
+ * line saying the file copy is served would be false. This wrapper silences
+ * it there. A tool that serves a read calls THIS one, never the building
+ * block.
+ *
+ * @param scope - which marker gates the surface served.
+ * @param newestItemAt - timestamp of the newest item served (ISO string or
+ *   Date); omitted or null when the answer served no item.
+ */
+export function formatBackfillFileCopyNoticeForRead(
+  scope: BackfillScope,
+  newestItemAt?: string | Date | null
+): string | null {
+  if (isReadGateOpen(scope)) return null;
+  return formatBackfillFileCopyNotice(scope, newestItemAt);
+}
+
+/** The READ gate of a backfill-gated scope. */
+function isReadGateOpen(scope: BackfillScope): boolean {
+  switch (scope) {
+    case 'channel':
+      return isChannelReadPgEnabled();
+    case 'dashboard':
+      return isDashboardReadPgEnabled();
+    case 'harmonization':
+      return isHarmonizationReadPgEnabled();
+  }
 }

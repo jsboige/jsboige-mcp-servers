@@ -97,6 +97,11 @@ export interface ApplyConfigResult {
     skippedExisting: string[];
     journalPath: string | null;
   };
+  /**
+   * #5326 — scheduled tasks created by their installer (or that a dry run would
+   * create), and those whose definition was left to their installer; one line each
+   */
+  schtasks?: string[];
 }
 
 /**

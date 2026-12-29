@@ -1037,9 +1037,17 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
     it('codebase_search notes keep the ranking penalties, the score rule and the fixture exception', () => {
         const section = unwrapped(notesOf('codebase-search'));
         expect(section).toContain('a real `file:line` pointing at the source, not a data/config copy.');
-        expect(section).toContain('data/config files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95).');
+        expect(section).toContain('data/config files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95; the pattern also covers the Python test names `test_*.py` and `*_test.py`).');
+        expect(section).toContain("The candidate lot is a fixed size, whatever the page asked (#5820): the vector query retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix` (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493).");
+        expect(section).toContain('Before, the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a target whose raw rank sat below the quoting tests, docs or copies never reached the re-ranking at all.');
         expect(section).toContain('`score` reports the demoted score and `min_score` filters on it, so a demoted hit can fall under the threshold.');
         expect(section).toContain('A fixture hit carries no line fields: its stored lines point at the JSON container, not at the embedded code, so the tool omits them rather than render numbers that lead nowhere (#3172).');
+    });
+
+    it('codebase_search notes keep the archive segment rule and the scope of the merge counters (#5820 PR 2)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('Archived documents take the archive malus, ×0.7, wherever they sit — a path segment `archive` or `_archive` (since #5820 PR 2; was `docs/archive/` alone; segment-exact, so `archives/` and `archive-configuration/` are not in the class).');
+        expect(section).toContain('the page is the one a walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged` count the hits the walk examined — echoes past a full page are not looked at, so not counted.');
     });
 
     it('roosync_compare_config notes keep the per-level severity mapping of the baseline comparison', () => {
@@ -1168,7 +1176,7 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(Object.keys(propsOf(roosyncMessagesDefinition))).toEqual([
             'action', 'to', 'subject', 'body', 'priority', 'tags', 'thread_id', 'reply_to', 'message_id', 'messageId',
             'new_content', 'reason', 'auto_destruct', 'destruct_after_read_by', 'destruct_after', 'attachments',
-            'status', 'limit', 'page', 'per_page', 'mark_as_read', 'deep', 'workspace', 'to_machine', 'from',
+            'status', 'limit', 'page', 'per_page', 'maxChars', 'mark_as_read', 'deep', 'workspace', 'to_machine', 'from',
             'before_date', 'subject_contains', 'tag', 'uuid', 'filename', 'targetPath', 'as', 'format',
         ]);
     });
@@ -1237,6 +1245,8 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(p.per_page?.description).toContain('default 10');
         expect(p.waitForArchives?.description).toContain('default false');
         expect(p.includeCss?.description).toContain('default false');
+        // #5844 — the default of `source` moved from roo to all: the wire says so.
+        expect(p.source?.description).toContain('Default: all');
     });
 
     it('roosync_messages parameter descriptions keep the inbox/bulk filters and the gateway identity env name', () => {
@@ -1246,6 +1256,11 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(p.tag?.description).toContain('bulk only');
         expect(p.as?.description).toContain('ROOSYNC_TRUSTED_CALLER_IDS');
         expect(p.format?.description).toContain('default markdown');
+        // #5342 — the inbox bound: same parameter as the dashboard family, bounded rows + truncation.
+        expect(p.maxChars?.description).toContain('markdown default 8000');
+        expect(p.maxChars?.description).toContain('json none');
+        expect(p.maxChars?.description).toContain('0 = no limit');
+        expect(p.maxChars?.description).toContain('truncation block');
     });
 
     // The notes — read section by section, so a token of one tool cannot be served by another.

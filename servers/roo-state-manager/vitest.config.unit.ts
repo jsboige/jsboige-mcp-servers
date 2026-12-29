@@ -39,7 +39,6 @@ export default defineConfig({
       '**/build/**',
       '**/dist/**',
       '**/backups/**',
-      '**/_archives/**',
       '**/vitest-migration/backups/**',
       'vitest-migration/backups/**',
       // #2639 (13e passe, réactivations) : parent-child-validation,

@@ -47,13 +47,17 @@ import {
   BACKFILL_MARKER_LOOKUP_TIMEOUT_MS,
   CHANNEL_BACKFILL_META_KEY,
   DASHBOARD_BACKFILL_META_KEY,
+  backfillMarkerFailureRetryMs,
   backfillMarkerTtlMs,
   ensureBackfillMarkersFresh,
+  formatBackfillFileCopyNotice,
   getBackfillMarkerState,
+  isBackfillMarkerUnprovenAfterFailure,
   refreshBackfillMarkers,
   resetBackfillMarkerCache,
   setBackfillMarkerState,
 } from '../src/services/unified-store/pg-backfill-marker.js';
+import { formatBackfillFileCopyNoticeForRead } from '../src/services/unified-store/pg-read-gates.js';
 
 const PG_URL = 'postgres://t:t@localhost:5432/x';
 
@@ -353,5 +357,162 @@ describe('backfill completeness marker (#4131)', () => {
     expect(getBackfillMarkerState('channel')).toBe('complete');
     setBackfillMarkerState('channel', 'absent');
     expect(getBackfillMarkerState('channel')).toBe('absent');
+  });
+
+  describe('a FAILED lookup is retried soon, not after the full TTL (#5859, ai-01 27/12 10:03-10:08Z)', () => {
+    beforeEach(() => {
+      delete process.env.UNIFIED_STORE_BACKFILL_MARKER_RETRY_MS;
+    });
+
+    afterEach(() => {
+      delete process.env.UNIFIED_STORE_BACKFILL_MARKER_RETRY_MS;
+      vi.useRealTimers();
+    });
+
+    test('the retry delay defaults to 15 s and is configurable', () => {
+      expect(backfillMarkerFailureRetryMs()).toBe(15_000);
+      process.env.UNIFIED_STORE_BACKFILL_MARKER_RETRY_MS = '2000';
+      expect(backfillMarkerFailureRetryMs()).toBe(2000);
+      process.env.UNIFIED_STORE_BACKFILL_MARKER_RETRY_MS = 'nope';
+      expect(backfillMarkerFailureRetryMs()).toBe(15_000);
+    });
+
+    test('first lookup fails, second succeeds: complete within the short delay', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-27T10:04:00.000Z'));
+      process.env.UNIFIED_STORE_PG_URL = PG_URL;
+      mocks.query.mockRejectedValue(new Error('connect ECONNREFUSED'));
+      await refreshBackfillMarkers(true);
+      expect(getBackfillMarkerState('channel')).toBe('absent');
+      expect(mocks.query).toHaveBeenCalledTimes(1);
+      expect(isBackfillMarkerUnprovenAfterFailure('channel')).toBe(true);
+
+      // Before the retry delay: no new lookup.
+      vi.setSystemTime(Date.now() + 5_000);
+      await ensureBackfillMarkersFresh();
+      expect(mocks.query).toHaveBeenCalledTimes(1);
+
+      // 16 s after the failure — far inside the 300 s TTL — the lookup runs again.
+      vi.setSystemTime(Date.now() + 16_000);
+      mocks.query.mockReset().mockResolvedValue({
+        rows: [{ key: CHANNEL_BACKFILL_META_KEY, value: '2026-10-27T18:00:00.000Z' }],
+      });
+      await ensureBackfillMarkersFresh();
+      expect(mocks.query).toHaveBeenCalledTimes(1);
+      expect(getBackfillMarkerState('channel')).toBe('complete');
+      expect(isBackfillMarkerUnprovenAfterFailure('channel')).toBe(false);
+    });
+
+    test('a SERVED "no marker" answer keeps the full TTL — no lookup before it', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-27T10:04:00.000Z'));
+      process.env.UNIFIED_STORE_PG_URL = PG_URL;
+      // A successful lookup that finds nothing: an answer, not a failure.
+      await refreshBackfillMarkers(true);
+      expect(getBackfillMarkerState('channel')).toBe('absent');
+      expect(isBackfillMarkerUnprovenAfterFailure('channel')).toBe(false);
+      expect(mocks.query).toHaveBeenCalledTimes(1);
+
+      // Past the 15 s retry delay, still inside the 300 s TTL: no lookup.
+      vi.setSystemTime(Date.now() + 60_000);
+      await ensureBackfillMarkersFresh();
+      expect(mocks.query).toHaveBeenCalledTimes(1);
+
+      // Past the TTL the answer is looked up again.
+      vi.setSystemTime(Date.now() + 250_000);
+      await ensureBackfillMarkersFresh();
+      expect(mocks.query).toHaveBeenCalledTimes(2);
+    });
+
+    test('the file-copy notice names the newest served item while unproven after a failure', async () => {
+      process.env.UNIFIED_STORE_PG_URL = PG_URL;
+      mocks.query.mockRejectedValue(new Error('connect ECONNREFUSED'));
+      await refreshBackfillMarkers(true);
+      const notice = formatBackfillFileCopyNotice('channel', '2026-12-27T08:25:00.000Z');
+      expect(notice).toContain('Copie fichier');
+      expect(notice).toContain('2026-12-27T08:25:00.000Z');
+      expect(notice).toContain('15 s');
+      // Without a served item the notice still says the copy is served.
+      expect(formatBackfillFileCopyNotice('channel', null)).toContain('Copie fichier');
+      // A Date is rendered as ISO.
+      expect(formatBackfillFileCopyNotice('channel', new Date('2026-12-27T08:25:00.000Z')))
+        .toContain('2026-12-27T08:25:00.000Z');
+      // The other scope was not the one served.
+      expect(formatBackfillFileCopyNotice('dashboard', '2026-12-27T08:25:00.000Z'))
+        .toContain('Copie fichier');
+    });
+
+    test('the notice is ABSENT once PG serves — and when there is no PG URL', async () => {
+      // No PG URL: file copy is the only surface, nothing to warn about.
+      expect(formatBackfillFileCopyNotice('channel', '2026-12-27T08:25:00.000Z')).toBeNull();
+
+      process.env.UNIFIED_STORE_PG_URL = PG_URL;
+      mocks.query.mockRejectedValue(new Error('connect ECONNREFUSED'));
+      await refreshBackfillMarkers(true);
+      expect(formatBackfillFileCopyNotice('channel', '2026-12-27T08:25:00.000Z')).toContain('Copie fichier');
+
+      // PG answers with the marker: the scope is proven, the line disappears.
+      mocks.query.mockReset().mockResolvedValue({
+        rows: [{ key: CHANNEL_BACKFILL_META_KEY, value: '2026-10-27T18:00:00.000Z' }],
+      });
+      await refreshBackfillMarkers(true);
+      expect(getBackfillMarkerState('channel')).toBe('complete');
+      expect(formatBackfillFileCopyNotice('channel', '2026-12-27T08:25:00.000Z')).toBeNull();
+
+      // PG answers "no marker": also an answer, not a failure — no line.
+      resetBackfillMarkerCache();
+      mocks.query.mockReset().mockResolvedValue({ rows: [] });
+      await refreshBackfillMarkers(true);
+      expect(formatBackfillFileCopyNotice('channel', '2026-12-27T08:25:00.000Z')).toBeNull();
+    });
+
+    test('the READ-serving wrapper is silent while the read gate of the scope is open (#5859, last case)', async () => {
+      const GATE_FLAGS = [
+        'UNIFIED_STORE_DUAL_WRITE',
+        'UNIFIED_STORE_CHANNEL_READ_PG',
+        'UNIFIED_STORE_CHANNEL_PG_PRIMARY',
+        'UNIFIED_STORE_DASHBOARD_READ_PG',
+        'UNIFIED_STORE_DASHBOARD_PG_PRIMARY',
+      ];
+      const saved = Object.fromEntries(GATE_FLAGS.map((k) => [k, process.env[k]]));
+      const newest = '2026-12-27T08:25:00.000Z';
+      try {
+        process.env.UNIFIED_STORE_PG_URL = PG_URL;
+        mocks.query.mockRejectedValue(new Error('connect ECONNREFUSED'));
+        await refreshBackfillMarkers(true);
+
+        // Flags unset, marker unproven: the read goes to the file copy — the line is served.
+        expect(formatBackfillFileCopyNoticeForRead('channel', newest)).toContain('Copie fichier');
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toContain('Copie fichier');
+
+        // Explicit READ_PG: the read goes to PostgreSQL — no line, for that scope only.
+        process.env.UNIFIED_STORE_CHANNEL_READ_PG = '1';
+        expect(formatBackfillFileCopyNoticeForRead('channel', newest)).toBeNull();
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toContain('Copie fichier');
+        delete process.env.UNIFIED_STORE_CHANNEL_READ_PG;
+
+        // An explicit PG_PRIMARY implies the read gate.
+        process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY = '1';
+        expect(formatBackfillFileCopyNoticeForRead('channel', newest)).toBeNull();
+        delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+
+        // Same two flags for the dashboard scope.
+        process.env.UNIFIED_STORE_DASHBOARD_READ_PG = '1';
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toBeNull();
+        delete process.env.UNIFIED_STORE_DASHBOARD_READ_PG;
+        process.env.UNIFIED_STORE_DASHBOARD_PG_PRIMARY = '1';
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toBeNull();
+        delete process.env.UNIFIED_STORE_DASHBOARD_PG_PRIMARY;
+
+        // The gate closed again (explicit '0'): the file copy serves, the line is back.
+        process.env.UNIFIED_STORE_DASHBOARD_READ_PG = '0';
+        expect(formatBackfillFileCopyNoticeForRead('dashboard', newest)).toContain('Copie fichier');
+      } finally {
+        for (const k of GATE_FLAGS) {
+          if (saved[k] === undefined) delete process.env[k];
+          else process.env[k] = saved[k];
+        }
+      }
+    });
   });
 });

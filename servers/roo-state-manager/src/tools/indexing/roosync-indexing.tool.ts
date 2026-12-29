@@ -1900,9 +1900,13 @@ export async function handleRooSyncIndexing(
                             resolved_vectors: probe.resolved_vectors,
                             hash_resolution: probe.hash_resolution,
                             content_match: probe.content_match,
+                            // #5825: the git ancestors tried, and the one whose collection served.
+                            git_ancestry: probe.git_ancestry,
                             collection_variants: probe.variants,
                             supplement_collection: supplementCollection,
-                            next: '#4736 P2/P3 — the writer targets `resolved` and mirrors `resolved_vectors` exactly; with no resolution, explicit index_code_ws bootstrap:true creates only `primary_hash` (#5197).',
+                            next: probe.resolved_by === 'git-ancestor'
+                                ? `resolved is reached only through a git ancestor (${probe.git_ancestry?.match?.root}) — what codebase_search serves for this path, but NEVER a write target for it: index_code_ws with bootstrap:true creates this path's own collection (primary_hash), and the reader then serves it by hash.`
+                                : '#4736 P2/P3 — the writer targets `resolved` and mirrors `resolved_vectors` exactly; with no resolution, explicit index_code_ws bootstrap:true creates only `primary_hash` (#5197).',
                         }, null, 2)
                     }]
                 };
@@ -2015,8 +2019,24 @@ export async function handleRooSyncIndexing(
             const { isWsRefreshLoopRunning, readWsRefreshState, defaultWsRefreshStatePath, WS_REFRESH_DEGRADED_AFTER_FAILURES } = await import(
                 '../../services/code-index/ws-refresh-loop.js'
             );
-            const statePath = defaultWsRefreshStatePath();
-            const state = readWsRefreshState(statePath);
+            const { parseWsRefreshTargets, wsRefreshStatePathFor, parseSupplementRefreshMode, supplementRefreshStatePathFor } = await import(
+                '../../services/code-index/ws-refresh-targets.js'
+            );
+            const { targets, error: configError } = parseWsRefreshTargets(process.env);
+            // With several workspaces (#5655) no single state speaks for the
+            // host: each one is reported under `workspaces`.
+            const several = targets.length > 1;
+            const state = several ? null : readWsRefreshState(defaultWsRefreshStatePath());
+            const workspaces = !several ? [] : targets.map(({ workspaceRoot, hashPathPrefix }) => {
+                const own = readWsRefreshState(wsRefreshStatePathFor(workspaceRoot, targets.length));
+                return {
+                    workspace: workspaceRoot,
+                    hash_path_prefix: hashPathPrefix,
+                    announced_delay_s: own?.announced_delay_s ?? null,
+                    state: own,
+                };
+            });
+            const hasState = state !== null || workspaces.some((entry) => entry.state !== null);
             const envConfig = {
                 enabled: process.env.WS_INDEX_REFRESH_ENABLED === 'true',
                 workspace: process.env.WS_INDEX_REFRESH_WORKSPACE ?? null,
@@ -2030,6 +2050,24 @@ export async function handleRooSyncIndexing(
                 ),
             };
             const loopRunning = isWsRefreshLoopRunning();
+            // #5821 — the supplement collection has its own check, state file
+            // and escalation ids when armed (WS_INDEX_REFRESH_SUPPLEMENT).
+            const supplementMode = parseSupplementRefreshMode(process.env);
+            const supplementStates = targets.map(({ workspaceRoot }) => ({
+                workspace: workspaceRoot,
+                state: readWsRefreshState(supplementRefreshStatePathFor(workspaceRoot, targets.length)),
+            }));
+            const supplementRefresh = {
+                mode: supplementMode,
+                meaning:
+                    'mode own/takeover: the same loop also refreshes the sup- collection (Zoo blind spots: .ps1, .mjs, .sql, ' +
+                    'hidden dirs…) of this workspace, with its own state file and its own sup-refresh-* escalation ids. ' +
+                    'off: nothing refreshes it. takeover names the ownership decision (moves the sup- sentinel to this seat); ' +
+                    'own only refreshes a sup- this seat already writes.',
+                ...(several
+                    ? { workspaces: supplementStates }
+                    : { state: supplementStates[0]?.state ?? null }),
+            };
             return {
                 isError: false,
                 content: [{
@@ -2037,18 +2075,22 @@ export async function handleRooSyncIndexing(
                     text: JSON.stringify({
                         loop_running: loopRunning,
                         host_config: envConfig,
+                        supplement_refresh: supplementRefresh,
                         announced_delay_s: state?.announced_delay_s ?? null,
                         announced_delay_meaning:
                             'a commit is served at worst one poll after it lands plus one incremental ' +
                             'run: poll_seconds + ceil(last successful run seconds). Check it against ' +
-                            'last_refresh_ms, which measures detection→served.',
+                            'last_refresh_ms, which measures detection→served.' +
+                            (several ? ' With several workspaces, the last run time of each of the others is added.' : ''),
                         state,
+                        ...(several ? { workspaces } : {}),
+                        ...(envConfig.enabled && configError ? { config_error: configError } : {}),
                         degraded_after_failures: WS_REFRESH_DEGRADED_AFTER_FAILURES,
                         degraded_meaning:
                             'from this many consecutive_failures on, the loop posts [DEGRADED] on the dashboard of ' +
                             'its writer lane (state.degraded_escalation) and closes it with a scoped [REPAIRED] on its first full success.',
                         ...(loopRunning ? {} : {
-                            hint: state
+                            hint: hasState
                                 ? 'the loop is NOT running in this host (a restart since the last run?) — the state file survives and the next armed host resumes from indexed_head'
                                 : 'the loop is NOT running in this host. To arm it (writer seat only): WS_INDEX_REFRESH_ENABLED=true + WS_INDEX_REFRESH_WORKSPACE + WS_INDEX_REFRESH_HASH_PREFIX in the host env, then restart the host.',
                         }),

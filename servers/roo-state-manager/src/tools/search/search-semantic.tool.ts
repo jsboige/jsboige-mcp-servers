@@ -62,6 +62,16 @@ interface CircuitBreakerNotice {
 }
 
 /**
+ * #5823: closes every degraded banner. Text mode matches titles and first
+ * instructions, not message content, so a semantic-style query that degrades
+ * comes back empty or off-topic; the caller must not read that page as absence
+ * (4 MISS of roo-extensions#5564 were read exactly that way).
+ */
+export const TEXT_FALLBACK_NOT_ABSENCE =
+    ' Text mode matches titles and first instructions only: 0 results or off-topic hits below are NOT evidence of absence. ' +
+    'To search message content now, use conversation_browser or Grep.';
+
+/**
  * #1496: Inject fallback metadata into a CallToolResult's JSON payload.
  * When semantic search falls back to text, agents need to know so they don't
  * treat text results as semantic (cf #1407, #1451 — regressions masked for days).
@@ -87,6 +97,7 @@ function injectFallbackMeta(
         const block = content[payloadIndex] as { type: 'text'; text: string };
         const enriched = {
             ...JSON.parse(block.text),
+            semantic_degraded: true,
             fallback_used: true,
             fallback_reason: reason,
             original_search_mode: 'semantic',
@@ -511,7 +522,28 @@ export type HarnessTurnKind =
     // messages…). The extractor stamps the kind on the message; every part of
     // its split carries it in the point payload.
     | 'command_expansion'
-    | 'meta_turn';
+    | 'meta_turn'
+    // #5822: the deterministic envelopes the authorship bin already knew
+    // (`HUMAN_PASSAGE_EXCLUSIONS` below) were invisible to the RANKING class.
+    // Measured 26/12 on the real #5822 query (role=user, cross-workspace): a
+    // <task-notification> held the top slot of two returned groups (0.676,
+    // 0.674) and an <ide_opened_file> + skill body opened a third. Same
+    // contract as every harness turn here: de-ranked ×0.85, never dropped,
+    // anchored at the OPENING (RX133). The bin list keeps its anywhere-position
+    // rules for delivered bodies; here only the opening is the envelope.
+    | 'task_notification'
+    | 'cross_session'
+    | 'local_command'
+    | 'interrupted'
+    | 'caveat'
+    | 'system_reminder'
+    | 'tool_use_envelope'
+    // #5822 (measured 26/12, same page): the retry line a proxy writes into the
+    // user role when a response carried no tool call (90 chars, no kind, raw
+    // score, counted human_passages) and the IDE context block Claude Code
+    // prepends to an injected turn.
+    | 'retry_prompt'
+    | 'ide_context';
 
 /**
  * The exact openings, taken from the WRITERS rather than from memory:
@@ -557,7 +589,75 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     // as a decision passage). A line that only NAMES the tag does not open with
     // the envelope and stays prose.
     { kind: 'scheduled_prompt', pattern: /^Tu es invoqué par le dashboard-listener car un message \[WAKE-CLAUDE\] a été posté sur workspace / },
+    // #5822: the deterministic envelopes of the bin list
+    // (`HUMAN_PASSAGE_EXCLUSIONS`, measured 13/12), read at the OPENING here —
+    // the same forms, anchored (RX133).
+    { kind: 'task_notification', pattern: /^<task-notification>/ },
+    { kind: 'cross_session', pattern: /^<\/?cross-session-message/ },
+    { kind: 'local_command', pattern: /^<local-command-stdout>|^<command-name>|^<command-message>/ },
+    { kind: 'interrupted', pattern: /^\[Request interrupted/ },
+    { kind: 'caveat', pattern: /^Caveat: The messages below/ },
+    { kind: 'system_reminder', pattern: /^<system-reminder>/ },
+    { kind: 'tool_use_envelope', pattern: /^<tool-use-id>/ },
+    // #5822: the retry line, measured verbatim in the index on 26/12:
+    // « The previous response failed to produce a valid tool call. Please retry
+    // the tool call now. »
+    { kind: 'retry_prompt', pattern: /^The previous response failed to produce a valid tool call/ },
+    // #5822 (P1 of the ai-01 review): `ide_context` is NOT a plain opening — see
+    // `classifyHarnessTurn` below. Measured on ai-01 (3 098 messages of the
+    // user-words journal), 43 messages open with an `<ide_…>` tag and ALL 43
+    // carry text the user typed after it: the tag alone proves nothing.
 ];
+
+/**
+ * #5822 (P1 of the ai-01 review): strips the `<ide_…>` blocks Claude Code
+ * prepends to a delivered turn (`<ide_opened_file>…</ide_opened_file>`,
+ * `<ide_selection>…</ide_selection>`) and returns what follows. A leading tag
+ * left unclosed (a chunk cut inside the block) returns the empty string: no
+ * typed text can be read after it.
+ */
+function stripLeadingIdeBlocks(head: string): string {
+    let rest = head;
+    for (;;) {
+        const block = /^<ide_[a-z_]+(?:\s[^>]*)?>[\s\S]*?<\/ide_[a-z_]+>/.exec(rest);
+        if (block) {
+            rest = rest.slice(block[0].length).trimStart();
+            continue;
+        }
+        return /^<ide_[a-z_]+(?:\s[^>]*)?>/.test(rest) ? '' : rest;
+    }
+}
+
+/**
+ * #5822 (P2 of the ai-01 review): the words the USER typed after a slash
+ * command, or null. A command typed with arguments
+ * (`/reprise vérifie d'abord la PR 5831`) is delivered as an invocation
+ * record — `<command-message>…</command-message>`, `<command-name>…</command-name>`,
+ * `<command-args>…</command-args>` — and the `<command-args>` text is the
+ * user's own speech. Two limits keep #5367 whole:
+ *  - the message must be the RECORD (its tags and nothing else): a shape that
+ *    carries a command body after the tags is a command expansion, written by
+ *    the harness with the words substituted into it — it stays a harness turn;
+ *  - a bare command (no `<command-args>`, or an empty one) stays `local_command`.
+ * Measured on web1 (33 transcripts, 27/12): 273 invocation records, none
+ * carrying `<command-args>` — the typed form could not be observed there.
+ */
+function typedCommandArgsOf(content: string): string | null {
+    let head = content.trimStart();
+    if (/^<ide_[a-z_]+(?:\s[^>]*)?>/.test(head)) head = stripLeadingIdeBlocks(head);
+    if (!head || !/^<command-(?:message|name)>/.test(head)) return null;
+    const args = /<command-args>([\s\S]*?)(?:<\/command-args>|$)/.exec(head);
+    const text = args?.[1].trim() ?? '';
+    if (!args || !text) return null;
+    const rest = (head.slice(0, args.index) + head.slice(args.index + args[0].length))
+        .replace(/<command-(?:message|name)>[\s\S]*?<\/command-(?:message|name)>/g, '').trim();
+    return rest ? null : text;
+}
+
+/** #5822 (P2 of the ai-01 review): whether the message is a slash command the user typed with arguments. */
+function hasTypedCommandArgs(content: string): boolean {
+    return typedCommandArgsOf(content) !== null;
+}
 
 export function isHarnessTurnMalusEnabled(): boolean {
     return process.env.SEMANTIC_HARNESS_TURN_MALUS !== '0';
@@ -573,8 +673,23 @@ export function isHarnessTurnMalusEnabled(): boolean {
 export function classifyHarnessTurn(content: string): HarnessTurnKind | null {
     const head = content.trimStart();
     if (!head) return null;
+    // #5822 (P1 of the ai-01 review): an `<ide_…>` block is context, not a
+    // harness turn on its own. `ide_context` only when nothing typed follows it,
+    // or what follows opens with a harness form itself (the skill body, a
+    // listed envelope). An IDE block ahead of typed prose (`Bonjour, peux-tu
+    // relire la PR ?`) leaves the message human.
+    if (/^<ide_[a-z_]+(?:\s[^>]*)?>/.test(head)) {
+        const rest = stripLeadingIdeBlocks(head);
+        if (!rest) return 'ide_context';
+        if (/^Base directory for this skill\b/.test(rest)) return 'ide_context';
+        return classifyHarnessTurn(rest) !== null ? 'ide_context' : null;
+    }
     for (const opening of HARNESS_TURN_OPENINGS) {
-        if (opening.pattern.test(head)) return opening.kind;
+        if (!opening.pattern.test(head)) continue;
+        // #5822 (P2 of the ai-01 review): a slash command typed with arguments
+        // is the user's words, not a harness turn.
+        if (opening.kind === 'local_command' && hasTypedCommandArgs(head)) return null;
+        return opening.kind;
     }
     return null;
 }
@@ -607,6 +722,11 @@ export function effectiveHarnessTurnKind(content: string): HarnessTurnKind | nul
  */
 export function effectiveHarnessTurnKindOf(carried: string | null | undefined, content: string): HarnessTurnKind | null {
     if (!isHarnessTurnMalusEnabled()) return null;
+    // #5822 (P2 of the ai-01 review): the invocation record of a command TYPED
+    // with arguments is stamped `command_expansion` at extraction like any
+    // invocation (#5367), but its `<command-args>` text is the user's own
+    // speech — the stamp says "a command was invoked", not "nothing was typed".
+    if (carried === 'command_expansion' && hasTypedCommandArgs(content)) return null;
     return (carried as HarnessTurnKind | null | undefined) ?? classifyHarnessTurn(content);
 }
 
@@ -924,6 +1044,10 @@ export function classifyHumanPassageExclusion(content: string): HumanPassageExcl
     const head = String(content ?? '').trimStart();
     if (!head) return null;
     for (const exclusion of HUMAN_PASSAGE_EXCLUSIONS) {
+        // #5822 (P2 of the ai-01 review): a slash command typed with arguments
+        // is the user's own words — the `<command-name>` wrapper does not make
+        // it a harness envelope (a `<local-command-stdout>` block still does).
+        if (exclusion.kind === 'local_command' && hasTypedCommandArgs(head)) continue;
         if (exclusion.pattern.test(head)) return exclusion.kind;
     }
     return null;
@@ -946,7 +1070,16 @@ export function classifyAuthorshipBin(
     source: string | null | undefined,
     role: string | null | undefined,
     content: string,
+    nonHumanForm = false,
 ): AuthorshipBin | null {
+    // #5822: a chunk a stronger FORM class recognised (machine output or
+    // harness turn) is not a human passage, whatever its opening or its source.
+    // The exclusion list below only knows a handful of envelopes; a compaction
+    // summary, a retry line or an IDE-injected skill body opens with none of
+    // them and was counted `human_passages` — measured 26/12 on the real #5822
+    // page: 36 chunks in the human bin, none of them typed by the user. Tested
+    // before the source on purpose: a form class proves the origin on its own.
+    if (nonHumanForm) return null;
     if (source !== 'claude-code') return 'indeterminate';
     const author = String(role ?? '');
     if (author === 'assistant') return 'agent_syntheses';
@@ -959,9 +1092,10 @@ export function effectiveAuthorshipBin(
     source: string | null | undefined,
     role: string | null | undefined,
     content: string,
+    nonHumanForm = false,
 ): AuthorshipBin | null {
     if (!isAuthorshipBinsEnabled()) return null;
-    return classifyAuthorshipBin(source, role, content);
+    return classifyAuthorshipBin(source, role, content, nonHumanForm);
 }
 
 function getCachedQueryEmbedding(query: string): number[] | null {
@@ -1455,8 +1589,85 @@ interface ToolContinuationDiagnostics {
     agentReportCarried: Partial<Record<AgentReportKind, number>>;
 }
 
+/**
+ * #5822: a candidate the machine-output filter dropped, kept as a lead. Only the
+ * strongest few reach the report, and only on a page with no certified human
+ * passage — enough to say "what you asked for was read and was machine output",
+ * never a passage body.
+ */
+interface DroppedLead {
+    task_id: string;
+    message_index?: number;
+    workspace?: string;
+    kind: MachineOutputKind;
+    score: number;
+}
+
+/** #5822: how many dropped leads the no-human-passage advisory surfaces. */
+const DROPPED_LEAD_LIMIT = 3;
+
+/**
+ * Part 1 of each split message read so far, by point id; `null` = looked up and
+ * not readable. Shared by the refill pre-pass and `classifyToolContinuations`,
+ * so a parent is read from Qdrant once per search (#5791).
+ */
+type ContinuationParents = Map<string, Record<string, any> | null>;
+
+async function readContinuationParents(
+    parentIds: string[], qdrant: any, collectionName: string, parentPayloads: ContinuationParents
+): Promise<void> {
+    const missing = [...new Set(parentIds)].filter(id => !parentPayloads.has(id));
+    if (missing.length === 0) return;
+    for (const id of missing) parentPayloads.set(id, null);
+    try {
+        const points = await qdrant.retrieve(collectionName, {
+            ids: missing,
+            // #2609 review (MAJOR 1): 'chunk_type' is required to classify the
+            // parent with the SAME classifier as every other chunk.
+            // #4992: 'role' — the agent-report classifier never reads the form
+            // alone; the parent's role is what tells a report from a human turn.
+            // #5367: 'harness_turn_kind' — a harness-written user turn (command
+            // body, skill body, …) is a property of the WHOLE message and its
+            // part 1 carries the kind; without it a continuation of a command body
+            // could only be certified human prose.
+            // #4992 (iv): 'source' — the authorship bin of a continuation is its
+            // parent's, source included. One message, one provenance: the source
+            // read here is the one stored on the parent point, never the one the
+            // continuation fragment carries.
+            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind', 'source'] },
+            with_vector: false,
+        });
+        for (const point of points ?? []) {
+            if (point.payload?.chunk_index !== 1) continue;
+            parentPayloads.set(String(point.id), point.payload);
+        }
+    } catch (error) {
+        console.warn('[WARN] #2609: tool-output continuation provenance unavailable:', error instanceof Error ? error.message : String(error));
+    }
+}
+
+/** Part-1 point id of a raw ANN point that is part 2+ of a split message, else null. */
+function continuationParentId(payload: any): string | null {
+    return typeof payload?.original_chunk_id === 'string'
+        && typeof payload?.chunk_index === 'number' && payload.chunk_index > 1
+        && payload?.chunk_type !== 'tool_interaction'
+        ? splitChunkId(payload.original_chunk_id, 1)
+        : null;
+}
+
+/** Text of a part 1; empty proves nothing and leaves its continuations unresolved. */
+function continuationParentText(parent: Record<string, any>): string {
+    return String(parent.content ?? parent.content_summary ?? '');
+}
+
+/** The one verdict on a part 1, shared by the refill pre-pass and the final filter. */
+function continuationParentMachineKind(parent: Record<string, any>): MachineOutputKind | null {
+    const text = continuationParentText(parent);
+    return text ? classifyMachineOutput(parent.chunk_type, text) : null;
+}
+
 async function classifyToolContinuations(
-    results: RawSearchResult[], qdrant: any, collectionName: string
+    results: RawSearchResult[], qdrant: any, collectionName: string, parentPayloads: ContinuationParents
 ): Promise<ToolContinuationDiagnostics> {
     const candidates = results.filter(r =>
         r.originalChunkId && (r.chunkIndex ?? 1) > 1
@@ -1476,112 +1687,106 @@ async function classifyToolContinuations(
         parents.set(parentId, siblings);
     }
 
-    try {
-        const points = await qdrant.retrieve(collectionName, {
-            ids: [...parents.keys()],
-            // #2609 review (MAJOR 1): 'chunk_type' is required to classify the
-            // parent with the SAME classifier as every other chunk.
-            // #4992: 'role' — the agent-report classifier never reads the form
-            // alone; the parent's role is what tells a report from a human turn.
-            // #5367: 'harness_turn_kind' — a harness-written user turn (command
-            // body, skill body, …) is a property of the WHOLE message and its
-            // part 1 carries the kind; without it a continuation of a command body
-            // could only be certified human prose.
-            // #4992 (iv): 'source' — the authorship bin of a continuation is its
-            // parent's, source included. One message, one provenance: the source
-            // read here is the one stored on the parent point, never the one the
-            // continuation fragment carries.
-            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind', 'source'] },
-            with_vector: false,
-        });
-        for (const point of points ?? []) {
-            if (point.payload?.chunk_index !== 1) continue;
-            const original = String(point.payload?.content ?? point.payload?.content_summary ?? '');
-            // #2609 review (MAJOR 1): the parent is classified with the SAME
-            // classifier as any other chunk. The marker-only test could not see a
-            // dense JSON parent nor an <environment_details> block, so those
-            // continuations were certified 'not_tool_result' (i.e. human) and the
-            // golden gates counted them as human-authored passages. An empty parent
-            // proves nothing: it stays unresolved ('unknown', fail-closed).
-            const parentKind = original ? classifyMachineOutput(point.payload?.chunk_type, original) : null;
-            // #4992: a harness envelope and an agent REPORT are properties of the
-            // WHOLE message, and only its first part opens with them. Provenance
-            // resolved the parent as "not machine output" and stopped there, so a
-            // continuation of a compaction summary was certified human-authored
-            // prose (measured live 07/12: part 3 of a compaction summary of the
-            // #4992 bench task was returned as the TOP passage, with no kind).
-            // The continuation inherits the kind the parent was recognised by,
-            // under the same policy switch as every other consumer.
-            const parentHarnessKind = original ? effectiveHarnessTurnKindOf(point.payload?.harness_turn_kind, original) : null;
-            const parentAgentReportKind = original ? effectiveAgentReportKind(original, point.payload?.role) : null;
-            // #4992 (a)/(iii): authorship is a property of the WHOLE message as
-            // well: the continuation is judged on its parent's role (part 1 of
-            // the same message) — a continuation carries no role of its own to
-            // consult. The kind is CARRIED for provenance only: no score change,
-            // so the rendered output stays that of `main`. When a stronger class
-            // already recognised the parent (machine output, harness envelope,
-            // agent report) the chunk is already labelled once.
-            const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
-                ? effectiveAssistantTurnKind(point.payload?.role)
-                : null;
-            for (const result of parents.get(String(point.id)) ?? []) {
-                if (!original) continue;
-                // 'not_tool_result' is reserved for a PROVEN non-machine parent
-                // (the classifier returned null). Any recognised machine output is
-                // 'tool_result'; its exact kind travels in machineOutputKind.
-                result.toolContinuationStatus = parentKind === null ? 'not_tool_result' : 'tool_result';
-                if (parentKind) result.machineOutputKind = parentKind;
-                // #4992: carried kinds. A chunk already recognised by its own
-                // opening keeps its own kind (and the malus it already paid).
-                if (parentHarnessKind && !result.harnessTurnKind) {
-                    result.harnessTurnKind = parentHarnessKind;
-                    result.score *= HARNESS_TURN_MALUS_FACTOR;
-                    result.relevance = interpretScore(result.score);
-                    diagnostics.harnessCarried[parentHarnessKind] = (diagnostics.harnessCarried[parentHarnessKind] ?? 0) + 1;
-                }
-                if (parentAgentReportKind && !result.agentReportKind) {
-                    result.agentReportKind = parentAgentReportKind;
-                    result.score *= AGENT_REPORT_MALUS_FACTOR;
-                    result.relevance = interpretScore(result.score);
-                    diagnostics.agentReportCarried[parentAgentReportKind] = (diagnostics.agentReportCarried[parentAgentReportKind] ?? 0) + 1;
-                }
-                if (result.assistantTurnKind && (parentKind || parentHarnessKind || parentAgentReportKind)) {
-                    // ONE CLASS, ONE PROVENANCE, on this path too. Read alone, the
-                    // continuation's opening is prose written in the assistant role,
-                    // so it earned the authorship kind where the results were mapped;
-                    // its parent just proved a stronger origin (part 2+ of a split
-                    // cycle report is the measured case). The chunk is labelled by
-                    // that class alone, as its part 1 is.
-                    result.assistantTurnKind = null;
-                } else if (parentAssistantKind && !result.assistantTurnKind
-                    && !result.machineOutputKind && !result.harnessTurnKind && !result.agentReportKind) {
-                    // Provenance only: the kind travels, the score does not move.
-                    // A continuation that earned a STRONGER class of its own at the
-                    // mapping (its own opening reads as a report, a compaction
-                    // summary, or machine output) keeps that class alone — one
-                    // chunk, one non-human origin, counted once. Inheriting the
-                    // parent's authorship kind here would label the chunk twice
-                    // and inflate `assistant_turn_provenance.carried` (P2 of the
-                    // independent review of ms#2174).
-                    result.assistantTurnKind = parentAssistantKind;
-                }
-                // #4992 (iv): authorship is a property of the WHOLE message on
-                // this path too — a continuation carries no opening of its own
-                // to test, so its bin is the parent's (part 1), read from the
-                // parent's role and content. Source, role and content are the
-                // parent's THREE TOGETHER: mixing the fragment's source with the
-                // parent's role promoted a parent text on the strength of another
-                // message's provenance (P3 of the NanoClaw review of ms#2185).
-                // In practice the two agree — `splitChunk` spreads the
-                // message-level `source` and `role` into every part — but the
-                // parent is the reference, and a parent whose source was not
-                // retrieved stays `indeterminate` (fail-closed).
-                result.authorshipBin = effectiveAuthorshipBin(point.payload?.source, point.payload?.role, original);
-                diagnostics.classified++;
+    await readContinuationParents([...parents.keys()], qdrant, collectionName, parentPayloads);
+    for (const [parentId, siblings] of parents) {
+        const payload = parentPayloads.get(parentId);
+        if (!payload) continue;
+        const original = continuationParentText(payload);
+        // #2609 review (MAJOR 1): the parent is classified with the SAME
+        // classifier as any other chunk. The marker-only test could not see a
+        // dense JSON parent nor an <environment_details> block, so those
+        // continuations were certified 'not_tool_result' (i.e. human) and the
+        // golden gates counted them as human-authored passages. An empty parent
+        // proves nothing: it stays unresolved ('unknown', fail-closed).
+        const parentKind = continuationParentMachineKind(payload);
+        // #4992: a harness envelope and an agent REPORT are properties of the
+        // WHOLE message, and only its first part opens with them. Provenance
+        // resolved the parent as "not machine output" and stopped there, so a
+        // continuation of a compaction summary was certified human-authored
+        // prose (measured live 07/12: part 3 of a compaction summary of the
+        // #4992 bench task was returned as the TOP passage, with no kind).
+        // The continuation inherits the kind the parent was recognised by,
+        // under the same policy switch as every other consumer.
+        const parentHarnessKind = original ? effectiveHarnessTurnKindOf(payload.harness_turn_kind, original) : null;
+        const parentAgentReportKind = original ? effectiveAgentReportKind(original, payload.role) : null;
+        // #4992 (a)/(iii): authorship is a property of the WHOLE message as
+        // well: the continuation is judged on its parent's role (part 1 of
+        // the same message) — a continuation carries no role of its own to
+        // consult. The kind is CARRIED for provenance only: no score change,
+        // so the rendered output stays that of `main`. When a stronger class
+        // already recognised the parent (machine output, harness envelope,
+        // agent report) the chunk is already labelled once.
+        const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
+            ? effectiveAssistantTurnKind(payload.role)
+            : null;
+        for (const result of siblings) {
+            if (!original) continue;
+            // 'not_tool_result' is reserved for a PROVEN non-machine parent
+            // (the classifier returned null). Any recognised machine output is
+            // 'tool_result'; its exact kind travels in machineOutputKind.
+            result.toolContinuationStatus = parentKind === null ? 'not_tool_result' : 'tool_result';
+            if (parentKind) result.machineOutputKind = parentKind;
+            // #4992: carried kinds. A chunk already recognised by its own
+            // opening keeps its own kind (and the malus it already paid).
+            if (parentHarnessKind && !result.harnessTurnKind) {
+                result.harnessTurnKind = parentHarnessKind;
+                result.score *= HARNESS_TURN_MALUS_FACTOR;
+                result.relevance = interpretScore(result.score);
+                diagnostics.harnessCarried[parentHarnessKind] = (diagnostics.harnessCarried[parentHarnessKind] ?? 0) + 1;
             }
+            if (parentAgentReportKind && !result.agentReportKind) {
+                result.agentReportKind = parentAgentReportKind;
+                result.score *= AGENT_REPORT_MALUS_FACTOR;
+                result.relevance = interpretScore(result.score);
+                diagnostics.agentReportCarried[parentAgentReportKind] = (diagnostics.agentReportCarried[parentAgentReportKind] ?? 0) + 1;
+            }
+            if (result.assistantTurnKind && (parentKind || parentHarnessKind || parentAgentReportKind)) {
+                // ONE CLASS, ONE PROVENANCE, on this path too. Read alone, the
+                // continuation's opening is prose written in the assistant role,
+                // so it earned the authorship kind where the results were mapped;
+                // its parent just proved a stronger origin (part 2+ of a split
+                // cycle report is the measured case). The chunk is labelled by
+                // that class alone, as its part 1 is.
+                result.assistantTurnKind = null;
+            } else if (parentAssistantKind && !result.assistantTurnKind
+                && !result.machineOutputKind && !result.harnessTurnKind && !result.agentReportKind) {
+                // Provenance only: the kind travels, the score does not move.
+                // A continuation that earned a STRONGER class of its own at the
+                // mapping (its own opening reads as a report, a compaction
+                // summary, or machine output) keeps that class alone — one
+                // chunk, one non-human origin, counted once. Inheriting the
+                // parent's authorship kind here would label the chunk twice
+                // and inflate `assistant_turn_provenance.carried` (P2 of the
+                // independent review of ms#2174).
+                result.assistantTurnKind = parentAssistantKind;
+            }
+            // #4992 (iv): authorship is a property of the WHOLE message on
+            // this path too — a continuation carries no opening of its own
+            // to test, so its bin is the parent's (part 1), read from the
+            // parent's role and content. Source, role and content are the
+            // parent's THREE TOGETHER: mixing the fragment's source with the
+            // parent's role promoted a parent text on the strength of another
+            // message's provenance (P3 of the NanoClaw review of ms#2185).
+            // In practice the two agree — `splitChunk` spreads the
+            // message-level `source` and `role` into every part — but the
+            // parent is the reference, and a parent whose source was not
+            // retrieved stays `indeterminate` (fail-closed).
+            // #5822: a parent the FORM classes recognised (machine output, harness
+            // turn, agent report) does not become a human passage by being quoted
+            // whole in a continuation's payload — the same honesty rule as at the
+            // mapping (D1). Only the parent's own kinds count: the continuation's
+            // class was earned at the mapping from its own opening.
+            const parentNonHuman = parentKind !== null || parentHarnessKind !== null
+                || parentAgentReportKind !== null
+                // the chunk's OWN opening may also have earned a non-human class
+                // at the mapping: one chunk, one non-human origin, counted once.
+                || result.machineOutputKind !== null || result.harnessTurnKind !== null
+                || result.agentReportKind !== null;
+            result.authorshipBin = effectiveAuthorshipBin(
+                payload.source, payload.role, original, parentNonHuman,
+            );
+            diagnostics.classified++;
         }
-    } catch (error) {
-        console.warn('[WARN] #2609: tool-output continuation provenance unavailable:', error instanceof Error ? error.message : String(error));
     }
 
     for (const result of candidates) {
@@ -1597,6 +1802,14 @@ async function classifyToolContinuations(
         }
     }
     return diagnostics;
+}
+
+// #5801: ISO timestamp of the point a chunk was built from. Kept beside the
+// chunk, not on it: the groups are serialized whole into the tool output, and
+// `relative_time` is a display string ("3d ago") that cannot be read back.
+const chunkPointTimestamps = new WeakMap<object, string>();
+function rememberPointTimestamp(chunk: object | undefined, timestamp: unknown): void {
+    if (chunk && typeof timestamp === 'string' && timestamp) chunkPointTimestamps.set(chunk, timestamp);
 }
 
 /**
@@ -1627,6 +1840,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                 tool_name: r.metadata.tool_name,
                 has_error: r.metadata.has_error,
             });
+            rememberPointTimestamp(existing.chunks[existing.chunks.length - 1], r.metadata.timestamp);
             if (r.score > existing.best_score) {
                 existing.best_score = r.score;
                 existing.relevance = r.relevance;
@@ -1661,6 +1875,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                     has_error: r.metadata.has_error,
                 }],
             });
+            rememberPointTimestamp(taskMap.get(r.taskId)!.chunks[0], r.metadata.timestamp);
         }
     }
 
@@ -2001,13 +2216,63 @@ function excerptFromStart(content: string, maxChars: number): string {
     return content.substring(0, cut).trim() + '…';
 }
 
+/** Payload of the point chosen for each turn adjacent to an anchor. */
+type AdjacentTurns = { before?: any; after?: any };
+/** The reads of one search, shared by the promotion pre-pass and the context expansion. */
+export type AdjacentTurnMemo = Map<string, Promise<AdjacentTurns>>;
+
+const ADJACENT_PAYLOAD_FIELDS = ['message_index', 'role', 'content', 'timestamp', 'chunk_index', 'harness_turn_kind'];
+const ADJACENT_PAGE_LIMIT = 12;
+const ADJACENT_READ_CONCURRENCY = 4;
+// Distances from the anchor, in time, at which a neighbour is looked for.
+// Measured on the live index (#5801): 96 % of the neighbours sit within 15
+// minutes of their anchor, the rest follow a pause.
+const ADJACENT_WINDOWS_MS = [15 * 60_000, 2 * 3_600_000, 12 * 3_600_000, 3 * 86_400_000];
+// A neighbour may be stamped slightly on the other side of its anchor.
+const ADJACENT_CLOCK_SKEW_MS = 2_000;
+// Parts 2..n of a message split over several points.
+const LATER_PARTS = { key: 'chunk_index', range: { gt: 1 } };
+
+function scrolledPayloads(result: any): any[] {
+    const points = Array.isArray(result?.points) ? result.points : (Array.isArray(result) ? result : []);
+    return points.map((p: any) => p?.payload ?? p);
+}
+
 /**
- * #2609 V3 (rubric (c) — surrounding context): for each retained task, fetch
- * the conversation turns adjacent to the best chunk (message_index ± 1) so a
- * "decision" hit carries the turn that motivated it, not just the matched
- * fragment. One filtered scroll per task (≤ max_results extra Qdrant calls on
- * the local engine — milliseconds); points paginated over several chunk_index
- * within the SAME message are collapsed to their first page.
+ * The point that stands for one message: closest in time to the anchor when
+ * its time is known (a task id pooled by folder holds several sessions, each
+ * numbering its messages from 1), then the earliest part, then the first seen.
+ */
+function pickTurn(payloads: any[], messageIndex: number, anchorMs?: number): any | undefined {
+    let best: any;
+    let bestDistance = Infinity;
+    let bestPart = Infinity;
+    for (const payload of payloads) {
+        if (payload?.message_index !== messageIndex) continue;
+        const part = typeof payload.chunk_index === 'number' ? payload.chunk_index : 1;
+        const gap = anchorMs === undefined ? 0 : Math.abs(Date.parse(payload.timestamp) - anchorMs);
+        // A point whose time cannot be read still stands for its message, last.
+        const distance = Number.isNaN(gap) ? Number.MAX_VALUE : gap;
+        if (distance < bestDistance || (distance === bestDistance && part < bestPart)) {
+            best = payload;
+            bestDistance = distance;
+            bestPart = part;
+        }
+    }
+    return best;
+}
+
+async function forEachBounded<T>(items: T[], limit: number, run: (item: T) => Promise<void>): Promise<void> {
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) await run(items[next++]);
+    }));
+}
+
+/**
+ * Adjacent turns of an anchor whose time is unknown: one scroll on the task
+ * and the two indexes. `message_index` carries no payload index, so this walks
+ * the points of the task until the page fills, the whole task when it does not.
  *
  * The scroll matches the two adjacent indexes EXACTLY (should: anchor-1,
  * anchor+1) instead of a range window: a range over [anchor-1, anchor+1] with
@@ -2018,6 +2283,152 @@ function excerptFromStart(content: string, maxChars: number): string {
  * stayed invisible and the context silently attached to nothing. An exact
  * should-match never fetches anchor chunks, so the page limit cannot starve
  * the neighbors regardless of how many chunks the anchor spans.
+ */
+async function readAdjacentTurnsByIndex(qdrant: any, collectionName: string, taskId: string, anchor: number): Promise<AdjacentTurns> {
+    const payloads = scrolledPayloads(await qdrant.scroll(collectionName, {
+        filter: {
+            must: [
+                { key: 'task_id', match: { value: taskId } },
+            ],
+            should: [
+                { key: 'message_index', match: { value: anchor - 1 } },
+                { key: 'message_index', match: { value: anchor + 1 } },
+            ],
+        },
+        limit: ADJACENT_PAGE_LIMIT,
+        with_vector: false,
+        with_payload: { include: ADJACENT_PAYLOAD_FIELDS },
+    }));
+    return { before: pickTurn(payloads, anchor - 1), after: pickTurn(payloads, anchor + 1) };
+}
+
+/**
+ * #5801 — adjacent turns of an anchor whose time is known. Each neighbour is
+ * looked for inside a time range on its own side of the anchor: `timestamp` is
+ * indexed, so Qdrant checks `message_index` on the points of that range only
+ * (measured on the live index over 12 searches: the reads of one search take
+ * a median 0.7 s against 13 s by index), and a turn of another session
+ * numbered alike is out of reach.
+ *
+ * One request reads the first part of both neighbours in the first window. A
+ * side it leaves open is then read ring by ring, further and further from the
+ * anchor, and stops on the first of:
+ *   - the neighbour, any part: a message can be indexed without its first
+ *     parts (measured: one with parts 3 to 23 only);
+ *   - a point further along the conversation inside the same ring: the
+ *     neighbour was never indexed (a hole), widening would not find it;
+ *   - nothing at or past the neighbour up to the last window: the task ends
+ *     there.
+ * There is no unbounded last step: it would bring back the walk of the task
+ * and the other session's turn.
+ *
+ * The payload carries no session id, so two limits remain on a pooled task id
+ * whose sessions overlap in time: the point that "goes on" may belong to
+ * another session and hide a neighbour that follows a pause, and a turn of
+ * another session numbered like the neighbour wins when it is the closest in
+ * time.
+ *
+ * At most six requests run at once for one anchor (three per open side). A
+ * request that fails leaves its side without a turn and the other side as
+ * read; only the first request failing fails the read.
+ */
+async function readAdjacentTurnsInTime(qdrant: any, collectionName: string, taskId: string, anchor: number, anchorMs: number): Promise<AdjacentTurns> {
+    type Side = 'before' | 'after';
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const task = { key: 'task_id', match: { value: taskId } };
+    const neighbour = (side: Side) => (side === 'before' ? anchor - 1 : anchor + 1);
+    // Time range of one side between two distances from the anchor.
+    const ring = (side: Side, from: number, to: number) => (side === 'before'
+        ? { gte: iso(anchorMs - to), ...(from ? { lt: iso(anchorMs - from) } : { lte: iso(anchorMs + ADJACENT_CLOCK_SKEW_MS) }) }
+        : { ...(from ? { gt: iso(anchorMs + from) } : { gte: iso(anchorMs - ADJACENT_CLOCK_SKEW_MS) }), lte: iso(anchorMs + to) });
+    // The indexed clause first: it is the one that bounds the points read.
+    const neighbourIn = (side: Side, range: object) => [
+        { key: 'timestamp', range },
+        { key: 'message_index', match: { value: neighbour(side) } },
+    ];
+    const read = async (filter: object): Promise<any[]> => scrolledPayloads(await qdrant.scroll(collectionName, {
+        filter, limit: ADJACENT_PAGE_LIMIT, with_vector: false, with_payload: { include: ADJACENT_PAYLOAD_FIELDS },
+    }));
+    const exists = async (filter: object): Promise<boolean> => scrolledPayloads(await qdrant.scroll(collectionName, {
+        filter, limit: 1, with_vector: false, with_payload: false,
+    })).length > 0;
+
+    const lastWindow = ADJACENT_WINDOWS_MS[ADJACENT_WINDOWS_MS.length - 1];
+    const readOpenSide = async (side: Side): Promise<any | undefined> => {
+        let from = 0;
+        for (const to of ADJACENT_WINDOWS_MS) {
+            const range = ring(side, from, to);
+            // Settled, not raced: none is left running once the side has answered,
+            // and a neighbour one request found is not lost to another's failure.
+            const [anyPart, firstPart, conversationGoesOn] = await Promise.allSettled([
+                read({ must: [task, ...neighbourIn(side, range)] }),
+                // The first window's first parts were read by the caller.
+                from ? read({ must: [task, ...neighbourIn(side, range)], must_not: [LATER_PARTS] }) : [],
+                exists({ must: [task, { key: 'timestamp', range }, { key: 'message_index', range: side === 'before' ? { lte: anchor - 2 } : { gte: anchor + 2 } }] }),
+            ]);
+            const seen = [firstPart, anyPart].flatMap(r => (r.status === 'fulfilled' ? r.value : []));
+            const turn = pickTurn(seen, neighbour(side), anchorMs);
+            if (turn) return turn;
+            // A failed request says nothing about this ring: stop rather than widen on a store that struggles.
+            if (anyPart.status !== 'fulfilled' || firstPart.status !== 'fulfilled' || conversationGoesOn.status !== 'fulfilled') return undefined;
+            if (conversationGoesOn.value) return undefined;
+            if (!from && to < lastWindow && !(await exists({ must: [task,
+                { key: 'timestamp', range: ring(side, to, lastWindow) },
+                { key: 'message_index', range: side === 'before' ? { lte: anchor - 1 } : { gte: anchor + 1 } },
+            ] }))) return undefined;
+            from = to;
+        }
+        return undefined;
+    };
+
+    const sides = (['before', 'after'] as const).filter(side => neighbour(side) >= 0);
+    const firstParts = await read({
+        must: [task],
+        should: sides.map(side => ({ must: neighbourIn(side, ring(side, 0, ADJACENT_WINDOWS_MS[0])) })),
+        must_not: [LATER_PARTS],
+    });
+    const turns: AdjacentTurns = {};
+    await Promise.all(sides.map(async (side) => {
+        turns[side] = pickTurn(firstParts, neighbour(side), anchorMs) ?? await readOpenSide(side).catch(() => undefined);
+    }));
+    return turns;
+}
+
+/**
+ * The turns adjacent to one anchor (message_index ± 1), one point per turn.
+ * In time windows when the anchor's timestamp is known, by index alone
+ * otherwise. Rollback / A-B: SEARCH_ADJACENT_TIME_WINDOW=0 reads by index.
+ */
+function readAdjacentTurns(
+    qdrant: any,
+    collectionName: string,
+    taskId: string,
+    anchor: number,
+    anchorTimestamp: string | undefined,
+    memo?: AdjacentTurnMemo,
+): Promise<AdjacentTurns> {
+    // The time is part of the key: a pooled task id holds several messages numbered alike.
+    const key = `${taskId}|${anchor}|${anchorTimestamp ?? ''}`;
+    const known = memo?.get(key);
+    if (known) return known;
+    const anchorMs = anchorTimestamp && process.env.SEARCH_ADJACENT_TIME_WINDOW !== '0' ? Date.parse(anchorTimestamp) : NaN;
+    const reading = Number.isNaN(anchorMs)
+        ? readAdjacentTurnsByIndex(qdrant, collectionName, taskId, anchor)
+        : readAdjacentTurnsInTime(qdrant, collectionName, taskId, anchor, anchorMs);
+    if (memo) {
+        memo.set(key, reading);
+        // A failed read is not kept: the next caller reads again, as it did before.
+        reading.catch(() => memo.delete(key));
+    }
+    return reading;
+}
+
+/**
+ * #2609 V3 (rubric (c) — surrounding context): for each retained task, fetch
+ * the conversation turns adjacent to the best chunk (message_index ± 1) so a
+ * "decision" hit carries the turn that motivated it, not just the matched
+ * fragment. The read is `readAdjacentTurns`; the groups are read
+ * ADJACENT_READ_CONCURRENCY at a time.
  *
  * Non-blocking by design: any failure leaves the group without context —
  * search results are never dropped or delayed by context expansion.
@@ -2026,62 +2437,30 @@ function excerptFromStart(content: string, maxChars: number): string {
  * Must run AFTER grouping + diversify + Postgres enrichment + cross-task dedup,
  * so no fetch is spent on a group that a later stage would prune.
  */
-async function attachConversationContext(groups: GroupedTask[], qdrant: any, collectionName: string): Promise<number> {
+async function attachConversationContext(groups: GroupedTask[], qdrant: any, collectionName: string, memo?: AdjacentTurnMemo): Promise<number> {
     if (process.env.SEARCH_CONTEXT_EXPANSION === '0') return 0;
     let attached = 0;
-    for (const group of groups) {
-        const anchor = group.chunks[0]?.message_index;
-        if (typeof anchor !== 'number') continue;
+    await forEachBounded(groups, ADJACENT_READ_CONCURRENCY, async (group) => {
+        const rep = group.chunks[0];
+        const anchor = rep?.message_index;
+        if (typeof anchor !== 'number') return;
         try {
-            const scrollResult: any = await qdrant.scroll(collectionName, {
-                filter: {
-                    // Exact match on the two neighbors only (see function doc):
-                    // must(task) + at-least-one(should) — the anchor's own
-                    // chunks are never fetched, so a heavily chunked anchor
-                    // cannot saturate the page before the neighbors show up.
-                    must: [
-                        { key: 'task_id', match: { value: group.taskId } },
-                    ],
-                    should: [
-                        { key: 'message_index', match: { value: anchor - 1 } },
-                        { key: 'message_index', match: { value: anchor + 1 } },
-                    ],
-                },
-                limit: 12,
-                with_vector: false,
-                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index'] },
-            });
-            const points = Array.isArray(scrollResult?.points)
-                ? scrollResult.points
-                : (Array.isArray(scrollResult) ? scrollResult : []);
-            // First page per adjacent message_index (a message may be split into
-            // several chunk_index pages — the turn opening is the useful excerpt).
-            const byMessage = new Map<number, { chunkIndex: number; payload: any }>();
-            for (const p of points) {
-                const payload = p?.payload ?? p;
-                const mi = payload?.message_index;
-                if (typeof mi !== 'number' || mi === anchor) continue;
-                const ci = typeof payload?.chunk_index === 'number' ? payload.chunk_index : 1;
-                const cur = byMessage.get(mi);
-                if (!cur || ci < cur.chunkIndex) byMessage.set(mi, { chunkIndex: ci, payload });
-            }
+            const turns = await readAdjacentTurns(qdrant, collectionName, group.taskId, anchor, chunkPointTimestamps.get(rep), memo);
             const context: NonNullable<GroupedTask['conversation_context']> = {};
-            const before = byMessage.get(anchor - 1);
-            if (before) {
+            if (turns.before) {
                 context.before_turn = {
-                    role: String(before.payload?.role ?? 'unknown'),
+                    role: String(turns.before.role ?? 'unknown'),
                     message_index: anchor - 1,
-                    timestamp: before.payload?.timestamp,
-                    excerpt: excerptFromStart(String(before.payload?.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
+                    timestamp: turns.before.timestamp,
+                    excerpt: excerptFromStart(String(turns.before.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
                 };
             }
-            const after = byMessage.get(anchor + 1);
-            if (after) {
+            if (turns.after) {
                 context.after_turn = {
-                    role: String(after.payload?.role ?? 'unknown'),
+                    role: String(turns.after.role ?? 'unknown'),
                     message_index: anchor + 1,
-                    timestamp: after.payload?.timestamp,
-                    excerpt: excerptFromStart(String(after.payload?.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
+                    timestamp: turns.after.timestamp,
+                    excerpt: excerptFromStart(String(turns.after.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS),
                 };
             }
             if (context.before_turn || context.after_turn) {
@@ -2091,8 +2470,70 @@ async function attachConversationContext(groups: GroupedTask[], qdrant: any, col
         } catch {
             // Non-blocking: a task without context is still a valid search result.
         }
-    }
+    });
     return attached;
+}
+
+/** The chunk that stands for a group when one of its adjacent turns is a passage. */
+function adjacentPassageChunk(group: GroupedTask, turns: AdjacentTurns): GroupedTask['chunks'][number] | undefined {
+    const rep = group.chunks[0];
+    const anchor = rep.message_index as number;
+    // Prefer the longer qualifying neighbor; both directions are the
+    // same distance from the anchor, so length is the only criterion.
+    let best: { message_index: number; payload: any; excerpt: string; harnessKind: HarnessTurnKind | null; agentKind: AgentReportKind | null } | undefined;
+    for (const [mi, payload] of [[anchor + 1, turns.after], [anchor - 1, turns.before]] as const) {
+        if (!payload) continue;
+        const role = String(payload.role ?? 'unknown');
+        if (role !== 'user' && role !== 'assistant') continue;
+        const excerpt = excerptFromStart(String(payload.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS);
+        // #4939: the excerpt is cut FROM THE START (`excerptFromStart`), so
+        // the anchored classifier applies to it — a neighbouring compaction
+        // summary must not be promoted as the group's representative, and
+        // the stored chunk must carry the kind it was judged by.
+        // #5367: a neighbour the transcript marked as harness-written (a
+        // command body) opens with no envelope — its carried kind is the
+        // only thing that tells it.
+        const harnessKind = effectiveHarnessTurnKindOf(payload.harness_turn_kind, excerpt);
+        // #4992: same contract for the agent REPORT — a neighbouring cycle
+        // report must not be promoted as the group's representative either.
+        const agentKind = effectiveAgentReportKind(excerpt, role);
+        // #4992 (iii): an assistant neighbour is NOT skipped. Decision
+        // ai-01 of 2026-12-14 removed the adjacent-promotion skip with
+        // the malus: the promoted chunk is composed as on `main`, and
+        // the q4 rubric judges the role it carries.
+        if (!isPassageChunk({
+            snippet: excerpt,
+            chunk_type: 'message_exchange',
+            role,
+            tool_continuation_status: 'not_tool_result',
+            harness_turn_kind: harnessKind,
+            agent_report_kind: agentKind,
+        } as GroupedTask['chunks'][number])) continue;
+        if (!best || excerpt.length > best.excerpt.length) {
+            best = { message_index: mi, payload, excerpt, harnessKind, agentKind };
+        }
+    }
+    if (!best) return undefined;
+    const derived: GroupedTask['chunks'][number] = {
+        score: group.best_score,
+        relevance: rep?.relevance ?? group.relevance,
+        snippet: best.excerpt,
+        machine_output_kind: null,
+        harness_turn_kind: best.harnessKind,
+        agent_report_kind: best.agentKind,
+        tool_continuation_status: 'not_tool_result',
+        chunk_type: 'message_exchange',
+        role: String(best.payload?.role ?? 'unknown'),
+        relative_time: best.payload?.timestamp ?? rep?.relative_time ?? '',
+        message_position: undefined,
+        message_index: best.message_index,
+        drill_down: buildDrillDown(group.taskId, best.message_index, group.conversation_stats?.total_messages),
+        tool_name: undefined,
+        has_error: undefined,
+    };
+    // The context expansion reads around this turn once it is the representative.
+    rememberPointTimestamp(derived, best.payload?.timestamp);
+    return derived;
 }
 
 /**
@@ -2104,7 +2545,7 @@ async function attachConversationContext(groups: GroupedTask[], qdrant: any, col
  * the page cannot promote what the recall never surfaced as a chunk, but the
  * adjacent turn costs one scroll and IS the passage the rubric asks for.
  *
- * This pre-pass fetches that turn (same exact-index scroll as
+ * This pre-pass fetches that turn (`readAdjacentTurns`, the read of
  * attachConversationContext) for at most `shortfall + 3` non-passage
  * candidates and stashes a derived chunk keyed by group. composePassageSlots
  * treats stashed groups as slot-eligible (demotion-immune, promotable); the
@@ -2119,99 +2560,28 @@ export async function collectAdjacentPassageCandidates(
     qdrant: any,
     collectionName: string,
     stash: Map<GroupedTask, GroupedTask['chunks'][number]>,
+    memo?: AdjacentTurnMemo,
 ): Promise<number> {
     if (shortfall <= 0 || process.env.SEARCH_CONTEXT_EXPANSION === '0') return 0;
     const maxFetches = shortfall + 3;
+    const anchored = targets.filter(group => typeof group.chunks[0]?.message_index === 'number');
     let fetches = 0;
-    for (const group of targets) {
-        if (stash.size >= shortfall || fetches >= maxFetches) break;
-        const anchor = group.chunks[0]?.message_index;
-        if (typeof anchor !== 'number') continue;
-        fetches++;
-        try {
-            const scrollResult: any = await qdrant.scroll(collectionName, {
-                filter: {
-                    must: [
-                        { key: 'task_id', match: { value: group.taskId } },
-                    ],
-                    should: [
-                        { key: 'message_index', match: { value: anchor - 1 } },
-                        { key: 'message_index', match: { value: anchor + 1 } },
-                    ],
-                },
-                limit: 12,
-                with_vector: false,
-                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index', 'harness_turn_kind'] },
-            });
-            const points = Array.isArray(scrollResult?.points)
-                ? scrollResult.points
-                : (Array.isArray(scrollResult) ? scrollResult : []);
-            const byMessage = new Map<number, { chunkIndex: number; payload: any }>();
-            for (const p of points) {
-                const payload = p?.payload ?? p;
-                const mi = payload?.message_index;
-                if (typeof mi !== 'number' || mi === anchor) continue;
-                const ci = typeof payload?.chunk_index === 'number' ? payload.chunk_index : 1;
-                const cur = byMessage.get(mi);
-                if (!cur || ci < cur.chunkIndex) byMessage.set(mi, { chunkIndex: ci, payload });
+    while (stash.size < shortfall && fetches < maxFetches && fetches < anchored.length) {
+        // Read together as many groups as are still needed if each yields a
+        // passage: never one read more than the walk one by one would make.
+        const wave = anchored.slice(fetches, fetches + Math.ceil(Math.min(shortfall - stash.size, maxFetches - fetches, ADJACENT_READ_CONCURRENCY)));
+        fetches += wave.length;
+        const waveTurns = await Promise.allSettled(wave.map(group => readAdjacentTurns(
+            qdrant, collectionName, group.taskId, group.chunks[0].message_index as number, chunkPointTimestamps.get(group.chunks[0]), memo,
+        )));
+        for (const [i, group] of wave.entries()) {
+            const read = waveTurns[i];
+            try {
+                const derived = read.status === 'fulfilled' ? adjacentPassageChunk(group, read.value) : undefined;
+                if (derived) stash.set(group, derived);
+            } catch {
+                // Non-blocking: a group without an adjacent passage stays as measured.
             }
-            // Prefer the longer qualifying neighbor; both directions are the
-            // same distance from the anchor, so length is the only criterion.
-            let best: { message_index: number; payload: any; excerpt: string; harnessKind: HarnessTurnKind | null; agentKind: AgentReportKind | null } | undefined;
-            for (const mi of [anchor + 1, anchor - 1]) {
-                const turn = byMessage.get(mi);
-                if (!turn) continue;
-                const role = String(turn.payload?.role ?? 'unknown');
-                if (role !== 'user' && role !== 'assistant') continue;
-                const excerpt = excerptFromStart(String(turn.payload?.content ?? ''), CONTEXT_EXPANSION_EXCERPT_CHARS);
-                // #4939: the excerpt is cut FROM THE START (`excerptFromStart`), so
-                // the anchored classifier applies to it — a neighbouring compaction
-                // summary must not be promoted as the group's representative, and
-                // the stored chunk must carry the kind it was judged by.
-                // #5367: a neighbour the transcript marked as harness-written (a
-                // command body) opens with no envelope — its carried kind is the
-                // only thing that tells it.
-                const harnessKind = effectiveHarnessTurnKindOf(turn.payload?.harness_turn_kind, excerpt);
-                // #4992: same contract for the agent REPORT — a neighbouring cycle
-                // report must not be promoted as the group's representative either.
-                const agentKind = effectiveAgentReportKind(excerpt, role);
-                // #4992 (iii): an assistant neighbour is NOT skipped. Decision
-                // ai-01 of 2026-12-14 removed the adjacent-promotion skip with
-                // the malus: the promoted chunk is composed as on `main`, and
-                // the q4 rubric judges the role it carries.
-                if (!isPassageChunk({
-                    snippet: excerpt,
-                    chunk_type: 'message_exchange',
-                    role,
-                    tool_continuation_status: 'not_tool_result',
-                    harness_turn_kind: harnessKind,
-                    agent_report_kind: agentKind,
-                } as GroupedTask['chunks'][number])) continue;
-                if (!best || excerpt.length > best.excerpt.length) {
-                    best = { message_index: mi, payload: turn.payload, excerpt, harnessKind, agentKind };
-                }
-            }
-            if (!best) continue;
-            const rep = group.chunks[0];
-            stash.set(group, {
-                score: group.best_score,
-                relevance: rep?.relevance ?? group.relevance,
-                snippet: best.excerpt,
-                machine_output_kind: null,
-                harness_turn_kind: best.harnessKind,
-                agent_report_kind: best.agentKind,
-                tool_continuation_status: 'not_tool_result',
-                chunk_type: 'message_exchange',
-                role: String(best.payload?.role ?? 'unknown'),
-                relative_time: best.payload?.timestamp ?? rep?.relative_time ?? '',
-                message_position: undefined,
-                message_index: best.message_index,
-                drill_down: buildDrillDown(group.taskId, best.message_index, group.conversation_stats?.total_messages),
-                tool_name: undefined,
-                has_error: undefined,
-            });
-        } catch {
-            // Non-blocking: a group without an adjacent passage stays as measured.
         }
     }
     return stash.size;
@@ -2404,7 +2774,8 @@ export const searchTasksByContentTool = {
         const now = Date.now();
         if (lastEmbeddingFailureTime > 0 && (now - lastEmbeddingFailureTime) < EMBEDDING_CIRCUIT_BREAKER_TTL_MS) {
             const remainingMs = EMBEDDING_CIRCUIT_BREAKER_TTL_MS - (now - lastEmbeddingFailureTime);
-            console.warn(`[WARN] #1232: Embedding circuit breaker active, skipping semantic search (${Math.ceil(remainingMs / 1000)}s remaining). Using text fallback.`);
+            const remainingSec = Math.ceil(remainingMs / 1000);
+            console.warn(`[WARN] #1232: Embedding circuit breaker active, skipping semantic search (${remainingSec}s remaining). Using text fallback.`);
             try {
                 const fallbackResult = await fallbackHandler(
                     textFallbackArgs,
@@ -2412,10 +2783,28 @@ export const searchTasksByContentTool = {
                 );
                 // #1496/#4880: Tag fallback results so callers know semantic was skipped,
                 // and name the component whose breaker is open.
-                return injectFallbackMeta(fallbackResult, 'embedding_circuit_breaker_active', {
+                const enriched = injectFallbackMeta(fallbackResult, 'embedding_circuit_breaker_active', {
                     component: 'embedding',
                     remainingMs,
                 });
+                // #5823: the readable warning leads, same #4287 convention as the Qdrant
+                // breaker below. This path used to return the bare payload — the
+                // roosync_search dispatcher passes a non-error result through untouched,
+                // so an open embedding breaker surfaced as `fallback_used: true` buried in
+                // a JSON block of 0 results, with no banner at all.
+                return {
+                    ...enriched,
+                    content: [
+                        {
+                            type: 'text' as const,
+                            text: `⚠️ SEMANTIC DEGRADED — embedding backend was recently unreachable or failing; this search was NOT attempted ` +
+                                  `(circuit breaker active, ${remainingSec}s remaining). Results are TEXT search only. ` +
+                                  `Run roosync_search(action: "diagnose") to inspect the embedding endpoint, or wait for the breaker to expire.` +
+                                  TEXT_FALLBACK_NOT_ABSENCE
+                        },
+                        ...(enriched.content ?? []),
+                    ],
+                };
             } catch (fallbackError) {
                 return {
                     isError: false,
@@ -2452,7 +2841,8 @@ export const searchTasksByContentTool = {
                             type: 'text' as const,
                             text: `⚠️ SEMANTIC DEGRADED — qdrant (vector store) was recently too slow or failed; this search was NOT attempted ` +
                                   `(circuit breaker active, ${remainingSec}s remaining). Results are TEXT search only. ` +
-                                  `Run roosync_search(action: "diagnose") to inspect the collection, or wait for the breaker to expire.`
+                                  `Run roosync_search(action: "diagnose") to inspect the collection, or wait for the breaker to expire.` +
+                                  TEXT_FALLBACK_NOT_ABSENCE
                         },
                         ...(enriched.content ?? []),
                     ],
@@ -2661,6 +3051,7 @@ export const searchTasksByContentTool = {
             // stays as the fallback when even that window is consumed by the filters, so
             // a decision query may spend up to three bounded rounds instead of one.
             const ANN_REFILL_MAX_ROUNDS = exclude_tool_results ? 3 : 1;
+            const ANN_REFILL_GROWTH = 4;
             const ANN_MAX_OFFSET = 10000;
             // Payload whitelist shared by the first window and the refill windows, so both
             // read exactly the same fields.
@@ -2711,18 +3102,36 @@ export const searchTasksByContentTool = {
             // #2609 review (MAJOR 2): measure the residual the machine-output filter
             // leaves behind and, when the requested budget cannot be filled from the
             // window just fetched, repair it with a BOUNDED number of extra ANN windows
-            // (ANN_REFILL_MAX_ROUNDS). The pre-pass below uses the SAME classifier as the
-            // mapping phase, so the measured residual and the applied filter cannot
-            // diverge.
-            const countSurvivingCandidates = (points: any[]): any[] => points.filter(p =>
-                !(exclude_tool_results && chunk_type !== 'tool_interaction'
-                    && classifyMachineOutput(p.payload?.chunk_type, String(p.payload?.content || p.payload?.content_summary || '')))
-            );
+            // (ANN_REFILL_MAX_ROUNDS). The pre-pass below applies BOTH exclusions of the
+            // final filter — the fragment's own class and, for part 2+ of a split
+            // message, the class of its part 1 — so the measured residual and the
+            // applied filter cannot diverge. #5791: with the fragment alone, 24
+            // continuations of tool output counted as survivors, no refill was spent and
+            // the final filter then emptied the page (0 results, 25/12).
+            const parentPayloads: ContinuationParents = new Map();
+            const filtersMachineOutput = exclude_tool_results && chunk_type !== 'tool_interaction';
+            const keepSurvivingCandidates = async (points: any[]): Promise<any[]> => {
+                if (!filtersMachineOutput) return points;
+                const prose = points.filter(p =>
+                    !classifyMachineOutput(p.payload?.chunk_type, String(p.payload?.content || p.payload?.content_summary || '')));
+                await readContinuationParents(
+                    prose.map(p => continuationParentId(p.payload)).filter((id): id is string => id !== null),
+                    qdrant, collectionName, parentPayloads);
+                return prose.filter(p => {
+                    const parentId = continuationParentId(p.payload);
+                    const parent = parentId === null ? null : parentPayloads.get(parentId);
+                    return !(parent && continuationParentMachineKind(parent));
+                });
+            };
             let rawPointsAll = rawPoints;
             let candidatesFetched = rawPoints.length;
             let refillWindows = 0;
+            const firstWindowCount = rawPoints.length;
+            // #5853: a refill window that came back empty left the reading short of the
+            // ranks it asked for (the offset outran hnsw_ef) — `recall_budget.message` says so.
+            let refillCameBackEmpty = false;
             for (let round = 0; round < ANN_REFILL_MAX_ROUNDS; round++) {
-                const surviving = countSurvivingCandidates(rawPointsAll);
+                const surviving = await keepSurvivingCandidates(rawPointsAll);
                 const distinctTasks = new Set(surviving.map(p => String(p.payload?.task_id ?? 'unknown'))).size;
                 // #2609 q4: depth is chosen by PASSAGE availability, not by task count
                 // alone. A page that can only be filled with bare requests is not
@@ -2743,16 +3152,22 @@ export const searchTasksByContentTool = {
                 const refillOffset = effectiveOffset + candidatesFetched;
                 if (!budgetShort || !windowExhausted || !filterConsumed) break;
                 if (refillOffset > ANN_MAX_OFFSET) break;
+                // #5791: each refill is ANN_REFILL_GROWTH times wider than the window
+                // before it, up to the candidate budget. A query whose neighbourhood is
+                // tool output keeps about 2 % of its candidates: at a constant width the
+                // three rounds read 192 candidates and returned 0 of the 4 groups asked,
+                // where the prose sits past rank 500 (measured live 25/12).
+                const refillLimit = Math.min(diversifyLimit * ANN_REFILL_GROWTH ** (round + 1), ANN_MAX_CANDIDATES);
                 const refillRaw = await withRetry(() => searchQdrant.query(collectionName, {
                     query: { nearest: queryVector },
-                    limit: diversifyLimit,
+                    limit: refillLimit,
                     offset: refillOffset,
                     filter: filter,
                     params: {
                         // #2609 q4 audit: the ef grows with the offset for recall, but
                         // never past the candidate budget — the growth past 1200 was a
                         // latency-only cost with no measured recall gain.
-                        hnsw_ef: Math.min(Math.max(128, diversifyLimit + refillOffset), ANN_MAX_CANDIDATES),
+                        hnsw_ef: Math.min(Math.max(128, refillLimit + refillOffset), ANN_MAX_CANDIDATES),
                         exact: false,
                         quantization: { rescore: true }
                     },
@@ -2762,7 +3177,7 @@ export const searchTasksByContentTool = {
                 const refillPoints = Array.isArray(refillRaw)
                     ? refillRaw
                     : (refillRaw as any).result || (refillRaw as any).points || [];
-                if (refillPoints.length === 0) break;
+                if (refillPoints.length === 0) { refillCameBackEmpty = true; break; }
                 refillWindows++;
                 candidatesFetched += refillPoints.length;
                 rawPointsAll = rawPointsAll.concat(refillPoints);
@@ -2779,6 +3194,10 @@ export const searchTasksByContentTool = {
             let harnessTurnApplied = 0;
             const agentReportByKind: Partial<Record<AgentReportKind, number>> = {};
             let agentReportApplied = 0;
+            // #5822: the strongest candidates dropped as machine output, kept so a
+            // page with no certified human passage can say what it read instead of
+            // only what it returned (top DROPPED_LEAD_LIMIT by score at report time).
+            const droppedLeads: DroppedLead[] = [];
             const results: RawSearchResult[] = rawPointsAll.map((result: any): RawSearchResult | null => {
                 // #982 FIX: Prefer full content for snippet extraction (content_summary is only 200 chars)
                 const fullContent = String(result.payload?.content || result.payload?.content_summary || '');
@@ -2828,7 +3247,17 @@ export const searchTasksByContentTool = {
                 if (request.applied) requestMalusApplied++;
                 // #4352: machine-output de-rank, same single-helper contract.
                 const machine = applyMachineOutputMalus(malus.score * request.factor, result.payload?.chunk_type, fullContent);
-                if (exclude_tool_results && chunk_type !== 'tool_interaction' && machineKind) return null;
+                if (exclude_tool_results && chunk_type !== 'tool_interaction' && machineKind) {
+                    // #5822: record the lead before dropping it (kind + raw score).
+                    droppedLeads.push({
+                        task_id: String(result.payload?.task_id ?? 'unknown'),
+                        ...(typeof result.payload?.message_index === 'number' ? { message_index: result.payload.message_index } : {}),
+                        ...(typeof result.payload?.workspace === 'string' ? { workspace: result.payload.workspace } : {}),
+                        kind: machineKind,
+                        score: result.score || 0,
+                    });
+                    return null;
+                }
                 if (machine.kind) {
                     machineOutputApplied++;
                     machineOutputByKind[machine.kind] = (machineOutputByKind[machine.kind] || 0) + 1;
@@ -2863,11 +3292,20 @@ export const searchTasksByContentTool = {
                     : effectiveAssistantTurnKind(result.payload?.role);
                 // #4992 (iv): the AUTHORSHIP BIN — structural author (payload
                 // source + role) and the deterministic envelopes, never a
-                // text-shape heuristic. Deliberately independent of the form
-                // classes above: an agent report or a harness envelope is
-                // judged by its AUTHOR here, which is the point — a bin is not
-                // another form class.
-                const authorshipBin = effectiveAuthorshipBin(result.payload?.source, result.payload?.role, fullContent);
+                // text-shape heuristic.
+                // #5822: the bin also yields to a stronger FORM class. A chunk
+                // the machine/harness classifier recognised is not a human
+                // passage whatever its opening: the exclusion list only knows a
+                // handful of envelopes, and measured 26/12 on the real #5822 page
+                // `human_passages` counted 36 chunks of which NONE was typed by
+                // the user (compaction summaries, a retry line, an IDE-injected
+                // skill body). The bin stays a bin (author + deterministic
+                // envelopes), it no longer contradicts a class that already
+                // proved the origin.
+                const authorshipBin = effectiveAuthorshipBin(
+                    result.payload?.source, result.payload?.role, fullContent,
+                    machineKind !== null || harnessKind !== null,
+                );
                 const score = agentReport.score;
                 // #2609 V3: raw ints for the handle — message_position is a display
                 // string and cannot drive a conversation_browser re-expansion.
@@ -2917,7 +3355,7 @@ export const searchTasksByContentTool = {
             }).filter((result: RawSearchResult | null): result is RawSearchResult => result !== null);
 
             const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled() || isAuthorshipBinsEnabled())
-                ? await classifyToolContinuations(results, qdrant, collectionName)
+                ? await classifyToolContinuations(results, qdrant, collectionName, parentPayloads)
                 : { classified: 0, unresolved: [] as string[], harnessCarried: {}, agentReportCarried: {} };
             // #4992: the kinds a continuation inherited from its parent are counted
             // on the same report as the kinds recognised on the chunk's own opening.
@@ -2986,6 +3424,19 @@ export const searchTasksByContentTool = {
                 }
                 return !(exclude_tool_results && chunk_type !== 'tool_interaction' && result.machineOutputKind);
             });
+            // #5822: the provenance-level drops are leads too (a continuation whose
+            // parent proved machine output) — recorded with the same shape.
+            if (exclude_tool_results && chunk_type !== 'tool_interaction') {
+                const kept = new Set(adjustedResults);
+                for (const result of results) {
+                    if (kept.has(result) || !result.machineOutputKind) continue;
+                    droppedLeads.push({
+                        task_id: result.taskId,
+                        kind: result.machineOutputKind,
+                        score: result.score,
+                    });
+                }
+            }
             // #2609 review (MAJOR 2): the residual the filter leaves behind, measured on
             // both exclusion stages (mapping-level machine output, provenance-level
             // continuation output).
@@ -3099,6 +3550,9 @@ export const searchTasksByContentTool = {
             // skipped entirely when real passage candidates already cover it.
             const poolForSlots = passageSlotPool?.filter(g => pgJoinTaskIds === null || pgJoinTaskIds.has(g.taskId)) ?? [];
             const adjacentStash = new Map<GroupedTask, GroupedTask['chunks'][number]>();
+            // #5801: a group the pre-pass read and did not promote keeps its
+            // anchor, so the context expansion reuses that read.
+            const adjacentTurnMemo: AdjacentTurnMemo = new Map();
             if (isPassageSlotsEnabled()) {
                 const topGroups = groupedResults.slice(0, PASSAGE_SLOT_WINDOW);
                 const needNow = PASSAGE_SLOT_MIN - topGroups.filter(isPassageGroup).length;
@@ -3120,6 +3574,7 @@ export const searchTasksByContentTool = {
                             qdrant,
                             collectionName,
                             adjacentStash,
+                            adjacentTurnMemo,
                         );
                     }
                 }
@@ -3179,7 +3634,7 @@ export const searchTasksByContentTool = {
             // to each retained task's best chunk. Runs after every filter/prune stage
             // so no fetch is wasted; non-blocking on failure; rollback via
             // SEARCH_CONTEXT_EXPANSION=0.
-            const contextAttached = await attachConversationContext(groupedResults, qdrant, collectionName);
+            const contextAttached = await attachConversationContext(groupedResults, qdrant, collectionName, adjacentTurnMemo);
 
             // Cross-machine analysis
             const allHosts = filteredResults.map(r => r.metadata.host_os);
@@ -3188,6 +3643,114 @@ export const searchTasksByContentTool = {
             for (const host of allHosts) {
                 resultsByMachine[host] = (resultsByMachine[host] || 0) + 1;
             }
+
+            // #5822: HONEST ABSENCE. A page with no certified human passage used to
+            // be returned silently — the caller saw 6 "human" groups that were all
+            // harness envelopes or agent prose, and concluded the answer was not
+            // indexed. Measured 26/12 on the real #5822 query: 43 results, 6 groups,
+            // human_passages 36 by the bin, none of them typed by the user. The
+            // advisory says what the page holds and what was read, and points at
+            // the rerun / the other corpus; it never invents a passage. Quiet when
+            // the page carries a certified human passage or the bins are rolled back.
+            let humanPassageAdvisory: {
+                reason: 'no_certified_human_passage';
+                message: string;
+                candidates_read: number;
+                excluded_as_machine_output: number;
+                returned_groups: number;
+                harness_turns_on_page: Partial<Record<HarnessTurnKind, number>>;
+                agent_syntheses_on_page: number;
+                indeterminate_on_page: number;
+                dropped_leads?: Array<{ task_id: string; message_index?: number; workspace?: string; kind: MachineOutputKind; score: number }>;
+            } | null = null;
+            if (isAuthorshipBinsEnabled() && groupedResults.length > 0) {
+                let pageHumanPassages = 0;
+                let pageAgentSyntheses = 0;
+                let pageIndeterminate = 0;
+                const pageHarnessByKind: Partial<Record<HarnessTurnKind, number>> = {};
+                for (const group of groupedResults) {
+                    for (const chunk of group.chunks ?? []) {
+                        const kindless = !chunk.machine_output_kind && !chunk.harness_turn_kind && !chunk.agent_report_kind;
+                        let bin = chunk.authorship_bin;
+                        // The DERIVED adjacent chunk carries no bin (its scroll read
+                        // omits `source`): it is counted on its form alone, the same
+                        // rule the passage slot applied when it promoted it. A
+                        // kindless chunk with a bin is taken at its bin.
+                        if (bin === undefined && kindless) {
+                            bin = chunk.role === 'assistant'
+                                ? 'agent_syntheses'
+                                : chunk.role === 'user' && chunk.tool_continuation_status !== 'unknown'
+                                    && classifyHumanPassageExclusion(chunk.snippet ?? '') === null
+                                    ? 'human_passages'
+                                    : 'indeterminate';
+                        }
+                        if (bin === 'human_passages') pageHumanPassages++;
+                        else if (bin === 'agent_syntheses') pageAgentSyntheses++;
+                        else if (bin === 'indeterminate') pageIndeterminate++;
+                        if (chunk.harness_turn_kind) {
+                            pageHarnessByKind[chunk.harness_turn_kind] = (pageHarnessByKind[chunk.harness_turn_kind] ?? 0) + 1;
+                        }
+                    }
+                }
+                if (pageHumanPassages === 0) {
+                    const excludedTotal = excludedByMachineOutput + excludedByProvenance;
+                    const harnessTotal = Object.values(pageHarnessByKind).reduce((a, b) => a + (b ?? 0), 0);
+                    const kindsSummary = [
+                        harnessTotal > 0 ? `${harnessTotal} harness turn(s)` : null,
+                        pageAgentSyntheses > 0 ? `${pageAgentSyntheses} agent prose chunk(s)` : null,
+                        pageIndeterminate > 0 ? `${pageIndeterminate} chunk(s) of indeterminate provenance` : null,
+                    ].filter(Boolean).join(', ');
+                    const sentences = [
+                        `No certified human passage on this page: ${groupedResults.length} group(s) returned, none certified human-authored${kindsSummary ? ` (${kindsSummary})` : ''}.`,
+                        `${candidatesFetched} candidate(s) read; ${excludedTotal} excluded as machine output.`,
+                        ...(exclude_tool_results && excludedTotal > 0
+                            ? ['A human answer that exists only inside a tool result (an inbox read, a relayed quote) is dropped by exclude_tool_results=true: rerun with exclude_tool_results=false to see it.']
+                            : []),
+                        'What was read certifies no human passage for this query; a fact that is a notion of code is read by codebase_search, not by the conversation index.',
+                    ];
+                    const topDropped = [...droppedLeads]
+                        .sort((a, b) => b.score - a.score)
+                        .slice(0, DROPPED_LEAD_LIMIT);
+                    humanPassageAdvisory = {
+                        reason: 'no_certified_human_passage',
+                        message: sentences.join(' '),
+                        candidates_read: candidatesFetched,
+                        excluded_as_machine_output: excludedTotal,
+                        returned_groups: groupedResults.length,
+                        harness_turns_on_page: pageHarnessByKind,
+                        agent_syntheses_on_page: pageAgentSyntheses,
+                        indeterminate_on_page: pageIndeterminate,
+                        ...(topDropped.length > 0 ? { dropped_leads: topDropped } : {}),
+                    };
+                }
+            }
+
+            // #5853: a call that spent refill window(s) says what it read and where the
+            // reading stopped, with or without a human passage on the page (the #5822
+            // advisory above speaks only when the page holds none). Measured live 27/12
+            // on a `role: user` call: 1,800 candidates read, 1,734 of them tool output
+            // dropped on the way, 9 of 10 groups returned — and not one word about it.
+            // A page that holds fewer groups than asked for while lower ranks were never
+            // read is the case p34 of #5822: the answer must say the budget was spent.
+            // A filled page says where reading stopped too: the passage the caller looks
+            // for may sit below that rank.
+            const readingMessage = refillWindows === 0 && !refillCameBackEmpty ? null : (() => {
+                const excludedTotal = excludedByMachineOutput + excludedByProvenance;
+                const read = refillWindows > 0
+                    ? `${candidatesFetched} candidate(s) in ${refillWindows + 1} window(s) (first window ${firstWindowCount}, then ${refillWindows} refill window(s))`
+                    : `${candidatesFetched} candidate(s) in the first window`;
+                const dropped = excludedTotal > 0
+                    ? `; ${excludedTotal} dropped as tool output (${excludedByMachineOutput} by their opening, ${excludedByProvenance} as continuations of a split tool output)`
+                    : '';
+                const filled = `${groupedResults.length} of ${effectiveMaxResults} group(s) filled`;
+                // An empty refill window leaves nothing to say about lower ranks: the
+                // engine asked for them and got none.
+                const stopped = refillCameBackEmpty
+                    ? `the refill window came back empty.`
+                    : `a passage ranked lower was never read.`;
+                const lead = groupedResults.length >= effectiveMaxResults ? 'Reading:' : 'Reading budget spent:';
+                return `${lead} ${read}${dropped}; ${filled}. Reading stopped at rank ${effectiveOffset + candidatesFetched}: ${stopped}`;
+            })();
 
             // Build enriched report
             const searchReport = {
@@ -3334,6 +3897,9 @@ export const searchTasksByContentTool = {
                             enabled: isAuthorshipBinsEnabled(),
                         }
                     } : {}),
+                    // #5822: the page carries no certified human passage — say so
+                    // instead of returning a silent page of harness turns.
+                    ...(humanPassageAdvisory ? { human_passage_advisory: humanPassageAdvisory } : {}),
                     // #2609 review (MAJOR 2): the residual between the requested budget and what
                     // the filter left is measured, not assumed. Emitted only when the filter
                     // consumed candidates or a refill window was spent - quiet for the common
@@ -3348,6 +3914,11 @@ export const searchTasksByContentTool = {
                             excluded_by_provenance: excludedByProvenance,
                             refill_windows: refillWindows,
                             budget_filled: groupedResults.length >= effectiveMaxResults,
+                            // #5853: present once a refill window was spent or came back empty.
+                            ...(readingMessage ? {
+                                first_unread_rank: effectiveOffset + candidatesFetched,
+                                message: readingMessage,
+                            } : {}),
                         }
                     } : {}),
                     // #2609 V3 (rubric (c)): context-expansion observability. Emitted

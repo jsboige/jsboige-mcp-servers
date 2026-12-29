@@ -1077,13 +1077,13 @@ def _g(wt, *args, author="nb-coder"):
     return out.stdout
 
 
-def _delivered(tmp_path, entry_on_main=False):
+def _delivered(tmp_path, entry_on_main=False, spec_body=None):
     """A delivered port: `origin/main` holds the Python twin, the branch the port and its entry."""
     py = "ok : 1\nlongueur : 2.5\n"
     wt = _repo(tmp_path, [_code([_stream(py)]), _code([_stream("b : 2\n")])],
                [_code([_stream(py)]), _code([_stream("b : 2\n")])])
     _g(wt, "init", "-q", "-b", "main")
-    plan = nbci.plan_conformance(wt, RS, PY)
+    plan = nbci.plan_conformance(wt, RS, PY, spec_body=spec_body)
     if entry_on_main:
         nbci.apply_conformance(plan)
     _g(wt, "add", "--", *([PY] if not entry_on_main else ["."]))
@@ -1126,3 +1126,39 @@ def test_an_entry_another_hand_touched_is_kept(tmp_path, hand):
     plan = nbci.plan_conformance(wt, RS, PY)
     assert plan == {"todo": False, "file": nbci.conformance_file(RS).as_posix(), "why": "entry already present"}
     assert not nbci.apply_conformance(plan) and entry.read_bytes() == before
+
+
+# ------------------------------------------- a kept entry the spec has moved past (ms#2304)
+
+_SPEC_READ = ("## Tolerances\n\n"
+              "| Cellule (source) | Grandeur comparee | Tolerance | Compare a |\n"
+              "|---|---|---|---|\n"
+              "| 0 | resultat | egalite stricte | sortie Python cellule 0 |\n")
+_SPEC_EDITED = _SPEC_READ.replace("egalite stricte", "forme seulement")
+
+
+@pytest.mark.parametrize("hand", ["committed", "on-main"])
+def test_a_kept_entry_is_said_stale_once_its_tolerance_rows_are_edited(tmp_path, hand):
+    wt, entry = _delivered(tmp_path, entry_on_main=hand == "on-main", spec_body=_SPEC_READ)
+    if hand == "committed":
+        entry.write_text(entry.read_text(encoding="utf-8") + "# relu\n", encoding="utf-8")
+        _g(wt, "commit", "-q", "-am", "relecture", author="reviewer")
+    rel = nbci.conformance_file(RS).as_posix()
+    kept = {"todo": False, "file": rel, "why": "entry already present"}
+    # the same body, as GitHub may give it back (CRLF), edited outside the table (a
+    # progress list, a comment appended), and a run that read no body
+    elsewhere = "## Lot\n\n- [x] S-01\n\n" + _SPEC_READ + "\n## Contrat\n\nLe solveur aboutit.\n"
+    for body in (_SPEC_READ, _SPEC_READ.replace("\n", "\r\n"), elsewhere, None):
+        assert nbci.plan_conformance(wt, RS, PY, spec_body=body) == kept
+    before = entry.read_bytes()
+    plan = nbci.plan_conformance(wt, RS, PY, spec_body=_SPEC_EDITED)
+    assert plan["stale_vs_spec"] is True and plan["file"] == rel
+    assert plan["why"].startswith("registry entry stale vs spec")
+    assert not nbci.apply_conformance(plan) and entry.read_bytes() == before
+
+
+def test_an_entry_that_records_no_spec_is_never_said_stale(tmp_path):
+    wt, entry = _delivered(tmp_path, entry_on_main=True)          # generated without a body
+    assert "Empreinte des lignes de tolérance" not in entry.read_text(encoding="utf-8")
+    plan = nbci.plan_conformance(wt, RS, PY, spec_body=_SPEC_EDITED)
+    assert plan["why"] == "entry already present" and "stale_vs_spec" not in plan

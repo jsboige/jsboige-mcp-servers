@@ -217,6 +217,12 @@ WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
 # deferred-by-mcp-plugin (23/12): a plugin of the agent did not start in time on a busy host
 # (CoursIA#34126, #33744). No model call was made. Ordinary backoff; the launch is NOT refunded.
 MCP_PLUGIN_VERDICT = "deferred-by-mcp-plugin"
+# deferred-by-github-timeout (28/12): a `gh` call outlived its budget (60-120 s). The
+# request may have reached GitHub, so the driver does not replay it. It used to surface as
+# `crashed:TimeoutExpired`, a run failure that released the claim and the worktree of a
+# grain nothing had judged. No incident on record: the class was named by the review of
+# ms#2509. Ordinary backoff; the launch is NOT refunded.
+GITHUB_TIMEOUT_VERDICT = "deferred-by-github-timeout"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -230,6 +236,7 @@ DEFERRED_VERDICT_PREFIXES = (
     REVISE_TIMEOUT_VERDICT,
     WORKTREE_TIMEOUT_VERDICT,
     MCP_PLUGIN_VERDICT,
+    GITHUB_TIMEOUT_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0

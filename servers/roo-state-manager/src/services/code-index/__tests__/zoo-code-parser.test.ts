@@ -24,6 +24,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	isWsWriterCodeIndexingEnabled,
 	parseZooCodeContent,
+	PYTHON_MODULE_PREAMBLE_TYPE,
 	resetZooLanguageCache,
 	routeZooFileExtension,
 	WS_WRITER_CODE_INDEXING_ENV,
@@ -72,8 +73,14 @@ describe('#4819 zoo-code-parser — parity with Zoo Code (goldens frozen from Zo
 				const content = readFileSync(join(FIXTURES_DIR, golden.file), 'utf8').replace(/\r\n/g, '\n');
 				const blocks = await parseZooCodeContent(golden.absPath, ext, content);
 
+				// Divergence four (roo-extensions#5818 point 7): a Python module
+				// also carries its preamble as `module_preamble` blocks, which
+				// Zoo never minted. Set aside here and asserted on their own
+				// below; every Zoo block stays byte-equal.
+				const zooBlocks = blocks.filter((b) => !b.type.startsWith(PYTHON_MODULE_PREAMBLE_TYPE));
+
 				// Same blocks, same order, byte-exact on every Zoo-observable field.
-				expect(blocks.map((b) => ({
+				expect(zooBlocks.map((b) => ({
 			identifier: b.identifier,
 			type: b.type,
 			start_line: b.start_line,
@@ -95,13 +102,36 @@ describe('#4819 zoo-code-parser — parity with Zoo Code (goldens frozen from Zo
 
 				// The point ids the writer will mint are Zoo's ids for these
 				// blocks (uuidv5 of the segment hash in the code-block namespace).
-				for (const [i, block] of blocks.entries()) {
+				for (const [i, block] of zooBlocks.entries()) {
 					expect(zooPointId(block.segmentHash)).toBe(zooPointId(golden.blocks[i].segmentHash));
 				}
 			},
 			60_000,
 		);
 	}
+
+	it('divergence four (#5818): the Python golden gains its module docstring as a preamble block', async () => {
+		const py = goldens.find((g) => g.file === 'fixture.py')!;
+		const content = readFileSync(join(FIXTURES_DIR, py.file), 'utf8').replace(/\r\n/g, '\n');
+		resetZooLanguageCache();
+		const blocks = await parseZooCodeContent(py.absPath, '.py', content);
+		const preamble = blocks.filter((b) => b.type.startsWith(PYTHON_MODULE_PREAMBLE_TYPE));
+
+		// fixture.py line 1 is the module docstring, line 4 the class: one block.
+		expect(preamble).toHaveLength(1);
+		expect(preamble[0]).toMatchObject({
+			identifier: null,
+			type: PYTHON_MODULE_PREAMBLE_TYPE,
+			start_line: 1,
+			end_line: 1,
+			content: content.split('\n')[0],
+		});
+		expect(blocks[0]).toBe(preamble[0]);
+		// the three Zoo blocks follow, untouched
+		expect(blocks.slice(1).map((b) => `${b.type}:${b.identifier}`)).toEqual(
+			py.blocks.map((b) => `${b.type}:${b.identifier}`),
+		);
+	});
 
 	it('CRLF content produces the SAME blocks as LF (corpus written from LF worktrees, 17/11)', async () => {
 		// A CRLF seat (autocrlf=true) must not fork the corpus: the parser

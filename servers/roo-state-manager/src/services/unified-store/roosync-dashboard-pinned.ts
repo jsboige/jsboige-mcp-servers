@@ -94,9 +94,14 @@ export interface PinnedCaps {
    */
   maxBlockBytes: number;
   /**
-   * Max bytes of all live blocks on one dashboard (default 64 KB,
+   * Max bytes of all live blocks on one dashboard (default 128 KB,
    * ROOSYNC_PINNED_DASHBOARD_MAX_BYTES — #5057). ROOSYNC_PINNED_DASHBOARD_PCT
    * still overrides it as a share of the dashboard budget when set.
+   * 128 KB, not 64: measured 25/12, the `global` dashboard held 31 blocks for
+   * 65 265 B and refused the next `ASK-USER` update of a lane (#5148), with a
+   * block cap unchanged — the table was sized for the 39 lanes of 23/12 and the
+   * fleet counts about 50. A read serves the index and the caller's own block,
+   * so the table size is not what a reader pays.
    */
   maxDashboardBytes: number;
   /** Age at which a block is flagged on read (default 7 days, ROOSYNC_PINNED_STALE_DAYS). */
@@ -111,7 +116,7 @@ export function pinnedCaps(dashboardBudgetBytes: number): PinnedCaps {
     ? Math.floor(maxRaw)
     : Number.isFinite(pctRaw) && pctRaw > 0 && pctRaw <= 100
       ? Math.floor((dashboardBudgetBytes * pctRaw) / 100)
-      : 65536;
+      : 131072;
   return {
     maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 4096),
     maxDashboardBytes,

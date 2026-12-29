@@ -1249,6 +1249,17 @@ describe('MessageManager', () => {
       // verify they don't fire synchronously and don't crash on stop.
       messageManager.stopAutoArchiveDaemon();
     });
+
+    test('stop before the first pass leaves no timer armed (#5327)', () => {
+      vi.useFakeTimers();
+      try {
+        messageManager.startAutoArchiveDaemon(30, 6);
+        messageManager.stopAutoArchiveDaemon();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('startChannelReconcileDaemon (#3292)', () => {
@@ -1286,6 +1297,17 @@ describe('MessageManager', () => {
       expect(status.running).toBe(false);
       expect(status.config).toEqual({ intervalHours: 6, lookbackDays: 7 });
       expect(status.lastRun).toBeNull(); // no timer fired in this test — never ran
+    });
+
+    test('stop before the first pass leaves no timer armed (#5327)', () => {
+      vi.useFakeTimers();
+      try {
+        messageManager.startChannelReconcileDaemon(6, 7);
+        messageManager.stopChannelReconcileDaemon();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

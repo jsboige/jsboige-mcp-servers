@@ -13,7 +13,8 @@
  *   (r3) `replayFallbackArchiveSummaries` — marque l'archive non résumée, garde
  *        lisible le message d'origine ; déjà marquée → jamais rejouée ; autre
  *        clé intouchée ; LLM en échec → `failed`, fichier inchangé ; deadline
- *        passée → `deadlineReached`, rien d'écrit ;
+ *        passée → `deadlineReached`, rien d'écrit ; réserve cloud explicite plus
+ *        grande que le reste de passe → refus avant tout appel (#2485) ;
  *   (r4) end-to-end « passe ratée puis passe réussie » : archive fallback née
  *        sans résumé → passe réussie suivante → l'archive porte le résumé qui
  *        COUVRE les messages de la passe ratée (le marqueur n'existe que dans
@@ -191,6 +192,11 @@ describe('#5015 — rejeu des résumés des archives fallback', () => {
     llm.down = false;
     llm.summaryPrompts.length = 0;
     resetCondenseCircuitBreaker();
+    // #2485 — tests/setup-env.ts charge le .env du siège. Un siège qui y fixe la réserve
+    // cloud (75 000 ms sur po-2024) fait refuser le primaire de toute passe de 60 s de ce
+    // fichier avant tout appel (`budget-exhausted`), sans tiers cloud pour reprendre la
+    // jambe. Même effacement que les fichiers voisins ; (r3g) épingle le refus lui-même.
+    delete process.env.CONDENSE_CLOUD_RESERVE_MS;
     tmpDir = await mkdtemp(testTmpBase);
     process.env.ROOSYNC_SHARED_PATH = tmpDir;
     process.env.ROOSYNC_MACHINE_ID = 'test-machine';
@@ -205,6 +211,7 @@ describe('#5015 — rejeu des résumés des archives fallback', () => {
     delete process.env.ROOSYNC_MACHINE_ID;
     delete process.env.ROOSYNC_WORKSPACE_ID;
     delete process.env.DASHBOARD_CONDENSE_STATUS_MODE;
+    delete process.env.CONDENSE_CLOUD_RESERVE_MS;
     await rm(tmpDir, { recursive: true, force: true });
   });
 
@@ -326,6 +333,23 @@ describe('#5015 — rejeu des résumés des archives fallback', () => {
       expect(llm.summaryPrompts.length).toBe(0);
       expect(await readFile(path.join(archiveDir, name))).toEqual(original);
       expect(Buffer.compare(await readFile(path.join(archiveDir, name)), original)).toBe(0);
+    });
+
+    it('(r3g) réserve cloud explicite plus grande que le reste de passe → refus avant tout appel, fichier inchangé (#2485)', async () => {
+      // Ce que voit un siège dont le .env fixe CONDENSE_CLOUD_RESERVE_MS : la passe garde
+      // 60 s, la réserve en réclame 75 (#3962 piste 2) — le primaire ne démarre pas, et
+      // sans tiers cloud l'archive n'est pas résumée. D'où l'effacement du beforeEach.
+      process.env.CONDENSE_CLOUD_RESERVE_MS = '75000';
+      const name = `${KEY}-2026-12-23T05-10-00-fallback.md`;
+      const original = fallbackArchiveContent(KEY, [msg('m1', 'message')]);
+      await writeFile(path.join(archiveDir, name), original, 'utf8');
+      const outcome = await replayFallbackArchiveSummaries(KEY, { passDeadlineMs: Date.now() + 60000 });
+      expect(outcome).toEqual({
+        replayed: [],
+        failed: [{ archive: name, reason: 'llm:budget-exhausted' }],
+      });
+      expect(llm.summaryPrompts.length).toBe(0);
+      expect(await readFile(path.join(archiveDir, name), 'utf8')).toBe(original);
     });
 
     it('(r3e) archive déjà résumée par backfill_fallback_summaries.py (`backfilledAt`) → sautée, fichier inchangé', async () => {

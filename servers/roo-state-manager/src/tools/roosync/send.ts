@@ -24,6 +24,10 @@ import {
 import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
 import { getRooSyncService } from '../../services/lazy-roosync.js';
 import { updateDashboardActivityAsync, validateSendMessageRecipient } from '../../utils/dashboard-helpers.js';
+// #5884 — PG-primaire armé et l'écriture PostgreSQL refusée : le message n'est
+// que sur le Drive, le destinataire (lecture PG) ne peut pas le lire. La
+// réponse doit le dire au lieu d'un succès plat.
+import { getChannelMessageStorageOutcome } from '../../services/unified-store/channel-storage-outcome.js';
 
 /**
  * #3584 — frontière unique de masquage pour les messages RooSync (send/reply/amend).
@@ -231,7 +235,7 @@ async function sendNewMessage(
   // PAS notre problème (#3654 demande « mon propre message réémis »).
   if (args.messageId) {
     const dedupStart = Date.now();
-    const existing = await messageManager.getMessage(args.messageId, from);
+    const existing = await messageManager.getMessage(args.messageId, from, 'read', { outgoingKey: true });
     const dedupMs = Date.now() - dedupStart;
     if (existing) {
       // Garde-fou cohérence : si l'existant n'est PAS du même expéditeur,
@@ -254,6 +258,12 @@ async function sendNewMessage(
           existingTimestamp: existing.timestamp,
           dedupMs
         });
+        // #5884 pt1 — l'existant retrouvé n'est que sur le Drive (PG muet) :
+        // le rejeu absorbé porte le même avertissement que la 1re tentative.
+        const absorbedDriveOnly = getChannelMessageStorageOutcome(existing) === 'drive-only';
+        const absorbedPgWarning = absorbedDriveOnly
+          ? `\n\n⚠️ **[PG-REFUS #5884] Ce message n'existe QUE sur le Drive (G:), pas dans le magasin PostgreSQL** — PostgreSQL n'a pas répondu : la copie trouvée est celle de la tentative précédente. Les sièges qui lisent PostgreSQL ne le voient pas — **le destinataire ${existing.to} ne peut pas le lire**. Une fois PostgreSQL rétabli, **renvoyer avec le même \`messageId\` : \`${existing.id}\`** (renvoi idempotent, aucun doublon).`
+          : '';
         const contentMismatch = (existing.body ?? '') !== (args.body ?? '');
         return `♻️ **Message absorbé par idempotence (#3654)** — un message avec l'id \`${args.messageId}\` existe déjà (envoyé le ${formatDateFull(existing.timestamp)}, depuis \`${existing.from}\`). La réémission a été ignorée.
 
@@ -262,7 +272,7 @@ async function sendNewMessage(
 **À :** ${existing.to}
 **Sujet :** ${existing.subject}
 **Priorité :** ${getPriorityIcon(existing.priority)} ${existing.priority}
-**Timestamp :** ${formatDate(existing.timestamp)}${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` à la place.` : ''}
+**Timestamp :** ${formatDate(existing.timestamp)}${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` à la place.` : ''}${absorbedPgWarning}
 
 ---
 
@@ -310,6 +320,8 @@ async function sendNewMessage(
       : autoDestructOpts
   );
   const writeMs = Date.now() - writeStart;
+  // #5884 — 'drive-only' = PG-primaire armé, insert refusé par PostgreSQL.
+  const driveOnly = getChannelMessageStorageOutcome(message) === 'drive-only';
 
   // Traiter les pièces jointes (#674)
   let attachmentRefs: Array<{ uuid: string; filename: string; sizeBytes: number }> = [];
@@ -374,7 +386,11 @@ async function sendNewMessage(
   const fromDerivedNote = callerIdentity.derived
     ? `\n⚠️ **Expéditeur résolu du process hôte** (\`as\` absent) — si ce message doit porter une autre lane (siège passerelle), renvoyer avec \`as: "<machine>:<workspace>".\n`
     : '';
-  const result = `✅ **Message envoyé avec succès**
+  const pgRefusedHeader = '⚠️ **Message gardé sur le Drive seulement — l\'écriture PostgreSQL a ÉCHOUÉ**';
+  const pgRefusedBody = driveOnly
+    ? `\n\n---\n\n⚠️ **[PG-REFUS #5884] PostgreSQL a refusé l'écriture** : ce message n'existe QUE dans les fichiers du Drive (G:), pas dans le magasin PostgreSQL. Les sièges qui lisent PostgreSQL ne le voient pas — **le destinataire ${message.to} ne peut pas le lire**. Une fois PostgreSQL rétabli, **renvoyer le message avec le même \`messageId\` : \`${message.id}\`** (renvoi idempotent, aucun doublon).`
+    : '';
+  const result = `${driveOnly ? pgRefusedHeader : '✅ **Message envoyé avec succès**'}
 
 **ID :** ${message.id}
 **De :** ${message.from}${fromDerivedNote}
@@ -383,7 +399,9 @@ async function sendNewMessage(
 **Priorité :** ${getPriorityIcon(message.priority)} ${message.priority}
 **Timestamp :** ${formatDate(message.timestamp)}
 ${args.tags && args.tags.length > 0 ? `**Tags :** ${args.tags.join(', ')}\n` : ''}${args.thread_id ? `**Thread :** ${args.thread_id}\n` : ''}${args.reply_to ? `**En réponse à :** ${args.reply_to}\n` : ''}${autoDestructInfo}${attachmentInfo}${failedAttachmentInfo}
-Le message a été livré dans l'inbox de **${args.to}**.
+${driveOnly
+    ? `⚠️ **Message NON livré** : gardé sur le Drive seulement ; **${message.to} ne peut pas le lire**. Renvoyer avec le même \`messageId\` : \`${message.id}\`.`
+    : `Le message a été livré dans l'inbox de **${args.to}**.`}${pgRefusedBody}
 ${writeMs > 1000 ? `\n⏱️ **Durée réelle du write côté serveur (#3654) :** ${writeMs} ms — c'est ce que la persistance GDrive+PG a pris ; un timeout client >cette valeur mais <quelques minutes peut quand même laisser le write atterrir (cf. po-2025 14/09 : writeMs≈63s, timeout client 120s, messageId absorbé au retry).` : ''}
 
 ---
@@ -516,7 +534,7 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
   // envoi avec id auto si collision d'un autre expéditeur (le manager-layer
   // refait sa propre garde, idempotente même après restart serveur).
   if (args.messageId) {
-    const existing = await messageManager.getMessage(args.messageId, replyFrom);
+    const existing = await messageManager.getMessage(args.messageId, replyFrom, 'read', { outgoingKey: true });
     if (existing) {
       if (existing.from && existing.from !== replyFrom) {
         logger.warn('[#1170] messageId collision sur reply — id déjà utilisé par un autre expéditeur, envoi avec id auto', {
@@ -531,6 +549,12 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
           existingTimestamp: existing.timestamp,
           inReplyTo: args.message_id
         });
+        // #5884 pt1 — miroir du send : une réponse absorbée dont la copie
+        // n'est que sur le Drive (PG muet) porte le même avertissement.
+        const replyAbsorbedDriveOnly = getChannelMessageStorageOutcome(existing) === 'drive-only';
+        const replyAbsorbedPgWarning = replyAbsorbedDriveOnly
+          ? `\n\n⚠️ **[PG-REFUS #5884] Cette réponse n'existe QUE sur le Drive (G:), pas dans le magasin PostgreSQL** — PostgreSQL n'a pas répondu : la copie trouvée est celle de la tentative précédente. Les sièges qui lisent PostgreSQL ne la voient pas — **le destinataire ${existing.to} ne peut pas la lire**. Une fois PostgreSQL rétabli, **renvoyer la réponse avec le même \`messageId\` : \`${existing.id}\`** (renvoi idempotent, aucun doublon).`
+          : '';
         const contentMismatch = (existing.body ?? '') !== (args.body ?? '');
         return `♻️ **Réponse absorbée par idempotence (#1170)** — une réponse avec l'id \`${args.messageId}\` existe déjà (envoyée le ${formatDateFull(existing.timestamp)}, depuis \`${existing.from}\`). La réémission a été ignorée.
 
@@ -540,7 +564,7 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
 **Sujet :** ${existing.subject}
 **Priorité :** ${getPriorityIcon(existing.priority)} ${existing.priority}
 **Timestamp :** ${formatDateFull(existing.timestamp)}${existing.thread_id ? `\n**Thread :** \`${existing.thread_id}\`` : ''}
-**En réponse à :** \`${args.message_id}\`${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` avec \`message_id: ${existing.id}\` à la place.` : ''}
+**En réponse à :** \`${args.message_id}\`${contentMismatch ? `\n\n⚠️ **Avertissement :** le \`body\` du nouvel appel diffère de l'existant — l'entrée existante est conservée (${existing.timestamp}). Si l'intention est de remplacer le contenu, utilisez \`action: "amend"\` avec \`message_id: ${existing.id}\` à la place.` : ''}${replyAbsorbedPgWarning}
 
 ---
 
@@ -619,7 +643,12 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
   const autoDestructInfo = replyMessageObj.auto_destruct
     ? `\n**🔥 Auto-destruction :** Activée${replyMessageObj.destruct_after ? ` (TTL: ${replyMessageObj.destruct_after})` : ''}${replyMessageObj.destruct_after_read_by ? ` (après lecture par: ${replyMessageObj.destruct_after_read_by.join(', ')})` : ' (après lecture par destinataire)'}${replyMessageObj.expires_at ? `\n**⏰ Expire :** ${formatDateFull(replyMessageObj.expires_at)}` : ''}`
     : '';
-  let result = `✅ **Réponse envoyée avec succès**
+  // #5884 — PG-primaire armé et insert refusé : la réponse n'est pas partie
+  // dans PostgreSQL, seulement sur le Drive — plus un succès plat.
+  const replyDriveOnly = getChannelMessageStorageOutcome(replyMessageObj) === 'drive-only';
+  let result = `${replyDriveOnly
+    ? '⚠️ **Réponse gardée sur le Drive seulement — l\'écriture PostgreSQL a ÉCHOUÉ**'
+    : '✅ **Réponse envoyée avec succès**'}
 
 ---
 
@@ -665,6 +694,11 @@ ${truncateBodyPreview(args.body!)}
 - 📋 **Voir la réponse** : Utilisez \`roosync_messages\` avec \`action: "message"\` et \`message_id: ${replyMessageObj.id}\`
 - 🔗 **Voir le thread** : Filtrez par thread_id \`${threadId}\` dans \`roosync_messages\` avec \`action: "inbox"\`
 - 📦 **Archiver l'original** : Utilisez \`roosync_messages\` avec \`action: "archive"\` et \`message_id: ${originalMessage.id}\``;
+
+  // #5884 — PG-primaire armé, insert refusé : le dire, avec l'id pour renvoyer.
+  if (replyDriveOnly) {
+    result += `\n\n---\n\n⚠️ **[PG-REFUS #5884] PostgreSQL a refusé l'écriture** : cette réponse n'existe QUE dans les fichiers du Drive (G:), pas dans le magasin PostgreSQL. Les sièges qui lisent PostgreSQL ne la voient pas — **le destinataire ${replyTo} ne peut pas la lire**. Une fois PostgreSQL rétabli, **renvoyer la réponse avec le même \`messageId\` : \`${replyMessageObj.id}\`** (renvoi idempotent, aucun doublon).\n`;
+  }
 
   // #3995 — rapport des attachments, miroir du send : visibles au caller,
   // échec de persistance des refs annoncé (jamais un succès muet).

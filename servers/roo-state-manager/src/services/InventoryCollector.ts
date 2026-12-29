@@ -350,7 +350,9 @@ export class InventoryCollector {
       // Exécuter avec execAsync (comme init.ts)
       this.logger.info('⏳ Exécution du script PowerShell...');
       const { stdout, stderr } = await execAsync(inventoryCmd, {
-        timeout: 30000, // 30s timeout
+        // rx#5736: a run that collects every section takes about 25 s under Windows
+        // PowerShell 5.1; past the limit the whole inventory is lost, not just a section.
+        timeout: 120000,
         cwd: projectRoot
       });
 

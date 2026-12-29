@@ -9,7 +9,18 @@
  * Cross-machine presence comes exclusively from dashboard message timestamps
  * via crossCheckWithDashboard() — immune to GDrive propagation latency.
  *
+ * #2431 (jsboige-mcp-servers): since 5.1.0 the presence is read from the
+ * PostgreSQL dashboard journal (the canonical store) and this observer's
+ * GDrive mirror is the fallback — the result names the source it used.
+ *
+ * jsboige-mcp-servers#2478: an author name seen on a dashboard that is
+ * neither in the registry nor in the fleet is an old session's author stamp,
+ * not a machine — it is named in `offFleetMachines` and counted nowhere.
+ *
  * @module tools/roosync/get-status
+ * @version 5.2.0 — #2478: off-fleet author names set aside and named
+ * @version 5.1.0 — #2431: machineLastSeen read from PG first (one aggregate
+ *               query), mirror fallback; `machineLastSeenSource` says which
  * @version 5.0.0 — #2318: dashboard-only presence, no heartbeat blind seed
  * @see #2318, ADR 008 Phase 4
  */
@@ -19,6 +30,8 @@ import { getRooSyncService, RooSyncServiceError } from '../../services/lazy-roos
 import { getMessageManager } from '../../services/MessageManager.js';
 import { getSharedStatePath } from '../../utils/shared-state-path.js';
 import { getToolUsageSnapshot, type ToolUsageSnapshot } from '../../utils/tool-call-metrics.js';
+import type { MachinePresenceSource } from '../../utils/machine-presence.js';
+import { knownFleetMachines } from '../../utils/fleet-machines.js';
 import { join } from 'path';
 import { readdirSync, readFileSync, statSync } from 'fs';
 import { createLogger } from '@vibesync/core/utils/logger';
@@ -125,7 +138,25 @@ export const GetStatusResultSchema = z.object({
   // timestamp (and `null` = never seen by this observer) lets the receiver tell
   // the two apart without a round-trip diagnostic.
   machineLastSeen: z.record(z.string().nullable())
-    .describe('Dernier append dashboard vu par CET observateur, par machine (null = jamais vu). Base de preuve des flags UNKNOWN:* / HEARTBEAT_STALE:* (#3160)')
+    .describe('Dernier append dashboard par machine (null = jamais vu). Base de preuve des flags UNKNOWN:* / HEARTBEAT_STALE:* (#3160). Source : machineLastSeenSource — journal PostgreSQL quand il répond, sinon miroir GDrive de CET observateur (#2431)')
+    .optional(),
+
+  // #2431 (jsboige-mcp-servers): the source is PART of the answer — a mirror
+  // value must never look like a PG value.
+  machineLastSeenSource: z.enum(['pg', 'mirror'])
+    .describe('Source de machineLastSeen pour cet appel : "pg" = journal PostgreSQL des dashboards (référence, une requête agrégée) ; "mirror" = miroir GDrive de CET observateur (lecture PG désactivée ou injoignable) (#2431)')
+    .optional(),
+  machineLastSeenFromMirror: z.array(z.string())
+    .describe('Machines du registre dont la valeur vient du miroir alors que PG a répondu (aucune ligne à leur nom dans le journal PG) ; absent = toutes les valeurs viennent de PG (#2431)')
+    .optional(),
+
+  // jsboige-mcp-servers#2478: the names that were set aside, so that nothing
+  // leaves the machine lists without being named.
+  offFleetMachines: z.array(z.object({
+    id: z.string(),
+    lastSeen: z.string()
+  }))
+    .describe('Noms d\'auteur vus sur les dashboards qui ne sont ni au registre ni dans la flotte (liste canonique + ROO_FLEET_ROSTER) — d\'anciens tampons de sessions, pas des machines : ni comptés, ni STALE, ni dans machineLastSeen (#2478)')
     .optional(),
 
   lastUpdated: z.string()
@@ -324,22 +355,17 @@ export async function roosyncGetStatus(args: GetStatusArgs): Promise<GetStatusRe
     // Dashboard activity (<24h) — count actual intercom dashboard files (#1409 fix)
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
     let activeDashboards = 0;
-    const dashboardContents: string[] = [];
+    const dashboardsDir = join(getSharedStatePath(), 'dashboards');
+    // #2431: the dashboard FILES are no longer read here for presence — the
+    // resolver reads the PG journal first and opens the mirror only when it
+    // needs it. This loop counts; it does not read.
     try {
-      const dashboardsDir = join(getSharedStatePath(), 'dashboards');
-      const files = readdirSync(dashboardsDir);
-      for (const file of files) {
-        if (file.endsWith('.md') && !file.endsWith('.tmp')) {
-          const filePath = join(dashboardsDir, file);
-          const stat = statSync(filePath);
-          if (stat.mtimeMs > oneDayAgo) {
-            activeDashboards++;
-          }
-          try {
-            dashboardContents.push(readFileSync(filePath, 'utf-8'));
-          } catch (err) {
-            logger.debug(`Dashboard ${file} unreadable`, { error: String(err) });
-          }
+      for (const file of readdirSync(dashboardsDir)) {
+        if (!file.endsWith('.md') || file.endsWith('.tmp')) continue;
+        try {
+          if (statSync(join(dashboardsDir, file)).mtimeMs > oneDayAgo) activeDashboards++;
+        } catch (err) {
+          logger.debug(`Dashboard ${file} unreadable`, { error: String(err) });
         }
       }
     } catch (err) {
@@ -364,37 +390,44 @@ export async function roosyncGetStatus(args: GetStatusArgs): Promise<GetStatusRe
     };
     let filteredIdleMachines: string[] = [];
     let dashboardOverrides: string[] = [];
-    // #3160: last dashboard append seen per machine, from THIS observer's GDrive mirror.
+    // #3160: last dashboard append seen per machine.
     const machineLastSeen: Record<string, string | null> = {};
+    // #2431: which surface answered, and the registry machines whose value is
+    // a mirror value although PG answered.
+    let machineLastSeenSource: MachinePresenceSource | undefined;
+    let machineLastSeenFromMirror: string[] = [];
+    // jsboige-mcp-servers#2478: author names the fleet does not know.
+    let offFleetMachines: Array<{ id: string; lastSeen: string }> = [];
 
     try {
-      const { extractMachineActivity, isRecentlyActive, isStaleMachine, lookupMachineActivityInArchives } = await import('../../utils/dashboard-activity.js');
-      const activity = extractMachineActivity(dashboardContents);
-
-      // #4344: a single stale live line used to freeze lastSeen while the
-      // machine kept posting. Archives are now consulted for EVERY registry
-      // machine, floored by its live timestamp (nothing older is read); the
-      // #3695 recovery still covers machines absent from the live files.
+      const { isRecentlyActive, isStaleMachine } = await import('../../utils/dashboard-activity.js');
+      const { resolveMachinePresence } = await import('../../utils/machine-presence.js');
       const registryMachineIds = service.getKnownMachineIds().filter(isKnownMachine);
-      const archiveFloors = new Map<string, string>();
-      for (const mid of registryMachineIds) {
-        const live = activity.get(mid.toLowerCase());
-        if (live) archiveFloors.set(mid.toLowerCase(), live);
-      }
-      if (registryMachineIds.length > 0) {
-        for (const [mid, ts] of lookupMachineActivityInArchives(
-          join(getSharedStatePath(), 'dashboards'),
-          registryMachineIds,
-          archiveFloors
-        )) {
-          const existing = activity.get(mid);
-          if (!existing || ts > existing) activity.set(mid, ts);
+      // #2431: PostgreSQL journal first (one aggregate query — the canonical
+      // store, #4131), this observer's GDrive mirror as the fallback (live
+      // headers, then the bounded archive walk of #3695/#4344). A seat that
+      // appends to PG only is seen here even with no mirror of its own.
+      const presence = await resolveMachinePresence({ registryMachineIds, dashboardsDir });
+      const activity = presence.activity;
+      machineLastSeenSource = presence.source;
+      machineLastSeenFromMirror = presence.fromMirror;
+
+      // jsboige-mcp-servers#2478: an author seen on a dashboard that is
+      // neither in the registry nor in the fleet is an old session's author
+      // stamp, not a machine (measured 26/12: four such names in the journal,
+      // none written since 08/10). Set aside once, named in the answer,
+      // classified nowhere — the same fleet list the writer's gate reads.
+      const fleet = knownFleetMachines(registryMachineIds);
+      for (const [machineId, lastSeen] of activity.entries()) {
+        if (isKnownMachine(machineId) && !fleet.has(machineId.toLowerCase())) {
+          offFleetMachines.push({ id: machineId, lastSeen });
         }
       }
+      const offFleet = new Set(offFleetMachines.map(entry => entry.id));
 
       // Classify machines based purely on dashboard activity
       for (const [machineId, lastSeen] of activity.entries()) {
-        if (!isKnownMachine(machineId)) continue;
+        if (!isKnownMachine(machineId) || offFleet.has(machineId)) continue;
         if (isRecentlyActive(lastSeen)) {
           filteredOnlineMachines.push(machineId);
         }
@@ -418,19 +451,21 @@ export async function roosyncGetStatus(args: GetStatusArgs): Promise<GetStatusRe
         }
       }
 
-      // #3160: presence provenance — lastSeen per machine as THIS observer sees it.
-      // Registry machines absent from the activity map get null ("never seen here"),
-      // the strongest mirror-staleness tell.
+      // #3160: presence provenance — lastSeen per machine as resolved above
+      // (PG journal, or this observer's mirror when PG has no story here).
+      // Registry machines absent from the activity map get null ("never seen
+      // on either surface"), the strongest absence-of-signal tell.
       for (const mid of registryMachineIds) {
         machineLastSeen[mid] = activity.get(mid.toLowerCase()) ?? null;
       }
       for (const [mid, lastSeen] of activity.entries()) {
-        if (isKnownMachine(mid) && !(mid in machineLastSeen)) {
+        if (isKnownMachine(mid) && !offFleet.has(mid) && !(mid in machineLastSeen)) {
           machineLastSeen[mid] = lastSeen;
-          // #4344 residual: machines seen on dashboards but outside the
-          // registry (e.g. the -win32-x64 ghost on mirrors where the shared
-          // registry does not carry it) are classified from their own
-          // lastSeen — a 52-day-old one is STALE, not invisible.
+          // #4344 residual: a FLEET machine seen on dashboards but outside
+          // this observer's registry (a canonical seat the registry does not
+          // carry yet) is classified from its own lastSeen. An author name the
+          // fleet does not know was set aside above (#2478) — the old
+          // `-win32-x64` ghost is no longer listed as a machine.
           if (isStaleMachine(lastSeen)) pushStaleMachine(mid);
         }
       }
@@ -524,6 +559,11 @@ export async function roosyncGetStatus(args: GetStatusArgs): Promise<GetStatusRe
       flags,
       // #3160: only meaningful when flags carry presence data — omit when nothing was classified
       ...(Object.keys(machineLastSeen).length > 0 ? { machineLastSeen } : {}),
+      // #2431: the source is part of the answer whenever a value was resolved
+      ...(machineLastSeenSource ? { machineLastSeenSource } : {}),
+      ...(machineLastSeenFromMirror.length > 0 ? { machineLastSeenFromMirror } : {}),
+      // jsboige-mcp-servers#2478: named only when something was set aside
+      ...(offFleetMachines.length > 0 ? { offFleetMachines } : {}),
       lastUpdated: now,
       // #1855 HUD: extended data when detail="full"
       ...(args.detail === 'full' ? await (async () => {

@@ -1610,6 +1610,7 @@ export async function reconcileDashboardsFromGDrive(
 // not extend the MCP tool surface) ─────────────────────────────────────────
 
 let dashboardReconcileTimer: ReturnType<typeof setInterval> | null = null;
+let dashboardReconcileFirstRun: ReturnType<typeof setTimeout> | null = null;
 let dashboardReconcileLastRun: {
   at: string;
   result?: DashboardReconcileResult;
@@ -1654,7 +1655,7 @@ export function startDashboardReconcileDaemon(opts: {
     }
   };
   // Initial run after 90s — staggered vs the channel daemon's 60s first pass.
-  setTimeout(() => { void runOnce(); }, 90_000);
+  dashboardReconcileFirstRun = setTimeout(() => { void runOnce(); }, 90_000);
   dashboardReconcileTimer = setInterval(() => { void runOnce(); }, intervalHours * 3600 * 1000);
   logger.info(
     `[dashboard-reconcile] daemon started (interval=${intervalHours}h, dir=${opts.dashboardsDir})`
@@ -1663,6 +1664,8 @@ export function startDashboardReconcileDaemon(opts: {
 
 export function stopDashboardReconcileDaemon(): void {
   if (dashboardReconcileTimer !== null) {
+    if (dashboardReconcileFirstRun !== null) clearTimeout(dashboardReconcileFirstRun);
+    dashboardReconcileFirstRun = null;
     clearInterval(dashboardReconcileTimer);
     dashboardReconcileTimer = null;
     logger.info('[dashboard-reconcile] daemon stopped');

@@ -43,12 +43,16 @@ import * as yaml from 'js-yaml';
 import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isSharedPathAccessible } from '../../utils/shared-state-path.js';
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
 import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
+import { knownFleetMachines } from '../../utils/fleet-machines.js';
+import { resolveMainCloneOf, type GitAncestorRelation } from '../../utils/git-ancestry.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
+import { refreshChatKeyEnvIfChanged } from '../../services/chat-key-refresh.js';
 import {
   sendMentionNotificationsAsync,
   sendStructuredMentionNotificationsAsync,
-  resolveMentionTarget
+  resolveMentionTarget,
+  collectMentionSourceTags
 } from '../../utils/dashboard-helpers.js';
 import type OpenAI from 'openai';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
@@ -69,6 +73,7 @@ import { advanceGlobalSeenCursor, advanceMachineSeenCursor, isEffectiveMachineRe
 import {
   readDashboardFromPg,
   readDashboardFromPgUngated,
+  type PgDashboardReadOutcome,
   dualWriteDashboardSync,
   dualWriteDashboardDelete,
   getDashboardPgReader,
@@ -92,6 +97,10 @@ import {
   type RooSyncLockHolderLiveness,
 } from '../../services/unified-store/roosync-dashboard-store.js';
 import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
+// #5884 — a read served by the file because the PG read FAILED says so; the
+// failure travels back through the call itself (separate module: the store
+// itself is mocked with a fixed export list by many suites).
+import type { PgReadFailure } from '../../services/unified-store/pg-read-failure.js';
 // #5148 — pinned per-lane blocks: condensation-blind by construction (journal
 // rows born archived), capped in the writer's transaction.
 import {
@@ -117,7 +126,10 @@ import {
   MIRROR_SKIP_REASON_NOT_DESIGNATED,
   MIRROR_SKIP_REASON_APPEND_MIRROR_OFF,
 } from '../../services/unified-store/dashboard-mirror-writer.js';
-import { isDashboardReadPgEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
+import {
+  formatBackfillFileCopyNoticeForRead,
+  isDashboardReadPgEnabled,
+} from '@vibesync/core/services/unified-store/pg-read-gates';
 // #4608 — état de condensation durable par clé (roosync_store_meta) : passe
 // morte, issue de passe, horloge de station au-dessus du seuil et contrôle
 // d'atterrissage (verdict ok vs moitié fichier qui n'a pas suivi).
@@ -297,6 +309,11 @@ export const STATUS_REF_DENSITY_MIN_KB = 0.3;
 const MAX_SUMMARY_SIZE_BYTES = 5 * 1024;  // 5 KB
 const LLM_MAX_RETRIES = 3;
 const LLM_INITIAL_BACKOFF_MS = 2000; // 2s, doubles each retry
+// Read per call (not at module load), like appendLockRetryMs: a test suite
+// shortens the REAL wait without touching the production default.
+export function llmInitialBackoffMs(): number {
+  return Number(process.env.LLM_INITIAL_BACKOFF_MS) || LLM_INITIAL_BACKOFF_MS;
+}
 // #2998: Cloud fallback retry — the fallback endpoint (z.ai) intermittently returns
 // 429 (service overloaded) which is transient by definition. Retry up to 3 times
 // with exponential backoff, matching the primary's retry pattern. Only 429 and 5xx
@@ -1161,8 +1178,16 @@ async function cloudCondenseOnce(
  * single-model tier could only turn into truncation. The next model only survives
  * a quota if it sits with ANOTHER provider: on the hub, `claude-sonnet-*` names are
  * served by glm-5.3 (measured 22/09). A single value behaves exactly as before.
+ *
+ * #5705: the `.env` refresh runs BEFORE the snapshot (same stat-guarded refresh
+ * the client getters run, #4095). It used to run only later, when
+ * getFallbackChatOpenAIClient() built the client — so a chain snapshotted at the
+ * loop head kept the pre-rewrite value for the whole first attempt (po-2026,
+ * 23/12 16:28Z: the status leg read glm-5.4 / qwen3.8-flash while `.env` already
+ * held deepseek-flash,claude-sonnet-5-5).
  */
 function getFallbackModelChain(): string[] {
+  refreshChatKeyEnvIfChanged();
   const models = getFallbackLLMModelId().split(',').map(m => m.trim()).filter(Boolean);
   return models.length > 0 ? models : [getFallbackLLMModelId()];
 }
@@ -1230,10 +1255,26 @@ export async function cloudCondenseWithRetry(
   let answeredUsageTotal: LLMTokenUsage | undefined;
   // #2719 borne: computed once — the prompt size is fixed for the whole retry/chain.
   const promptBytes = Buffer.byteLength(systemPrompt + userPrompt, 'utf8');
-  budgetExhausted: for (const [position, fbModel] of getFallbackModelChain().entries()) {
-    const maxAttempts = position === 0 ? FB_MAX_ATTEMPTS : 1;
+  // #5705: the chain is re-read after the `.env` refresh at EVERY attempt, never
+  // snapshotted for the whole pass (see getFallbackModelChain). The model to call is
+  // the first one of the CURRENT chain that has not had its turn: a rewrite mid-pass
+  // starts at the head of the new chain, whatever its length.
+  const spent = new Set<string>();
+  const nextUnspentModel = () => getFallbackModelChain().find(m => !spent.has(m));
+  let candidateModel = nextUnspentModel();
+  budgetExhausted: while (candidateModel !== undefined) {
+    let fbModel: string = candidateModel;
+    const maxAttempts = spent.size === 0 ? FB_MAX_ATTEMPTS : 1;
     let lastError: string | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const current = nextUnspentModel();
+      if (current !== undefined && current !== fbModel) {
+        // The rewrite landed during the backoff: the old model has had its turn.
+        if (lastError) modelErrors.push(`${fbModel}: ${lastError}`);
+        lastError = undefined;
+        spent.add(fbModel);
+        fbModel = current;
+      }
       // Per-attempt recompute: the deadline shrinks as time passes (retries, backoffs,
       // previous chain models), so a late attempt gets only what the pass has left.
       const attemptTimeoutMs = computeFallbackAttemptTimeoutMs(promptBytes, opts.passDeadlineMs);
@@ -1484,6 +1525,8 @@ export async function cloudCondenseWithRetry(
       await new Promise(resolve => setTimeout(resolve, backoff));
     }
     modelErrors.push(`${fbModel}: ${lastError ?? 'unknown error'}`);
+    spent.add(fbModel);
+    candidateModel = nextUnspentModel();
   }
   // A single-model chain keeps its historical error shape (no model prefix).
   const error = modelErrors.length === 1
@@ -1996,27 +2039,124 @@ function normalizeWorkspaceInput(workspace: string): string {
 }
 
 /**
- * #5177 — machines canoniques de la flotte (`.claude/configs/fleet-manifest.json`
- * du dépôt parent, 23/12 : 9 sièges). `ROO_FLEET_ROSTER` (env du process)
- * étend la liste sans redéployer : une machine ajoutée au roster n'est pas
- * refusée.
+ * #5139 — clé `machine` alias : refus fail-closed à l'écriture (volet 2 du
+ * point 4 du 05/12 17:56Z).
+ *
+ * `buildDashboardKey('machine', …)` rend `machine-<id>` tel quel : un alias
+ * court (`ai-01`), une graphie de casse (`MYIA-PO-2023`) ou une faute de
+ * frappe (`myia-po-204`) créait une clé parasite à côté de la clé canonique
+ * — 8 alias relevés le 05/12 dans le store, dont un écrit le 03/12 par un
+ * processus qui écrivait encore `machineId: "ai-01"`.
+ *
+ * La garde refuse l'écriture et nomme la clé canonique dans le message :
+ * fail-closed — un alias ne doit jamais écrire en silence. Mêmes actions que
+ * la garde de workspace #5140 (`append` / `write` / `update`), avant
+ * `buildDashboardKey` — donc avant les verrous et la redirection #3782 — et
+ * avant le gate du stamp (#4135), pour que le refus nomme la clé canonique
+ * quel que soit le stamp fourni.
+ * `read` n'est pas concerné (filtre cross-machine légitime) ; `merge` /
+ * `scrub` / `delete` restent des gestes opérateur : le volet 1 (inventaire +
+ * `merge` des 8 paires existantes) doit rester possible.
+ *
+ * Admissibilité : la flotte (`FLEET_CANONICAL_MACHINES`, `ROO_FLEET_ROSTER`),
+ * la machine locale du process et les entrées machine-entière de
+ * `ROOSYNC_TRUSTED_CALLER_IDS` — exactement l'admissibilité du stamp
+ * d'auteur (#5177) : un siège hors roster écrit son propre tableau, un
+ * identifiant fantôme n'en crée pas.
  */
-const FLEET_CANONICAL_MACHINES: readonly string[] = [
-  'myia-ai-01', 'myia-po-2023', 'myia-po-2024', 'myia-po-2025',
-  'myia-po-2026', 'myia-po-2027', 'myia-po-2028', 'myia-web1', 'myia-web2',
-];
+const MACHINE_KEY_PREFIX = 'machine-';
 
-function knownFleetMachines(extraKnown: Iterable<string> = []): Set<string> {
-  const known = new Set<string>(FLEET_CANONICAL_MACHINES);
-  for (const entry of (process.env.ROO_FLEET_ROSTER ?? '').split(',')) {
-    const id = entry.trim().toLowerCase();
-    if (id) known.add(id);
+/** Alias court d'une machine de la flotte (`ai-01`, `po-2024`, `web2`). */
+const SHORT_MACHINE_ALIAS = /^(?:ai-[0-9]+|po-[0-9]{4}|web[0-9]+)$/;
+
+/** Id de machine que retient `buildDashboardKey` (le préfixe `machine-` en moins). */
+export function foldedMachineId(machineId: string): string {
+  const normalized = normalizeMachineIdInput(machineId);
+  return normalized.startsWith(MACHINE_KEY_PREFIX)
+    ? normalized.slice(MACHINE_KEY_PREFIX.length)
+    : normalized;
+}
+
+export type MachineKeyRefusal =
+  | {
+      /** Alias ou graphie : la forme canonique se déduit sans ambiguïté. */
+      form: 'alias';
+      rawMachineId: string;
+      /** Clé qui aurait été écrite. */
+      refusedKey: string;
+      /** Machine canonique de la flotte. */
+      canonicalMachineId: string;
+    }
+  | {
+      /** Aucune forme canonique ne se déduit (faute de frappe, id inconnu). */
+      form: 'unknown';
+      rawMachineId: string;
+      refusedKey: string;
+      /** Machines admissibles, pour que l'appelant choisisse. */
+      knownMachineIds: string[];
+    };
+
+/**
+ * Machines qu'une écriture de tableau `machine` peut cibler : la flotte, la
+ * machine locale du process, les entrées machine-entière de
+ * `ROOSYNC_TRUSTED_CALLER_IDS` (même admissibilité que le stamp d'auteur).
+ */
+export function machineIdsAdmissibleForKey(): Set<string> {
+  return knownFleetMachines([
+    getLocalMachineId(),
+    ...(process.env.ROOSYNC_TRUSTED_CALLER_IDS ?? '')
+      .split(',')
+      .map((e) => e.trim())
+      .filter((e) => e.length > 0 && !e.includes(':'))
+      .map((e) => canonicalMachineId(e).toLowerCase()),
+  ]);
+}
+
+/**
+ * Verdict #5139 sur le `machineId` ciblé, ou `null` quand la clé s'écrit
+ * sans refus (forme canonique exacte).
+ *
+ * - `alias` : la forme canonique se déduit sans ambiguïté (alias court,
+ *   graphie de casse) — le message nomme la clé canonique ;
+ * - `unknown` : rien ne se déduit (faute de frappe : `myia-po-204`) — le
+ *   message nomme les machines admissibles, faute de clé canonique à
+ *   proposer.
+ */
+export function machineKeyRefusal(
+  rawMachineId: string,
+  admissible: ReadonlySet<string>
+): MachineKeyRefusal | null {
+  const folded = foldedMachineId(rawMachineId);
+  const id = folded.toLowerCase();
+  const refusedKey = `${MACHINE_KEY_PREFIX}${folded}`;
+  // Un nom vide n'est pas un alias : la garde de clé vide (#3537,
+  // `createEmptyDashboard`) le refuse déjà, en lançant — ne pas le préempter.
+  if (!folded) return null;
+  const canonical = SHORT_MACHINE_ALIAS.test(id)
+    ? `myia-${id}`
+    : canonicalMachineId(id).toLowerCase();
+  if (folded === canonical && admissible.has(canonical)) return null;
+  if (admissible.has(canonical)) {
+    return { form: 'alias', rawMachineId, refusedKey, canonicalMachineId: canonical };
   }
-  for (const entry of extraKnown) {
-    const id = String(entry ?? '').trim().toLowerCase();
-    if (id) known.add(id);
+  return { form: 'unknown', rawMachineId, refusedKey, knownMachineIds: [...admissible].sort() };
+}
+
+/** Clé rendue par un refus #5139 : la canonique quand elle existe, la refusée sinon. */
+export function machineKeyRefusalResultKey(refusal: MachineKeyRefusal): string {
+  return refusal.form === 'alias'
+    ? `${MACHINE_KEY_PREFIX}${refusal.canonicalMachineId}`
+    : refusal.refusedKey;
+}
+
+/** Message de refus #5139 — la clé canonique y est nommée. */
+export function machineKeyRefusalMessage(refusal: MachineKeyRefusal): string {
+  if (refusal.form === 'alias') {
+    const canonicalKey = `${MACHINE_KEY_PREFIX}${refusal.canonicalMachineId}`;
+    return `⛔ REFUSÉ (#5139): machine '${refusal.rawMachineId}' est un alias de '${refusal.canonicalMachineId}' — l'écriture aurait créé la clé '${refusal.refusedKey}' ; écrire sur la clé canonique '${canonicalKey}'.`;
   }
-  return known;
+  const known = refusal.knownMachineIds.join(', ');
+  return `⛔ REFUSÉ (#5139): machine '${refusal.rawMachineId}' n'est pas une machine de la flotte (connues : ${known}) — l'écriture aurait créé la clé '${refusal.refusedKey}' ; écrire sur la clé canonique d'une machine connue.`;
 }
 
 export type AuthorMachineCheck =
@@ -2063,6 +2203,58 @@ export function normalizeAuthorMachineId(raw: string, extraKnown: Iterable<strin
     };
   }
   return { ok: true, value, corrected: value !== raw };
+}
+
+/** #5232 — un espace d'auteur est un CHEMIN dès qu'il porte un séparateur ou une lettre de lecteur. */
+export function authorWorkspaceIsPath(workspace: string): boolean {
+  const value = workspace.trim();
+  if (!value) return false;
+  return /[/\\]/.test(value) || /^[A-Za-z]:/.test(value);
+}
+
+/** #5232 — ce que la résolution d'un espace d'auteur chemin a changé, tel que l'ack le rend. */
+export interface AuthorWorkspaceResolution {
+  /** L'espace tel que le demandeur l'a donné (chemin de poste). */
+  from: string;
+  /** L'espace écrit : le nom du clone principal. */
+  to: string;
+  /** Racine absolue du clone principal (forward slashes). */
+  root: string;
+  /** `worktree` / `submodule` : le checkout remonte à cet ancêtre ; `main-clone` : le checkout en est un. */
+  relation: GitAncestorRelation | 'main-clone';
+  /** La chaîne du checkout demandé jusqu'à `root` (vide pour un clone principal). */
+  via: string[];
+}
+
+export type AuthorWorkspaceCheck =
+  | { workspace: string; resolved?: undefined }
+  | { workspace: string; resolved: AuthorWorkspaceResolution };
+
+/** Au-delà, la résolution d'un chemin d'auteur rend la main : l'append garde le chemin tel quel. */
+const AUTHOR_WORKSPACE_RESOLUTION_BUDGET_MS = 5000;
+
+/**
+ * #5232 (décision ai-01 27/12, volet lane-path-author) — un espace d'auteur qui
+ * est un CHEMIN de poste est résolu vers l'espace de son clone principal, avec
+ * l'ascendance git de #5825 (ms#2461) :
+ *   - worktree lié → racine du clone principal (`D:/Dev/CoursIA-2/.tmp/33348-review-20261222` → `CoursIA-2`) ;
+ *   - sous-module → superprojet (`…/roo-extensions/mcps/internal` → `roo-extensions`) ;
+ *   - racine d'un clone principal → son propre nom (`d:/dev/roo-extensions` → `roo-extensions`) ;
+ *   - sous-répertoire d'un dépôt → le clone principal qui le contient ;
+ *   - chemin hors de tout dépôt → GARDÉ tel quel (rien n'écrit ces anciennes lignes).
+ * L'espace écrit est le basename du clone principal ; l'ack porte le geste
+ * (`authorWorkspaceResolution`). Fail-open : une résolution impossible laisse le
+ * chemin tel quel, jamais un rejet. Seuls les posts NEUFS passent ici : aucun
+ * message déjà stocké n'est réécrit.
+ */
+export async function resolveAuthorWorkspacePath(rawWorkspace: string): Promise<AuthorWorkspaceCheck> {
+  if (!authorWorkspaceIsPath(rawWorkspace)) return { workspace: rawWorkspace };
+  const from = rawWorkspace.trim();
+  const main = await resolveMainCloneOf(from, { deadlineAt: Date.now() + AUTHOR_WORKSPACE_RESOLUTION_BUDGET_MS });
+  if (main === null) return { workspace: rawWorkspace };
+  const to = path.basename(main.root.replace(/\\/g, '/'));
+  if (!to || to === '.' || to === '..' || to === from) return { workspace: rawWorkspace };
+  return { workspace: to, resolved: { from, to, root: main.root, relation: main.relation, via: main.via } };
 }
 
 /**
@@ -3849,7 +4041,10 @@ export async function withAppendLockRequired<T>(
  * purges) mais le choke point rend la clé absente pour read/append/merge.
  * Fail-open : lookup PG injoignable ⇒ clé traitée comme non retirée (comportement d'avant).
  */
-export async function readDashboardFile(key: string): Promise<Dashboard | null> {
+export async function readDashboardFile(
+  key: string,
+  onPgOutcome?: (outcome: PgDashboardReadOutcome) => void
+): Promise<Dashboard | null> {
   // #3782 — retired key: ignore it before touching either half. The retained
   // PG rows would otherwise serve the fork (the rows survive the mark by
   // design), and the preserved file (deleteSource:false) would serve it too.
@@ -3867,9 +4062,53 @@ export async function readDashboardFile(key: string): Promise<Dashboard | null> 
   // key has no row — all three mean "not authoritative", fall through to the
   // file. Under-show protection mirrors the Phase B message channel: a store
   // that was never backfilled must NOT present as an empty dashboard.
-  const pgDashboard = await readDashboardFromPg(key);
+  // No observer → keep the one-argument call (existing mocks assert the exact
+  // argument list of `readDashboardFromPg`).
+  const pgDashboard = onPgOutcome
+    ? await readDashboardFromPg(key, onPgOutcome)
+    : await readDashboardFromPg(key);
   if (pgDashboard !== null) return pgDashboard;
   return readDashboardFromGdrive(key);
+}
+
+/**
+ * #5884 — résultat de lecture : le dashboard, et la trace d'un échec PG.
+ * `pgReadFailure` n'est posé que si la lecture PostgreSQL a LEVÉ pendant cet
+ * appel (le fichier a alors servi la réponse) ; absent pour « pas de ligne »
+ * et pour la porte fermée — ces deux cas ne sont pas des pannes.
+ */
+export interface DashboardReadOutcome {
+  dashboard: Dashboard | null;
+  pgReadFailure?: PgReadFailure;
+}
+
+/**
+ * #5884 — même lecture que `readDashboardFile`, plus la trace d'un échec de
+ * la lecture PostgreSQL. L'issue voyage par L'APPEL (`onPgOutcome` passé à
+ * `readDashboardFromPg`) : deux lectures concurrentes de la même clé ne
+ * peuvent plus se prêter ni s'effacer leur échec (revue ms#2507, point 2).
+ * Un store mocké qui n'appelle jamais l'observateur ne produit simplement
+ * aucune notice.
+ */
+export async function readDashboardFileWithOutcome(key: string): Promise<DashboardReadOutcome> {
+  let pgReadFailure: PgReadFailure | undefined;
+  const dashboard = await readDashboardFile(key, (outcome) => {
+    if (outcome.status === 'failed') pgReadFailure = outcome.failure;
+  });
+  return pgReadFailure ? { dashboard, pgReadFailure } : { dashboard };
+}
+
+/**
+ * #5884 — une ligne pour une lecture servie par le fichier GDrive parce que la
+ * lecture PostgreSQL a ÉCHOUÉ (≠ « pas de ligne », ≠ porte fermée). Dit la
+ * source réelle et la date de l'élément le plus récent servi : une copie
+ * ancienne datée est utile, une copie non datée induit en erreur.
+ */
+export function formatPgReadFailureNotice(failure: PgReadFailure, newestServedAt: string | null): string {
+  return (
+    `⚠️ Lecture PostgreSQL en échec (${failure.reason}) — réponse servie depuis le fichier GDrive, ` +
+    `pas depuis le magasin PG. Élément le plus récent servi : ${newestServedAt ?? 'inconnu'}.`
+  );
 }
 
 /**
@@ -4209,6 +4448,13 @@ export interface WriteVerifyResult {
    * refus ne se déduit pas de l'état ambiant, il se lit dans le résultat.
    */
   gdriveSkippedReason?: string;
+  /**
+   * #5884 — la porte PG-primaire était armée et PostgreSQL a REFUSÉ
+   * l'écriture (`reason` du store : exhausted / breaker-skip / deterministic) :
+   * le message n'existe que dans les fichiers GDrive, que les lecteurs PG ne
+   * lisent pas. Le succès n'est plus plat — l'appelant doit le voir.
+   */
+  pgWriteRefused?: string;
 }
 
 /**
@@ -4919,6 +5165,10 @@ export async function writeDashboardFile(
   // dual-write re-tentera le miroir PG) : contrat d'échec inversé du canal
   // (roosync-channel-write.ts) — une panne PG dégrade au comportement
   // d'avant, elle ne perd jamais le message.
+  // #5884 — la porte PG-primaire était armée et le checked a REFUSÉ : si la
+  // dernière tentative (après la moitié fichier) échoue aussi, le message ne
+  // vit que sur le Drive et le verdict doit le porter (plus un succès plat).
+  let pgPrimaryRefusalReason: string | undefined;
   if (isDashboardPgPrimary()) {
     // Deux entrées vers le miroir best-effort : (a) la moitié PG vient
     // d'écrire avec succès ; (b) appelant interne sous verrou append
@@ -4930,6 +5180,7 @@ export async function writeDashboardFile(
       if (pgOutcome.ok) {
         pgMirrorMode = true;
       } else {
+        pgPrimaryRefusalReason = pgOutcome.reason;
         logger.warn('[PG-PRIMARY #4131] écriture PG primaire échouée — repli sur le chemin GDrive-first', {
           key,
           reason: pgOutcome.reason
@@ -5033,6 +5284,15 @@ export async function writeDashboardFile(
       );
     }
     wv = { ...wv, gdriveDegraded: gdriveFailure };
+  } else if (pgPrimaryRefusalReason !== undefined) {
+    // #5884 — PG-primaire avait refusé ; cette dernière tentative (après la
+    // moitié fichier) dit si PG a fini par prendre l'écriture. Sinon le
+    // message n'est que sur le Drive : le verdict le nomme (le checked dit
+    // pourquoi, le void `dualWriteDashboardSync` l'aurait avalé).
+    const pgOutcome = await dualWriteDashboardSyncChecked(dashboard, opts);
+    if (!pgOutcome.ok) {
+      wv = { ...wv, pgWriteRefused: pgOutcome.reason };
+    }
   } else {
     await dualWriteDashboardSync(dashboard, opts);
   }
@@ -5223,12 +5483,15 @@ async function appendDashboardIncremental(
   // last-writer-wins). Échec PG → repli sur le chemin GDrive-first complet
   // ci-dessous (dual-write inclus) — le message n'est jamais perdu.
   let pgPrimaryOk = false;
+  // #5884 — motif du refus PG-primaire (undefined = porte non armée ou écriture prise).
+  let pgPrimaryRefusalReason: string | undefined;
   if (isDashboardPgPrimary()) {
     const pgT0 = Date.now();
     const pgOutcome = await dualWriteDashboardSyncChecked(dashboard);
     if (stages) stages.pgPrimaryWriteMs = Date.now() - pgT0;
     pgPrimaryOk = pgOutcome.ok;
     if (!pgPrimaryOk) {
+      pgPrimaryRefusalReason = pgOutcome.reason;
       logger.warn('[PG-PRIMARY #4131] append PG échoué — repli sur le chemin GDrive-first', {
         key,
         reason: pgOutcome.reason
@@ -5254,6 +5517,7 @@ async function appendDashboardIncremental(
     if (stages) stages.pgPrimaryWriteMs = Date.now() - pgT0;
     pgPrimaryOk = pgOutcome.ok;
     if (!pgPrimaryOk) {
+      pgPrimaryRefusalReason = pgOutcome.reason;
       logger.warn('[PG-FIRST #4286] écriture PG d\'abord échouée — repli sur le chemin GDrive-first', {
         key,
         reason: pgOutcome.reason
@@ -5699,6 +5963,17 @@ async function appendDashboardIncremental(
       );
     }
     wv = { ...wv, gdriveDegraded: gdriveFailure };
+  } else if (pgPrimaryRefusalReason !== undefined) {
+    // #5884 — PG-primaire avait refusé l'écriture ; le miroir PG ci-dessous
+    // était un void qui avalait l'échec. Le checked dit s'il a fini par
+    // prendre : sinon le message n'est que sur le Drive (lecteurs PG aveugles)
+    // et le verdict le nomme au lieu d'un succès plat.
+    const mirrorT0 = Date.now();
+    const pgOutcome = await dualWriteDashboardSyncChecked(dashboard);
+    if (stages) stages.pgMirrorWriteMs = Date.now() - mirrorT0;
+    if (!pgOutcome.ok) {
+      wv = { ...wv, pgWriteRefused: pgOutcome.reason };
+    }
   } else {
     const mirrorT0 = Date.now();
     await dualWriteDashboardSync(dashboard);
@@ -6382,7 +6657,7 @@ FORMAT :
         stats.nullCount += 1;
         logger.warn('LLM returned empty summary', { attempt, finishReason: response.choices[0]?.finish_reason, usage: usage ?? 'unreported' });
         if (attempt < LLM_MAX_RETRIES) {
-          const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
           logger.info(`Retrying summary in ${backoff}ms...`, { attempt, backoff });
           await new Promise(resolve => setTimeout(resolve, backoff));
           continue;
@@ -6410,7 +6685,7 @@ FORMAT :
       if (guardReason) {
         logger.warn('#4434 primary summary rejected by the completeness guard', { attempt, guardReason });
         if (attempt < LLM_MAX_RETRIES) {
-          const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
           logger.info(`Retrying summary in ${backoff}ms...`, { attempt, backoff, reason: 'guard-rejected' });
           await new Promise(resolve => setTimeout(resolve, backoff));
           continue;
@@ -6457,7 +6732,7 @@ FORMAT :
       // fallback's classifier so a dead primary fails over to the cloud fallback on
       // attempt 1 instead of burning LLM_MAX_RETRIES on a call that can't heal.
       if (!isTimeout && isRetryableFallbackError(error) && attempt < LLM_MAX_RETRIES) {
-        const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+        const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
         logger.info(`Retrying summary in ${backoff}ms...`, { attempt, backoff });
         await new Promise(resolve => setTimeout(resolve, backoff));
         continue;
@@ -6756,7 +7031,7 @@ Mets à jour le statut en intégrant les informations des messages [SERA ARCHIV�
         stats.nullCount += 1;
         logger.warn('LLM returned empty status update', { attempt, finishReason: response.choices[0]?.finish_reason, usage: usage ?? 'unreported' });
         if (attempt < LLM_MAX_RETRIES) {
-          const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+          const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
           logger.info(`Retrying status update in ${backoff}ms...`, { attempt, backoff });
           await new Promise(resolve => setTimeout(resolve, backoff));
           continue;
@@ -6792,7 +7067,7 @@ Mets à jour le statut en intégrant les informations des messages [SERA ARCHIV�
       // #2267 follow-up: do NOT retry a timeout (see generateLLMSummary catch).
       // #1130: also fail fast on non-retryable errors (401/403 auth) — see generateLLMSummary.
       if (!isTimeout && isRetryableFallbackError(error) && attempt < LLM_MAX_RETRIES) {
-        const backoff = LLM_INITIAL_BACKOFF_MS * Math.pow(2, attempt - 1);
+        const backoff = llmInitialBackoffMs() * Math.pow(2, attempt - 1);
         logger.info(`Retrying status update in ${backoff}ms...`, { attempt, backoff });
         await new Promise(resolve => setTimeout(resolve, backoff));
         continue;
@@ -9389,6 +9664,27 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
   return { fallbackReason: 'failover-active (no served-model line)' };
 }
 
+// #5106 — the third hub notice has no line of its own: a model glues it to the preceding
+// summary or status line. The hub writes it with one of four fixed endings, taken from its
+// own recogniser `SERVING_NOTICE_SEGMENT` in claudish `packages/cli/src/fork/failover.ts`
+// (`.` before `s` also matches the U+2019 apostrophe a model retypes). A complete ending at
+// the end of the text is required: an opener alone may be a quotation or ordinary text.
+const SERVING_NOTICE_TAIL = /^\[claudish\] You are serving this session as [^\r\n]*?(?:Capability note: [^\r\n]*?is weaker than the nominal [A-Za-z]+ model; the inherited context may reflect the nominal.s stronger output\.|Capability note: [^\r\n]*?is stronger than the nominal [A-Za-z]+ model\.|Capability is roughly equivalent; continue the work as normal\.|Capability is roughly equivalent to the nominal [A-Za-z]+ model.s\.)\s*$/;
+
+export function stripTrailingSessionNotice(text: string): string {
+  const opener = '[claudish] You are serving this session as ';
+  const start = text.lastIndexOf(opener);
+  if (start < 0) return text;
+  const prefix = text.slice(0, start);
+  const line = prefix.slice(prefix.lastIndexOf('\n') + 1);
+  // Do not mistake a quoted example for a hub notice.
+  if ((line.match(/`/g)?.length ?? 0) % 2 !== 0 ||
+      (line.match(/"/g)?.length ?? 0) % 2 !== 0 ||
+      /['“‘]$/.test(line)) return text;
+  if (!SERVING_NOTICE_TAIL.test(text.slice(start))) return text;
+  return prefix.trimEnd();
+}
+
 /**
  * #5106 — remove the hub's failover banner — and, since R3, its "Nominal model
  * restored" notice — from an LLM output and return the facts a failover banner
@@ -9399,6 +9695,9 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
  * A status can carry MORE THAN ONE notice (a banner a previous regeneration kept,
  * plus a restored notice after a later call — measured back-to-back, 09/12): every
  * block is stripped, and the FIRST failover banner's facts are the telemetry.
+ * The "You are serving this session as …" notice is stripped here too, so that every
+ * path (status and summary) goes through one function; it runs after the banner blocks
+ * so that a banner following it cannot keep it in place.
  */
 export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
   let content = text;
@@ -9408,7 +9707,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
   for (let round = 0; round < 4; round++) {
     const lines = content.split('\n');
     const start = lines.findIndex(line => HUB_NOTICE_START.test(line));
-    if (start === -1) return { content, notice };
+    if (start === -1) break;
     const restored = RESTORED_NOTICE_START.test(lines[start]);
     // The block runs from its opening line through every row that belongs to it and
     // stops at the first real content row (`## heading`, `---`, an ordinary status
@@ -9429,7 +9728,7 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
     while (after.length > 0 && after[0].trim() === '') after.shift();
     content = [...before, ...after].join('\n');
   }
-  return { content, notice };
+  return { content: stripTrailingSessionNotice(content), notice };
 }
 
 /**
@@ -10445,6 +10744,16 @@ export interface DashboardResult {
    */
   authorResolution?: string;
   /**
+   * #5232 (décision ai-01 27/12, volet lane-path-author) — présent quand le
+   * workspace de l'auteur était un CHEMIN de poste et qu'il a été résolu vers
+   * le nom d'espace de son clone principal (ascendance git #5825) AVANT
+   * d'être écrit : `from` → `to`, `root`, `relation` et `via`. Absent quand
+   * l'espace était déjà un nom, ou quand le chemin n'est dans aucun dépôt
+   * (gardé tel quel). Le message écrit porte l'espace résolu ; aucun message
+   * déjà écrit n'est réécrit.
+   */
+  authorWorkspaceResolution?: AuthorWorkspaceResolution;
+  /**
    * #4003 — append-only : la forme NORMALISÉE des tags effectivement persistée
    * (variants casse/crochets pliés, tags vides/unsafe écartés). Absent quand
    * l'appel n'a pas passé de tags, pour garder la forme historique du payload.
@@ -10638,6 +10947,20 @@ export interface DashboardResult {
   };
   /** Advisory warning (#2306). Non-blocking hint for agents about suboptimal usage patterns. */
   warning?: string;
+  /**
+   * #5859 — one-line warning present when this seat has a PostgreSQL URL but
+   * the backfill-marker lookup FAILED, so the read was served from the file
+   * copy: names the newest item served so the reader does not have to compare
+   * dates. Absent once PG serves.
+   */
+  fileCopyNotice?: string;
+  /**
+   * #5884 — one-line warning present when the PostgreSQL read was TENTÉE and
+   * FAILED (the file served the answer): names the newest item served. Absent
+   * when PG answered "no row", when the gate is off, and when PG served.
+   * Distinct from `fileCopyNotice` (#5859: the marker lookup failed instead).
+   */
+  pgReadFailureNotice?: string;
   /**
    * #5295 (tranche 3) — contrôle des champs du mandat user (format du 25/09)
    * sur un append ASK-USER. Présent seulement quand l'append est une
@@ -10886,6 +11209,37 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
 
   const resolvedMachineId = args.machineId ?? getLocalMachineId();
   const resolvedWorkspace = args.workspace ?? getLocalWorkspaceId();
+
+  // #5139 — clé `machine` alias : refus fail-closed AVANT le gate du stamp
+  // (#4135) et avant buildDashboardKey, les verrous et la redirection #3782 —
+  // une écriture sous un alias court, une graphie de casse ou une faute de
+  // frappe ne crée pas de clé parasite ; la clé canonique est nommée dans le
+  // message. AVANT le gate : la forme de la CIBLE ne dépend pas du stamp
+  // (l'identité assertionnée serait l'id aliasé lui-même, que le gate refuse
+  // d'un tout autre motif) ; refuser la cible d'abord rend le refus
+  // déterministe et nommable — rien n'est écrit, donc aucun stamp à attester.
+  if (
+    (args.action === 'append' || args.action === 'write' || args.action === 'update') &&
+    args.type === 'machine'
+  ) {
+    const refusal = machineKeyRefusal(resolvedMachineId, machineIdsAdmissibleForKey());
+    if (refusal) {
+      logger.warn('[#5139] écriture refusée — clé de machine non canonique', {
+        action: args.action,
+        form: refusal.form,
+        rawMachineId: refusal.rawMachineId,
+        refusedKey: refusal.refusedKey,
+      });
+      return {
+        success: false,
+        action: args.action,
+        key: machineKeyRefusalResultKey(refusal),
+        type: 'machine',
+        request: requestEcho,
+        message: machineKeyRefusalMessage(refusal),
+      };
+    }
+  }
 
   // #4135 — gate du stamp d'auteur (mirror #3591 sur le chemin dashboard).
   // TOUTE action qui écrit un stamp passe par `assertStampsMachine` : une
@@ -11261,7 +11615,9 @@ function buildMarkdownOutput(
   filteredMessages?: IntercomMessage[],
   pinnedView?: PinnedView | null,
   pinnedRender?: { index: boolean; machine: string; workspace: string },
-  intercomNotice?: string
+  intercomNotice?: string,
+  fileCopyNotice?: string | null,
+  pgReadFailureNotice?: string | null
 ): string {
   const parts: string[] = [];
 
@@ -11324,6 +11680,20 @@ function buildMarkdownOutput(
         );
       }
     }
+  }
+
+  // #5859 — the read came from the file copy while PG is configured but its
+  // marker lookup failed: say it in one line, after the pinned blocks.
+  if (fileCopyNotice) {
+    parts.push(fileCopyNotice);
+    parts.push('');
+  }
+
+  // #5884 — the PostgreSQL read FAILED and the file served the answer: one
+  // line, same slot, with the date of the newest item served.
+  if (pgReadFailureNotice) {
+    parts.push(pgReadFailureNotice);
+    parts.push('');
   }
 
   if (section === 'status' || section === 'all') {
@@ -11424,7 +11794,11 @@ async function handleRead(
     logger.warn('[#4293] magasin partagé absent — lecture dashboard tentée sur PG', { key });
   }
 
-  let dashboard = await readDashboardFile(key);
+  // #5884 — la lecture rapporte aussi un échec PostgreSQL (le fichier a alors
+  // servi la réponse) : l'answer doit le dire, avec la date du plus récent servi.
+  const firstRead = await readDashboardFileWithOutcome(key);
+  let dashboard = firstRead.dashboard;
+  let pgReadFailure = firstRead.pgReadFailure;
   // #4439 — la moitié fichier de ce montage peut ne connaître le dashboard que
   // sous sa jumelle DriveFS « key (N) » : on sert alors la plus récente sous
   // étiquette au lieu de mentir « introuvable ». Read SEULEMENT — l'auto-ACK
@@ -11523,12 +11897,15 @@ async function handleRead(
         acquiredAt: new Date().toISOString()
       };
       await withAppendLock(key, holder, async () => {
-        const fresh = await readDashboardFile(key);
+        const freshRead = await readDashboardFileWithOutcome(key);
+        const fresh = freshRead.dashboard;
         if (!fresh) return; // disparu entre-temps — rien à ack-er
         if (ackMark(fresh, resolvedMachineId)) {
           await writeDashboardFile(key, fresh);
         }
         dashboard = fresh; // servir l'état post-ack, pas le snapshot pré-verrou
+        // #5884 — l'état servi est celui de cette relecture : son échec PG fait foi.
+        pgReadFailure = freshRead.pgReadFailure;
       });
     } catch (err) {
       logger.warn('Auto-ACK write failed', { key, error: String(err) });
@@ -11574,6 +11951,29 @@ async function handleRead(
     };
   }
 
+  // #5859 — a seat with a PG URL whose marker lookup FAILED serves the file
+  // copy: say so in one line, with the newest item served. null once PG serves
+  // (the marker is proven complete, or a lookup answered "no marker"), and
+  // while the dashboard read gate is open: the read then goes to PostgreSQL.
+  const newestServedAt = (() => {
+    if (readSection === 'pinned') return null;
+    const servedMessages = data.intercom?.messages ?? [];
+    const newest = servedMessages.reduce(
+      (max, m) => (m.timestamp > max ? m.timestamp : max),
+      ''
+    );
+    return newest || dashboard.lastModified;
+  })();
+  const fileCopyNotice = formatBackfillFileCopyNoticeForRead('dashboard', newestServedAt);
+  // #5884 — la lecture PostgreSQL a LEVÉ : la réponse vient du fichier, elle
+  // le dit en une ligne (markdown) et dans un champ (json), avec la date du
+  // plus récent élément servi. Distinct de #5859 (marqueur non prouvé) : ici
+  // la lecture a été TENTÉE et a échoué. Muet pour « pas de ligne » et porte
+  // fermée (le tracker n'enregistre que le catch).
+  const pgReadFailureNotice = pgReadFailure && readSection !== 'pinned'
+    ? formatPgReadFailureNotice(pgReadFailure, newestServedAt)
+    : null;
+
   const jsonResult: DashboardResult = {
     success: true,
     action: 'read',
@@ -11582,6 +11982,8 @@ async function handleRead(
     request: requestEcho,
     sizes: buildSizes(dashboard),
     ...(truncation ? { truncation } : {}),
+    ...(fileCopyNotice ? { fileCopyNotice } : {}),
+    ...(pgReadFailureNotice ? { pgReadFailureNotice } : {}),
     data,
     messageCount: dashboard.intercom.messages.length
   };
@@ -11649,7 +12051,9 @@ async function handleRead(
       data.intercom?.messages,
       pinnedView,
       pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined,
-      intercomNotice
+      intercomNotice,
+      fileCopyNotice,
+      pgReadFailureNotice
     );
   }
 
@@ -11956,10 +12360,20 @@ async function handleAppend(
   // #5236 — without `author`, the stamp is the seat that CALLS (machine and
   // workspace of this process), never the dashboard being written to: a lane
   // posting on another lane's dashboard must not sign as that lane.
-  const author: Author = args.author ?? {
+  const rawAuthor: Author = args.author ?? {
     machineId: getLocalMachineId(),
     workspace: getLocalWorkspaceId()
   };
+  // #5232 (décision ai-01 27/12, volet lane-path-author) — un espace d'auteur
+  // qui est un CHEMIN de poste est résolu vers l'espace du clone principal
+  // (ascendance git #5825) avant d'être écrit : un worktree signe le clone
+  // principal (`D:/Dev/CoursIA-2/.tmp/33348-review-20261222` → `CoursIA-2`),
+  // un sous-module son superprojet, un chemin hors de tout dépôt reste tel
+  // quel. Nouveaux posts seulement : aucun message stocké n'est réécrit.
+  const authorWorkspace = await resolveAuthorWorkspacePath(rawAuthor.workspace);
+  const author: Author = authorWorkspace.resolved
+    ? { ...rawAuthor, workspace: authorWorkspace.workspace }
+    : rawAuthor;
   // ms#1339 — l'attribution dérivée du process hôte n'est plus silencieuse :
   // l'ack la porte, l'émetteur la voit au moment du geste.
   const authorResolution = args.author
@@ -12119,6 +12533,7 @@ async function handleAppend(
       // sur le chemin qui écrit. Le champ suit la même règle que l'append réel
       // (absent quand `author` est fourni).
       authorResolution,
+      ...(authorWorkspace.resolved ? { authorWorkspaceResolution: authorWorkspace.resolved } : {}),
       messageCount: dashboard.intercom.messages.length,
       sizes: buildSizes(dashboard),
       warning,
@@ -12550,13 +12965,22 @@ async function handleAppend(
     } // else (hash mismatch → condensation attempted)
   } // if (needsCondense)
 
+  // #5411 — the mention-notification priority derives from the source message
+  // tags: the structured array and the [TAG] markers opening the content.
+  const mentionSourceTags = collectMentionSourceTags(message.tags, args.content);
+
   // Fire-and-forget: Send mention notifications if mentions were detected
   if (mentions.length > 0) {
     sendMentionNotificationsAsync(
       message.id,
       mentions,
       key,
-      args.content
+      args.content,
+      {
+        sourceTags: mentionSourceTags,
+        authorMachineId: author.machineId,
+        authorWorkspaceId: author.workspace
+      }
     ).catch((err: Error) => {
       logger.debug('Mention notification failed (non-critical)', {
         error: String(err),
@@ -12600,7 +13024,8 @@ async function handleAppend(
         message.id,
         targets,
         key,
-        args.content
+        args.content,
+        { sourceTags: mentionSourceTags }
       ).catch((err: Error) => {
         logger.debug('Structured mention notification failed (non-critical)', {
           error: String(err),
@@ -12639,6 +13064,22 @@ async function handleAppend(
               expectedKeys: targetVerdict.expectedKeys,
             });
             crossPostResults.push({ key: refusedResultKey(targetVerdict), ok: false, error: refusalMsg });
+            continue;
+          }
+        }
+        // #5139 — mêmes règles que l'écriture primaire, par cible : un
+        // cross-post sous alias court ne crée pas (ni ne réécrit) de clé
+        // machine parasite.
+        if (target.type === 'machine') {
+          const targetRefusal = machineKeyRefusal(targetMachineId, machineIdsAdmissibleForKey());
+          if (targetRefusal) {
+            const refusalMsg = machineKeyRefusalMessage(targetRefusal);
+            logger.warn('[#5139] cross-post refusé — clé de machine non canonique', {
+              form: targetRefusal.form,
+              rawMachineId: targetRefusal.rawMachineId,
+              refusedKey: targetRefusal.refusedKey,
+            });
+            crossPostResults.push({ key: machineKeyRefusalResultKey(targetRefusal), ok: false, error: refusalMsg });
             continue;
           }
         }
@@ -12804,6 +13245,17 @@ async function handleAppend(
   // the messages are still visible), but the silent-success shape is gone.
   const summaryFailed = condenseDiagnostics.some(d => d.outcome === 'fallback-truncated');
 
+  // #5884 — PG-primaire armé et PostgreSQL a REFUSÉ l'écriture : le message
+  // n'est que sur le Drive (les lecteurs PG ne le lisent pas). Plus un succès
+  // plat : avis autonome + suffixe, avec les ids pour renvoyer à l'identique.
+  const pgRefusedIds = newMessages.map(m => m.id).join(', ');
+  const pgRefusedMessage = writeVerify.pgWriteRefused
+    ? ` — ⚠️ [PG-REFUS #5884] PostgreSQL a refusé l'écriture (${writeVerify.pgWriteRefused}) : ce message est gardé sur le Drive seulement — les lecteurs PostgreSQL ne le voient pas, le destinataire ne peut pas le lire. Renvoyer avec le même messageId : ${pgRefusedIds} (renvoi idempotent, aucun doublon).`
+    : '';
+  const pgRefusedWarning = writeVerify.pgWriteRefused
+    ? `⚠️ [PG-REFUS #5884] PostgreSQL a refusé l'écriture (${writeVerify.pgWriteRefused}) — le message est gardé sur le Drive seulement : les lecteurs PostgreSQL ne le voient pas, le destinataire ne peut pas le lire. Renvoyer avec le même messageId : ${pgRefusedIds}.`
+    : undefined;
+
   return {
     success: true,
     action: 'append',
@@ -12812,6 +13264,8 @@ async function handleAppend(
     request: requestEcho,
     // ms#1339 — dérivation d'auteur visible dans l'ack (undefined si `author` fourni).
     authorResolution,
+    // #5232 — le geste de résolution d'un espace d'auteur chemin (absent sinon).
+    ...(authorWorkspace.resolved ? { authorWorkspaceResolution: authorWorkspace.resolved } : {}),
     sizes: buildSizes(finalDashboard),
     messageCount: finalDashboard.intercom.messages.length,
     condensed,
@@ -12892,13 +13346,16 @@ async function handleAppend(
       futureTitleAdvisory,
       // #5016 (d) — [REPAIRED] sans portée lisible (avis non bloquant).
       repairedScopeAdvisory,
+      // #5884 — PostgreSQL a refusé l'écriture (PG-primaire armé), le message
+      // est gardé sur le Drive seulement : avis autonome, jamais un succès plat.
+      pgRefusedWarning,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
     // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
     ...(askUserMandate ? { askUserMandate } : {}),
     // #4286 — le miroir différé est un état, pas une panne : l'appelant doit
     // savoir que le fichier suit derrière (il ne peut pas en déduire l'inverse
     // d'un simple succès).
-    writeVerification: (writeVerify.forkSuspected || writeVerify.gdriveDegraded || writeVerify.gdriveDeferred || writeVerify.gdriveSkipped) ? writeVerify : undefined,
+    writeVerification: (writeVerify.forkSuspected || writeVerify.gdriveDegraded || writeVerify.gdriveDeferred || writeVerify.gdriveSkipped || writeVerify.pgWriteRefused) ? writeVerify : undefined,
     durationBreakdown: {
       totalMs,
       preemptiveCondenseMs,
@@ -12906,7 +13363,7 @@ async function handleAppend(
       writeMs,
       ...(Object.keys(writeStages).length > 0 ? { writeBreakdown: writeStages } : {})
     },
-    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}${futureTitleAdvisory ? ` — ${futureTitleAdvisory}` : ''}${repairedScopeAdvisory ? ` — ${repairedScopeAdvisory}` : ''}`
+    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${pgRefusedMessage}${writeVerify.gdriveDegraded ?` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}${futureTitleAdvisory ? ` — ${futureTitleAdvisory}` : ''}${repairedScopeAdvisory ? ` — ${repairedScopeAdvisory}` : ''}`
   };
 }
 

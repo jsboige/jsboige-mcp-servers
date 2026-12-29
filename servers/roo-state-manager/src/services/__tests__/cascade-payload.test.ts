@@ -750,4 +750,41 @@ describe('cascade payload #1957 — parité masquage / refus des 44 formes mesur
             expect(refused(text), `refus — ${label}`).toBe(false);
         }
     });
+
+    test('#5700 — quoted JSON secret names masked by the publication layer are refused here too', () => {
+        const forms = [
+            '{"api_key": "abcd1234efgh"}',
+            '{"api_key":"abcd1234efgh"}',
+            "{'api_key': 'abcd1234efgh'}",
+            '{\\"api_key\\": \\"abcd1234efgh\\"}',
+        ];
+        for (const text of forms) {
+            expect(masked(text), `masquage — ${text}`).toBe(true);
+            expect(refused(text), `refus — ${text}`).toBe(true);
+        }
+    });
+
+    test('#5700 — la valeur ENTIÈRE est refusée, whatever it holds (rows of the review)', () => {
+        const forms = [
+            '{"api_key": "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}',
+            '{"token": "123456789:AAFakeFakeFakeFakeFake"}',
+            '{"password": "p@ssw0rd-1234"}',
+            '{"password": "abcd1234!efgh"}',
+            '{"private_key": "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA\\n-----END-----"}',
+            '{\\"password\\": \\"p@ss\\\\\\"w0rd-1234\\"}',
+        ];
+        for (const text of forms) {
+            expect(masked(text), `masquage — ${text}`).toBe(true);
+            expect(refused(text), `refus — ${text}`).toBe(true);
+        }
+    });
+
+    test('#5700 — a URL path is not a secret; a URL that carries a password still is', () => {
+        const path = '{"url": "docs/harness/readme.md"}';
+        expect(masked(path), 'masquage — un chemin d\'URL').toBe(false);
+        expect(refused(path), 'refus — un chemin d\'URL').toBe(false);
+        const creds = '{"url": "https://user:invented-pass@host/db"}';
+        expect(masked(creds), 'masquage — des identifiants dans une URL').toBe(true);
+        expect(refused(creds), 'refus — des identifiants dans une URL').toBe(true);
+    });
 });

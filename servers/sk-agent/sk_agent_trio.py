@@ -14,12 +14,17 @@ synthesis" core for the sk-agent server:
    to the model); the character ceiling is enforced here: a synthesis longer
    than ``max_chars`` is refused with a typed ``synthesis_over_cap`` error,
    never truncated. This module implements no vote at all, and the synthesis
-   prompt forbids deciding by majority vote alone.
+   prompt forbids deciding by majority vote alone. ``panel_max_tokens``
+   (optional) caps each writer and critique call through the same request
+   field; unset, those calls run under the agent's own output cap.
 4. Complete traces: every call record carries the FULL text (responses,
    critiques, and a synthesis that was answered -- no excerpt, no slicing),
    the sha256 of the task and of the corpus, the model asked (``model_used``),
    the model that served (``served_model`` -- only when the envelope carried
    it, never inferred), usage, timing and the remaining envelope metadata.
+   A call that ends on an error envelope keeps that envelope's metadata
+   as well (model asked, usage): an empty answer at the output cap is
+   readable from the trace.
 5. Explicit typed errors: an agent that raises, returns an error envelope, an
    empty answer or overruns the call timeout becomes a ``TrioError`` payload
    in ``errors`` and in the call's own ``error`` field. When a writer or a
@@ -176,6 +181,9 @@ class TrioAgentError(TrioError):
         self, message: str, *, error_code: str = ERR_AGENT_ERROR, **kwargs: Any
     ) -> None:
         super().__init__(message, error_code=error_code, **kwargs)
+        # The error envelope the agent returned, minus its answer field;
+        # empty when the failure carried no envelope.
+        self.envelope: dict[str, Any] = {}
 
 
 class TrioSynthesisOverCapError(TrioError):
@@ -229,6 +237,8 @@ class TrioConfig:
     bound: SynthesisBound
     corpus: str = ""
     call_timeout_s: float | None = None
+    # Output cap of each writer and critique call; None = the agent's own.
+    panel_max_tokens: int | None = None
 
     @classmethod
     def from_agents(
@@ -240,6 +250,7 @@ class TrioConfig:
         max_chars: int,
         corpus: str = "",
         call_timeout_s: float | None = None,
+        panel_max_tokens: int | None = None,
     ) -> "TrioConfig":
         """Build a config from three writer agent ids (default roles TRIO_ROLES)."""
         if isinstance(writers, (str, bytes)) or not isinstance(writers, Sequence):
@@ -260,6 +271,7 @@ class TrioConfig:
             bound=SynthesisBound(max_tokens=max_tokens, max_chars=max_chars),
             corpus=corpus,
             call_timeout_s=call_timeout_s,
+            panel_max_tokens=panel_max_tokens,
         )
         validate_trio_config(config)
         return config
@@ -328,6 +340,13 @@ def validate_trio_config(config: TrioConfig) -> None:
         raise TrioConfigError(
             f"call_timeout_s must be a positive number or None, got {timeout!r}"
         )
+    panel_cap = config.panel_max_tokens
+    if panel_cap is not None and (
+        isinstance(panel_cap, bool) or not isinstance(panel_cap, int) or panel_cap < 1
+    ):
+        raise TrioConfigError(
+            f"panel_max_tokens must be an integer >= 1 or None, got {panel_cap!r}"
+        )
 
 
 def _validate_task(task: Any) -> None:
@@ -351,7 +370,7 @@ class TrioCallRequest:
     agent_id: str  # sk-agent agent id
     prompt: str  # full prompt, instructions included
     target: str | None = None  # critique: role of the writer being critiqued
-    max_tokens: int | None = None  # synthesis bound only
+    max_tokens: int | None = None  # synthesis bound, or the panel cap when set
 
 
 @dataclass
@@ -388,11 +407,15 @@ def _normalise_reply(raw: Any) -> tuple[str, dict[str, Any]]:
                 for key in ("error_type", "error_code", "detail")
                 if raw.get(key) is not None
             }
-            raise TrioAgentError(
+            failure = TrioAgentError(
                 str(error),
                 error_code=ERR_AGENT_ERROR,
                 detail=detail or None,
             )
+            failure.envelope = {
+                key: value for key, value in raw.items() if key != "response"
+            }
+            raise failure
         response = raw.get("response")
         text = response if isinstance(response, str) else (
             "" if response is None else str(response)
@@ -645,6 +668,7 @@ def _config_record(config: TrioConfig) -> dict[str, Any]:
             "max_chars": config.bound.max_chars,
         },
         "call_timeout_s": config.call_timeout_s,
+        "panel_max_tokens": config.panel_max_tokens,
     }
 
 
@@ -869,6 +893,8 @@ class TrioRunner:
         except TrioError as exc:
             error = _contextualise(exc, request, call_id)
             text = None
+            if not metadata:
+                metadata = dict(getattr(exc, "envelope", None) or {})
         except TimeoutError:
             error = _contextualise(
                 TrioAgentError(
@@ -981,6 +1007,7 @@ class TrioRunner:
                 role=writer.role,
                 agent_id=writer.agent_id,
                 prompt=build_writer_prompt(writer.role, task, config.corpus),
+                max_tokens=config.panel_max_tokens,
             )
             for writer in config.writers
         ]
@@ -1018,6 +1045,7 @@ class TrioRunner:
                             answers[target.role],
                             config.corpus,
                         ),
+                        max_tokens=config.panel_max_tokens,
                     )
                 )
         critique_outcomes = await asyncio.gather(

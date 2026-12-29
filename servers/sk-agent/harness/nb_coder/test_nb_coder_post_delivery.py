@@ -1,5 +1,6 @@
 """Offline post-delivery revision admission and delivery tests."""
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -169,10 +170,51 @@ def test_pr_revision_end_to_end_and_countertests(monkeypatch, tmp_path):
     assert any("PATCH" in cmd for cmd in calls["gh"])
     assert "Original body" in calls["patched_body"]
     assert "Révision après livraison" in calls["patched_body"]
-    assert "1 (code)" in calls["patched_body"]
+    assert "- Cellules opérateur : 1 — indices (base 0) 1 (code)." in calls["patched_body"]
     assert ("checkout", "-B", BRANCH) in calls["git"]
     assert not any("origin/main" in cmd for cmd in calls["git"])
     assert not any(cmd[1:2] == ["repos/owner/repo/pulls"] for cmd in calls["gh"])
+
+
+def test_the_revision_section_names_a_count_and_zero_based_indices(monkeypatch, tmp_path):
+    """Issue #2305: « Cellules opérateur : 0 (markdown), 32 (markdown) » read as a count
+    (« 0 operator cells »). The PR-body section and the delivery comment now say how many
+    cells were revised and that the numbers are 0-based indices."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert ("- Cellules opérateur : 1 — indices (base 0) 1 (code)."
+            in calls["patched_body"])
+    comment = next(a[len("body="):] for cmd in calls["gh"]
+                   if len(cmd) > 1 and cmd[1].endswith("/comments")
+                   for a in cmd if a.startswith("body="))
+    assert "1 cellule(s)" in comment
+    assert "indices (base 0) 1 (code)" in comment
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_a_revision_says_the_kept_conformance_entry_is_stale(monkeypatch, tmp_path, stale):
+    """ms#2304: a kept entry writes nothing, so `with_fresh_conformance` leaves the body as it
+    is; only the revision section can say that the spec moved past the entry."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    trace = Path(args.revise_from)
+    data = json.loads(trace.read_text(encoding="utf-8"))
+    data["create_mode"]["source"] = "Series/New-08-Python.ipynb"
+    trace.write_text(json.dumps(data), encoding="utf-8")
+    entry = "scripts/notebook_tools/rust_conformance.d/new-08.yaml"
+    why = "registry entry stale vs spec (spec modifiée)" if stale else "entry already present"
+    conf = {"todo": False, "file": entry, "why": why, **({"stale_vs_spec": True} if stale else {})}
+    nbci = SimpleNamespace(
+        warm_worktree=lambda path: {},
+        integrate=lambda *a, **kw: {"touched": [], "nav": {}, "readme": {}, "conformance": conf},
+        register_pair=lambda *a, **kw: {"registered": False},
+        find_twin_pair=lambda *a: None, replay_guards=lambda *a: [], red_guards=lambda g: [])
+    monkeypatch.setattr(D, "_load_integrate_module", lambda: nbci)
+    monkeypatch.setattr(D, "delivery_source_drift", lambda *a: ({"drift": "none"}, "base"))
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    line = f"- Entrée de conformité Rust `{entry}` : {why}."
+    assert (line in calls["patched_body"]) is stale
 
 
 # ------------------------------------------------ 20/12, grain #32884 (CoursIA PR #32892)
