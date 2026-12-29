@@ -3520,6 +3520,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
                 t, n = _text(src_cells[i].get("source")), 0
                 if i != footer:
                     t, n = strip_coord_refs(t)
+                elif rust:              # its conventions refuse the footer note (6f3abaf8, 29/12)
+                    t = "\n".join(ln for ln in t.split("\n") if not PROVENANCE_RE.search(ln))
                 stripped += n
                 if t.strip():
                     parts.append(f"<cellule {i} — prose à recopier>\n{t[:2500]}")
@@ -3536,8 +3538,10 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
             if stripped:
                 prose += (f"({stripped} ligne(s) du jumeau portant une référence de "
                           "coordination — Epic, lane, « voir #N » — ont été retirées de cette "
-                          "prose : ne les rétablis pas. La provenance ne vit qu'en note de pied "
-                          "de la dernière cellule, sous la forme `> Carnet issu de l'EPIC #N.`)\n")
+                          "prose : ne les rétablis pas."
+                          + (")\n" if rust else
+                             " La provenance ne vit qu'en note de pied de la dernière cellule, "
+                             "sous la forme `> Carnet issu de l'EPIC #N.`)\n"))
         if cparts:
             comments = ("\n\nCOMMENTAIRES DE LECTURE DU JUMEAU — pour les cellules de CODE de "
                         "cette tranche : reporte chacun d'eux, dans le même ordre et au même "
@@ -6101,7 +6105,7 @@ def apply_repairs(nb_path: Path, payload: dict, allow_markdown: bool = False,
     return rep
 
 
-def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
+def md_repair_prompt(failing: list[dict], conventions: str = "", rust: bool = False) -> str:
     """One PROSE repair round for markdown cells carrying foreign-script corruption
     (17/11 #27104: Cyrillic/CJK hallucinated inside regenerated French prose — the
     gate catches the script class; the twin's own prose is the authority, so the
@@ -6130,9 +6134,10 @@ def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
         "prose française (réécris la cellule en recopiant la prose du jumeau Python fournie, "
         "en n'adaptant QUE les termes propres au code), et/ou une référence de coordination "
         "(Epic, lane, « voir #N ») ou une remarque sur les fichiers que tu as reçus (« arbre "
-        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas — seule exception, la note "
-        "de pied de la DERNIÈRE cellule sous la forme exacte `> Carnet issu de l'EPIC #N.`. "
-        "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
+        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas"
+        + (". " if rust else " — seule exception, la note de pied de la DERNIÈRE cellule sous la "
+           "forme exacte `> Carnet issu de l'EPIC #N.`. ")
+        + "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
         + "\n\n".join(blocks)
         + (f"\n\nConventions de livraison (imposées) :\n{conventions}\n" if conventions else "")
         + "\nRends UNIQUEMENT un bloc ```json :\n"
@@ -6194,7 +6199,9 @@ async def repair_markdown_defects(sk, args, rec: dict, scratch: Path, src_cells:
     if not detail_md:
         return conv
     env = await sk_call_retry(sk, args, rec, "2.6-mdrepair",
-                              md_repair_prompt(detail_md, conventions), conv)
+                              md_repair_prompt(detail_md, conventions, rust=_norm_rel(
+                                  getattr(args, "notebook", None) or "").endswith("-Rust.ipynb")),
+                              conv)
     conv = env.get("conversation_id") or conv
     part, env = await parse_or_repair(sk, args, rec, "2.6-mdrepair", env, conv)
     entry = {"asked": len(detail_md),
@@ -8465,6 +8472,8 @@ LINK_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
 PROSE_COUNT_ROW_RE = re.compile(r"^\s+(\S.*?)\s{2}\((\d+)\)\s{2}(.*)$")
 REPO_GUARD_TIMEOUT_S = 180
 REPO_GUARD_FINDINGS_MAX = 12
+READING_FINDINGS_MAX = 24       # one local touch each, handed over together
+READING_SAME_MAX = 3            # seven labels under one title are one defect
 
 
 def dead_link_hits(built_cells: list, repo: Path, rel: str) -> list[dict]:
@@ -9443,6 +9452,7 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         if conf is not None:
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
+            gates.append(rust_reading_gate(src_nb, built_nb))
             gates.extend(rust_figures_gates(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb"):
         # 27/12 (CoursIA lot 29, #35034): the 14 gates and the CI had passed a merged
@@ -9540,14 +9550,7 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
     try:
         mod = _rust_hygiene()
-        # `twin-literal` stays advisory: its matches include legitimate budgets and
-        # arithmetic constants. `copied-result` and `aimed-result` (29/12, CoursIA#35258)
-        # read nothing on the 432 Rust ports merged that day, and both ports that passed
-        # the twin's training scores off as their own.
-        blocking = mod.read_findings(src_nb, built_nb,
-                                     rules={"python-banner", "failing-macro",
-                                            "copied-result", "aimed-result",
-                                            "library-log", "fake-video"})
+        blocking = mod.read_findings(src_nb, built_nb, rules=mod.BLOCKING_RULES)
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -9555,6 +9558,27 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in blocking})[:10],
                        "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+def rust_reading_gate(src_nb: Path, built_nb: Path) -> dict:
+    """The defects of a Rust port a program reads but does not decide on (`READING_RULES`):
+    never a delivery blocker. The reviser receives them with the findings of a round it pays
+    anyway (`reading_findings`), the PR body publishes what remains.
+
+    29/12, on the 21 ports built in thirty hours: 10 spoke of their own conformance check, 6
+    carried a ticket in their first cells, 5 had lost a paragraph of the source. The rules had
+    read all of it at the first build and nobody was told: the verifier found them again, a
+    few at a time, and each batch was paid a round."""
+    try:
+        mod = _rust_hygiene()
+        found = mod.read_findings(src_nb, built_nb, rules=mod.READING_RULES)
+    except Exception as e:
+        return {"gate": "rust-reading", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "rust-reading", "ok": True,
+            "detail": {"measured": True, "advisory": True, "total": len(found),
+                       "cells": sorted({f["cell"] for f in found})[:10],
+                       "findings": found[:READING_FINDINGS_MAX]}}
 
 
 # The C# parity talk is CONSULTATIVE in this first version: the C# ports are frozen
@@ -12611,6 +12635,8 @@ def gate_repair_findings(rec: dict) -> list[dict]:
     cell's complete outputs on both sides -- the texts themselves stay in the gate's
     record (`detail.full`), never in a persisted finding."""
     out: list[dict] = []
+    rust_port = any(g.get("gate") == "rust-hygiene" for g in rec.get("gates") or []
+                    if isinstance(g, dict))
     for g in rec.get("gates") or []:
         if g.get("ok") or g.get("gate") in _GATE_NON_REPAIRABLE:
             continue
@@ -12645,6 +12671,8 @@ def gate_repair_findings(rec: dict) -> list[dict]:
         if hits:
             # one finding per offending cell, WITH the offending excerpt (#28104/#27742)
             fix = _GATE_FIX_TEXT[g["gate"]]
+            if g["gate"] == "coord-refs" and rust_port:
+                fix = fix.split(" Seule exception :", 1)[0]
             for h in hits:
                 if isinstance(h, dict):
                     out.append({"cell": h.get("cell"), "severity": "major",
@@ -12662,6 +12690,30 @@ def gate_repair_findings(rec: dict) -> list[dict]:
                     "detail": f"porte {g.get('gate')} en échec — "
                               f"{_GATE_FIX_TEXT.get(g.get('gate'), 'corrige la cellule pour satisfaire la porte')}"
                               f" ; détail porte : {detail}"})
+    return out
+
+
+def reading_findings(rec: dict) -> list[dict]:
+    """What the gates of a Rust port read without blocking, shaped for the reviser: the findings
+    of `rust-reading` and the reserves of the figure and lesson gates, recorded until 29/12 where
+    no one looked. `minor`: they neither keep a round open nor trigger a drain call. The
+    verifier never sees them as its own."""
+    out: list[dict] = []
+    seen: dict = {}
+    for g in rec.get("gates") or []:
+        detail = g.get("detail") if isinstance(g, dict) else None
+        if not isinstance(detail, dict):
+            continue
+        found = (detail.get("findings") if g.get("gate") == "rust-reading"
+                 else detail.get("reserves")) or []
+        for f in found:
+            if not isinstance(f, dict):
+                continue
+            key = (f.get("cell"), f.get("rule"))
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] <= READING_SAME_MAX:
+                out.append({"cell": f.get("cell"), "severity": "minor",
+                            "detail": f"relevé automatique ({f.get('rule')}) — {f.get('text')}"})
     return out
 
 
@@ -12991,6 +13043,9 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         if not findings:
             entry["result"] = "no-findings"          # nothing actionable: the reject stands
             break
+        reading = reading_findings(rec)
+        if reading:
+            entry["reading_in"] = len(reading)
         backup = built_path.with_name(f"{built_path.stem}.r{rnd}{built_path.suffix}")
         shutil.copy2(built_path, backup)
         entry["draft_backup"] = str(backup)
@@ -13033,7 +13088,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                              max_tokens=answer_cap,
                                              timeout_defers=True)
 
-            part, env = await ask(findings, f"6-revise+{rnd}")
+            part, env = await ask(findings + reading, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
             depth = max(0, int(getattr(args, "revise_bisect_depth", REVISE_BISECT_DEPTH)
                                or 0))
