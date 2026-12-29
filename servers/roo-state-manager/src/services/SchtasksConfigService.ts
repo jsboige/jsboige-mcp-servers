@@ -267,6 +267,50 @@ try {
  */
 const DEFAULT_FILTER_PATTERNS = ['Claude-*', 'Roo-*', 'RooSync-*'];
 
+/**
+ * The script the collect pass runs on the machine. Written to a temp file for
+ * PowerShellExecutor; uses the native PowerShell -like operator for glob
+ * matching (no regex injection).
+ *
+ * #5326 — the filter used to read `($t = $_; $filterPatterns | ...)`: a
+ * statement list inside parentheses, which is not an expression. PowerShell
+ * refuses to PARSE it (Windows PowerShell 5.1 and 7 alike), so collect() always
+ * threw, the inventory file was never written and no package could carry
+ * `schtasks/schtasks-inventory.json`. `$t` is now assigned as its own
+ * statement inside the script block.
+ *
+ * Exported for the parse guard in SchtasksConfigService.collect-script.test.ts.
+ */
+export function buildCollectScript(patterns: string[]): string {
+  return `
+$ErrorActionPreference = 'Stop'
+$filterPatterns = @(${patterns.map(p => `'${p}'`).join(', ')})
+
+$allTasks = Get-ScheduledTask | Where-Object {
+    $t = $_
+    $_.TaskPath -notlike '\\Microsoft\\*' -and
+    (@($filterPatterns | Where-Object { $t.TaskName -like $_ }).Count -gt 0)
+}
+
+$results = @()
+foreach ($task in $allTasks) {
+    $action = $task.Actions | Select-Object -First 1
+    $taskInfo = [ordered]@{
+        taskName = $task.TaskName
+        taskPath = $task.TaskPath
+        execute = if ($action) { $action.Execute } else { '' }
+        arguments = if ($action) { $action.Arguments } else { '' }
+        workingDirectory = if ($action) { $action.WorkingDirectory } else { '' }
+        state = $task.State.ToString()
+        description = $task.Description
+    }
+    $results += $taskInfo
+}
+
+if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json -Depth 5 -Compress }
+`;
+}
+
 export class SchtasksConfigService {
   private logger: Logger;
   private executor: PowerShellExecutor;
@@ -296,34 +340,7 @@ export class SchtasksConfigService {
     const patterns = filterPatterns ?? DEFAULT_FILTER_PATTERNS;
     this.logger.info('Collecting scheduled tasks', { patterns });
 
-    // Write inline script to temp file for PowerShellExecutor
-    // Uses native PowerShell -like operator for safe glob matching (no regex injection)
-    const scriptContent = `
-$ErrorActionPreference = 'Stop'
-$filterPatterns = @(${patterns.map(p => `'${p}'`).join(', ')})
-
-$allTasks = Get-ScheduledTask | Where-Object {
-    $_.TaskPath -notlike '\\Microsoft\\*' -and
-    ($t = $_; $filterPatterns | Where-Object { $t.TaskName -like $_ }).Count -gt 0
-}
-
-$results = @()
-foreach ($task in $allTasks) {
-    $action = $task.Actions | Select-Object -First 1
-    $taskInfo = [ordered]@{
-        taskName = $task.TaskName
-        taskPath = $task.TaskPath
-        execute = if ($action) { $action.Execute } else { '' }
-        arguments = if ($action) { $action.Arguments } else { '' }
-        workingDirectory = if ($action) { $action.WorkingDirectory } else { '' }
-        state = $task.State.ToString()
-        description = $task.Description
-    }
-    $results += $taskInfo
-}
-
-if ($results.Count -eq 0) { Write-Output '[]' } else { $results | ConvertTo-Json -Depth 5 -Compress }
-`;
+    const scriptContent = buildCollectScript(patterns);
 
     // #2406 P1-a — mkdtempSync, pas Date.now() : un horodatage ms n'est pas
     // unique sous concurrence (deux workers de test — ou deux process RSM sur
