@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs } from '../dashboard.js';
+import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs, dashboardReadBackoffMs } from '../dashboard.js';
 import { resolveMentionTarget } from '@/utils/dashboard-helpers';
 import { resetChatOpenAIClient } from '@/services/openai';
 
@@ -53,6 +53,9 @@ describe('roosync_dashboard', () => {
     // for real at 2 s + 4 s per condensation (57 s across this file). A few ms
     // keeps the retry path exercised without the wall-clock wait.
     process.env.LLM_INITIAL_BACKOFF_MS = '5';
+    // #5894 — same for the dashboard read backoff (500 ms + 1500 ms per faulted
+    // read ladder): the ladder is still walked, the wait is not paid.
+    process.env.DASHBOARD_READ_BACKOFF_MS = '5,5';
     tmpDir = await mkdtemp(testTmpBase);
     process.env.ROOSYNC_SHARED_PATH = tmpDir;
     process.env.ROOSYNC_MACHINE_ID = 'test-machine';
@@ -84,6 +87,7 @@ describe('roosync_dashboard', () => {
     delete process.env.ROOSYNC_WORKSPACE_ID;
     delete process.env.ROOSYNC_TRUSTED_CALLER_IDS; // #4135
     delete process.env.LLM_INITIAL_BACKOFF_MS;
+    delete process.env.DASHBOARD_READ_BACKOFF_MS; // #5894
   });
 
   // === Test 1: Création dashboard global ===
@@ -1082,6 +1086,22 @@ describe('roosync_dashboard', () => {
         expect(requested).toEqual([2000, 4000]);
       } finally {
         spy.mockRestore();
+      }
+    });
+  });
+
+  describe('Dashboard read backoff (#5894)', () => {
+    it('defaults to [500, 1500] when unset and honours a per-call override', () => {
+      // Unset first: the suite runs on 5 ms (beforeEach) and a seat .env must not mask the default.
+      delete process.env.DASHBOARD_READ_BACKOFF_MS;
+      expect(dashboardReadBackoffMs()).toEqual([500, 1500]);
+      process.env.DASHBOARD_READ_BACKOFF_MS = '5,5';
+      expect(dashboardReadBackoffMs()).toEqual([5, 5]);
+      // A wrong count, zero, negative or garbage value keeps the default: a typo
+      // can neither remove a pause nor shift the ladder.
+      for (const bad of ['5', '5,5,5', 'abc,5', '0,5', '-1,5', ',5', '5,']) {
+        process.env.DASHBOARD_READ_BACKOFF_MS = bad;
+        expect(dashboardReadBackoffMs(), `input "${bad}"`).toEqual([500, 1500]);
       }
     });
   });
@@ -2525,8 +2545,10 @@ describe('computeKeepCount (#2598 byte-budgeted keep window)', () => {
 });
 
 // #3205 résiduel — lectures transitoires du fichier dashboard GDrive partagé
-// (course write→rename entre machines, hydratation DriveFS). Le backoff réel
-// (500/1500 ms) s'applique : ces tests ajoutent ~4 s à la suite.
+// (course write→rename entre machines, hydratation DriveFS). L'échelle de retry
+// est toujours parcourue ; l'attente n'est plus payée : ce describe règle
+// DASHBOARD_READ_BACKOFF_MS=5,5 (#5894) — le défaut de production (500/1500 ms)
+// est épinglé par le test « sans variable » ci-dessous.
 describe('#3205 résiduel — retry borné readDashboardFromGdrive', () => {
   let dashReadCalls: number;
 
@@ -2561,6 +2583,9 @@ describe('#3205 résiduel — retry borné readDashboardFromGdrive', () => {
     process.env.ROOSYNC_SHARED_PATH = envTmpDir;
     process.env.ROOSYNC_MACHINE_ID = 'test-machine';
     process.env.ROOSYNC_WORKSPACE_ID = 'test-workspace';
+    // #5894 — même réglage que le describe voisin (ici non hérité) : 3 tentatives
+    // conservées, les deux pauses de 500 + 1500 ms ramenées à 5 ms.
+    process.env.DASHBOARD_READ_BACKOFF_MS = '5,5';
   });
 
   afterEach(async () => {
@@ -2572,6 +2597,40 @@ describe('#3205 résiduel — retry borné readDashboardFromGdrive', () => {
     delete process.env.ROOSYNC_SHARED_PATH;
     delete process.env.ROOSYNC_MACHINE_ID;
     delete process.env.ROOSYNC_WORKSPACE_ID;
+    delete process.env.DASHBOARD_READ_BACKOFF_MS; // #5894
+  });
+
+  it('#5894 : sans variable, la relecture demande 500 ms puis 1500 ms (3 tentatives)', async () => {
+    // Preuve du défaut de production, à l'endroit où il sert : la boucle de
+    // relecture elle-même. Les délais sont enregistrés, pas attendus — la preuve
+    // ne doit pas coûter les 2 s qu'elle épingle.
+    delete process.env.DASHBOARD_READ_BACKOFF_MS;
+    await roosyncDashboard({ action: 'write', type: 'global', content: '# Seed 5894' });
+
+    installReadFileHandler(async (p, n, realRead) => {
+      if (n <= 2) throw ebusy();
+      return (await realRead(p, 'utf8')) as string;
+    });
+
+    const realSetTimeout = globalThis.setTimeout;
+    const requested: number[] = [];
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      if (ms === 500 || ms === 1500) {
+        requested.push(ms);
+        return realSetTimeout(fn, 0);
+      }
+      return realSetTimeout(fn, ms);
+    }) as unknown as typeof globalThis.setTimeout);
+    try {
+      const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+
+      expect(result.success).toBe(true);
+      expect(result.data?.status?.markdown).toBe('# Seed 5894');
+      expect(dashReadCalls).toBe(3); // 2 échecs absorbés + 1 succès — le nombre de tentatives n'a pas bougé
+      expect(requested).toEqual([500, 1500]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('absorbe une erreur transitoire : EBUSY × 2 puis succès au 3e essai', async () => {

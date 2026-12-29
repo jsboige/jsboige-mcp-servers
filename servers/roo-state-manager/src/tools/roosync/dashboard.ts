@@ -4320,7 +4320,19 @@ export async function readMachineIntercomMessages(machineId: string): Promise<In
 // entre machines + hydratation DriveFS) — mesuré 15→22/08 : échec puis succès au
 // 2e/3e appel à 1-3 s d'intervalle. Backoff calé sur cette fenêtre observée.
 const DASHBOARD_READ_MAX_ATTEMPTS = 3;
-const DASHBOARD_READ_BACKOFF_MS = [500, 1500];
+const DASHBOARD_READ_BACKOFF_MS: readonly number[] = [500, 1500];
+// #5894 — Read per call (not at module load), like llmInitialBackoffMs (#5886):
+// a test suite shortens the REAL wait without touching the production default.
+// The variable holds one delay per retry pause, comma separated (`5,5`);
+// anything else (absent, wrong count, zero, negative, garbage) keeps the default.
+export function dashboardReadBackoffMs(): readonly number[] {
+  const raw = process.env.DASHBOARD_READ_BACKOFF_MS;
+  if (!raw) return DASHBOARD_READ_BACKOFF_MS;
+  const parts = raw.split(',').map(part => Number(part.trim()));
+  if (parts.length !== DASHBOARD_READ_MAX_ATTEMPTS - 1) return DASHBOARD_READ_BACKOFF_MS;
+  if (!parts.every(ms => Number.isFinite(ms) && ms > 0)) return DASHBOARD_READ_BACKOFF_MS;
+  return parts;
+}
 
 /**
  * Lit un dashboard depuis le stockage Markdown GDrive. Retourne null si inexistant.
@@ -4363,7 +4375,7 @@ async function readDashboardFromGdrive(key: string): Promise<Dashboard | null> {
           error: error instanceof Error ? error.message : String(error)
         });
         if (attempt < DASHBOARD_READ_MAX_ATTEMPTS) {
-          await new Promise(resolve => setTimeout(resolve, DASHBOARD_READ_BACKOFF_MS[attempt - 1]));
+          await new Promise(resolve => setTimeout(resolve, dashboardReadBackoffMs()[attempt - 1]));
         }
       }
     }
