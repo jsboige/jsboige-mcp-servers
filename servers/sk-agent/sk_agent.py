@@ -49,6 +49,7 @@ import ast
 import base64
 import faulthandler
 import functools
+import gc
 import html
 import json
 import logging
@@ -61,6 +62,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -1370,6 +1372,56 @@ async def resolve_attachment(source: str) -> tuple[str, str]:
     data, media_type = _resize_image_if_needed(data, media_type)
     b64 = base64.b64encode(data).decode("ascii")
     return b64, media_type
+
+
+#: A document attachment given as an http(s) URL is fetched into a temporary
+#: file before extraction (#5928): bounded time and size, original extension
+#: kept so extract_document_pages routes on the same suffix as a local file.
+DOCUMENT_DOWNLOAD_TIMEOUT_S = 60.0
+DOCUMENT_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024
+
+
+@asynccontextmanager
+async def _local_document_source(source: str):
+    """Yield a local path for a document, downloading http(s) URLs first.
+
+    Local paths are yielded unchanged. A URL is streamed into a temporary
+    directory (extension preserved) and the directory is removed on exit,
+    whether extraction succeeded or failed.
+    """
+    if not source.startswith(("http://", "https://")):
+        yield source
+        return
+
+    from urllib.parse import urlparse
+
+    suffix = Path(urlparse(source).path).suffix.lower()
+    tmp_dir = tempfile.mkdtemp(prefix="skdoc_")
+    tmp_path = os.path.join(tmp_dir, f"document{suffix}")
+    try:
+        async with httpx.AsyncClient(
+            timeout=DOCUMENT_DOWNLOAD_TIMEOUT_S, follow_redirects=True
+        ) as client:
+            async with client.stream("GET", source) as resp:
+                resp.raise_for_status()
+                size = 0
+                with open(tmp_path, "wb") as fh:
+                    async for chunk in resp.aiter_bytes():
+                        size += len(chunk)
+                        if size > DOCUMENT_DOWNLOAD_MAX_BYTES:
+                            raise ValueError(
+                                f"Document at {source} exceeds the "
+                                f"{DOCUMENT_DOWNLOAD_MAX_BYTES // (1024 * 1024)} MB download limit"
+                            )
+                        fh.write(chunk)
+        yield tmp_path
+    finally:
+        # On Windows a PyMuPDF failure on a corrupt file leaves the handle
+        # open through a reference cycle in the library, until garbage
+        # collection runs: collect first so the temporary copy is really gone
+        # after a failed extraction.
+        gc.collect()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -4514,16 +4566,29 @@ class SKAgentManager:
                 start=page_range.get("start", 1), end=page_range.get("end")
             )
 
+        # A document given as an http(s) URL is downloaded to a temporary file
+        # (removed on exit) before extraction (#5928). Both errors are captured
+        # as strings inside the context body: the exception object must be out
+        # of scope before the context exits, otherwise on Windows a PyMuPDF
+        # failure keeps the temporary file locked.
+        error_message: str | None = None
+        pages = []
         try:
-            pages = extract_document_pages(
-                document_source,
-                mode=mode,
-                max_pages=max_pages,
-                page_range=range_obj,
-                context_window=context_window,
-            )
+            async with _local_document_source(document_source) as local_document:
+                try:
+                    pages = extract_document_pages(
+                        local_document,
+                        mode=mode,
+                        max_pages=max_pages,
+                        page_range=range_obj,
+                        context_window=context_window,
+                    )
+                except Exception as e:
+                    error_message = f"Failed to extract document pages: {e}"
         except Exception as e:
-            return {"error": f"Failed to extract document pages: {e}"}
+            error_message = f"Failed to download document: {e}"
+        if error_message is not None:
+            return {"error": error_message}
 
         if not pages:
             return {"error": "No pages could be extracted from document"}
