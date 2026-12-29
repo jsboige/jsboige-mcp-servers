@@ -84,6 +84,87 @@ export async function listWsWriterPopulationPaths(workspaceRoot: string): Promis
 	return paths;
 }
 
+/**
+ * The files of the workspace's DEFAULT branch, read from the remote-tracking
+ * ref — `origin/<default>`.
+ *
+ * #5885: a file absent from the disk may be absent only from the CHECKED-OUT
+ * branch (a switch, a worktree, a sparse checkout). The default branch is the
+ * one that says whether the file still exists in the project at all. The
+ * orphan GC purges a file only when it is absent from the disk AND from here.
+ *
+ * `null` = the default branch cannot be established (no remote, no fetched
+ * ref, git unavailable). It is NOT "an empty branch": a branch that cannot be
+ * read proves nothing, so the caller keeps every file it cannot refute.
+ */
+export async function listDefaultBranchPaths(workspaceRoot: string): Promise<DefaultBranchFiles | null> {
+	const git = (args: string[]) => new Promise<string>((resolveOut, reject) => {
+		execFile(
+			'git',
+			['-C', workspaceRoot, ...args],
+			{ maxBuffer: 64 * 1024 * 1024, timeout: 20_000, windowsHide: true },
+			(err, stdout) => (err ? reject(err) : resolveOut(String(stdout))),
+		);
+	});
+	const candidates: string[] = [];
+	try {
+		// `origin/HEAD` is the remote's own answer — the ref it points at is the
+		// default branch. When it is not set (a clone without it), the usual
+		// names are tried below.
+		const head = (await git(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])).trim();
+		if (head) candidates.push(head.replace(/^refs\/remotes\//, 'origin/'));
+	} catch {
+		// no origin/HEAD — the fallbacks below answer or none does
+	}
+	for (const ref of ['origin/main', 'origin/master', 'origin/develop']) {
+		if (!candidates.includes(ref)) candidates.push(ref);
+	}
+	for (const ref of candidates) {
+		try {
+			await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+		} catch {
+			continue; // the ref does not exist here
+		}
+		try {
+			// `ls-tree -r` (with the modes, not `--name-only`): a gitlink is a
+			// `160000 commit` entry, and its FILES are not in this tree at all —
+			// they live in the submodule's own repository. The paths under a
+			// gitlink are therefore not "absent from the default branch": they
+			// are simply not answerable here.
+			const out = await git(['ls-tree', '-r', ref]);
+			const paths = new Set<string>();
+			const gitlinks = new Set<string>();
+			for (const line of out.split('\n')) {
+				const tab = line.indexOf('\t');
+				if (tab < 0) continue;
+				const meta = line.slice(0, tab).split(/\s+/);
+				const path = line.slice(tab + 1).trim();
+				if (!path) continue;
+				if (meta[0] === '160000') gitlinks.add(path);
+				else paths.add(path);
+			}
+			return { ref, paths, gitlinks };
+		} catch {
+			// the tree cannot be read — try the next candidate
+		}
+	}
+	return null;
+}
+
+/** The default branch of a workspace: its ref and the paths it holds. */
+export interface DefaultBranchFiles {
+	/** The remote-tracking ref the files were read from (`origin/main`). */
+	ref: string;
+	/** The paths of that tree, forward-slash, workspace-relative. */
+	paths: Set<string>;
+	/**
+	 * The gitlinks of that tree (the submodule paths, `160000 commit`). The
+	 * files UNDER a gitlink are not in this tree: they belong to the
+	 * submodule's own repository, so their absence here proves nothing.
+	 */
+	gitlinks: Set<string>;
+}
+
 /** The `origin` URL of a workspace, or null when there is none (not a repo, no remote). */
 export function readOriginUrl(workspaceRoot: string): Promise<string | null> {
 	return new Promise((resolveOut) => {

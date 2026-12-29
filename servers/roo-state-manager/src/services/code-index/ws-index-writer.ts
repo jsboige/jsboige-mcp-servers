@@ -85,6 +85,13 @@ import {
 } from './zoo-parity.js';
 import { classifyZooPath } from './zoo-eligibility.js';
 import { listWsWriterPopulationPaths } from './git-visible.js';
+import {
+	isOrphanGcEnabled,
+	orphanGcMaxFiles,
+	orphanGcMaxShare,
+	planOrphanContentPurge,
+	type OrphanGcPlan,
+} from './orphan-gc.js';
 import { getWorkspaceCollectionName, parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 import {
 	isWsWriterCodeIndexingEnabled,
@@ -588,6 +595,19 @@ export interface WsIndexWriterReport {
 	/** Whether Zoo's code population was part of this run (#4819 switch, default on). */
 	code_indexing_enabled: boolean;	files_failed: { path: string; error: string }[];
 	files_removed: number;
+	/**
+	 * #5885 — content files the writer never indexed (no cache point), absent
+	 * from the disk AND from the default branch. A dry run reports them as a
+	 * forecast; a write pass purges them only with the kill-switch on.
+	 * Absent when the run had nothing to scan (a collection it creates itself).
+	 */
+	orphan_files_detected?: number;
+	/** #5885 — how many orphan files this run actually purged (0 in a dry run). */
+	orphan_files_purged?: number;
+	/** #5885 — a sample of the orphan paths: what the forecast is made of. */
+	orphan_purge_sample?: string[];
+	/** #5885 — `planned` / `refused` / `unavailable` (see orphan-gc.ts). */
+	orphan_gc_status?: OrphanGcPlan['status'];
 	points_deleted: number;
 	points_written: number;
 	chunks_embedded: number;
@@ -1223,6 +1243,40 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		if (!existsSync(join(deps.workspaceRoot, cp.filePath))) removed.push(cp.filePath);
 	}
 
+	// 7b. ORPHAN content GC (#5885) — the files the writer never indexed.
+	//
+	// The managed GC above only reaches the files this writer holds a cache
+	// point for. The corpus Zoo left behind has content points and no cache
+	// point (1 052 dead files on CoursIA, 27/12), and since Zoo was stopped on
+	// the fleet nobody purges them any more. This step PLANS: which of those
+	// files are provably gone — absent from the disk AND from the default
+	// branch. A file missing only from the checked-out branch is kept.
+	//
+	// The plan is read-only and is computed in a dry run too (a forecast is
+	// the point of a dry run). The DELETION is a write pass only, and only
+	// with the kill-switch on — the first real pass waits for the `[REPAIRED]`
+	// of myia-ai-01:qdrant (the qdrant degradation of 27/12).
+	const orphanEnabled = isOrphanGcEnabled();
+	let orphanPlan: OrphanGcPlan | null = null;
+	if (!needsCreate && (orphanEnabled || dryRun)) {
+		orphanPlan = await planOrphanContentPurge({
+			client: deps.client,
+			collection,
+			workspaceRoot: deps.workspaceRoot,
+			managedPaths: cachePoints.map((cp) => cp.filePath),
+			maxFiles: orphanGcMaxFiles(),
+			maxShare: orphanGcMaxShare(),
+		});
+		for (const warning of orphanPlan.warnings) warnings.push(warning);
+		if (orphanPlan.status === 'planned' && orphanPlan.purgeable > 0 && !orphanEnabled) {
+			warnings.push(
+				`orphan_gc_disabled: ${orphanPlan.purgeable} content file(s) are absent from the disk and from the ` +
+				`default branch and would be purged, but the kill-switch (WS_WRITER_ORPHAN_GC=1) is off — nothing ` +
+				`was deleted (#5885).`
+			);
+		}
+	}
+
 	const report: WsIndexWriterReport = {
 		status: dryRun ? 'dry_run' : 'success',
 		collection,
@@ -1247,6 +1301,10 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		code_indexing_enabled: codeEnabled,
 		files_failed: filesFailed,
 		files_removed: removed.length,
+		orphan_files_detected: orphanPlan?.purgeable ?? 0,
+		orphan_files_purged: 0,
+		orphan_purge_sample: orphanPlan?.sample ?? [],
+		orphan_gc_status: orphanPlan?.status,
 		points_deleted: 0,
 		points_written: 0,
 		chunks_embedded: 0,
@@ -1522,6 +1580,24 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	await deleteIds(deps.client, collection, collectIds);
 	for (const id of collectIds) collectedIds.add(id);
 	await deleteIds(deps.client, collection, removed.map((filePath) => wsWriterCachePointId(filePath)));
+	// 10c. The ORPHAN purge (#5885) — the content points of the files the writer
+	// never indexed, absent from the disk AND from the default branch.
+	//
+	// Ordered AFTER the claim (step 8) — the collection is the writer's by now
+	// — and AFTER the write: a file this run rewrote is never a candidate. The
+	// kill-switch decides whether it happens at all: the first real pass waits
+	// for the `[REPAIRED]` of myia-ai-01:qdrant (the qdrant degradation of
+	// 27/12) — nothing is deleted by default.
+	if (orphanPlan && orphanEnabled && orphanPlan.purge.length > 0) {
+		const orphanIds: string[] = [];
+		for (const relPath of orphanPlan.purge) {
+			const stored = await contentPointsForFile(deps.client, collection, toNativeRel(relPath), false, sleep);
+			for (const id of stored.keys()) orphanIds.push(id);
+		}
+		await deleteIds(deps.client, collection, orphanIds);
+		for (const id of orphanIds) collectedIds.add(id);
+		report.orphan_files_purged = orphanPlan.purge.length;
+	}
 	report.points_deleted = collectedIds.size;
 
 	// 11. Cache points for every file whose blocks ALL landed — the incremental
