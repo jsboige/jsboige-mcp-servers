@@ -200,6 +200,27 @@ export interface DashboardMachineLastSeenRow {
   last_seen: string;
 }
 
+/**
+ * #5960 — the LIST vitals of one dashboard, in the exact numbers buildSizes
+ * consumes: `statusChars` / `intercomChars` are UTF-16 code units (JS
+ * `String.length`) measured by the reader on the same row contents the
+ * per-key read maps, active messages only (archived_at IS NULL — the same
+ * set `getRooSyncDashboard` returns). Lets `list` be served from ONE batched
+ * aggregate query instead of two queries per key, with identical summaries.
+ */
+export interface DashboardListFact {
+  key: string;
+  type: RooSyncDashboardRow['type'];
+  /** The dashboard row's status_json (frontmatter: lastModified + author). */
+  statusJson: RooSyncDashboardRow['status_json'];
+  /** Status section markdown length, UTF-16 code units. */
+  statusChars: number;
+  /** Active journal rows of the key (archived_at IS NULL). */
+  messageCount: number;
+  /** Sum of the active messages' content lengths, UTF-16 code units. */
+  intercomChars: number;
+}
+
 export interface IUnifiedStoreReader {
   init(): Promise<void>;
   close(): Promise<void>;
@@ -355,6 +376,15 @@ export interface IUnifiedStoreReader {
    * "0 dashboards" (#3459).
    */
   listRooSyncDashboardKeys(): Promise<string[]>;
+  /**
+   * #5960 — every dashboard's LIST vitals in ONE aggregate query (one fact
+   * per roosync_dashboards row). Feeds handleList so the PG branch costs one
+   * query instead of two per key (190 sequential round trips measured at
+   * 10-12 s on a high-latency link). Same contract as
+   * listRooSyncDashboardKeys: empty array = no dashboards, an unreachable
+   * store THROWS.
+   */
+  listRooSyncDashboardFacts(): Promise<DashboardListFact[]>;
   /**
    * #3782 (résurrection CoursIA 26/09) — message_ids ARCHIVED on a key
    * (archived_at IS NOT NULL). Decision input for the merge tombstones, same
@@ -523,6 +553,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getRooSyncDashboardRetirement(_key: string): Promise<DashboardRetirementMark | null> { return null; }
   async listRetiredRooSyncDashboardKeys(): Promise<string[]> { return []; }
   async listRooSyncDashboardKeys(): Promise<string[]> { return []; }
+  async listRooSyncDashboardFacts(): Promise<DashboardListFact[]> { return []; }
   async getArchivedRooSyncDashboardMessageIds(_key: string, _messageId?: string): Promise<string[] | null> { return null; }
   async getArchivedRooSyncDashboardBatches(_key: string): Promise<ArchivedDashboardBatch[]> { return []; }
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }

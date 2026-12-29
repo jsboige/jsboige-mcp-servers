@@ -37,7 +37,7 @@ import type {
   DashboardRetirementMark,
   DashboardEntryRead,
 } from './types.js';
-import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
+import type { DashboardListFact, IUnifiedStoreReader } from './UnifiedStoreReader.js';
 import type { RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
@@ -1099,6 +1099,57 @@ export async function listRooSyncDashboardKeysFromPg(): Promise<string[] | null>
       error: pgReadFailureReason(error),
     });
     return null;
+  }
+}
+
+/**
+ * #5960 — dedicated budget for the batched LIST read. One aggregate query,
+ * measured 0.22-0.30 s end-to-end on po-2026 (server execution ~0.14 s); the
+ * 10 s window matches the per-key read's pool statement timeout, so a
+ * pool that is genuinely slow under load still gets one cold-pool resume,
+ * while a hung pool is abandoned well below the list latency target. A
+ * timeout (or any failure) returns null and the caller keeps the per-key
+ * loop unchanged.
+ */
+const DASHBOARD_LIST_FACTS_TIMEOUT_MS = 10000;
+
+/**
+ * #5960 — every dashboard's LIST vitals in ONE aggregate query: one fact per
+ * roosync_dashboards row (status chars, active message count, intercom
+ * chars). Feeds handleList's PG branch so a list costs 1 round trip instead
+ * of 2 per key (measured po-2026 29/12: 190 sequential round trips = 10-12 s
+ * at 4-240 ms each; 97-135 s during the PG slowdown after ai-01's restart).
+ *
+ * Null = no batched story on this host (gate off, PG failure, or the read
+ * outlived the dedicated budget) — handleList then keeps the historical
+ * per-key loop unchanged. An empty array is a valid answer (store reachable,
+ * no dashboards).
+ */
+export async function listRooSyncDashboardFactsFromPg(): Promise<DashboardListFact[] | null> {
+  const reader = getDashboardPgReader();
+  if (!reader) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    let timedOut = false;
+    const timeout = new Promise<DashboardListFact[]>((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve([]); }, DASHBOARD_LIST_FACTS_TIMEOUT_MS);
+    });
+    const facts = await Promise.race([
+      withColdPoolResume(() => reader.listRooSyncDashboardFacts(), 'dashboard-list-facts'),
+      timeout,
+    ]);
+    if (timedOut) {
+      logger.warn('[dashboard-pg] list facts timed out — caller falls back to per-key reads');
+      return null;
+    }
+    return facts;
+  } catch (error) {
+    logger.warn('[dashboard-pg] list facts failed — caller falls back to per-key reads', {
+      error: pgReadFailureReason(error),
+    });
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

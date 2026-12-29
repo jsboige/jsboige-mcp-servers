@@ -33,6 +33,7 @@ import type {
   HarmonizationConfirmationRow,
 } from './types.js';
 import type {
+  DashboardListFact,
   DashboardMachineLastSeenRow,
   IUnifiedStoreReader,
   MailboxQueryTiming,
@@ -1267,6 +1268,52 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
     const result = await this.pool.query('SELECT key FROM roosync_dashboards');
     return result.rows.map(r => String(r.key));
+  }
+
+  /**
+   * #5960 — the LIST vitals of EVERY dashboard in ONE aggregate query,
+   * instead of getRooSyncDashboard's two queries PER key. Measured on po-2026
+   * 29/12: the naive batch (ship every active content string) took 14.8 s to
+   * transfer 14.5 M chars — 12.6 M of them retired keys the list never
+   * serves; this aggregate returns 114 rows in 0.22-0.30 s (server execution
+   * ~0.14 s).
+   *
+   * Lengths are JS UTF-16 code units (`String.length`, what buildSizes
+   * measures), not PG code points: UTF-16 length = code points + supplementary
+   * code points (U+10000..U+10FFFF are two units), which is what the SQL
+   * expression computes. Verified identical to JS on production rows holding
+   * emoji (workspace-CoursIA (1): 7,418,333 = 7,418,333).
+   */
+  async listRooSyncDashboardFacts(): Promise<DashboardListFact[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const utf16 = (col: string): string =>
+      `(length(${col}) + (length(${col}) - length(regexp_replace(${col}, '[\\U00010000-\\U0010FFFF]', '', 'g'))))`;
+    const result = await this.pool.query(
+      `SELECT d.key, d.type, d.status_json,
+              ${utf16("COALESCE(d.content, '')")} AS status_chars,
+              COALESCE(m.message_count, 0) AS message_count,
+              COALESCE(m.intercom_chars, 0) AS intercom_chars
+         FROM roosync_dashboards d
+         LEFT JOIN (
+           SELECT dashboard_key,
+                  count(*) AS message_count,
+                  sum(${utf16("COALESCE(content, '')")}) AS intercom_chars
+             FROM roosync_dashboard_messages
+            WHERE archived_at IS NULL
+            GROUP BY dashboard_key
+         ) m ON m.dashboard_key = d.key`,
+    );
+    // count(*)/sum() arrive as bigint strings from node-postgres — Number().
+    return result.rows.map((row) => ({
+      key: String(row.key),
+      type: row.type,
+      statusJson: row.status_json ?? { lastModified: '', lastModifiedBy: { machineId: '', workspace: '' } },
+      statusChars: Number(row.status_chars ?? 0),
+      messageCount: Number(row.message_count ?? 0),
+      intercomChars: Number(row.intercom_chars ?? 0),
+    }));
   }
 
   private mapRooSyncDashboardRow(row: pg.QueryResult['rows'][0]): RooSyncDashboardRow {
