@@ -11264,6 +11264,16 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // `args.author`** (l.5484). C'est donc l'identité RÉELLEMENT ÉCRITE qui est
   // attestée — un `author` fourni mais non écrit ne doit pas servir de
   // laissez-passer (revue ai-01 08/10).
+  // #5935 — `merge` est le troisième cas de la même famille : sur `merge`,
+  // `machineId` (+ `workspace`) désignent la CLÉ **CIBLE** du merge
+  // (`buildDashboardKey(args.type, resolvedMachineId, resolvedWorkspace)`),
+  // PAS une identité. L'identité réellement écrite par `handleMerge` est
+  // `args.author ?? { getLocalMachineId(), getLocalWorkspaceId() }` (#5236,
+  // l.~14515) — le siège appelant, jamais la cible. Attester la cible
+  // refusait à tort tout merge cross-machine sans `author` explicite (web2,
+  // 29/12 : « la machine « myia-ai-01 » n'est pas assertable sur ce
+  // process » — web2 ne fait confiance qu'à `myia-po-2026`). La garde lit
+  // donc, sur `merge`, l'auteur ou l'appelant — jamais la cible.
   // #5177 — normaliser `author.machineId` AVANT le stamp : l'auteur était
   // écrit tel quel (casse fausse, préfixe doublé, alias court → identité
   // fantôme). Ce qui se ramène sans ambiguïté à une identité admise est
@@ -11295,10 +11305,27 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
 
   if (STAMPING_ACTIONS.has(args.action)) {
     const scrubWritesResolved = args.action === 'scrub';
+    // #5935 — sur `merge`, `machineId`/`workspace` désignent la CLÉ CIBLE du
+    // merge (`buildDashboardKey`), PAS une identité : attester la cible
+    // refusait à tort tout merge cross-machine sans `author` explicite
+    // (mesuré web2 29/12 : « la machine « myia-ai-01 » n'est pas assertable
+    // sur ce process »). L'identité RÉELLEMENT ÉCRITE par `handleMerge` est
+    // `args.author` ou, à défaut, le siège appelant (`getLocalMachineId()`,
+    // #5236) — la garde atteste donc l'une des deux, jamais la cible.
+    const mergeIsTargetScoped = args.action === 'merge';
     const asserted = scrubWritesResolved
       ? resolvedMachineId
-      : (args.author?.machineId ?? resolvedMachineId);
-    const rejectedParam = (scrubWritesResolved || !args.author) ? 'machineId' : 'author';
+      : mergeIsTargetScoped
+        ? (args.author?.machineId ?? getLocalMachineId())
+        : (args.author?.machineId ?? resolvedMachineId);
+    // Le paramètre nommé dans le refus est celui QUI porte l'identité
+    // refusée : `author` quand un author est fourni (merge compris), sinon
+    // `machineId` (le cas scrub / append sans author).
+    const rejectedParam = scrubWritesResolved
+      ? 'machineId'
+      : (args.author || mergeIsTargetScoped)
+        ? 'author'
+        : 'machineId';
     assertStampsMachine(asserted, rejectedParam);
   }
   // read / list / delete / read_archive / read_overview ne stampent pas :

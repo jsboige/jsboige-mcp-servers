@@ -181,14 +181,16 @@ beforeEach(() => {
   process.env.ROOSYNC_SHARED_PATH = path.join(testDir, 'shared-state');
   process.env.ROOSYNC_MACHINE_ID = 'myia-po-2026';
   process.env.ROOSYNC_WORKSPACE_ID = 'roo-extensions';
-  // #4135 — ce harnais simule un siège qui merge le dashboard D'UNE AUTRE
+  // #5935 — ce harnais simule un siège qui merge le dashboard D'UNE AUTRE
   // MACHINE (`machineId: 'myia-po-2025'`, plusieurs appels par test) depuis un
-  // process 'myia-po-2026'. `merge` stampe `lastModifiedBy` : le gate d'auteur
-  // exige donc que la machine simulée soit déclarée, exactement comme un
-  // opérateur réel mergeant un dashboard étranger doit le faire. Remède #3591
-  // appliqué à ses propres tests : l'intention des tests est inchangée, seule
-  // la déclaration de confiance est nouvelle.
-  process.env.ROOSYNC_TRUSTED_CALLER_IDS = 'myia-po-2025';
+  // process 'myia-po-2026'. `machineId` désigne ici la CLÉ CIBLE du merge, pas
+  // une identité : l'identité réellement écrite est `args.author ?? siège
+  // appelant` (#5236). Le gate #4135 atteste donc l'auteur ou l'appelant, jamais
+  // la cible — aucune déclaration de confiance n'est due pour merger un
+  // dashboard étranger (elle n'existait ici que comme contournement du défaut
+  // corrigé par #5935). Un `author` explicite reste gaté (cf.
+  // dashboard-author-gate.test.ts).
+  delete process.env.ROOSYNC_TRUSTED_CALLER_IDS;
   // Gates #3151 fermées : lecture fichier, writers espionnés.
   delete process.env.UNIFIED_STORE_DASHBOARD_READ_PG;
   delete process.env.UNIFIED_STORE_DUAL_WRITE;
@@ -488,6 +490,30 @@ describe('action merge — RENAME pur (cible manquante, cas po-2025 #3537 §3)',
     const archives = readdirSync(archiveDir).filter(f => f.startsWith('machine-myia-po-2025 (1)-pre-merge-'));
     expect(archives.length).toBe(1);
     expect(readFileSync(path.join(archiveDir, archives[0]), 'utf8')).toContain('[msg: m3]');
+  });
+
+  it('#5935 — merge cross-machine SANS author et SANS déclaration de confiance : la cible n\'est pas une identité, le stamp est le siège appelant', async () => {
+    // #5935 : le gate #4135 assertait `args.author?.machineId ?? resolvedMachineId`
+    // pour toute action de stamp ; sur `merge`, `resolvedMachineId` est la CIBLE
+    // (`machine-myia-po-2025`), pas une identité — un process 'myia-po-2026' qui
+    // ne fait confiance à personne était refusé (« la machine « myia-po-2025 »
+    // n'est pas assertable sur ce process »). L'identité écrite par handleMerge
+    // est `args.author ?? { getLocalMachineId(), getLocalWorkspaceId() }` (#5236).
+    // Avant le correctif : ce test rejette avec #4135 (le harnais ne déclare
+    // plus ROOSYNC_TRUSTED_CALLER_IDS). Après : le merge aboutit et la cible
+    // porte le stamp du siège appelant, jamais celui de la cible.
+    seedDashboard('machine-myia-po-2025 (1).md', 'machine', '2026-09-08T12:48:00.000Z', [M.m3]);
+
+    const result = await roosyncDashboard({
+      action: 'merge', type: 'machine', machineId: 'myia-po-2025',
+      sourceKey: 'machine-myia-po-2025 (1)'
+    }) as any;
+
+    expect(result.success).toBe(true);
+    expect(result.key).toBe('machine-myia-po-2025');
+    const merged = fileText('machine-myia-po-2025.md');
+    expect(merged).toMatch(/lastModifiedBy:\s*\n\s*machineId:\s*myia-po-2026\b/);
+    expect(merged).not.toMatch(/lastModifiedBy:\s*\n\s*machineId:\s*myia-po-2025\b/);
   });
 
   it('totalMessages ne régresse jamais (compteur monotone flotte, garde #3482)', async () => {

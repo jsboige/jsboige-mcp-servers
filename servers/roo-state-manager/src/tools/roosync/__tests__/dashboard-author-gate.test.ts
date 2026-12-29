@@ -277,6 +277,125 @@ describe('roosync_dashboard author-stamp gate (#4135, dispatch)', () => {
 });
 
 /**
+ * #5935 — sur `merge`, `machineId` (+ `workspace`) désignent la CLÉ CIBLE du
+ * merge, PAS une identité. Le gate #4135 assertait pourtant la cible
+ * (`args.author?.machineId ?? resolvedMachineId`) : tout merge cross-machine
+ * sans `author` explicite était refusé à tort (« la machine « myia-ai-01 »
+ * n'est pas assertable sur ce process », mesuré web2 29/12 — web2 ne fait
+ * confiance qu'à `myia-po-2026`). L'identité réellement écrite par
+ * `handleMerge` est `args.author ?? { getLocalMachineId(), getLocalWorkspaceId() }`
+ * (#5236) : la garde atteste donc l'auteur ou l'appelant, jamais la cible.
+ *
+ * Bite-test : remettre `asserted = args.author?.machineId ?? resolvedMachineId`
+ * fait échouer « merge cross-machine sans author passe le gate » (#4135).
+ */
+describe('roosync_dashboard merge attests the identity it WRITES, never the target (#5935)', () => {
+  let tmpDir: string;
+  const SAVED: Record<string, string | undefined> = {};
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(testTmpBase);
+    for (const k of ['ROOSYNC_SHARED_PATH', 'ROOSYNC_MACHINE_ID', 'ROOSYNC_WORKSPACE_ID', 'ROOSYNC_TRUSTED_CALLER_IDS']) {
+      SAVED[k] = process.env[k];
+    }
+    process.env.ROOSYNC_SHARED_PATH = tmpDir;
+    // Siège appelant DIFFÉRENT de la cible, aucune confiance déclarée.
+    process.env.ROOSYNC_MACHINE_ID = 'myia-web2';
+    process.env.ROOSYNC_WORKSPACE_ID = 'roo-extensions';
+    delete process.env.ROOSYNC_TRUSTED_CALLER_IDS;
+  });
+
+  afterEach(async () => {
+    for (const [k, v] of Object.entries(SAVED)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('merge cross-machine sans author passe le gate — la cible « myia-ai-01 » n\'est pas une identité', async () => {
+    // Avant #5935 : reject #4135 (la cible était attestée comme un stamp).
+    const res = await roosyncDashboard({
+      action: 'merge',
+      type: 'machine',
+      machineId: 'myia-ai-01',
+      sourceKey: 'machine-source-absente',
+    });
+    const msg = String((res as { message?: string }).message ?? '');
+    expect(msg).not.toContain('#4135');
+    expect(msg).not.toMatch(/assertable/);
+  });
+
+  it('merge type workspace avec un machineId étranger (sans author) n\'est plus gaté sur ce paramètre', async () => {
+    // Sur type=workspace, le machineId n'entre même pas dans la clé — il ne
+    // désigne rien d'écrit ; le stamper comme une identité était le même défaut.
+    const res = await roosyncDashboard({
+      action: 'merge',
+      type: 'workspace',
+      machineId: 'myia-ai-01',
+      sourceKey: 'workspace-source-absente',
+    });
+    const msg = String((res as { message?: string }).message ?? '');
+    expect(msg).not.toContain('#4135');
+    expect(msg).not.toMatch(/assertable/);
+  });
+
+  it('merge avec un author NON fiable reste refusé — et le refus nomme author, pas la cible', async () => {
+    // Non-régression du gate : un author explicite reste l'identité écrite,
+    // donc attestée. myia-po-2025 est une machine de flotte (passe la
+    // normalisation #5177) mais n'est pas dans la liste de confiance.
+    await expect(
+      roosyncDashboard({
+        action: 'merge',
+        type: 'machine',
+        machineId: 'myia-ai-01',
+        sourceKey: 'machine-source-absente',
+        author: { machineId: 'myia-po-2025', workspace: 'roo-extensions' },
+      })
+    ).rejects.toThrow(/Paramètre "author" refusé .*myia-po-2025.*#4135/);
+  });
+
+  it('merge avec un author = siège appelant passe le gate', async () => {
+    const res = await roosyncDashboard({
+      action: 'merge',
+      type: 'machine',
+      machineId: 'myia-ai-01',
+      sourceKey: 'machine-source-absente',
+      author: { machineId: 'myia-web2', workspace: 'roo-extensions' },
+    });
+    const msg = String((res as { message?: string }).message ?? '');
+    expect(msg).not.toContain('#4135');
+    expect(msg).not.toMatch(/assertable/);
+  });
+
+  it('non-régression #4135 : append / write / update sans author gatent toujours machineId', async () => {
+    for (const action of ['append', 'write', 'update'] as const) {
+      await expect(
+        roosyncDashboard({
+          action,
+          type: 'workspace',
+          machineId: 'myia-po-204',
+          content: `#5935 non-regression ${action}`,
+        } as Parameters<typeof roosyncDashboard>[0])
+      ).rejects.toThrow(/Paramètre "machineId" refusé/);
+    }
+  });
+
+  it('non-régression #4135 : append / write / update avec un author non fiable gatent toujours author', async () => {
+    for (const action of ['append', 'write', 'update'] as const) {
+      await expect(
+        roosyncDashboard({
+          action,
+          type: 'workspace',
+          content: `#5935 non-regression author ${action}`,
+          author: { machineId: 'myia-po-2025', workspace: 'roo-extensions' },
+        } as Parameters<typeof roosyncDashboard>[0])
+      ).rejects.toThrow(/Paramètre "author" refusé/);
+    }
+  });
+});
+
+/**
  * Garde de dérive (#4135, revue ai-01 08/10) — le trou d'origine venait d'un
  * prédicat énuméré à l'intention au lieu d'être relu contre les sites
  * d'écriture. Ce test relit `dashboard.ts` et referme la classe par
