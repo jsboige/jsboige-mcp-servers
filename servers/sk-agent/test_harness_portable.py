@@ -192,6 +192,7 @@ BORN_HERE = [
     "nb_coder/test_nb_coder_engine_unreachable.py",
     "nb_coder/test_nb_coder_figures.py",
     "nb_coder/test_nb_coder_front_matter.py",
+    "nb_coder/test_nb_coder_handshake.py",
     "nb_coder/test_nb_coder_hygiene_regressions.py",
     "nb_coder/test_nb_coder_mcp_plugin.py",
     "nb_coder/test_nb_coder_notebook_size.py",
