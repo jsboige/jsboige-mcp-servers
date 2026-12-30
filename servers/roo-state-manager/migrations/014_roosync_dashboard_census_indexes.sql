@@ -130,12 +130,12 @@
 -- lane makes at the start of its cycle:
 --   * between step 2 and the restart of step 1, a host that answered YES
 --     keeps the expression and nothing indexes it any more. The reads still
---     answer, and cost MORE than before the migration: measured 30/12 on a
---     synthetic 60 000-row key (PostgreSQL 17.12, migrations 001-014), heads
---     280 buffers with the index, 2 966-2 972 with the predicate of before,
---     3 279 with the expression and no index (there: a parallel scan of the
---     whole table); archive listing 3 249 with the index, 6 242 without.
---     Same rows.
+--     answer, at the cost of a scan: measured 30/12 on a synthetic 60 000-row
+--     key (PostgreSQL 17.12, migrations 001-014, pending list flushed), heads
+--     23 buffers with the index, 2 966 with the predicate of before, 3 270
+--     with the expression and no index (there: a parallel scan of the whole
+--     table, more blocks than the predicate of before); archive listing
+--     2 989 with the index, 6 242 without. Same rows.
 --   * after the restart, the probe answers false and the pinned reads are
 --     back on the predicate of before, word for word: the 10 325 blocks.
 -- Step 3 is what the restart protects, for the pinned reads as for the census:
