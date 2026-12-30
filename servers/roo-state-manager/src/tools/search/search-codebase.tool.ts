@@ -3607,6 +3607,28 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			};
 		});
 
+		// #5824 (point 4): the directory_prefix warnings above read the RAW pool. The
+		// page is built after them — dead-path filter, de-ranking (test / fixture /
+		// data / archive / build / locale malus), min_score re-filter on the adjusted
+		// score — so a full pool of weak candidates ended as a quiet zero or a quiet
+		// short page. Measured 30/12 22:07Z on the served build, p30: directory_prefix
+		// "mcps/internal/servers/jupyter-mcp-server", limit 10 — 150 raw candidates,
+		// package-lock.json chunks demoted under the floor, 0 result, no warning. When
+		// the raw-pool branches stayed silent, the same two shapes are read on the
+		// final list; a warning already written stands.
+		if (queryFiltered
+			&& directoryPrefixReport.directory_prefix_warning === undefined
+			&& pooledHits.length >= effectiveLimit
+			&& adjusted.length < effectiveLimit) {
+			const noDirSuffix = isDirectoryPrefixOnDisk(prefixSegments, workspace) === false
+				? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}`
+				: '';
+			const underFloor = `${finalHits.length - adjusted.length} candidate(s) stand under min_score ${effectiveMinScore} once de-ranked`;
+			directoryPrefixReport.directory_prefix_warning = results.length === 0
+				? `directory_prefix '${directory_prefix}' holds ${prefixFilterFiles} workspace file(s); the query was filtered to them and ${underFloor} — none remains on the page. An empty result does not mean absence of match — lower min_score, widen the prefix, or drop directory_prefix.`
+				: `directory_prefix '${directory_prefix}' holds only ${prefixFilterFiles} workspace file(s); the query was filtered to them: ${underFloor}, ${results.length} remain, fewer than the requested limit ${effectiveLimit}${noDirSuffix}. The prefix may hold little relevant content — check the path spelling, lower min_score, or widen the prefix.`;
+		}
+
 		// #2609/#2554: warn when the dead-path filter shrank recall below the requested
 		// limit in the PARTIAL case (some hits live, some dead). Without this, a caller
 		// asking for `limit: 5` could silently receive 3 results with no signal that 2
