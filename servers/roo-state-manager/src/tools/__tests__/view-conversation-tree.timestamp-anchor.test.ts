@@ -157,13 +157,32 @@ describe('view : ancre par horodatage (#5998)', () => {
             {
                 task_id: anchorTask.taskId,
                 detail_level: 'skeleton',
-                messageTimestamp: '2026-06-16T10:00:03.500Z',
+                // 400 ms du message de 10:00:03 (le plus proche), 600 ms de celui
+                // de 10:00:04 : le voisin le plus proche est unique.
+                messageTimestamp: '2026-06-16T10:00:03.400Z',
             },
             cache as any,
         );
 
         const text = firstText(result as CallToolResult);
         expect(text).toContain('approché');
+        expect(text).toContain('floor 12.17');
+    });
+
+    test('une ancre équidistante de deux messages est refusée, pas tranchée au hasard', async () => {
+        const cache = new Map([[anchorTask.taskId, anchorTask]]);
+        // 10:00:03.500 est à 500 ms de 10:00:03 ET de 10:00:04 : choisir l'un
+        // ou l'autre serait arbitraire.
+        await expect(
+            viewConversationTree.handler(
+                {
+                    task_id: anchorTask.taskId,
+                    detail_level: 'skeleton',
+                    messageTimestamp: '2026-06-16T10:00:03.500Z',
+                },
+                cache as any,
+            ),
+        ).rejects.toThrow(/ambigu/);
     });
 
     test('les deux totaux de la sortie disent ce qu\'ils comptent', async () => {

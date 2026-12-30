@@ -142,4 +142,31 @@ describe('#5998 — l\'ancre absente de la fenetre locale se replie sur le store
 		).rejects.toThrow(/absente des \d+ entrées servies/);
 		expect(loadPgMock).toHaveBeenCalledTimes(1);
 	});
+
+	test('appariement local seulement approché -> le store (session complète) fait foi', async () => {
+		// La fenetre locale porte un message a 698 ms de l'ancre : un appariement
+		// approche ne peut pas etre le message cite, puisque le milieu de la
+		// session manque a la fenetre. Le store porte l'horodatage exact.
+		const nearMiss: StoredConversation = {
+			...localWindow(),
+			sequence: [
+				{ role: 'user', content: 'tete de la fenetre locale', timestamp: '2026-12-30T01:00:00.000Z', isTruncated: false },
+				{ role: 'assistant', content: 'voisin approche, pas le message cite', timestamp: '2026-12-30T09:06:28.000Z', isTruncated: false },
+				{ role: 'assistant', content: 'queue de la fenetre locale', timestamp: '2026-12-30T23:00:00.000Z', isTruncated: false },
+			],
+		};
+		loadPgMock.mockResolvedValue(storeBody(true));
+		const cache = new Map<string, StoredConversation>([[TASK_ID, nearMiss]]);
+
+		const result = await viewConversationTree.handler(
+			{ task_id: TASK_ID, view_mode: 'single', detail_level: 'skeleton', messageTimestamp: ANCHOR_TIMESTAMP, window: 0 },
+			cache as any,
+		);
+
+		const text = textOf(result);
+		expect(text).toContain('Source: unified store (PG, machine myia-po-2026)');
+		expect(text).toContain(ANCHOR_TEXT);
+		expect(text).not.toContain('approché');
+		expect(text).not.toContain('voisin approche, pas le message cite');
+	});
 });

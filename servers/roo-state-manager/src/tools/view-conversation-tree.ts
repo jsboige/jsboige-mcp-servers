@@ -172,26 +172,40 @@ function clampAnchorWindow(value: unknown): number {
  * #5998 — retrouver le message par son horodatage dans la sequence servie.
  * Les actions d'outil n'ont pas d'identite de message : elles sont ignorees
  * (une action partage l'horodatage du message qui la porte).
+ *
+ * Le plus proche est retenu, et il doit etre LE seul a cette distance : deux
+ * messages equidistants de l'ancre (meme milliseconde, ou deux voisins a egale
+ * distance) rendraient le choix arbitraire. Un pointeur qui ouvre un autre
+ * passage est pire que pas de pointeur — l'ambiguite est rapportee.
  */
-function findMessageAnchor(sequence: StoredConversation['sequence'], anchorMs: number): MessageAnchor | null {
+function findMessageAnchor(
+    sequence: StoredConversation['sequence'],
+    anchorMs: number
+): { anchor: MessageAnchor | null; ambiguous: { count: number; skewMs: number } | null } {
     let bestIndex = -1;
     let bestDelta = Number.POSITIVE_INFINITY;
+    let ties = 0;
     for (let i = 0; i < sequence.length; i++) {
         const item = sequence[i];
         if (!('role' in item)) continue;
         const ts = item.timestamp ? Date.parse(item.timestamp) : Number.NaN;
         if (!Number.isFinite(ts)) continue;
         const delta = Math.abs(ts - anchorMs);
-        if (delta === 0) return { index: i, exact: true, skewMs: 0 };
         if (delta < bestDelta) {
             bestDelta = delta;
             bestIndex = i;
+            ties = 1;
+        } else if (delta === bestDelta) {
+            ties++;
         }
     }
-    if (bestIndex >= 0 && bestDelta <= ANCHOR_SKEW_TOLERANCE_MS) {
-        return { index: bestIndex, exact: false, skewMs: bestDelta };
+    if (bestIndex < 0 || bestDelta > ANCHOR_SKEW_TOLERANCE_MS) {
+        return { anchor: null, ambiguous: null };
     }
-    return null;
+    if (ties > 1) {
+        return { anchor: null, ambiguous: { count: ties, skewMs: bestDelta } };
+    }
+    return { anchor: { index: bestIndex, exact: bestDelta === 0, skewMs: bestDelta }, ambiguous: null };
 }
 
 /**
@@ -207,7 +221,7 @@ function resolveAnchorWindow(
     window: unknown,
     taskId: string,
     totalMessages: number
-): { start: number; end: number; notice: string } | null {
+): { start: number; end: number; notice: string; exact: boolean } | null {
     const anchorMs = Date.parse(anchorTimestamp);
     if (!Number.isFinite(anchorMs)) {
         throw new GenericError(
@@ -216,7 +230,15 @@ function resolveAnchorWindow(
             { field: 'messageTimestamp' },
         );
     }
-    const anchor = findMessageAnchor(sequence, anchorMs);
+    const { anchor, ambiguous } = findMessageAnchor(sequence, anchorMs);
+    if (ambiguous) {
+        throw new GenericError(
+            `messageTimestamp « ${anchorTimestamp} » est ambigu : ${ambiguous.count} messages de « ${taskId} » ` +
+            `sont à ${ambiguous.skewMs} ms de cet horodatage. Choisir le passage avec messageStart/messageEnd.`,
+            GenericErrorCode.INVALID_ARGUMENT,
+            { field: 'messageTimestamp' },
+        );
+    }
     if (!anchor) return null;
     const halfWindow = clampAnchorWindow(window);
     return {
@@ -225,6 +247,7 @@ function resolveAnchorWindow(
         notice: anchor.exact
             ? `ancre: ${anchorTimestamp} (entrée ${anchor.index} de la séquence)`
             : `ancre: ${anchorTimestamp} (entrée ${anchor.index} de la séquence, horodatage approché à ${anchor.skewMs} ms)`,
+        exact: anchor.exact,
     };
 }
 
@@ -892,19 +915,36 @@ async function handleViewConversationTreeExecutionAsync(
             task_id,
             totalMessages,
         );
-        if (anchorWindow) {
+        if (anchorWindow?.exact) {
             effectiveMessageStart = anchorWindow.start;
             effectiveMessageEnd = anchorWindow.end;
             anchorNotice = anchorWindow.notice;
             isPaged = true;
         } else if (allowStoreFallback) {
-            // #5998 — la sequence locale n'est qu'une fenetre du fichier (tete +
-            // queue) : le message cite peut etre dans le milieu, donc absent. Le
-            // store porte la session complete — on le tente UNE fois (le rendu
-            // depuis le store ne redemande pas le store : pas de boucle).
+            // #5998 — appariement local ABSENT ou seulement APPROCHE : la fenetre
+            // locale (tete + queue du fichier) peut contenir un AUTRE message
+            // proche de l'ancre pendant que le message cite est au milieu. Le
+            // store porte la session complete, il fait foi — on le tente UNE fois
+            // (le rendu depuis le store ne redemande pas le store : pas de boucle).
             const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache, false);
             if (fromStore) return fromStore;
-            throw anchorAbsentError(anchorTimestamp, task_id, totalMessages);
+            if (anchorWindow) {
+                // le store n'a pas de ligne pour cette tache : l'appariement
+                // local approche reste la seule source disponible.
+                effectiveMessageStart = anchorWindow.start;
+                effectiveMessageEnd = anchorWindow.end;
+                anchorNotice = anchorWindow.notice;
+                isPaged = true;
+            } else {
+                throw anchorAbsentError(anchorTimestamp, task_id, totalMessages);
+            }
+        } else if (anchorWindow) {
+            // rendu deja issu du store (allowStoreFallback=false) : la sequence
+            // servie EST la session complete, l'appariement approche y suffit.
+            effectiveMessageStart = anchorWindow.start;
+            effectiveMessageEnd = anchorWindow.end;
+            anchorNotice = anchorWindow.notice;
+            isPaged = true;
         } else {
             throw anchorAbsentError(anchorTimestamp, task_id, totalMessages);
         }
