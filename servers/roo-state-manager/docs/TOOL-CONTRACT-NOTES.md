@@ -791,6 +791,29 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - `collection_not_found` lists `git_ancestors_tried` when the checkout has ancestors that
   resolved nothing either; the hint then names the two repairs (index the ancestor at its
   path, or give this checkout its own collection with `index_code_ws` + `bootstrap:true`).
+- A query that NAMES a file finds that file (#5990). Measured on ai-01, 30/12: the query
+  `counter-evidence.ps1` returned 10 hits, none the file — its 5 points were in the
+  supplement collection, its best chunk scored 0.43 against its own name (raw rank 60),
+  under `min_score` at Qdrant's own threshold and under the page cut at 0.05. Filed by
+  web2 as "absent from the corpus"; the corpus was whole, a cosine cannot recognise a
+  name. Every whitespace-delimited token of the query that reads as `name.ext` (a
+  letter-led extension of 2–8 characters; the one-letter extensions kept are `.c` `.h`
+  `.m` `.r` `.y` — so `e.g.` and `i.e.` are not names) or as a dotfile (`.env`), optionally
+  behind a relative path (`scripts/scheduling/x.ps1`), is an anchor; a URL never is. The
+  anchors are resolved against the workspace's git-visible listing (the writer's own
+  population, #5824); the named files' chunks are fetched by `filePath` keyword from BOTH
+  corpora — `ws-` stores `\`, `sup-` stores `/`, both spellings go in the filter — with the
+  same vector and NO score threshold, deduplicated by point id, and they go through the
+  same pipeline as any other candidate (ancestor strip, prefix, dead-path filter, per-file
+  cap, merges). While the names resolve to at most 3 files, every hit on a named file is
+  PINNED to the top: `score` becomes `1` (an exact name outranks every cosine — the number
+  is not a similarity), no malus touches it and it is not counted in the `*_malus_applied`
+  counters; the hit carries `filename_match: true`. The response carries
+  `filename_anchor: {names, files, fetched, pinned, pin_applied}` whenever the query
+  carried a name — also when it resolved to nothing (`files: []`, reason pointing to
+  Grep: no corpus can hold a file the checkout does not have) or to more than 3 files
+  (a shared name is a word: no fetch, semantic order kept). A query that carries no name
+  issues exactly the two vector queries it always did.
 
 ---
 
