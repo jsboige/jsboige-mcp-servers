@@ -4,9 +4,9 @@
  * Le store découpe tout message de tableau de bord au-delà de 4 096 o en
  * `[PART n/N]` (`tools/roosync/dashboard.ts`, `splitLargeMessage`). Chaque part
  * devient un message à part entière, donc une ligne du journal à part
- * entière. La condensation les archive POSITIONNELLEMENT
- * (`messages.slice(0, len - keepCount)`) : rien n'empêche la frontière de
- * tomber ENTRE deux parts d'un même message, et l'archivage emporte alors la
+ * entière. La condensation les archivait POSITIONNELLEMENT
+ * (`messages.slice(0, len - keepCount)`) : rien n'empêchait la frontière de
+ * tomber ENTRE deux parts d'un même message, et l'archivage emportait alors la
  * première moitié seule. Mesuré le 28/12 sur `myia-po-2027:Maintenance` : 6 de
  * ses 9 questions hors de la surface vive pendant ~40 h (issue #5965).
  *
@@ -16,14 +16,14 @@
  *   - un message qui porte `**[PART i/N]**` appartient au groupe de la run de
  *     parts consécutives qui commence à `i = 1` et porte le même `N` ;
  *   - deux messages distincts ne partagent jamais un groupe (le `i` doit
- *     croître de 1 d'une part à l'autre : deux messages coupés en 2 se
- *     succèdent sans que leurs marqueurs se suivent) ;
+ *     croître de 1 d'une part à l'autre) ;
  *   - un message sans marqueur n'appartient à aucun groupe.
  *
- * La frontière d'archivage ne coupe donc plus un groupe : le groupe entier
- * reste en surface vive (le contenu reste lisible par l'user, qui lit la
- * surface vive), et il part au bloc à la passe suivante — la passe suivante
- * voit la frontière advanced plus loin et l'archive le groupe d'un seul tenant.
+ * Il ne décide PAS de la frontière : il donne les DEUX frontières candidates
+ * (le groupe entier gardé en surface vive, ou le groupe coupé comme avant) et
+ * le groupe que la frontière positionnelle couperait. Le choix appartient à
+ * l'appelant, qui connaît la taille du tableau de bord et son seuil — c'est
+ * lui qui peut dire si tenir le groupe entier laisse la surface viable.
  *
  * @module services/roosync/message-part-groups
  * @issue #5965
@@ -32,7 +32,7 @@
 /** Marqueur de part posé par `splitLargeMessage` en tête de chaque part. */
 export const PART_MARKER_RE = /^\*\*\[PART (\d+)\/(\d+)\]\*\*/;
 
-/** Une part lue : son rang et le nombre total de parts du message. */
+/** Une part lue : son rang et le nombre total de parts du message d'origine. */
 export interface PartMarker {
   /** Rang de la part, à partir de 1. */
   index: number;
@@ -104,56 +104,83 @@ export function assignPartGroups(messages: { content?: string | null }[]): (stri
   return groups;
 }
 
-/** Le découpage d'archivage, et ce qu'il a dû laisser en surface vive. */
-export interface ArchiveSplit<T> {
-  /** Messages à archiver (les plus anciens). */
-  toArchive: T[];
-  /** Messages conservés en surface vive. */
-  toKeep: T[];
-  /** Groupes coupés par la frontière et laissés entiers en surface vive. */
-  splitGroupsKept: number;
+/** Le groupe qu'une frontière positionnelle couperait en deux. */
+export interface StraddledGroup {
+  /** Index de la première part du groupe. */
+  first: number;
+  /** Index de la dernière part du groupe. */
+  last: number;
+  /** Nombre de parts du groupe. */
+  partCount: number;
+  /** Taille du groupe (octets de contenu). */
+  sizeBytes: number;
+}
+
+/** Les deux frontières candidates, et le groupe que la positionnelle coupe. */
+export interface ArchiveBoundaryCandidates {
+  /**
+   * Frontière RECULÉE : le groupe entier reste en surface vive (les messages
+   * qui le précèdent partent à l'archive).
+   */
+  whole: number;
+  /**
+   * Frontière POSITIONNELLE : le groupe est coupé comme avant (#1589) — la
+   * première part part à l'archive, sa jumelle reste en surface vive.
+   */
+  cut: number;
+  /** Le groupe coupé par la frontière positionnelle (null si elle n'en coupe aucun). */
+  straddled: StraddledGroup | null;
 }
 
 /**
- * La frontière d'archivage, **par groupes** (#5965).
+ * Les DEUX frontières candidates de l'archivage (#5965).
  *
- * Le découpage simple (`messages.slice(0, len - keepCount)`) peut couper un
- * message en deux : la première part part à l'archive, la seconde reste en
- * surface vive — et le lecteur perd la moitié du message. Ici, la frontière
- * recule jusqu'au début du groupe coupé : le groupe entier reste lisible, et
- * il sera archivé d'un bloc à la passe suivante (la frontière, elle, avance
- * avec les nouveaux messages).
+ * - `whole` : la frontière recule jusqu'à la première part du groupe coupé —
+ *   le message reste ENTIER en surface vive, il partira d'un bloc à la passe
+ *   suivante (la frontière, elle, avance avec les nouveaux messages).
+ * - `cut` : la frontière positionnelle d'avant (`len - keepCount`) — elle coupe
+ *   le groupe en deux.
+ *
+ * Quand la frontière positionnelle ne coupe aucun groupe, les deux candidats
+ * coïncident et `straddled` est `null`.
+ *
+ * `sizeOf` mesure la taille d'un ensemble de messages (octets) — c'est
+ * l'appelant qui connaît la mesure du tableau de bord (en-tête + contenu).
  */
-export function groupAwareArchiveSplit<T extends { content?: string | null }>(
+export function archiveBoundaryCandidates<T extends { content?: string | null }>(
   messages: T[],
-  keepCount: number
-): ArchiveSplit<T> {
+  keepCount: number,
+  sizeOf: (messages: T[]) => number
+): ArchiveBoundaryCandidates {
   const boundary = messages.length - keepCount;
   if (boundary <= 0) {
-    return { toArchive: [], toKeep: [...messages], splitGroupsKept: 0 };
+    return { whole: 0, cut: 0, straddled: null };
   }
   if (boundary >= messages.length) {
-    return { toArchive: [...messages], toKeep: [], splitGroupsKept: 0 };
+    return { whole: messages.length, cut: messages.length, straddled: null };
   }
 
   const groups = assignPartGroups(messages);
   const leftGroup = groups[boundary - 1];
   const rightGroup = groups[boundary];
   if (!leftGroup || !rightGroup || leftGroup !== rightGroup) {
-    return {
-      toArchive: messages.slice(0, boundary),
-      toKeep: messages.slice(boundary),
-      splitGroupsKept: 0
-    };
+    return { whole: boundary, cut: boundary, straddled: null };
   }
 
-  // La frontière coupe un groupe : on recule jusqu'à sa première part.
-  let cut = boundary - 1;
-  while (cut > 0 && groups[cut - 1] === leftGroup) cut--;
+  // La frontière coupe un groupe : on en mesure les bornes.
+  let first = boundary - 1;
+  while (first > 0 && groups[first - 1] === leftGroup) first--;
+  let last = boundary;
+  while (last + 1 < messages.length && groups[last + 1] === leftGroup) last++;
 
   return {
-    toArchive: messages.slice(0, cut),
-    toKeep: messages.slice(cut),
-    splitGroupsKept: 1
+    whole: first,
+    cut: boundary,
+    straddled: {
+      first,
+      last,
+      partCount: last - first + 1,
+      sizeBytes: sizeOf(messages.slice(first, last + 1))
+    }
   };
 }
