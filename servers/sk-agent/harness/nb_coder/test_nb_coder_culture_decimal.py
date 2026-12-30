@@ -198,3 +198,53 @@ def test_the_conventions_name_the_gate_and_the_measure():
                    "42 par le premier motif de la porte", "6 cellules sur 15 comparées",
                    "60 et 11 valeurs", "10 avertissements"):
         assert needle in text, needle
+
+
+def test_a_comma_the_twin_prints_too_is_the_twins_own_comma(tmp_path):
+    """30/12, CoursIA C# lot 81 (#35781): 4 twins built, executed, green on every other
+    gate, refused by this one alone -- their culture was pinned and their text was the
+    twin's. The comma the gate read was printed by the TWIN in the same cell: a partition
+    label beside a cycle-type label at the point (SERRE-05, cells 5 and 10), a value quoted
+    from a paper beside the computed one (SL-12c, cell 11, both twins of the notebook), an
+    SRT timestamp beside the VTT form (Audio-04-02, cell 24)."""
+    measured = [
+        ("lambda | 1^3  2.1  3\n    (2, 1) |   2    0   -1\n"
+         "Standard (2,1) mesure      : [2, 0, -1]\n"),
+        ("  complete | 100.00 % | 8.0 / 8 | 10/10 | 100,00 %  10/10\n"
+         " sans signe |  84.38 % | 4.0 / 8 |  0/10 |  75,00 %   0/10\n"),
+        ("1\n00:00:00,000 --> 00:00:08,000\nici\n\n--- Format VTT ---\n\nWEBVTT\n\n"
+         "00:00:00.000 --> 00:00:08.000\nici\n"),
+    ]
+    for printed in measured:
+        _src, built, gates = _run(tmp_path, [_code([_out(printed)])], [_code([_out(printed)])])
+        g = _gate(gates, "culture-decimal")
+        assert g["ok"] is True and g["detail"]["cells"] == [], printed
+        assert g["detail"]["measured"] is True and g["detail"]["compared"] == 1
+    # Audio-04-02 as measured: the port's own SRT block, the twin's SRT block in the
+    # same cell -- the two tokens the gate refused (« 00,000 », « 08,000 ») are on
+    # both sides; the two the port alone prints match no point of the twin
+    _src, built, gates = _run(
+        tmp_path,
+        [_code([_out("00:00:00,000 --> 00:00:08,000\nWEBVTT\n\n"
+                     "00:00:00.000 --> 00:00:08.000\n")])],
+        [_code([_out("00:00:00,000 --> 00:00:08,000\nWEBVTT\n\n"
+                     "00:00:00.000 --> 00:00:08.000\n00:00:03,500 --> 00:00:04,000\n")])])
+    assert _gate(gates, "culture-decimal")["ok"] is True
+
+
+def test_the_twins_own_comma_does_not_cover_a_value_at_the_comma(tmp_path):
+    """The exemption reaches the token the twin prints, nothing else: a computed value the
+    twin prints at the point is still refused, in a cell that prints a label at the comma
+    as well."""
+    twin = "lambda | 1^3  2.1  3\n    (2, 1) |   2    0   -1\npoids moyen : 2.5\n"
+    _src, built, gates = _run(tmp_path, [_code([_out(twin)])],
+                              [_code([_out(twin.replace("2.5", "2,5"))])])
+    g = _gate(gates, "culture-decimal")
+    assert g["ok"] is False and g["detail"]["cells"] == [0]
+    assert g["detail"]["findings"][0]["text"].startswith(
+        "cellule 0 : « 2,5 » à virgule décimale, que le jumeau imprime au point : « 2.5 »")
+    # a comma of ANOTHER cell of the twin covers nothing here
+    _src, built, gates = _run(
+        tmp_path, [_code([_out("accuracy : 0.626\n")]), _code([_out("Standard (2,1)\n")])],
+        [_code([_out("accuracy : 0,626\n")]), _code([_out("Standard (2,1)\n")])])
+    assert _gate(gates, "culture-decimal")["detail"]["cells"] == [0]

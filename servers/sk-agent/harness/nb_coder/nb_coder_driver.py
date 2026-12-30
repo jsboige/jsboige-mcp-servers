@@ -9554,7 +9554,8 @@ def culture_decimal_gate(src_nb: Path, built_nb: Path) -> dict:
     A cell is compared when the twin's is a code cell that prints text; a port whose cells
     are not aligned with its twin's, or whose twin was never executed, compares nothing --
     `measured` is then False: nothing compared is not an agreement (never a finding
-    either)."""
+    either). A comma the twin prints in the SAME cell is the twin's own comma (a label,
+    a quoted value, a timestamp), not a drift of the port: it is not compared."""
     src_cells, built_cells = _cells(src_nb), _cells(built_nb)
     hits = []
     compared = 0
@@ -9573,7 +9574,15 @@ def culture_decimal_gate(src_nb: Path, built_nb: Path) -> dict:
             continue
         twin = {_at_point(m.group(0), ".", f"{_GROUP_SEP},")
                 for m in _POINT_NUMBER_RE.finditer(twin_text)}
-        bad = [(x, _at_point(x, ",", f"{_GROUP_SEP}.")) for x in commas]
+        # A comma the TWIN prints too is the twin's own comma, not a drift of the port:
+        # a partition label "(2,1)" (SERRE-05), a value quoted from a paper "100,00 %"
+        # (SL-12c), an SRT timestamp "00:00:08,000" printed beside the VTT form at the
+        # point (Audio-04-02) -- measured 30/12 on the C# lot 81: 4 twins refused by
+        # this gate alone, their port byte-identical to the twin's. A port that prints
+        # what its twin prints is faithful: the comma is the twin's, and the finding
+        # would accuse the port of a culture it never had.
+        twin_commas = {m.group(0) for m in _COMMA_NUMBER_RE.finditer(twin_text)}
+        bad = [(x, _at_point(x, ",", f"{_GROUP_SEP}.")) for x in commas if x not in twin_commas]
         bad = [(x, y) for x, y in bad if y in twin]
         if bad:
             hits.append({"cell": i, "count": len(bad), "shown": bad[:_CULTURE_MAX_SHOWN]})
