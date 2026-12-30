@@ -259,6 +259,28 @@ def test_a_widget_view_object_is_no_payload_and_never_crashes_the_witness():
     assert v.nbcd.nontext_witness(_code([widget, png])) == v.nbcd.nontext_witness(_code([png]))
 
 
+def test_the_verifier_text_never_hands_a_widget_object_to_the_marker(tmp_path):
+    """Same grain, second copy of the loop (30/12): the mended witness above is the DRIVER's.
+    `cell_output_text` here carries its own, and let the same dict through to
+    `nontext_marker`: the verify stage of App-19-WFC ended `verify-error` again with
+    `AttributeError: 'dict' object has no attribute 'encode'` (run issue-35241-06bec322,
+    01:04Z, and again on its resume at 01:26Z). The text of the cell keeps the widget's
+    repr and the figure's fingerprint; nothing of the widget is hashed, on either side
+    of the digest."""
+    widget = {"output_type": "display_data", "metadata": {},
+              "data": {"application/vnd.jupyter.widget-view+json":
+                       {"model_id": "8773b9a6ab3843f49b49038d3b9ac57a",
+                        "version_major": 2, "version_minor": 0},
+                       "text/plain": "IntSlider(value=0, description='t')"}}
+    png = {"output_type": "display_data", "metadata": {},
+           "data": {"image/png": "iVBORw0KGgo=", "text/plain": "<Figure size 640x480>"}}
+    text = v.cell_output_text(_code([widget, png]))
+    assert "IntSlider(value=0, description='t')" in text
+    assert "image/png" in text and "sha1:" in text and "model_id" not in text
+    rows = v.outputs_digest(_nb(tmp_path, [_code([widget, png])], "w.ipynb"))
+    assert len(rows) == 1 and rows[0]["n"] == 2 and "model_id" not in json.dumps(rows)
+
+
 def test_prompt_says_what_the_nontext_field_is():
     """The critic reads a new field: the annex header must say it is the real output of the
     executed notebook, never cut — and nothing about how to judge it."""
