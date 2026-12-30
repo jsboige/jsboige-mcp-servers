@@ -176,6 +176,7 @@ import {
 // `archiveBoundaryOf`).
 import {
   archiveBoundaryCandidates,
+  mergePartGroups,
 } from '../../services/roosync/message-part-groups.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
@@ -12420,8 +12421,14 @@ async function handleRead(
   }
   let truncation: DashboardReadTruncation | undefined;
   let intercomNotice: string | undefined;
+  // #5965 — une lecture sert les parts d'un même message COMME UN SEUL
+  // message : la page, le budget de caractères et le compteur les comptent
+  // une fois. Sans cela, un message coupé en 3 parts se lisait comme 3
+  // messages, et le budget pouvait en servir une partie sans dire que les
+  // autres existent.
+  const intercomCandidates = mergePartGroups(dashboard.intercom.messages);
   if (readSection === 'intercom' || readSection === 'all') {
-    let candidates = dashboard.intercom.messages;
+    let candidates = intercomCandidates;
 
     // mentionsOnly must filter the full history BEFORE the page is taken, otherwise
     // the page is cut from the raw tail and older mentions vanish silently.
@@ -12487,7 +12494,8 @@ async function handleRead(
     ...(fileCopyNotice ? { fileCopyNotice } : {}),
     ...(pgReadFailureNotice ? { pgReadFailureNotice } : {}),
     data,
-    messageCount: dashboard.intercom.messages.length
+    // #5965 — compté par groupe : un message coupé en parts est un message.
+    messageCount: intercomCandidates.length
   };
 
   // #5148 — pinned blocks: always present on an explicit pinned read (possibly

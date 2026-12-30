@@ -104,6 +104,86 @@ export function assignPartGroups(messages: { content?: string | null }[]): (stri
   return groups;
 }
 
+/**
+ * Le marqueur de part, en tête d'un contenu, une fois retiré.
+ *
+ * `splitLargeMessage` écrit `**[PART n/N]**\n\n<chunk>` ; un auteur peut
+ * écrire le marqueur seul sur sa ligne (`**[PART 1/2]**\n[ASK-USER] …`) ou
+ * en tête de ligne (`**[PART 1/2]** [ASK-USER] …`). Les trois formes sont
+ * retirées ; les lignes blanches laissées par le marqueur aussi.
+ */
+const PART_MARKER_PREFIX_RE = /^\*\*\[PART \d+\/\d+\]\*\*[ \t]*\n?/;
+
+/** Le contenu d'une part sans son marqueur. */
+export function stripPartMarker(content: string | null | undefined): string {
+  if (!content) return '';
+  return content.replace(PART_MARKER_PREFIX_RE, '').replace(/^(?:[ \t]*\n)+/, '');
+}
+
+/**
+ * Reconstitue les messages : un GROUPE de parts devient UN message (#5965).
+ *
+ * Le lecture du tableau de bord servait chaque part comme un message à part
+ * entière : un message de 12 ko en 3 parts se lisait comme 3 messages, la
+ * page en servait 3, et le budget de caractères en coupait un au milieu —
+ * une part servie sans dire que les deux autres existent.
+ *
+ * Ici les parts d'un même groupe sont ressoudées en un seul message, porteur
+ * du premier (`id`, `timestamp`, `author`, `tags` — les parts partagent l'auteur
+ * et les tags, `splitLargeMessage` ne fait qu'une découpe de taille) et d'un
+ * contenu reassemblé sans les marqueurs.
+ *
+ * Un groupe INCOMPLET (une part manque : les autres sont à l'archive) garde
+ * son marqueur de tête : le lecteur doit savoir que le message d'origine est
+ * plus long que ce qu'il lit.
+ */
+export function mergePartGroups<T extends { content?: string | null }>(messages: T[]): T[] {
+  const groups = assignPartGroups(messages);
+  const merged: T[] = [];
+
+  let currentGroup: string | null = null;
+  let first: T | null = null;
+  let chunks: string[] = [];
+  let firstIndex = 0;
+  let total = 0;
+
+  const flush = () => {
+    if (!first) return;
+    const body = chunks.join('\n');
+    // Groupe complet : le message d'origine, rendu d'un bloc. Groupe
+    // incomplet : le marqueur reste — le lecteur doit savoir qu'il manque
+    // des parts (elles sont à l'archive).
+    const complete = firstIndex === 1 && chunks.length === total;
+    const content = complete ? body : `**[PART ${firstIndex}/${total}]**\n${body}`;
+    merged.push(Object.assign({}, first, { content }) as T);
+    first = null;
+    chunks = [];
+  };
+
+  for (let i = 0; i < messages.length; i++) {
+    const group = groups[i];
+    if (!group) {
+      flush();
+      currentGroup = null;
+      merged.push(messages[i]);
+      continue;
+    }
+    if (group !== currentGroup) {
+      flush();
+      currentGroup = group;
+      first = messages[i];
+      const marker = parsePartMarker(messages[i]?.content);
+      firstIndex = marker?.index ?? 1;
+      total = marker?.total ?? 1;
+      chunks = [stripPartMarker(messages[i]?.content)];
+      continue;
+    }
+    chunks.push(stripPartMarker(messages[i]?.content));
+  }
+  flush();
+  return merged;
+}
+
 /** Le groupe qu'une frontière positionnelle couperait en deux. */
 export interface StraddledGroup {
   /** Index de la première part du groupe. */
