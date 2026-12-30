@@ -6471,3 +6471,182 @@ describe('#5822 review P1/P2: the IDE block alone is context, typed words after 
 		expect(parsed.current_machine.authorship_bins).toMatchObject({ human_passages: 1 });
 	});
 });
+
+// ============================================================
+// #5992 — the stored form of a stdin prompt, and the tag caveat
+// ============================================================
+//
+// Measured live 30/12 (build 8290dc3a, role=user, 04-08/10): the query that
+// repeats the opening of the GitHub-issue prompt returned 8 chunks of it, all
+// 8 in the human bin and none with a kind. The first user message of a session
+// launched with `claude -p -` opens with a lone dash line, ahead of the prompt
+// (a BOM follows it on the older runs), and every opening is anchored behind
+// `^`. Two openings were missing besides: that prompt itself, and the tag form
+// of the local-command caveat. And where a machine lost the accents of a
+// French prompt on the way (`?` on myia-ai-01, U+FFFD on myia-po-2027), its
+// listed opening held on neither the bare nor the stored form.
+describe('#5992: a prompt read from stdin is a harness turn on its stored form; the tag caveat too', () => {
+	const MARKER = '-\n';
+	const BOM = '\uFEFF';
+	const DISPATCH =
+		'You are an autonomous Claude Code agent on machine myia-po-2026.\nExecute the following GitHub issue autonomously. Do NOT ask for clarification - make reasonable decisions and proceed.\n\n## RooSync Dashboard Protocol\nBEFORE starting work, read the workspace dashboard.';
+	const WAKE =
+		'Tu es invoqué par le dashboard-listener car un message [WAKE-CLAUDE] a été posté sur workspace `roo-extensions`.\n\nMESSAGE DÉCLENCHEUR:\n- Timestamp: 09/29/2026 11:13:35';
+	const RESUME =
+		'=== REPRISE DE TÂCHE EN ATTENTE ===\n\nCette tâche a été mise en pause précédemment.\n\n**Raison de la pause :** PR ouverte, review attendue.';
+	// The same prompts as the index keeps them where an accent was lost on the
+	// way (read on the stored form 30/12): `?` on myia-ai-01, one U+FFFD per
+	// accent on myia-po-2027. Verbatim openings of the rendered chunks.
+	const RESUME_LOST =
+		'=== REPRISE DE T?CHE EN ATTENTE ===\n\nCette t?che a ?t? mise en pause pr?c?demment.\n\n**Raison de la pause :** ?crivain du jumeau A non identifi?.';
+	const WAKE_LOST =
+		'Tu es invoqu\uFFFD par le dashboard-listener car un message [WAKE-CLAUDE] a \uFFFDt\uFFFD post\uFFFD sur workspace `roo-extensions`.\n\nMESSAGE D\uFFFDCLENCHEUR:\n- Timestamp: 11/10/2026 01:01:21';
+	const MAINTENANCE = 'Exécute les tâches de maintenance :\n0. Lire dashboard workspace';
+	const MAINTENANCE_LOST = 'Ex?cute les t?ches de maintenance :\n0. Lire dashboard workspace';
+	const CAVEAT_TAG =
+		'<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It\'s recorded here as context for later messages.</local-command-caveat>';
+	// NEGATIVE WITNESS: what a user types, behind the same dash line or not.
+	const TYPED_BEHIND_DASH = `${MARKER}Peux-tu relire la PR 5875 avant la fusion ? J'ai corrigé les trois défauts de revue, relancé la suite complète, et le build passe sur le checkout propre.`;
+
+	const run = async (points: unknown[], args: Record<string, unknown> = {}) => {
+		mockQdrantClient.query.mockResolvedValue(points);
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'dashboard protocol', ...args },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+		return JSON.parse(getTextContent(result));
+	};
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		mockQdrantClient.retrieve.mockResolvedValue([]);
+		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		delete process.env.SEMANTIC_FRAGMENT_MALUS;
+		delete process.env.SEMANTIC_REQUEST_MALUS;
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+	});
+
+	test('the three launchers are read behind the dash line, with and without a BOM, LF and CRLF', () => {
+		const launchers: Array<[string, string]> = [
+			[DISPATCH, 'scheduled_prompt'],
+			[WAKE, 'scheduled_prompt'],
+			[RESUME, 'scheduled_prompt'],
+		];
+		for (const [prompt, kind] of launchers) {
+			const storedForms = [MARKER + prompt, MARKER + BOM + prompt, '-\r\n' + BOM + prompt, ` \n${MARKER}${BOM}${prompt}`];
+			for (const form of storedForms) {
+				expect(classifyHarnessTurn(form), JSON.stringify(form.slice(0, 48))).toBe(kind);
+			}
+			// The bare opening, as the writer emits it, keeps its reading.
+			expect(classifyHarnessTurn(prompt)).toBe(kind);
+		}
+	});
+
+	test('the accented openings hold where an accent was lost on the way: `?` (ai-01), U+FFFD (po-2027)', () => {
+		const pairs: Array<[string, string]> = [[RESUME, RESUME_LOST], [WAKE, WAKE_LOST], [MAINTENANCE, MAINTENANCE_LOST]];
+		for (const [prompt, lost] of pairs) {
+			// With its accents, bare and behind the dash line.
+			for (const form of [prompt, MARKER + prompt]) {
+				expect(classifyHarnessTurn(form), JSON.stringify(form.slice(0, 48))).toBe('scheduled_prompt');
+			}
+			for (const form of [lost, MARKER + BOM + lost, '-\r\n' + lost]) {
+				expect(classifyHarnessTurn(form), JSON.stringify(form.slice(0, 48))).toBe('scheduled_prompt');
+			}
+		}
+		// The folds the list read before are still read.
+		expect(classifyHarnessTurn('=== REPRISE DE TACHE EN ATTENTE ===')).toBe('scheduled_prompt');
+		expect(classifyHarnessTurn('Execute les taches de maintenance :')).toBe('scheduled_prompt');
+		// NEGATIVE WITNESS: prose that quotes a lost form is prose.
+		expect(classifyHarnessTurn(`Le transcript de po-2027 ouvre sur : ${MARKER}${WAKE_LOST}`)).toBeNull();
+	});
+
+	test('the tag caveat is a caveat turn in both classifiers', () => {
+		expect(classifyHarnessTurn(CAVEAT_TAG)).toBe('caveat');
+		expect(classifyHarnessTurn(MARKER + CAVEAT_TAG)).toBe('caveat');
+		expect(classifyHumanPassageExclusion(CAVEAT_TAG)).toBe('caveat');
+		// The older wording keeps its reading.
+		expect(classifyHarnessTurn('Caveat: The messages below were generated by the user while running local commands.')).toBe('caveat');
+	});
+
+	test('anchored stays anchored: prose that carries the dash line, or quotes a prompt, is prose', () => {
+		expect(classifyHarnessTurn(`Le lanceur écrit : ${MARKER}${WAKE}`)).toBeNull();
+		expect(classifyHarnessTurn(`Hier, un agent a écrit : ${DISPATCH}`)).toBeNull();
+		expect(classifyHarnessTurn(`Voici le texte complet :\n${CAVEAT_TAG}`)).toBeNull();
+	});
+
+	test('NEGATIVE WITNESS: a typed message that opens with a lone dash line stays a human passage', () => {
+		const typed = [
+			TYPED_BEHIND_DASH,
+			`${MARKER}${BOM}OK pour tout, tu peux y aller : les trois défauts de revue sont corrigés et la suite complète passe.`,
+			'- premier point\n- second point\nLes deux sont validés par le coordinateur.',
+			'-- à vérifier',
+		];
+		for (const content of typed) {
+			expect(classifyHarnessTurn(content), content).toBeNull();
+			expect(classifyHumanPassageExclusion(content), content).toBeNull();
+			expect(classifyAuthorshipBin('claude-code', 'user', content, false), content).toBe('human_passages');
+		}
+	});
+
+	test('through the handler: the stored prompts leave the human bin and pay ×0.85; the typed dash line keeps both', async () => {
+		const parsed = await run([
+			{ score: 0.90, payload: { task_id: 'task-dispatch', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: MARKER + BOM + DISPATCH, host_os: 'h1' } },
+			{ score: 0.88, payload: { task_id: 'task-wake', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: MARKER + WAKE, host_os: 'h1' } },
+			{ score: 0.86, payload: { task_id: 'task-caveat', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: CAVEAT_TAG, host_os: 'h1' } },
+			{ score: 0.84, payload: { task_id: 'task-resume-lost', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: MARKER + BOM + RESUME_LOST, host_os: 'h1' } },
+			{ score: 0.80, payload: { task_id: 'task-typed', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: TYPED_BEHIND_DASH, host_os: 'h1' } },
+		]);
+		const byTask = new Map<string, any>(parsed.results.map((r: any) => [r.taskId, r.chunks[0]]));
+		// The typed message outranks the four prompts although it scored lowest raw.
+		expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-typed', 'task-dispatch', 'task-wake', 'task-caveat', 'task-resume-lost']);
+		expect(byTask.get('task-typed').score).toBeCloseTo(0.80, 8);
+		expect(byTask.get('task-typed').harness_turn_kind).toBeUndefined();
+		expect(byTask.get('task-typed').authorship_bin).toBe('human_passages');
+		const expected: Array<[string, string, number]> = [
+			['task-dispatch', 'scheduled_prompt', 0.90],
+			['task-wake', 'scheduled_prompt', 0.88],
+			['task-caveat', 'caveat', 0.86],
+			['task-resume-lost', 'scheduled_prompt', 0.84],
+		];
+		for (const [taskId, kind, raw] of expected) {
+			expect(byTask.get(taskId).harness_turn_kind, taskId).toBe(kind);
+			expect(byTask.get(taskId).score, taskId).toBeCloseTo(raw * 0.85, 8);
+			expect(byTask.get(taskId).authorship_bin ?? null, taskId).toBeNull();
+		}
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ scheduled_prompt: 3, caveat: 1 });
+		expect(parsed.current_machine.authorship_bins).toMatchObject({ human_passages: 1, agent_syntheses: 0, indeterminate: 0 });
+	});
+
+	test('the parts after the head of a stored prompt follow it: the kind is carried, no bin', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-2', original_chunk_id: 'split-original',
+					chunk_index: 2, total_chunks: 5, chunk_type: 'message_exchange', role: 'user', source: 'claude-code',
+					content: 'Check for recent messages with tags: [DONE], [WAKE-CLAUDE], [PATROL], [FRICTION-FOUND], [ERROR], [ASK].',
+					host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: MARKER + BOM + DISPATCH } },
+		]);
+		const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+			{ search_query: 'dashboard protocol' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		)));
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.tool_continuation_status).toBe('not_tool_result');
+		// Before #5992 the parent was read as prose and this part was `human_passages`.
+		expect(chunk.harness_turn_kind).toBe('scheduled_prompt');
+		expect(chunk.authorship_bin ?? null).toBeNull();
+		expect(parsed.current_machine.authorship_bins ? parsed.current_machine.authorship_bins.human_passages : 0).toBe(0);
+	});
+});

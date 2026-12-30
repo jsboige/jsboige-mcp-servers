@@ -567,8 +567,15 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     { kind: 'resume_prompt', pattern: /^Continue the conversation from where it left off without asking the user any further questions/ },
     { kind: 'resume_prompt', pattern: /^Pick up the last task as if the break never happened/ },
     { kind: 'scheduled_prompt', pattern: /^Run this single MCP tool call and report the result:/ },
-    { kind: 'scheduled_prompt', pattern: /^=== REPRISE DE T[ÂA]CHE EN ATTENTE ===/ },
-    { kind: 'scheduled_prompt', pattern: /^Ex[ée]cute les t[âa]ches de maintenance\s*:/ },
+    // #5992: `?` and U+FFFD stand for an accented letter. The prompt a launcher
+    // pipes to `claude -p -` goes through a lossy step on some machines, read on
+    // the stored form 30/12: the resume prompt with every accent as `?` on
+    // myia-ai-01 (25 and 26/11), the WAKE prompt with one U+FFFD per accent on
+    // myia-po-2027 (10/11). The same openings keep their accents on the other
+    // machines read. The three accented openings (here and the WAKE one below)
+    // take the lost forms beside the letter and the fold already read.
+    { kind: 'scheduled_prompt', pattern: /^=== REPRISE DE T[ÂA?\uFFFD]CHE EN ATTENTE ===/ },
+    { kind: 'scheduled_prompt', pattern: /^Ex[ée?\uFFFD]cute les t[âa?\uFFFD]ches de maintenance\s*:/ },
     { kind: 'scheduled_prompt', pattern: /^\[CONTINUATION FROM PREVIOUS SESSION\b/ },
     // #4992 (2): a scheduled prompt written OUTSIDE this repository. Read at its
     // writer on 2026-11-28 by two lanes of myia-po-2024 (read-only, from
@@ -589,7 +596,13 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     // the `user` role and cleared the passage floor (measured: 136 chars counted
     // as a decision passage). A line that only NAMES the tag does not open with
     // the envelope and stays prose.
-    { kind: 'scheduled_prompt', pattern: /^Tu es invoqué par le dashboard-listener car un message \[WAKE-CLAUDE\] a été posté sur workspace / },
+    { kind: 'scheduled_prompt', pattern: /^Tu es invoqu[é?\uFFFD] par le dashboard-listener car un message \[WAKE-CLAUDE\] a [é?\uFFFD]t[é?\uFFFD] post[é?\uFFFD] sur workspace / },
+    // #5992: the GitHub-issue prompt `start-claude-worker.ps1` pipes to
+    // `claude -p` (Build-GitHubPrompt, read at the writer on 2026-12-30). It
+    // was listed nowhere: on the form the index holds it was certified
+    // `human_passages` whole (measured live 30/12, role=user, 04-08/10: 8
+    // chunks of it returned, all 8 in the human bin, none with a kind).
+    { kind: 'scheduled_prompt', pattern: /^You are an autonomous Claude Code agent on machine / },
     // #5822: the deterministic envelopes of the bin list
     // (`HUMAN_PASSAGE_EXCLUSIONS`, measured 13/12), read at the OPENING here —
     // the same forms, anchored (RX133).
@@ -597,7 +610,10 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     { kind: 'cross_session', pattern: /^<\/?cross-session-message/ },
     { kind: 'local_command', pattern: /^<local-command-stdout>|^<command-name>|^<command-message>/ },
     { kind: 'interrupted', pattern: /^\[Request interrupted/ },
-    { kind: 'caveat', pattern: /^Caveat: The messages below/ },
+    // #5992: the tag form of the same caveat, measured verbatim in the index
+    // on 30/12 (`<local-command-caveat>The command below was run directly in
+    // Claude Code…`), certified human by both lists.
+    { kind: 'caveat', pattern: /^Caveat: The messages below|^<local-command-caveat>/ },
     { kind: 'system_reminder', pattern: /^<system-reminder>/ },
     { kind: 'tool_use_envelope', pattern: /^<tool-use-id>/ },
     // #5822: the retry line, measured verbatim in the index on 26/12:
@@ -627,6 +643,22 @@ function stripLeadingIdeBlocks(head: string): string {
         }
         return /^<ide_[a-z_]+(?:\s[^>]*)?>/.test(rest) ? '' : rest;
     }
+}
+
+/**
+ * #5992: what the anchored rules are read on. The first user message of a
+ * session launched with `claude -p -` opens with a line that holds only `-`,
+ * ahead of the prompt itself — measured 30/12 on the form the index holds,
+ * for three launchers (`start-claude-worker.ps1`'s GitHub-issue and resume
+ * prompts, `spawn-claude.ps1`'s WAKE prompt; a BOM follows the line on the
+ * older runs). Behind that line an opening anchored with `^` never matches:
+ * every `scheduled_prompt` listed above was still certified `human_passages`
+ * on its stored form. A lone dash line loses nothing: what follows it is
+ * read exactly as it would be without it.
+ */
+function contentHeadOf(content: string): string {
+    const head = content.trimStart();
+    return /^-\r?\n/.test(head) ? head.replace(/^-\r?\n/, '').trimStart() : head;
 }
 
 /**
@@ -672,7 +704,7 @@ export function isHarnessTurnMalusEnabled(): boolean {
  * `classifyMachineOutput`).
  */
 export function classifyHarnessTurn(content: string): HarnessTurnKind | null {
-    const head = content.trimStart();
+    const head = contentHeadOf(content);
     if (!head) return null;
     // #5822 (P1 of the ai-01 review): an `<ide_…>` block is context, not a
     // harness turn on its own. `ide_context` only when nothing typed follows it,
@@ -1032,7 +1064,8 @@ const HUMAN_PASSAGE_EXCLUSIONS: ReadonlyArray<{ kind: HumanPassageExclusionKind;
     { kind: 'cross_session', pattern: /<\/?cross-session-message/ },
     { kind: 'task_notification', pattern: /<task-notification>/ },
     { kind: 'interrupted', pattern: /^\[Request interrupted/ },
-    { kind: 'caveat', pattern: /Caveat: The messages below/ },
+    // #5992: the tag form of the same caveat (see `HARNESS_TURN_OPENINGS`).
+    { kind: 'caveat', pattern: /Caveat: The messages below|<local-command-caveat>/ },
     { kind: 'system_reminder', pattern: /^\s*<system-reminder>/ },
     // 13/12 finding 1, second witness: an UNRECOGNISED tool turn opening with
     // the synthetic `<tool-use-id>…<output-file>` envelope. The machine-output
@@ -1042,7 +1075,7 @@ const HUMAN_PASSAGE_EXCLUSIONS: ReadonlyArray<{ kind: HumanPassageExclusionKind;
 
 /** #4992 (iv): the deterministic envelope this content opens with (or carries), or null. */
 export function classifyHumanPassageExclusion(content: string): HumanPassageExclusionKind | null {
-    const head = String(content ?? '').trimStart();
+    const head = contentHeadOf(String(content ?? ''));
     if (!head) return null;
     for (const exclusion of HUMAN_PASSAGE_EXCLUSIONS) {
         // #5822 (P2 of the ai-01 review): a slash command typed with arguments
