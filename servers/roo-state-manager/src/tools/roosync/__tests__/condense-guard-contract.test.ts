@@ -38,6 +38,13 @@ const bullets = (n: number, len: number) => Array.from({ length: n }, () => `- $
 const inputText = `${headingLines}${bullets(20, 300)}`;
 /** A COMPLETE first answer that respects the bullet count but overshoots per bullet: 20 × 100 B. */
 const firstAnswer = `${headingLines}${bullets(20, 100)}`; // ≈ 2.25 KB > CAP
+/**
+ * #5930 (2): the same complete answer, but ABOVE the light-overshoot threshold
+ * (> 1.10 × CAP): 20 bullets × 140 B ≈ 2.92 KB ≈ 1.42 × CAP. The corrective
+ * regime keeps its turn on a heavy overshoot; a light one (firstAnswer, ≈ 1.03)
+ * is trimmed by whole bullets with no new call (see condense-cap-enforcement).
+ */
+const heavyAnswer = `${headingLines}${bullets(20, 140)}`;
 /** The corrective answer: 20 × 40 B — under the cap. */
 const shortAnswer = `${headingLines}${bullets(20, 40)}`;
 
@@ -194,7 +201,7 @@ describe('condenseTextIfTooLarge — the Summary leg under the contract', () => 
 
   it('a COMPLETE over-cap answer gets a corrective pass on its OWN text, and that answer is the output', async () => {
     mockFallbackCreate
-      .mockResolvedValueOnce(cloudReply(firstAnswer))
+      .mockResolvedValueOnce(cloudReply(heavyAnswer))
       .mockResolvedValueOnce(cloudReply(shortAnswer));
     const out = await runSummary();
     expect(out).toBe(shortAnswer);
@@ -202,8 +209,8 @@ describe('condenseTextIfTooLarge — the Summary leg under the contract', () => 
     const second = mockFallbackCreate.mock.calls[1][0];
     expect(second.model).toBe(mockFallbackCreate.mock.calls[0][0].model); // same model, not a chain hop
     expect(systemOf(second)).toContain('TOUTES les 20 puces');
-    expect(systemOf(second)).toContain('au plus 73 caractères par puce'); // computed from the overshoot
-    expect(userOf(second)).toBe('/no_think\n' + firstAnswer); // the model shortens its own answer
+    expect(systemOf(second)).toContain('au plus 69 caractères par puce'); // computed from the heavy overshoot (≈1.42×)
+    expect(userOf(second)).toBe('/no_think\n' + heavyAnswer); // the model shortens its own answer
     expect(mockChatCreate).not.toHaveBeenCalled(); // the primary is never reached
     expect(out).not.toContain(CONDENSE_CUT_MARKER);
   });
@@ -212,7 +219,7 @@ describe('condenseTextIfTooLarge — the Summary leg under the contract', () => 
 describe('condenseTextIfTooLarge — what the contract regime refuses', () => {
   it('a corrective answer that drops a required section is rejected: the previous answer stays the candidate', async () => {
     mockFallbackCreate
-      .mockResolvedValueOnce(cloudReply(firstAnswer))
+      .mockResolvedValueOnce(cloudReply(heavyAnswer))
       .mockResolvedValueOnce(cloudReply(`${HEADINGS.slice(0, 3).map(h => `## ${h}`).join('\n')}\n${bullets(20, 40)}`));
     const { lines } = await captureConsole('error', () => runSummary());
     expect(mockFallbackCreate).toHaveBeenCalledTimes(2);
@@ -221,8 +228,8 @@ describe('condenseTextIfTooLarge — what the contract regime refuses', () => {
 
   it('a corrective answer that does not shrink by 10 % makes the model a non-converger (no third call to it)', async () => {
     mockFallbackCreate
-      .mockResolvedValueOnce(cloudReply(firstAnswer))
-      .mockResolvedValueOnce(cloudReply(firstAnswer.replace(/X/g, 'Y')));
+      .mockResolvedValueOnce(cloudReply(heavyAnswer))
+      .mockResolvedValueOnce(cloudReply(heavyAnswer.replace(/X/g, 'Y')));
     const { lines } = await captureConsole('error', () => runSummary());
     expect(mockFallbackCreate).toHaveBeenCalledTimes(2);
     expect(lines.some(l => l.includes('#4872 corrective pass did not shrink the answer by 10 % — non-converger, moving to the next model'))).toBe(true);
@@ -230,7 +237,7 @@ describe('condenseTextIfTooLarge — what the contract regime refuses', () => {
 
   it('a CUT corrective answer is not a condensation: the chain moves on', async () => {
     mockFallbackCreate
-      .mockResolvedValueOnce(cloudReply(firstAnswer))
+      .mockResolvedValueOnce(cloudReply(heavyAnswer))
       .mockResolvedValueOnce(cloudCut(shortAnswer));
     const { lines } = await captureConsole('error', () => runSummary());
     expect(mockFallbackCreate).toHaveBeenCalledTimes(2);
@@ -290,7 +297,7 @@ describe('cloudCondenseWithRetry — the corrective path reports everything it b
   it('a model that fails its corrective pass is billed in full when the NEXT model converges', async () => {
     mockModels.id = 'm1,m2';
     mockFallbackCreate
-      .mockResolvedValueOnce(withUsage(firstAnswer, 'stop', 1000))   // m1: complete, over the cap
+      .mockResolvedValueOnce(withUsage(heavyAnswer, 'stop', 1000))   // m1: complete, over the cap
       .mockResolvedValueOnce(withUsage(shortAnswer, 'max_tokens', 2000, 500)) // m1: corrective pass, cut
       .mockResolvedValueOnce(withUsage(shortAnswer, 'stop', 50, 100)); // m2: converges
     const r = await runChain();
@@ -301,8 +308,8 @@ describe('cloudCondenseWithRetry — the corrective path reports everything it b
 
   it('a chain that fails entirely still reports the first answer and every corrective pass', async () => {
     mockFallbackCreate
-      .mockResolvedValueOnce(withUsage(firstAnswer, 'stop', 1000))
-      .mockResolvedValueOnce(withUsage(firstAnswer.replace(/X/g, 'Y'), 'stop', 900)); // non-converger
+      .mockResolvedValueOnce(withUsage(heavyAnswer, 'stop', 1000))
+      .mockResolvedValueOnce(withUsage(heavyAnswer.replace(/X/g, 'Y'), 'stop', 900)); // non-converger
     const r = await runChain();
     expect(r !== null && !('content' in r)).toBe(true);
     expect(r!.usage).toEqual({ input: 200, output: 1900 });
@@ -312,7 +319,7 @@ describe('cloudCondenseWithRetry — the corrective path reports everything it b
 
   it('a converged corrective pass reports both round-trips', async () => {
     mockFallbackCreate
-      .mockResolvedValueOnce(withUsage(firstAnswer, 'stop', 1000))
+      .mockResolvedValueOnce(withUsage(heavyAnswer, 'stop', 1000))
       .mockResolvedValueOnce(withUsage(shortAnswer, 'stop', 400));
     const r = await runChain();
     expect(r !== null && 'content' in r && r.viaCorrectivePass).toBe(1);
