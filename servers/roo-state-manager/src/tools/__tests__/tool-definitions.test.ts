@@ -1055,7 +1055,7 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         expect(section).toContain('`directory_prefix` goes INTO the Qdrant query (#5824): the workspace\'s own files under the prefix (the checkout\'s git-visible listing plus its first-hand submodule `mcps/internal`; each path spelled with both separators, because the payload stores the writer\'s native form) become a keyword `filePath` filter, so the vector query ranks that prefix\'s corpus and the lot is the normal one (150).');
         expect(section).toContain('The response then reports `applied: "query"`, `filter_files` (the files the filter carried) and `candidates_filtered_out: 0`.');
         expect(section).toContain('A prefix that holds NO file of the workspace answers at once, without an embedding or a vector query: `status: "success"`, `results: []`, `search_skipped: "directory_prefix_no_files"`, `applied: "none"`, `closest_directories` naming the closest existing folders (children of the deepest existing ancestor of the prefix, nearest name first) and a `directory_prefix_warning` repeating them.');
-        expect(section).toContain('When the listing is unavailable or the prefix holds more than 5,000 files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).');
+        expect(section).toContain('When the listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 5,000 files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).');
     });
 
     it('roosync_compare_config notes keep the per-level severity mapping of the baseline comparison', () => {

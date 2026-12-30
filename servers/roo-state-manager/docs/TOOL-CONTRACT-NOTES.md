@@ -752,8 +752,8 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   `search_skipped: "directory_prefix_no_files"`, `applied: "none"`, `closest_directories`
   naming the closest existing folders (children of the deepest existing ancestor of the
   prefix, nearest name first) and a `directory_prefix_warning` repeating them. When the
-  listing is unavailable or the prefix holds more than 5,000 files, the #5493 post-filtered
-  pool stays the path (`applied: "filePath"`).
+  listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 5,000
+  files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
@@ -791,6 +791,36 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - `collection_not_found` lists `git_ancestors_tried` when the checkout has ancestors that
   resolved nothing either; the hint then names the two repairs (index the ancestor at its
   path, or give this checkout its own collection with `index_code_ws` + `bootstrap:true`).
+- A query that NAMES a file finds that file (#5990). Measured on ai-01, 30/12: the query
+  `counter-evidence.ps1` returned 10 hits, none the file — its 5 points were in the
+  supplement collection, its best chunk scored 0.43 against its own name (raw rank 60),
+  under `min_score` at Qdrant's own threshold and under the page cut at 0.05. Filed by
+  web2 as "absent from the corpus"; the corpus was whole, a cosine cannot recognise a
+  name. Every whitespace-delimited token of the query that reads as `name.ext` (a
+  letter-led extension of 2–8 characters; the one-letter extensions kept are `.c` `.h`
+  `.m` `.r` `.y` — so `e.g.` and `i.e.` are not names) or as a dotfile (`.env`), optionally
+  behind a relative path (`scripts/scheduling/x.ps1`), is an anchor; a URL never is. The
+  anchors are resolved against the workspace's git-visible listing (the writer's own
+  population, #5824); the named files' chunks are fetched by `filePath` keyword from BOTH
+  corpora — `ws-` stores `\`, `sup-` stores `/`, both spellings go in the filter — with the
+  same vector and NO score threshold, deduplicated by point id, and they go through the
+  same pipeline as any other candidate (ancestor strip, prefix, dead-path filter, per-file
+  cap, merges). While the names resolve to at most 3 files, every hit on a named file is
+  PINNED to the top: `score` becomes `1` (an exact name outranks every cosine — the number
+  is not a similarity), no malus touches it and it is not counted in the `*_malus_applied`
+  counters; the hit carries `filename_match: true`. The response carries
+  `filename_anchor: {names, files, fetched, pinned, pin_applied}` whenever the query
+  carried a name. `pin_applied` is true when a hit of the page IS pinned; otherwise
+  `reason` says why, and the five cases are told apart: the listing is unreadable or empty
+  (nothing measured); no file carries the name (`files: []`, use Grep); more than 3 files
+  carry it (a shared name is a word: no fetch, semantic order kept); the fetch by name
+  failed or no corpus holds a chunk of the file; the file was fetched, then dropped by a
+  filter every hit goes through (`directory_prefix`, …). `files` lists at most 5 paths,
+  `files_total` counts them when there are more; `fetch_failures` counts the corpora whose
+  fetch by name failed. Served from an ancestor (#5825), the supplement is asked for the
+  path relative to the served root AND to the requested one: it is keyed on the requested
+  workspace's remote. A query that carries no name issues exactly the two vector queries
+  it always did.
 
 ---
 

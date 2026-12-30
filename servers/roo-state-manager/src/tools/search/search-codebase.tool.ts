@@ -645,6 +645,8 @@ export type RangedHit = {
 	score: number;
 	expanded: ReturnType<typeof expandHitBlock>;
 	range: { s: number; e: number } | null;
+	/** #5990: the hit is on a file the query names — rendered with `filename_match`. */
+	anchored?: boolean;
 };
 
 /**
@@ -666,10 +668,10 @@ export type RangedHit = {
  *
  * PRECONDITION: `sorted` sorted by score descending (the caller sorts before capping).
  */
-export function selectRankedHits(
-	sorted: { point: any; score: number }[],
+export function selectRankedHits<T extends { point: any; score: number }>(
+	sorted: T[],
 	limit: number,
-	rangeOf: (hit: { point: any; score: number }) => RangedHit,
+	rangeOf: (hit: T) => RangedHit,
 	mergeKeyOf: (filePath: string) => string,
 	capKeyOf: (filePath: string) => string,
 	maxChunksPerFile: number,
@@ -1177,6 +1179,102 @@ export function filePathFilterVariants(paths: string[]): string[] {
 	return [...values];
 }
 
+// ─── #5990: filename anchors — a query that NAMES a file finds that file ──────
+//
+// Measured on ai-01, 30/12 (build-8290dc3a9c4e3a72, supplement sup-7070b227d8b36c11,
+// filed by web2 as "absent from the corpus"): `codebase_search("counter-evidence.ps1")`
+// returned 10 hits, none of them the file. Its 5 points WERE in the collection; its
+// best chunk scores 0.43 against its own name (raw rank 60), under min_score 0.5 at
+// Qdrant's own threshold — so no re-rank downstream ever saw it — and under the page
+// cut at 0.05. `Invoke-RooStagedWorkflow.ps1` scored 0.68: on the page, but 5th, under
+// two docs and a test that cite it. A cosine cannot recognise a name; an agent that
+// names a file wants the file.
+//
+// The names are resolved against the writer's own population (the #5824 listing: the
+// paths the corpora hold), their chunks fetched by `filePath` keyword in BOTH separator
+// spellings (`ws-` stores `\`, `sup-` stores `/` — counted 30/12: 2 116 vs 1) with NO
+// score threshold, and the hits pinned to FILENAME_ANCHOR_SCORE before the min_score
+// re-filter. Pinned only while the names resolve to at most FILENAME_ANCHOR_MAX_FILES
+// files: a name a folder's worth of files share (`README.md`) is a word, not an anchor,
+// and the semantic order stands. Everything else (ancestor strip, prefix, dead-path
+// filter, per-file cap, merges) treats a fetched chunk exactly as a queried one.
+
+/** A file name the query carries: `name` is the basename, `path` the relative path when the query spelled one. */
+export interface FilenameAnchor {
+	name: string;
+	path: string | null;
+}
+
+/** The most files a query's names may resolve to before the pin stops applying. */
+export const FILENAME_ANCHOR_MAX_FILES = 3;
+/** Chunks fetched per corpus for the named files — the per-file cap keeps 2 on the page. */
+export const FILENAME_ANCHOR_LOT = 50;
+/** The most file paths the response lists for a name: a shared one (`README.md`) has hundreds. */
+export const FILENAME_ANCHOR_FILES_SHOWN = 5;
+/** The score of a pinned hit: an exact name outranks every cosine. */
+export const FILENAME_ANCHOR_SCORE = 1;
+
+const FILENAME_NAME_RE = /^[\w.@-]+\.[A-Za-z][A-Za-z0-9]{1,7}$/;
+/** The five one-letter extensions that really are extensions (C, header, Objective-C, R, yacc). */
+const FILENAME_SHORT_EXT_RE = /^[\w.@-]+\.[chmry]$/;
+const DOTFILE_NAME_RE = /^\.[A-Za-z][A-Za-z0-9_-]{0,15}$/;
+const RELATIVE_PATH_RE = /^(?:[\w.@-]+\/)+[\w.@-]+$/;
+
+/**
+ * The file names a query carries, in order, deduplicated: every whitespace-delimited
+ * token that, unwrapped of quotes and trailing punctuation, reads as `name.ext` (a
+ * letter-led extension of 2–8 characters — not `0.5`, not `3.92`, not `e.g.` or `i.e.`,
+ * which only ever read as names through a one-letter extension, kept for the five real
+ * ones: `.c` `.h` `.m` `.r` `.y`) or as a dotfile (`.env`), optionally behind a relative
+ * path (`scripts/scheduling/x.ps1`). A URL never qualifies: its scheme and host are not
+ * path characters. Lowercased. A false name costs nothing: it resolves to no file and
+ * the response says so.
+ */
+export function filenameAnchorsOf(query: string): FilenameAnchor[] {
+	const anchors: FilenameAnchor[] = [];
+	const seen = new Set<string>();
+	for (const raw of String(query ?? '').split(/\s+/)) {
+		const token = raw.replace(/^[`'"(\[{<]+/, '').replace(/[`'".,;:!?)\]}>]+$/, '');
+		if (!token) continue;
+		const norm = token.toLowerCase().replace(/\\/g, '/');
+		if (norm.includes('://')) continue; // a URL names a resource, not a workspace file
+		const slash = norm.lastIndexOf('/');
+		const name = norm.slice(slash + 1);
+		if (!FILENAME_NAME_RE.test(name) && !FILENAME_SHORT_EXT_RE.test(name) && !DOTFILE_NAME_RE.test(name)) continue;
+		const path = slash >= 0 && RELATIVE_PATH_RE.test(norm) ? norm : null;
+		const key = `${name}\u0000${path ?? ''}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		anchors.push({ name, path });
+	}
+	return anchors;
+}
+
+/** True when `filePath` (either separator, any case) is the file an anchor names. */
+export function filePathMatchesFilenameAnchor(filePath: string, anchor: FilenameAnchor): boolean {
+	const norm = String(filePath).replace(/\\/g, '/').toLowerCase();
+	if (norm.slice(norm.lastIndexOf('/') + 1) !== anchor.name) return false;
+	if (anchor.path === null) return true;
+	return norm === anchor.path || norm.endsWith(`/${anchor.path}`);
+}
+
+/** The files of `population` the anchors name, in the population's order. */
+export function filesNamedByAnchors(population: string[], anchors: FilenameAnchor[]): string[] {
+	return population.filter((p) => anchors.some((a) => filePathMatchesFilenameAnchor(p, a)));
+}
+
+/**
+ * `base` then the points of `extra` that `base` does not already hold, compared on the
+ * Qdrant point id. A chunk the anchored fetch returns and the ranked query already
+ * returned is ONE chunk: the identical-text merge would collapse it further down the
+ * pipeline, but it would spend a slot of its file's cap on the way there.
+ */
+export function dedupePointsById(base: any[], extra: any[]): any[] {
+	if (extra.length === 0) return base;
+	const seen = new Set(base.map((p: any) => p?.id).filter((id: any) => id !== undefined && id !== null));
+	return [...base, ...extra.filter((p: any) => p?.id === undefined || p?.id === null || !seen.has(p.id))];
+}
+
 /**
  * #5824: the folders of the workspace closest to a prefix that holds no file — the
  * siblings of the missing segment under its deepest existing ancestor folder
@@ -1317,7 +1415,7 @@ export function buildWorkspaceRedirect(requested: string, collection: string, an
  */
 export const codebaseSearchTool: Tool = {
 	name: 'codebase_search',
-	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search).',
+	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search). Une requête qui NOMME un fichier (`counter-evidence.ps1`, `scripts/scheduling/x.ps1`, `.env`) épingle ce fichier en tête de page : le hit porte `filename_match: true` et le score `1` n\'est pas un cosinus ; la réponse expose `filename_anchor: {names, files, fetched, pinned, pin_applied}`. Un nom partagé par plus de 3 fichiers n\'épingle rien.',
 	inputSchema: {
 		type: 'object',
 		properties: {
@@ -2865,8 +2963,80 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			directoryPrefix: directory_prefix,
 			timeoutSec: searchTimeoutSec,
 		});
+
+		// #5990: the files the query NAMES (see filenameAnchorsOf). Resolved against the
+		// writer's population, fetched by `filePath` keyword in both spellings with NO
+		// score threshold — the measured miss was a 0.43 chunk that min_score never let
+		// Qdrant return, so no downstream re-rank could rescue it. Issued while the main
+		// query is still in flight; fail-open like the supplement: a failed fetch leaves
+		// the search's own answer intact. One lot per corpus, deduplicated by point id.
+		const filenameAnchors = filenameAnchorsOf(query);
+		let filenameAnchorFiles: string[] = [];
+		let filenameAnchorPopulationRead = false;
+		let filenameAnchorFetchFailures = 0;
+		// The named files as the corpora may spell them (see supplementAnchorFiles below).
+		const filenameAnchorPaths = new Set<string>();
+		let anchoredMain: any[] = [];
+		let anchoredSupplement: any[] = [];
+		if (filenameAnchors.length > 0) {
+			const population = await listWsWriterPopulationPaths(servedRoot).catch(() => null);
+			// An empty listing proves nothing (#5824 review): only a populated one can say
+			// that no file carries the name.
+			if (population !== null && population.length > 0) {
+				filenameAnchorPopulationRead = true;
+				filenameAnchorFiles = filesNamedByAnchors(population, filenameAnchors);
+			}
+			if (filenameAnchorFiles.length > 0 && filenameAnchorFiles.length <= FILENAME_ANCHOR_MAX_FILES) {
+				// The listing spells its paths relative to the SERVED root. The supplement is keyed
+				// on the remote of the REQUESTED workspace: served from an ancestor (a submodule
+				// answered by its superproject, #5825), its paths are relative to the submodule.
+				// It is asked for both spellings; the main corpus only holds the first.
+				const supplementAnchorFiles = servedPrefixSegments.length === 0
+					? filenameAnchorFiles
+					: filenameAnchorFiles.flatMap((f) => (filePathMatchesDirectoryPrefix(f, servedPrefixSegments)
+						? [f, stripLeadingPathSegments(f, servedPrefixSegments.length)]
+						: [f]));
+				for (const f of supplementAnchorFiles) filenameAnchorPaths.add(f.toLowerCase());
+				const fetchAnchored = (collection: string, files: string[]) => withTransportRetry(() => searchQdrant.query(collection, {
+					query: queryVector,
+					filter: { must: [{ key: 'filePath', match: { any: filePathFilterVariants(files) } }] },
+					limit: FILENAME_ANCHOR_LOT,
+					params: { hnsw_ef: 256, exact: false },
+					timeout: searchTimeoutSec,
+					with_payload: { include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments'] },
+				})).then(
+					(res: any) => ((res?.points ?? []) as any[]).filter((p: any) => p?.payload?.filePath && p?.payload?.codeChunk),
+					() => {
+						filenameAnchorFetchFailures++;
+						return [] as any[];
+					},
+				);
+				[anchoredMain, anchoredSupplement] = await Promise.all([
+					fetchAnchored(collectionName, filenameAnchorFiles),
+					supplement.collection ? fetchAnchored(supplement.collection, supplementAnchorFiles) : Promise.resolve([]),
+				]);
+			}
+		}
 		const searchResults = await searchPromise;
 		phase.current = 'post_processing';
+
+		// #5990: the pin applies while the names resolve to at most FILENAME_ANCHOR_MAX_FILES
+		// files — a name a folder's worth of files share is a word, not an anchor.
+		const filenameAnchorPin = filenameAnchors.length > 0
+			&& filenameAnchorFiles.length > 0
+			&& filenameAnchorFiles.length <= FILENAME_ANCHOR_MAX_FILES;
+		// The match runs on the STORED path, before the #5825 ancestor strip: a collection
+		// served from an ancestor holds its paths relative to that ancestor, which is
+		// the spelling the listing resolved the name against.
+		const markAnchored = (points: any[]): any[] => {
+			if (!filenameAnchorPin) return points;
+			return points.map((p: any) => {
+				const fp = String(p.payload?.filePath || '');
+				if (!filenameAnchorPaths.has(fp.replace(/\\/g, '/').toLowerCase())
+					&& !filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a))) return p;
+				return { ...p, __anchored: true };
+			});
+		};
 
 		// #4352: the coverage count started before the embedding, read within
 		// CODEBASE_COVERAGE_WAIT_MS; still running → reported as pending.
@@ -2881,8 +3051,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// roo-code indexer failed to GC). Filter only AFTER building the full candidate
 		// list so we can detect the degenerate case where every hit is dead (e.g. wrong
 		// workspace root, unmounted drive) and avoid silently returning 0 results.
-		const rawHits: any[] = (searchResults.points || [])
-			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk);
+		const rawHits: any[] = markAnchored(dedupePointsById(searchResults.points || [], anchoredMain)
+			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk));
 		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. Keep
 		// the requested root's subtree only, and make its paths relative to the
 		// requested root, so every stage below (dead-path filter, block expansion,
@@ -2899,8 +3069,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// #4352 (a3): supplement hits join the SAME pool — identical dead-path filter,
 		// identical maluses, identical per-file cap and dedup below. `__supplement`
 		// only labels the hit in the response; it never buys it rank.
-		const supplementPoints: any[] = (supplement.points || [])
-			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
+		const supplementPoints: any[] = markAnchored(dedupePointsById(supplement.points || [], anchoredSupplement)
+			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk))
 			.map((p: any) => ({ ...p, __supplement: true }));
 		const candidateHits: any[] = [...mainHits, ...supplementPoints];
 		// #5493: directory_prefix is enforced HERE, on the normalized filePath of
@@ -3248,10 +3418,21 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			return { isTestFile, isFixtureFile, isArchiveFile, isBuildDirFile, isLocaleFile, isDataFile, factor };
 		};
 
-		const adjusted: { point: any; score: number }[] = finalHits
+		// #5990: a hit on a file the query NAMES is pinned — its score becomes
+		// FILENAME_ANCHOR_SCORE and no malus touches it (a malus orders an unnamed
+		// crowd; a named file is the intent). The pin is applied BEFORE the min_score
+		// re-filter below, so the measured 0.43 chunk survives min_score 0.5. Marked on
+		// the stored path above (ancestor case); the final path is checked too.
+		const adjusted: { point: any; score: number; anchored: boolean }[] = finalHits
 			.map((point: any) => {
 				const fp = String(point.payload.filePath || '');
-				return { point, score: point.score * classifyFilePath(fp).factor };
+				const anchored = filenameAnchorPin
+					&& (point.__anchored === true || filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a)));
+				return {
+					point,
+					score: anchored ? Math.max(point.score, FILENAME_ANCHOR_SCORE) : point.score * classifyFilePath(fp).factor,
+					anchored,
+				};
 			})
 			// Re-apply min_score on the ADJUSTED (post-malus) score. Qdrant already filters on
 			// the RAW score (score_threshold above), but a test file at raw 0.71 passes a 0.70
@@ -3324,7 +3505,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
 				const e = expanded ? expanded.endLine
 					: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
-				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null };
+				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null, anchored: a.anchored };
 			}, mergeKeyOf, capKeyOf, MAX_CHUNKS_PER_FILE);
 		let testFileMalusApplied = 0;
 		let fixtureMalusApplied = 0;
@@ -3339,16 +3520,22 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			const point = hit.point;
 			const fp = String(point.payload.filePath || '');
 			const { isTestFile, isFixtureFile, isDataFile, isArchiveFile, isBuildDirFile, isLocaleFile, factor } = classifyFilePath(fp);
-			if (isTestFile) testFileMalusApplied++;
-			if (isFixtureFile) fixtureMalusApplied++;
-			if (isDataFile) dataFileMalusApplied++;
-			if (isArchiveFile) archiveMalusApplied++;
-			if (isBuildDirFile) buildDirMalusApplied++;
-			if (isLocaleFile) localeFileMalusApplied++;
+			// #5990: the counters report the hits a malus actually demoted — a pinned
+			// hit took none, whatever its class.
+			if (!hit.anchored) {
+				if (isTestFile) testFileMalusApplied++;
+				if (isFixtureFile) fixtureMalusApplied++;
+				if (isDataFile) dataFileMalusApplied++;
+				if (isArchiveFile) archiveMalusApplied++;
+				if (isBuildDirFile) buildDirMalusApplied++;
+				if (isLocaleFile) localeFileMalusApplied++;
+			}
 			// Expose the adjusted (post-malus) score so the value matches the rank order;
 			// an unadjusted test at 0.72 ranked below a source at 0.68 would otherwise read
 			// as a contradiction. The raw cosine is not surfaced (the order is the signal).
-			const adjustedScore = point.score * factor;
+			// #5990: a pinned hit carries the score the sort read (FILENAME_ANCHOR_SCORE);
+			// every other hit keeps the malus-adjusted cosine.
+			const adjustedScore = hit.anchored ? hit.score : point.score * factor;
 			// #2609 V2(a): expand source-code hits to their enclosing declaration block,
 			// read from the CURRENT file on disk (anchor-verified against the stored chunk;
 			// see expandHitBlock). The rendered snippet becomes the block passage, and
@@ -3412,6 +3599,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// A hit earns this label by origin, never by rank — both went through
 				// the same maluses and the same cap above.
 				...(point.__supplement ? { index: 'supplement' as const } : {}),
+				// #5990: the hit is on a file the query named — the pin that put it on
+				// the page is visible, so the score (FILENAME_ANCHOR_SCORE, not a
+				// cosine) is never read as a similarity measure.
+				...(hit.anchored ? { filename_match: true as const } : {}),
 				...lineFields
 			};
 		});
@@ -3443,6 +3634,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const writerAgeWarning = servedWriter && writerAgeStale
 			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(servedRoot)}`
 			: undefined;
+
+		// #5990: how many hits of the page are pinned — `filename_anchor` reads this, not the intent.
+		const filenamePinnedHits = results.filter((r) => (r as any).filename_match).length;
 
 		// 7. Construire la réponse
 		const writerProbed = collectionResolvedBy === 'content-match'
@@ -3546,6 +3740,34 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					points: supplementPoints.length,
 					hits: results.filter((r) => (r as any).index === 'supplement').length,
 					...(supplement.error ? { error: supplement.error } : {}),
+				},
+			} : {}),
+			// #5990: what the query named, what it resolved to, and what was pinned.
+			// Present whenever the query carried a file name — including when nothing
+			// matched, so "the file you named is in no corpus" is readable. `pin_applied`
+			// reads the page: it is true when a hit IS pinned, never on the intent alone.
+			...(filenameAnchors.length > 0 ? {
+				filename_anchor: {
+					names: filenameAnchors.map((a) => a.path ?? a.name),
+					files: filenameAnchorFiles.slice(0, FILENAME_ANCHOR_FILES_SHOWN),
+					...(filenameAnchorFiles.length > FILENAME_ANCHOR_FILES_SHOWN ? { files_total: filenameAnchorFiles.length } : {}),
+					fetched: anchoredMain.length + anchoredSupplement.length,
+					...(filenameAnchorFetchFailures > 0 ? { fetch_failures: filenameAnchorFetchFailures } : {}),
+					pinned: filenamePinnedHits,
+					pin_applied: filenamePinnedHits > 0,
+					...(filenamePinnedHits > 0 ? {} : {
+						reason: !filenameAnchorPopulationRead
+							? 'the workspace listing could not be read (not a git checkout) or is empty: the name has nothing to resolve against'
+							: filenameAnchorFiles.length === 0
+								? 'no workspace file carries that name — no corpus can hold it; use Grep'
+								: filenameAnchorFiles.length > FILENAME_ANCHOR_MAX_FILES
+									? `${filenameAnchorFiles.length} files carry that name (more than ${FILENAME_ANCHOR_MAX_FILES}): it is a word, not an anchor — the semantic order stands`
+									: anchoredMain.length + anchoredSupplement.length > 0
+										? 'the named file was fetched, then dropped by a filter every hit goes through (directory_prefix, requested root, file absent from disk)'
+										: filenameAnchorFetchFailures > 0
+											? 'the fetch by name failed: the file exists in the workspace, whether a corpus holds it was not measured — read the file'
+											: 'the file exists in the workspace, but no corpus holds a chunk of it — read the file, or use Grep',
+					}),
 				},
 			} : {}),
 			...(coverage?.below_threshold ? {
