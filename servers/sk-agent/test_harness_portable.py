@@ -186,6 +186,7 @@ BORN_HERE = [
     "nb_coder/nb_coder_figures.py",
     "nb_coder/nb_coder_front_matter.py",
     "nb_coder/nb_coder_rust_hygiene.py",
+    "nb_coder/test_nb_coder_attribution_line.py",
     "nb_coder/test_nb_coder_csharp_hygiene.py",
     "nb_coder/test_nb_coder_culture_decimal.py",
     "nb_coder/test_nb_coder_dotenv.py",

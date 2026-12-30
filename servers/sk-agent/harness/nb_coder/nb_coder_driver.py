@@ -10232,7 +10232,9 @@ def served_identity(calls: list, verify: dict) -> dict:
     only the last) -> the producer judged its own work, and no approval stands. `distinct`:
     every answered producer call names what served it and no model is on both sides.
     `unknown` otherwise: said in clear, never read as distinct. Failover notices are listed
-    whatever the status."""
+    whatever the status. `producer_measured` says whether `producer` is a MEASUREMENT (every
+    answered producer call named what served it) or a partial reading: the status alone does
+    not tell (a `same` may hide a silent producer call)."""
     answered = [c for c in calls or [] if c.get("response_chars") and not c.get("error")]
     prod_sets = [served_models(c) for c in answered]
     prod = set().union(*prod_sets)
@@ -10249,7 +10251,8 @@ def served_identity(calls: list, verify: dict) -> dict:
     if _notices(verify):
         fo.append({"stage": "4-verify", "notice": " | ".join(_notices(verify))[:300]})
     return {"status": status, "producer": sorted(prod),
-            "verifier": ", ".join(sorted(ver)) or None, "shared": shared, "failovers": fo}
+            "verifier": ", ".join(sorted(ver)) or None, "shared": shared, "failovers": fo,
+            "producer_measured": bool(answered and all(prod_sets))}
 
 
 def configured_target(entry_id: str | None, config: Path | None = None) -> str | None:
@@ -10306,6 +10309,37 @@ def identity_line(identity: dict | None) -> str:
         head += " ; bascule au hub sur " + ", ".join(
             str(f["stage"]) for f in identity["failovers"])
     return head
+
+
+NOT_MEASURED = "non mesuré"
+
+
+def producer_name(agent: str) -> str:
+    """`Vibe` for an agent of the Vibe channel, else the agent id: all the driver knows."""
+    return "Vibe" if "vibe" in str(agent or "").lower() else f"`{agent}`"
+
+
+def attribution_line(agent: str, identity: dict | None, operator_notebook: bool = False,
+                     harness_review: bool = False) -> str:
+    """The PR-body attribution line (ai-01:CoursIA, orders c0466 and c0470, 30/12):
+    `Produit par Vibe (modèle X) ; relu par l'agent du harnais : oui|non`.
+
+    X is the model that SERVED the producer calls, and nothing else. The requested entry id
+    (`model_used`) and its configured target say what was ASKED of sk-agent, not what
+    answered: they are never read here. Unmeasured -- a silent envelope, one producer call
+    that names no model, no producer call at all -- is written `non mesuré`, never replaced by
+    the requested id. An operator notebook came whole from the lane's operator, zero coder
+    turn: the line names the operator, not a coder. `harness_review` is off by default: an
+    autonomous delivery is not re-read by the agent that runs the harness, and `oui` is
+    printed only by a lane that says it re-read."""
+    identity = identity or {}
+    if operator_notebook:
+        who = "l'opérateur de la lane (carnet fourni en entier, aucun tour de codeur)"
+    else:
+        served = identity.get("producer") if identity.get("producer_measured") else None
+        who = f"{producer_name(agent)} (modèle {', '.join(served) if served else NOT_MEASURED})"
+    return (f"Produit par {who} ; relu par l'agent du harnais : "
+            f"{'oui' if harness_review else 'non'}.")
 
 
 def warm_worktree(nbci, path: Path) -> dict:
@@ -12184,6 +12218,10 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     prev = lane_predecessor(repo_slug, args.lane, token)
     entry["grain_prev"] = prev if prev else "unreadable (tag declares no predecessor)"
     refresh = (entry.get("source_drift") or {}).get("base_refresh") or {}
+    attribution = attribution_line(
+        args.agent, (rec.get('verify') or {}).get('identity'),
+        operator_notebook=bool(rec.get("operator_notebook")),
+        harness_review=bool(getattr(args, "harness_review", False)))
     pr_body = (
         f"{grain_tag(args.grain_tier, args.lane, prev=prev)}\n\n"
         f"**Grain** : lane `{args.lane}`. Issue #{args.issue}. "
@@ -12192,6 +12230,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         f"vérificateur indépendant "
         f"{producer_label(args.verifier_agent, (rec.get('verify') or {}).get('model_used'))}"
         f".\n\n"
+        f"{attribution}\n\n"
         f"## Geste\n\n{desc}\n\n"
         + "\n".join(f"- cell {g.get('cell')} ({g.get('geste')}): {_text(g.get('but')).strip()}"
                     for g in (rec.get("plan") or {}).get("plan") or [] if isinstance(g, dict))
@@ -16249,6 +16288,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "body stay in --out-dir and the verdict is branch-held (the lane "
                          "groups the branches of one series in one PR). Requires --max-stage 5; "
                          "a revision of an open PR ignores it")
+    ap.add_argument("--harness-review", action="store_true",
+                    help="the lane's agent re-read this delivery: the PR body's attribution "
+                         "line says `relu par l'agent du harnais : oui` (default non -- an "
+                         "autonomous delivery is not re-read; never set it beforehand)")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="warn",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
