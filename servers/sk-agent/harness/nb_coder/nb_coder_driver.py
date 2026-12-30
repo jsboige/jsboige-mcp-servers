@@ -12755,24 +12755,112 @@ def kept_outputs_verdict(rec: dict, scratch: Path) -> None:
                       else "built-executed-counts-broken")
 
 
+# The MCP handshake is the ONE wait with no per-call budget: the per-call timeouts
+# (sk_call: args.timeout+120, pm_call: 300 s) only arm AFTER it. The client's cap has to
+# sit above the server's real startup, or the client always gives up first -- the same
+# lesson as KERNEL_START_READ_TIMEOUT_S above.
+#
+# Measured on this seat (po-2025, 30/12): papermill's banner lands 0.1 s after its spawn,
+# but sk-agent's first line lands 9 s at the median and 146 s at the worst success of the
+# day -- and FOUR openings of that day were still silent at 180 s (ICT-11b, RL-01,
+# DecPyMC-06, Compression-04c). Each of those grains had already paid its plan, build and
+# execution (30 min on Compression-04c) and died `crashed:ExceptionGroup: unhandled errors
+# in a TaskGroup (1 sub-exception)`: a verdict that named neither the session nor the cause.
+# A child that truly hangs (the 18/11 wave-1b) must not keep the grain either: two bounded
+# attempts, the second on a FRESH pair of children.
+MCP_HANDSHAKE_TIMEOUT_S = 600
+MCP_HANDSHAKE_ATTEMPTS = 2
+
+
+class McpHandshakeTimeout(RuntimeError):
+    """A server did not answer `initialize` within the client's budget."""
+
+
+async def mcp_handshake(sk: ClientSession, pm: ClientSession) -> None:
+    """Both servers answer `initialize`, each within the client's cap; the cap names the
+    session that did not answer, because the record is the only witness an operator gets.
+
+    The two calls are written out one by one, not looped: the pin of the wave-1b hang
+    (`test_initialize_handshake_has_a_timeout`) reads this source and asks that BOTH
+    `initialize` calls carry a `wait_for`. A loop would hide them from it."""
+    try:
+        await asyncio.wait_for(sk.initialize(), MCP_HANDSHAKE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise McpHandshakeTimeout(
+            f"sk-agent did not answer MCP initialize within {MCP_HANDSHAKE_TIMEOUT_S}s"
+        ) from None
+    try:
+        await asyncio.wait_for(pm.initialize(), MCP_HANDSHAKE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise McpHandshakeTimeout(
+            f"papermill did not answer MCP initialize within {MCP_HANDSHAKE_TIMEOUT_S}s"
+        ) from None
+
+
+def exception_leaves(exc: BaseException) -> list[BaseException]:
+    """Every leaf of an exception tree, breadth first. `str(ExceptionGroup)` renders as
+    '(1 sub-exception)': a crash whose cause no operator can read."""
+    leaves: list[BaseException] = []
+    stack = [exc]
+    while stack and len(leaves) < 32:
+        cur = stack.pop(0)
+        if isinstance(cur, BaseExceptionGroup) and cur.exceptions:
+            stack.extend(cur.exceptions)
+        else:
+            leaves.append(cur)
+    return leaves
+
+
+def first_leaf(exc: BaseException) -> BaseException:
+    """The exception a verdict can name: the first leaf of the tree."""
+    leaves = exception_leaves(exc)
+    return leaves[0] if leaves else exc
+
+
+def crash_verdict(exc: BaseException) -> str:
+    """The verdict of a crashed run. It names the LEAF of the tree: a group renders as
+    '(1 sub-exception)' and tells an operator nothing (30/12: four grains of one day)."""
+    leaf = first_leaf(exc)
+    return f"crashed:{type(leaf).__name__}: {str(leaf)[:300]}"
+
+
+def handshake_timeout_leaf(exc: BaseException) -> McpHandshakeTimeout | None:
+    """The handshake timeout inside an exception tree, if there is one: the task group
+    that carries it may hold other leaves (the closed pipe of the children it killed)."""
+    for leaf in exception_leaves(exc):
+        if isinstance(leaf, McpHandshakeTimeout):
+            return leaf
+    return None
+
+
 @contextlib.asynccontextmanager
 async def mcp_sessions(out_dir: Path):
     """sk-agent + papermill MCP sessions, handshake bounded (the 18/11 wave-1b hang:
-    a child blocked in StreamHandler.emit never answered initialize, 2h30 lost)."""
+    a child blocked in StreamHandler.emit never answered initialize, 2h30 lost) and
+    retried ONCE on a fresh pair of children (30/12: this seat's sk-agent startup
+    crosses the client's cap under load, and the grain had already paid its stages)."""
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
                                       env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
                                       cwd=str(PM_CWD))
-    async with stdio_client(sk_params) as (r1, w1), stdio_client(pm_params) as (r2, w2):
-        async with ClientSession(r1, w1) as sk, ClientSession(r2, w2) as pm:
-            try:
-                await asyncio.wait_for(sk.initialize(), 180.0)
-                await asyncio.wait_for(pm.initialize(), 180.0)
-            except asyncio.TimeoutError:
-                raise RuntimeError("MCP initialize handshake timed out after 180s") from None
-            yield sk, pm
+    for attempt in range(1, MCP_HANDSHAKE_ATTEMPTS + 1):
+        try:
+            async with stdio_client(sk_params) as (r1, w1), stdio_client(pm_params) as (r2, w2):
+                async with ClientSession(r1, w1) as sk, ClientSession(r2, w2) as pm:
+                    await mcp_handshake(sk, pm)
+                    yield sk, pm
+                    return
+        except Exception as exc:
+            timed_out = handshake_timeout_leaf(exc)
+            if timed_out is None:
+                raise
+            if attempt >= MCP_HANDSHAKE_ATTEMPTS:
+                raise McpHandshakeTimeout(
+                    f"{timed_out} (attempt {attempt} of {MCP_HANDSHAKE_ATTEMPTS})") from None
+            # the children are gone (the contexts above closed): a fresh pair answers the
+            # handshake, and the paid stages of the grain are still there.
 
 
 # Gates whose failure a builder turn CANNOT repair: metadata is harness-owned (stamped
@@ -15290,15 +15378,10 @@ async def run(args, rec: dict) -> dict:
             # pm_call: 300s) only arm AFTER the handshake. Measured 18/11
             # 00:27->03:35Z (wave-1b, py-spy stacks in the state-dir post-mortem):
             # a child blocked in StreamHandler.emit never answered initialize and
-            # both drivers hung 2h30 with zero LLM traffic. Fail loud instead.
-            try:
-                await asyncio.wait_for(sk.initialize(), 180.0)
-                await asyncio.wait_for(pm.initialize(), 180.0)
-            except asyncio.TimeoutError:
-                raise RuntimeError(
-                    "MCP initialize handshake timed out after 180s (child never "
-                    "answered; suspect an undrained stderr pipe blocking the "
-                    "child's logging — see the wave-1b post-mortem 18/11)") from None
+            # both drivers hung 2h30 with zero LLM traffic. Fail loud instead --
+            # with the cap and the named session of `mcp_handshake` (MCP_HANDSHAKE_TIMEOUT_S;
+            # no retry here: this first opening of a run has paid nothing yet).
+            await mcp_handshake(sk, pm)
             view = build_view(src_nb)
             # user 22/11: a port reads the Python AND the C# twin when one exists
             cs_nb = csharp_sibling(origin_nb) if (create_mode and not from_spec) else None
@@ -16584,10 +16667,15 @@ def main() -> int:
         # away the calls, the last stage and the plan: a stage-5 crash produced the same
         # 'calls: 0' trace as a pre-stage-0 one, and str(ExceptionGroup) renders as
         # '(1 sub-exception)' — an operator-visible crash with no operator-readable cause.
+        # The verdict names the LEAF of the tree (30/12): four grains of one day ended
+        # `crashed:ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception)` where
+        # the leaf said which server had not answered `initialize`.
+        leaf = first_leaf(exc)
         rec["crash"] = {"type": type(exc).__name__, "message": str(exc)[:500],
+                        "cause_type": type(leaf).__name__, "cause": str(leaf)[:500],
                         "traceback_tail": traceback.format_exc()[-2000:]}
-        rec["verdict"] = f"crashed:{type(exc).__name__}: {str(exc)[:300]}"
-        if github_rate_limited(str(exc)):
+        rec["verdict"] = crash_verdict(exc)
+        if github_rate_limited(str(exc)) or github_rate_limited(str(leaf)):
             rec["verdict"] = rate_limit_verdict(github_core_reset())
         if TOKEN_MINT and not rec.get("token_mint"):
             # a mint that raised (hung forge) never reached rec["token_mint"]: journal it here (#5098)
