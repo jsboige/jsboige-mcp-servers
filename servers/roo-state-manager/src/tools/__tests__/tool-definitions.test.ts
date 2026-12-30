@@ -1191,6 +1191,7 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
             'conversation_id', 'max_depth', 'include_siblings', 'output_format', 'current_task_id',
             'truncate_instruction', 'show_metadata', 'workspace', 'task_id', 'view_mode', 'detail_level', 'truncate',
             'max_output_length', 'smart_truncation', 'smart_truncation_config', 'messageStart', 'messageEnd',
+            'messageTimestamp', 'window',
             'output_file', 'summarize_type', 'taskId', 'source', 'filePath', 'summarize_output_format', 'detailLevel',
             'truncationChars', 'compactStats', 'includeCss', 'generateToc', 'startIndex', 'endIndex', 'childTaskIds',
             'clusterMode', 'includeClusterStats', 'crossTaskAnalysis', 'maxClusterDepth', 'clusterSortBy',

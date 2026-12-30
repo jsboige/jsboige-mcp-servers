@@ -3539,9 +3539,12 @@ describe('#2609 V3 result quality', () => {
 		expect(body).toMatch(/[.!?]\s*$/);
 	});
 
-	test('drill_down: pre-windowed conversation_browser handle (rubric (b))', async () => {
+	// #5998 — le pointeur est l'HORODATAGE du message cité, pas un indice :
+	// l'index de recherche et l'index de la vue sont deux numerotations
+	// distinctes (mesure 30/12 : le pointeur ouvrait un autre passage).
+	test('drill_down: ancre par horodatage (rubric (b))', async () => {
 		mockQdrantClient.query.mockResolvedValue([
-			{ score: 0.85, payload: { task_id: 'task-x', content: 'decision passage', host_os: 'h1', message_index: 5, total_messages: 10 } }
+			{ score: 0.85, payload: { task_id: 'task-x', content: 'decision passage', host_os: 'h1', message_index: 5, total_messages: 10, timestamp: '2026-09-27T18:12:24.662Z' } }
 		]);
 		mockQdrantClient.scroll.mockResolvedValue({ points: [] });
 
@@ -3558,15 +3561,40 @@ describe('#2609 V3 result quality', () => {
 			tool: 'conversation_browser',
 			action: 'view',
 			task_id: 'task-x',
-			// #1234 : base 1 → base 0 — start descend d'un cran
-			messageStart: 1,
-			messageEnd: 8
+			// #5998 — l'ancre : l'horodatage que la vue sait resoudre
+			messageTimestamp: '2026-09-27T18:12:24.662Z',
+			window: 3
 		});
 		expect(chunk.message_index).toBe(5);
 		expect(chunk.message_position).toBe('5/10');
 	});
 
-	test('drill_down: clamped at conversation bounds', async () => {
+	// #5998 — un seul pointeur : pas d'indice dans le handle. Deux indices
+	// laisseraient l'appelant choisir le mauvais (arbitrage ai-01 du 30/12).
+	test('drill_down: aucun indice dans le pointeur (un seul pointeur)', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.85, payload: { task_id: 'task-x', content: 'decision passage', host_os: 'h1', message_index: 5, total_messages: 10, timestamp: '2026-09-27T18:12:24.662Z' } }
+		]);
+		mockQdrantClient.scroll.mockResolvedValue({ points: [] });
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'decision' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.drill_down.messageStart).toBeUndefined();
+		expect(chunk.drill_down.messageEnd).toBeUndefined();
+		expect(chunk.drill_down.messageTimestamp).toBe('2026-09-27T18:12:24.662Z');
+	});
+
+	// #5998 — sans horodatage dans le payload, le pointeur degrade au niveau
+	// tache : mieux vaut une poignee qui ouvre la conversation qu'une poignee
+	// qui ouvre le mauvais message.
+	test('drill_down: absent timestamp degrades to task-level handle', async () => {
 		mockQdrantClient.query.mockResolvedValue([
 			{ score: 0.85, payload: { task_id: 'task-edge', content: 'early decision', host_os: 'h1', message_index: 2, total_messages: 3 } }
 		]);
@@ -3584,36 +3612,7 @@ describe('#2609 V3 result quality', () => {
 		expect(chunk.drill_down).toEqual({
 			tool: 'conversation_browser',
 			action: 'view',
-			task_id: 'task-edge',
-			// #1234 : clamp désormais à 0, pas 1
-			messageStart: 0,
-			messageEnd: 3
-		});
-	});
-
-	// #1234 : mi=1 — sur main le plancher Math.max(1, …) exclut le premier
-	// message : le hit mi=1 était invisible dans sa propre fenêtre de re-expansion.
-	test('drill_down: hit sur le premier message (mi=1) — fenêtre part de 0, hit visible', async () => {
-		mockQdrantClient.query.mockResolvedValue([
-			{ score: 0.85, payload: { task_id: 'task-first', content: 'opening decision', host_os: 'h1', message_index: 1, total_messages: 10 } }
-		]);
-		mockQdrantClient.scroll.mockResolvedValue({ points: [] });
-
-		const result = await searchTasksByContentTool.handler(
-			{ search_query: 'opening' },
-			makeCache(),
-			mockEnsureCache,
-			defaultFallback
-		);
-
-		const parsed = JSON.parse(getTextContent(result));
-		const chunk = parsed.results[0].chunks[0];
-		expect(chunk.drill_down).toEqual({
-			tool: 'conversation_browser',
-			action: 'view',
-			task_id: 'task-first',
-			messageStart: 0,
-			messageEnd: 4
+			task_id: 'task-edge'
 		});
 	});
 

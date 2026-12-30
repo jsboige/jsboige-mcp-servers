@@ -66,6 +66,15 @@ Paths are relative to `servers/roo-state-manager/`.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
   loudly (#2235) instead of rendering the whole thread: page a `view` with
   `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
+- `messageTimestamp` (#5998): anchor a `view` on a message by its ISO 8601 timestamp.
+  This is the pointer `roosync_search` publishes (`drill_down.messageTimestamp`) —
+  the search numbering (indexed JSONL lines) and the view numbering (rendered
+  sequence: messages + tool actions) are two different numberings and neither
+  converts into the other, so an index published by one side opened another
+  passage on the other side. The anchor wins over `messageStart`/`messageEnd`;
+  `window` (default 3) is the half-window rendered around it. An anchor absent
+  from the served sequence fails loudly, naming the cause (truncated local
+  window, or a store without that message) — it never renders something else.
 - `includeArchives`: includes the cross-machine GDrive archives (Tier 3) in a `list`
   result; the archive cache must have been loaded (`waitForArchives` blocks until it is).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to

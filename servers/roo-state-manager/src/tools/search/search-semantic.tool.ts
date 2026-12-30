@@ -1484,13 +1484,23 @@ interface RawSearchResult {
         tool: 'conversation_browser';
         action: 'view';
         task_id: string;
-        // #1234 : contrat de bases épinglé — message_index (payload Qdrant) est
-        // 1-based (ChunkExtractor ++messageIndex) mais ces deux bornes suivent
-        // la convention conversation_browser view : messageStart 0-based
-        // INCLUSIF, messageEnd EXCLUSIF. Toute prochaine collision de bases
-        // se règle contre ces lignes, pas contre buildDrillDown.
-        messageStart?: number;
-        messageEnd?: number;
+        // #5998 — l'ancre est l'HORODATAGE du message cité, pas un indice.
+        //
+        // Les deux côtés numérotent différemment et aucun indice ne se
+        // convertit : la recherche indexe les LIGNES JSONL retenues
+        // (message_index 1-based, ChunkExtractor), la vue découpe la SÉQUENCE
+        // rendue (messages + actions, triée par horodatage, 0-based). Les deux
+        // numérotations divergent d'autant que la session contient des
+        // messages vides (la recherche les saute) et des tool_use (la vue en
+        // fait une entrée de plus) — mesuré le 30/12 sur 2 paires : le pointeur
+        // désignait un autre passage (#5998).
+        //
+        // L'horodatage est l'identité que les deux côtés partagent : il est dans
+        // le payload Qdrant, dans la séquence du store et dans le squelette
+        // local. `view` l'accepte via `messageTimestamp` (#5998).
+        messageTimestamp?: string;
+        // #5998 — demi-fenêtre que la vue applique autour de l'ancre.
+        window?: number;
     };
     metadata: {
         chunk_id: string | undefined;
@@ -1503,6 +1513,9 @@ interface RawSearchResult {
         message_position: string | undefined;
         // #2609 V3: raw ints (query-ready) in addition to the display string —
         // message_position alone cannot drive a conversation_browser call.
+        // #5998: message_index is the SEARCH numbering (the indexed JSONL
+        // lines, 1-based). It is NOT a view pointer — the view numbers the
+        // rendered sequence differently. The pointer is drill_down.
         message_index: number | undefined;
         total_messages: number | undefined;
         host_os: string;
@@ -1519,24 +1532,30 @@ const DRILL_DOWN_WINDOW = 3;
 
 /**
  * #2609 V3 (rubric (b) — handle): build the conversation_browser re-expansion
- * command for a hit. When message_index is known the window is pre-clamped to
- * the conversation bounds so the agent can fire it as-is.
+ * command for a hit.
+ *
+ * #5998 — the handle is anchored by TIMESTAMP, not by index. The search index
+ * (message_index) counts the JSONL lines that were indexed; the view index
+ * (messageStart) slices the rendered sequence (messages + tool actions, sorted
+ * by timestamp, 0-based). The two numberings diverge and neither converts into
+ * the other — measured on 2 pairs on 30/12, the pointer opened another passage
+ * (#5998). The timestamp is the identity both sides share, so the handle
+ * carries it and the view resolves it (conversation_browser `messageTimestamp`).
+ *
+ * Without a timestamp the handle degrades to the task level: better a handle
+ * that opens the conversation than one that opens the wrong message.
  */
-function buildDrillDown(taskId: string, messageIndex: number | undefined, totalMessages: number | undefined): RawSearchResult['drill_down'] {
-    if (messageIndex === undefined) {
-        return { tool: 'conversation_browser', action: 'view', task_id: taskId };
+function buildDrillDown(taskId: string, anchorTimestamp: string | undefined): RawSearchResult['drill_down'] {
+    const drill: RawSearchResult['drill_down'] = {
+        tool: 'conversation_browser',
+        action: 'view',
+        task_id: taskId,
+    };
+    if (anchorTimestamp) {
+        drill.messageTimestamp = anchorTimestamp;
+        drill.window = DRILL_DOWN_WINDOW;
     }
-    // #1234 : message_index est 1-based (ChunkExtractor ++messageIndex) mais
-    // conversation_browser messageStart est 0-based inclusif (view-conversation-tree
-    // slice depuis 0). Sans le -1 la fenêtre est décalée d'un message et le
-    // plancher 1 exclut toujours le premier message : un hit mi=1 devenait
-    // invisible dans sa propre fenêtre. end est exclusif et reste juste :
-    // (mi-1) + 1 + window = mi + window.
-    const start = Math.max(0, messageIndex - 1 - DRILL_DOWN_WINDOW);
-    const end = totalMessages !== undefined
-        ? Math.min(totalMessages, messageIndex + DRILL_DOWN_WINDOW)
-        : messageIndex + DRILL_DOWN_WINDOW;
-    return { tool: 'conversation_browser', action: 'view', task_id: taskId, messageStart: start, messageEnd: end };
+    return drill;
 }
 
 // #2609 V3 (rubric (c) — surrounding context): adjacent conversation turn.
@@ -1599,6 +1618,8 @@ interface GroupedTask {
         relative_time: string;
         message_position: string | undefined;
         // #2609 V3 (rubric (b)): raw handle fields threaded to the rendered output.
+        // #5998: message_index is the SEARCH numbering — the pointer is
+        // drill_down (timestamp anchor).
         message_index: number | undefined;
         drill_down: RawSearchResult['drill_down'];
         // #636: Enriched chunk-level metadata
@@ -2561,7 +2582,7 @@ function adjacentPassageChunk(group: GroupedTask, turns: AdjacentTurns): Grouped
         relative_time: best.payload?.timestamp ?? rep?.relative_time ?? '',
         message_position: undefined,
         message_index: best.message_index,
-        drill_down: buildDrillDown(group.taskId, best.message_index, group.conversation_stats?.total_messages),
+        drill_down: buildDrillDown(group.taskId, typeof best.payload?.timestamp === 'string' ? best.payload.timestamp : undefined),
         tool_name: undefined,
         has_error: undefined,
     };
@@ -3364,7 +3385,10 @@ export const searchTasksByContentTool = {
                     content: truncateMessage(content, 5),
                     snippet: extractSnippet(fullContent, search_query),
                     relevance: interpretScore(score),
-                    drill_down: buildDrillDown(result.payload?.task_id || 'unknown', messageIndex, totalMessages),
+                    drill_down: buildDrillDown(
+                        result.payload?.task_id || 'unknown',
+                        typeof result.payload?.timestamp === 'string' ? result.payload.timestamp : undefined,
+                    ),
                     metadata: {
                         chunk_id: result.payload?.chunk_id,
                         chunk_type: result.payload?.chunk_type,

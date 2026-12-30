@@ -91,6 +91,12 @@ export const conversationBrowserDefinition = {
             smart_truncation_config: { type: 'object', properties: { gradientStrength: { type: 'number' }, minPreservationRate: { type: 'number' }, maxTruncationRate: { type: 'number' } } },
             messageStart: { type: 'number', minimum: 0, maximum: 1000000, description: "[view] 0-based start index (inclusive)." },
             messageEnd: { type: 'number', minimum: 0, maximum: 1000000, description: "[view] 0-based end index (exclusive)." },
+            // Anchor by the timestamp of the message (ISO 8601). This is the pointer
+            // roosync_search publishes (drill_down.messageTimestamp): the search
+            // numbering and the view numbering are different and do not convert into
+            // one another. The anchor wins over messageStart/messageEnd.
+            messageTimestamp: { type: 'string', description: "[view] Anchor: ISO 8601 timestamp of the message to show. Overrides messageStart/messageEnd." },
+            window: { type: 'number', minimum: 0, maximum: 50, description: "[view] Half-window rendered around the anchor (default 3)." },
             output_file: { type: 'string' },
             // --- summarize ---
             summarize_type: { type: 'string', enum: ['trace', 'cluster'], description: "trace=stats/timeline, cluster=parent-child." },

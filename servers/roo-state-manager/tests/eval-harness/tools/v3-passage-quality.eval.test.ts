@@ -204,10 +204,15 @@ describe('roosync_search — Epic #2609 scenario 2 (decision passage)', () => {
       observed: bestChunk?.drill_down ? JSON.stringify(bestChunk.drill_down) : 'absent',
     });
 
+    // #5998 — the handle is anchored by the TIMESTAMP of the cited message: the
+    // search numbering (indexed JSONL lines) and the view numbering (rendered
+    // sequence) are two different numberings and neither converts into the
+    // other. The window is still pre-computed — the view renders anchor ± window.
     const windowed = drillOk
-      && typeof bestChunk.drill_down.messageStart === 'number'
-      && typeof bestChunk.drill_down.messageEnd === 'number';
-    checks.push({ name: 'rubric(b): handle pre-windowed (messageStart/End)', ok: windowed, observed: bestChunk?.message_position ?? 'no message_index on anchor' });
+      && typeof bestChunk.drill_down.messageTimestamp === 'string'
+      && bestChunk.drill_down.messageTimestamp.length > 0
+      && typeof bestChunk.drill_down.window === 'number';
+    checks.push({ name: 'rubric(b): handle pre-windowed (timestamp anchor + window)', ok: windowed, observed: bestChunk?.message_position ?? 'no message_index on anchor' });
 
     // ---- rubric (c): adjacent-turn context (data-dependent, recorded) ----
     const ctx = best?.conversation_context;

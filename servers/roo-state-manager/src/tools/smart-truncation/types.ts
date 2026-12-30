@@ -115,4 +115,14 @@ export interface ViewConversationTreeArgs {
     messageStart?: number;
     /** #1244 Couche 2.6 — Index 0-based du dernier message a inclure (exclusif). Defaut: jusqu'a la fin. */
     messageEnd?: number;
+    /**
+     * #5998 — ancre par horodatage ISO 8601 du message a afficher. C'est le
+     * pointeur que publie `roosync_search` (`drill_down.messageTimestamp`) :
+     * l'horodatage est la seule identite que la recherche et la vue partagent
+     * (les deux index sont des numerotations differentes et ne se convertissent
+     * pas). L'ancre l'emporte sur messageStart/messageEnd.
+     */
+    messageTimestamp?: string;
+    /** #5998 — demi-fenetre rendue autour de l'ancre (defaut 3, maxi 50). */
+    window?: number;
 }

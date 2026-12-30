@@ -109,6 +109,14 @@ export interface ConversationBrowserArgs {
     messageStart?: number;
     /** [view] #1244 Couche 2.6 — Borne superieure 0-based EXCLUSIVE : un de plus que le dernier message rendu. Contrat epinglé #1234 (identique au drill_down de search-semantic). */
     messageEnd?: number;
+    /** [view] #5998 — ANCRE par horodatage ISO 8601 du message a afficher. C'est le pointeur
+     * que publie `roosync_search` (`drill_down.messageTimestamp`) : l'horodatage est la
+     * seule identite que la recherche et la vue partagent, les deux index etant des
+     * numerotations differentes qui ne se convertissent pas. L'ancre l'emporte sur
+     * messageStart/messageEnd. */
+    messageTimestamp?: string;
+    /** [view] #5998 — demi-fenetre rendue autour de l'ancre (defaut 3, maxi 50). */
+    window?: number;
     /** [view] Chemin pour sauvegarder l'arbre */
     output_file?: string;
 
@@ -186,7 +194,7 @@ const EMPTY_STRING_SENTINEL_FIELDS = new Set<keyof ConversationBrowserArgs>([
     'machineId', 'conversation_id', 'output_format', 'current_task_id', 'workspace',
     'task_id', 'view_mode', 'detail_level', 'output_file', 'summarize_type', 'taskId',
     'source', 'filePath', 'summarize_output_format', 'detailLevel', 'clusterMode',
-    'clusterSortBy', 'synthesis_output_format'
+    'clusterSortBy', 'synthesis_output_format', 'messageTimestamp'
 ]);
 
 /** Wire boundary for clients that require every flat-schema property. */
@@ -663,6 +671,9 @@ async function handleConversationBrowserCore(
                         // #1244 Couche 2.6 — Pagination message-level
                         messageStart: args.messageStart,
                         messageEnd: args.messageEnd,
+                        // #5998 — ancre par horodatage (pointeur de la recherche)
+                        messageTimestamp: args.messageTimestamp,
+                        window: args.window,
                         output_file: args.output_file
                     },
                     conversationCache
