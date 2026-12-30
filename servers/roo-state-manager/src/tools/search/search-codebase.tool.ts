@@ -1205,6 +1205,8 @@ export interface FilenameAnchor {
 export const FILENAME_ANCHOR_MAX_FILES = 3;
 /** Chunks fetched per corpus for the named files — the per-file cap keeps 2 on the page. */
 export const FILENAME_ANCHOR_LOT = 50;
+/** The most file paths the response lists for a name: a shared one (`README.md`) has hundreds. */
+export const FILENAME_ANCHOR_FILES_SHOWN = 5;
 /** The score of a pinned hit: an exact name outranks every cosine. */
 export const FILENAME_ANCHOR_SCORE = 1;
 
@@ -2958,30 +2960,47 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const filenameAnchors = filenameAnchorsOf(query);
 		let filenameAnchorFiles: string[] = [];
 		let filenameAnchorPopulationRead = false;
+		let filenameAnchorFetchFailures = 0;
+		// The named files as the corpora may spell them (see supplementAnchorFiles below).
+		const filenameAnchorPaths = new Set<string>();
 		let anchoredMain: any[] = [];
 		let anchoredSupplement: any[] = [];
 		if (filenameAnchors.length > 0) {
 			const population = await listWsWriterPopulationPaths(servedRoot).catch(() => null);
-			if (population !== null) {
+			// An empty listing proves nothing (#5824 review): only a populated one can say
+			// that no file carries the name.
+			if (population !== null && population.length > 0) {
 				filenameAnchorPopulationRead = true;
 				filenameAnchorFiles = filesNamedByAnchors(population, filenameAnchors);
 			}
 			if (filenameAnchorFiles.length > 0 && filenameAnchorFiles.length <= FILENAME_ANCHOR_MAX_FILES) {
-				const anchorFilter = { must: [{ key: 'filePath', match: { any: filePathFilterVariants(filenameAnchorFiles) } }] };
-				const fetchAnchored = (collection: string) => withTransportRetry(() => searchQdrant.query(collection, {
+				// The listing spells its paths relative to the SERVED root. The supplement is keyed
+				// on the remote of the REQUESTED workspace: served from an ancestor (a submodule
+				// answered by its superproject, #5825), its paths are relative to the submodule.
+				// It is asked for both spellings; the main corpus only holds the first.
+				const supplementAnchorFiles = servedPrefixSegments.length === 0
+					? filenameAnchorFiles
+					: filenameAnchorFiles.flatMap((f) => (filePathMatchesDirectoryPrefix(f, servedPrefixSegments)
+						? [f, stripLeadingPathSegments(f, servedPrefixSegments.length)]
+						: [f]));
+				for (const f of supplementAnchorFiles) filenameAnchorPaths.add(f.toLowerCase());
+				const fetchAnchored = (collection: string, files: string[]) => withTransportRetry(() => searchQdrant.query(collection, {
 					query: queryVector,
-					filter: anchorFilter,
+					filter: { must: [{ key: 'filePath', match: { any: filePathFilterVariants(files) } }] },
 					limit: FILENAME_ANCHOR_LOT,
 					params: { hnsw_ef: 256, exact: false },
 					timeout: searchTimeoutSec,
 					with_payload: { include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments'] },
 				})).then(
 					(res: any) => ((res?.points ?? []) as any[]).filter((p: any) => p?.payload?.filePath && p?.payload?.codeChunk),
-					() => [] as any[],
+					() => {
+						filenameAnchorFetchFailures++;
+						return [] as any[];
+					},
 				);
 				[anchoredMain, anchoredSupplement] = await Promise.all([
-					fetchAnchored(collectionName),
-					supplement.collection ? fetchAnchored(supplement.collection) : Promise.resolve([]),
+					fetchAnchored(collectionName, filenameAnchorFiles),
+					supplement.collection ? fetchAnchored(supplement.collection, supplementAnchorFiles) : Promise.resolve([]),
 				]);
 			}
 		}
@@ -3000,7 +3019,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			if (!filenameAnchorPin) return points;
 			return points.map((p: any) => {
 				const fp = String(p.payload?.filePath || '');
-				if (!filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a))) return p;
+				if (!filenameAnchorPaths.has(fp.replace(/\\/g, '/').toLowerCase())
+					&& !filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a))) return p;
 				return { ...p, __anchored: true };
 			});
 		};
@@ -3602,6 +3622,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(servedRoot)}`
 			: undefined;
 
+		// #5990: how many hits of the page are pinned — `filename_anchor` reads this, not the intent.
+		const filenamePinnedHits = results.filter((r) => (r as any).filename_match).length;
+
 		// 7. Construire la réponse
 		const writerProbed = collectionResolvedBy === 'content-match'
 			? isWriterSignalEnabled() && contentMatchDetails !== undefined
@@ -3708,20 +3731,29 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			// #5990: what the query named, what it resolved to, and what was pinned.
 			// Present whenever the query carried a file name — including when nothing
-			// matched, so "the file you named is in no corpus" is readable.
+			// matched, so "the file you named is in no corpus" is readable. `pin_applied`
+			// reads the page: it is true when a hit IS pinned, never on the intent alone.
 			...(filenameAnchors.length > 0 ? {
 				filename_anchor: {
 					names: filenameAnchors.map((a) => a.path ?? a.name),
-					files: filenameAnchorFiles,
+					files: filenameAnchorFiles.slice(0, FILENAME_ANCHOR_FILES_SHOWN),
+					...(filenameAnchorFiles.length > FILENAME_ANCHOR_FILES_SHOWN ? { files_total: filenameAnchorFiles.length } : {}),
 					fetched: anchoredMain.length + anchoredSupplement.length,
-					pinned: results.filter((r) => (r as any).filename_match).length,
-					pin_applied: filenameAnchorPin,
-					...(filenameAnchorPin ? {} : {
+					...(filenameAnchorFetchFailures > 0 ? { fetch_failures: filenameAnchorFetchFailures } : {}),
+					pinned: filenamePinnedHits,
+					pin_applied: filenamePinnedHits > 0,
+					...(filenamePinnedHits > 0 ? {} : {
 						reason: !filenameAnchorPopulationRead
-							? 'the workspace listing could not be read (not a git checkout): the name has nothing to resolve against'
+							? 'the workspace listing could not be read (not a git checkout) or is empty: the name has nothing to resolve against'
 							: filenameAnchorFiles.length === 0
 								? 'no workspace file carries that name — no corpus can hold it; use Grep'
-								: `${filenameAnchorFiles.length} files carry that name (more than ${FILENAME_ANCHOR_MAX_FILES}): it is a word, not an anchor — the semantic order stands`,
+								: filenameAnchorFiles.length > FILENAME_ANCHOR_MAX_FILES
+									? `${filenameAnchorFiles.length} files carry that name (more than ${FILENAME_ANCHOR_MAX_FILES}): it is a word, not an anchor — the semantic order stands`
+									: anchoredMain.length + anchoredSupplement.length > 0
+										? 'the named file was fetched, then dropped by a filter every hit goes through (directory_prefix, requested root, file absent from disk)'
+										: filenameAnchorFetchFailures > 0
+											? 'the fetch by name failed: the file exists in the workspace, whether a corpus holds it was not measured — read the file'
+											: 'the file exists in the workspace, but no corpus holds a chunk of it — read the file, or use Grep',
 					}),
 				},
 			} : {}),

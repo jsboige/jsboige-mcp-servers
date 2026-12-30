@@ -96,6 +96,7 @@ import {
 	FILENAME_ANCHOR_SCORE,
 	FILENAME_ANCHOR_MAX_FILES,
 	FILENAME_ANCHOR_LOT,
+	FILENAME_ANCHOR_FILES_SHOWN,
 	selectRankedHits,
 } from '../search-codebase.tool.js';
 import {
@@ -324,7 +325,48 @@ describe('codebase_search pins the file a query names (#5990)', () => {
 		const body = parse(await handleCodebaseSearch({ query: 'counter-evidence.ps1', workspace: WORKSPACE } as any, [] as any, undefined));
 		expect(body.status).toBe('success');
 		expect(body.results.map((r: any) => r.file_path)).toEqual(['src/a.ts']);
-		expect(body.filename_anchor).toMatchObject({ files: [TARGET], fetched: 0, pinned: 0 });
+		// nothing is pinned: the block must not claim it, and must say the fetch FAILED —
+		// "no corpus holds it" would be a conclusion drawn from no measurement
+		expect(body.filename_anchor).toMatchObject({ files: [TARGET], fetched: 0, fetch_failures: 2, pinned: 0, pin_applied: false });
+		expect(body.filename_anchor.reason).toMatch(/fetch by name failed/);
+	});
+
+	test('the file exists but no corpus holds a chunk of it: not pinned, and said apart from a failed fetch', async () => {
+		mockQdrant.query.mockImplementation(async (collection: string, params: any) => (
+			{ points: !isAnchoredQuery(params) && collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+		const body = parse(await handleCodebaseSearch({ query: 'counter-evidence.ps1', workspace: WORKSPACE } as any, [] as any, undefined));
+		expect(body.filename_anchor).toMatchObject({ files: [TARGET], fetched: 0, pinned: 0, pin_applied: false });
+		expect(body.filename_anchor.fetch_failures).toBeUndefined();
+		expect(body.filename_anchor.reason).toMatch(/no corpus holds a chunk/);
+	});
+
+	test('a named file outside the directory_prefix is dropped like any hit, and the block says so', async () => {
+		mockQdrant.query.mockImplementation(async (collection: string, params: any) => {
+			if (isAnchoredQuery(params)) return { points: collection === SUPPLEMENT ? [point(TARGET, 0.4, 'chunk', 1, 'q-1')] : [] };
+			return { points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] };
+		});
+		const body = parse(await handleCodebaseSearch({ query: 'counter-evidence.ps1', workspace: WORKSPACE, directory_prefix: 'src' } as any, [] as any, undefined));
+		expect(body.results.map((r: any) => r.file_path)).toEqual(['src/a.ts']);
+		expect(body.filename_anchor).toMatchObject({ fetched: 1, pinned: 0, pin_applied: false });
+		expect(body.filename_anchor.reason).toMatch(/dropped by a filter/);
+	});
+
+	test('an empty listing proves nothing: the name is not declared absent', async () => {
+		state.gitFiles = '';
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+		const body = parse(await handleCodebaseSearch({ query: 'counter-evidence.ps1', workspace: WORKSPACE } as any, [] as any, undefined));
+		expect(body.filename_anchor).toMatchObject({ files: [], pinned: 0, pin_applied: false });
+		expect(body.filename_anchor.reason).toMatch(/could not be read .* or is empty/);
+		expect(body.filename_anchor.reason).not.toMatch(/no workspace file carries/);
+	});
+
+	test('a name hundreds of files share does not flood the response: 5 paths and a total', async () => {
+		state.gitFiles = Array.from({ length: 400 }, (_, i) => `d${i}/README.md`).join('\0') + '\0';
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+		const body = parse(await handleCodebaseSearch({ query: 'README.md', workspace: WORKSPACE } as any, [] as any, undefined));
+		expect(body.filename_anchor.files).toHaveLength(FILENAME_ANCHOR_FILES_SHOWN);
+		expect(body.filename_anchor.files_total).toBe(400);
+		expect(body.filename_anchor.reason).toMatch(/400 files carry that name/);
 	});
 
 	test('a query that names no file issues exactly the two queries it always did, and no anchor block', async () => {
@@ -378,5 +420,39 @@ describe('codebase_search pins the file a query names (#5990)', () => {
 			[TARGET, FILENAME_ANCHOR_SCORE, 'ws'],
 			['src/a.ts', 0.8, 'ws'],
 		]);
+	});
+
+	test('served from an ancestor, the SUPPLEMENT is keyed on the requested remote: the file is asked in both spellings and pinned', async () => {
+		// the submodule case: the superproject lists `sub/scripts/…`, while the submodule's own
+		// `sup-` collection stores `scripts/…` — asked only for the first, it returned nothing
+		const ANCESTOR = '/test/anc-sup';
+		mockListGitAncestors.mockResolvedValue([
+			{ root: ANCESTOR, relation: 'submodule', pathPrefix: 'sub', via: [`submodule of ${ANCESTOR}`] },
+		]);
+		const ancestorVariants = new Set(getWorkspaceCollectionVariants(ANCESTOR));
+		mockQdrant.getCollection.mockImplementation(async (name: string) => {
+			if (ancestorVariants.has(name)) return { status: 'green', points_count: 5000 };
+			if (name === SUPPLEMENT) return { status: 'green', points_count: 40 };
+			throw Object.assign(new Error('Not found'), { status: 404 });
+		});
+		state.gitFiles = `sub/src/a.ts\0sub/${TARGET}\0`;
+		// the double answers like Qdrant: a keyword match on the STORED path, nothing else
+		mockQdrant.query.mockImplementation(async (collection: string, params: any) => {
+			if (isAnchoredQuery(params)) {
+				const asked: string[] = params.filter.must[0].match.any;
+				return { points: collection === SUPPLEMENT && asked.includes(TARGET) ? [point(TARGET, 0.43, '# Counter-evidence', 1, 'q-sup')] : [] };
+			}
+			return { points: collection === SUPPLEMENT ? [] : [{ score: 0.8, id: 'q-other', payload: { filePath: 'sub/src/a.ts', codeChunk: 'a', startLine: 1, endLine: 2 } }] };
+		});
+
+		// spelled with the superproject's path: the stored path is SHORTER than the name
+		for (const query of ['counter-evidence.ps1', `what does sub/${TARGET} prove`]) {
+			const body = parse(await handleCodebaseSearch({ query, workspace: WORKSPACE } as any, [] as any, undefined));
+			expect(body.results[0], query).toMatchObject({ file_path: TARGET, filename_match: true, index: 'supplement' });
+			expect(body.filename_anchor, query).toMatchObject({ files: [`sub/${TARGET}`], fetched: 1, pinned: 1, pin_applied: true });
+		}
+		// the main corpus is asked for the served spelling only
+		const mainAsked = mockQdrant.query.mock.calls.find((c: any[]) => isAnchoredQuery(c[1]) && c[0] !== SUPPLEMENT)![1].filter.must[0].match.any;
+		expect(mainAsked).not.toContain(TARGET);
 	});
 });

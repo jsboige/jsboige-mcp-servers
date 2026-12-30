@@ -752,8 +752,8 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   `search_skipped: "directory_prefix_no_files"`, `applied: "none"`, `closest_directories`
   naming the closest existing folders (children of the deepest existing ancestor of the
   prefix, nearest name first) and a `directory_prefix_warning` repeating them. When the
-  listing is unavailable or the prefix holds more than 5,000 files, the #5493 post-filtered
-  pool stays the path (`applied: "filePath"`).
+  listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 5,000
+  files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
@@ -810,10 +810,17 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   is not a similarity), no malus touches it and it is not counted in the `*_malus_applied`
   counters; the hit carries `filename_match: true`. The response carries
   `filename_anchor: {names, files, fetched, pinned, pin_applied}` whenever the query
-  carried a name — also when it resolved to nothing (`files: []`, reason pointing to
-  Grep: no corpus can hold a file the checkout does not have) or to more than 3 files
-  (a shared name is a word: no fetch, semantic order kept). A query that carries no name
-  issues exactly the two vector queries it always did.
+  carried a name. `pin_applied` is true when a hit of the page IS pinned; otherwise
+  `reason` says why, and the five cases are told apart: the listing is unreadable or empty
+  (nothing measured); no file carries the name (`files: []`, use Grep); more than 3 files
+  carry it (a shared name is a word: no fetch, semantic order kept); the fetch by name
+  failed or no corpus holds a chunk of the file; the file was fetched, then dropped by a
+  filter every hit goes through (`directory_prefix`, …). `files` lists at most 5 paths,
+  `files_total` counts them when there are more; `fetch_failures` counts the corpora whose
+  fetch by name failed. Served from an ancestor (#5825), the supplement is asked for the
+  path relative to the served root AND to the requested one: it is keyed on the requested
+  workspace's remote. A query that carries no name issues exactly the two vector queries
+  it always did.
 
 ---
 
