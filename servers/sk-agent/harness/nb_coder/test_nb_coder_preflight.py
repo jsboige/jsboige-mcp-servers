@@ -662,6 +662,56 @@ def test_operator_admission_checks_canonical_metadata(tmp_path, built_kernel, bu
         assert gap["reason"] == "metadata-mismatch"
 
 
+_FRONT_MATTER_CELL = {"cell_type": "raw", "metadata": {}, "source": ["---\ntitle: x\n---"]}
+
+
+def _twin_with_front_matter():
+    twin = json.loads(_nb_text())
+    twin["metadata"] = {"kernelspec": {"name": "python3"},
+                        "language_info": {"version": "3.13.7"}}
+    twin["cells"].insert(0, dict(_FRONT_MATTER_CELL))
+    return twin
+
+
+def test_a_source_with_a_front_matter_cell_is_admitted_the_way_the_run_counts_it(tmp_path):
+    """The RUN reads its source through `source_view`: the Quarto front-matter cell a
+    Python notebook may open with is not a cell of the port (22/12, CoursIA#33150). The
+    ADMISSION read the same source RAW, from origin/main, and counted that cell: the two
+    gates then asked for structures that cannot both hold -- the operator's notebook had
+    to carry N cells to be admitted and N-1 to be accepted (29/12, measured on CoursIA:
+    56 of the 1612 `-Python.ipynb` pages carry that cell, and the campaign puts it there
+    series by series). Here the twin opens with that cell and the operator's notebook
+    does not: the admission must admit it, because that is what the run will ask."""
+    twin = _twin_with_front_matter()
+    _nb_repo(tmp_path, json.dumps(twin))
+    built = json.loads(_nb_text())
+    built["metadata"] = {"kernelspec": {"name": "python3"},
+                         "language_info": {"version": "3.13.7"}}
+    op = tmp_path / "op.ipynb"
+    op.write_text(json.dumps(built), encoding="utf-8")
+    args = _args(tmp_path, source_nb="S/Twin.ipynb", meta_from="S/Twin.ipynb",
+                 operator_notebook=str(op))
+    gap = D._operator_notebook_gap(args)
+    assert gap is None, gap
+
+
+def test_an_operator_notebook_that_carries_the_front_matter_cell_is_refused(tmp_path):
+    """The other side of the same rule: a notebook that ports the front-matter cell has
+    one cell too many for the run, so the admission must not admit it either."""
+    twin = _twin_with_front_matter()
+    _nb_repo(tmp_path, json.dumps(twin))
+    built = json.loads(_nb_text())
+    built["metadata"] = {"kernelspec": {"name": "python3"},
+                         "language_info": {"version": "3.13.7"}}
+    built["cells"].insert(0, dict(_FRONT_MATTER_CELL))
+    op = tmp_path / "op.ipynb"
+    op.write_text(json.dumps(built), encoding="utf-8")
+    args = _args(tmp_path, source_nb="S/Twin.ipynb", meta_from="S/Twin.ipynb",
+                 operator_notebook=str(op))
+    gap = D._operator_notebook_gap(args)
+    assert gap is not None and gap["reason"] == "structure-mismatch", gap
+
+
 @pytest.mark.parametrize("made, reason", [
     (lambda: _nb_text(("markdown", "code", "code", "markdown")), "structure-mismatch"),
     (lambda: _nb_text(outputs=True), "structure-mismatch"),
