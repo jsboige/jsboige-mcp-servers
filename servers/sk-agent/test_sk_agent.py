@@ -19,6 +19,7 @@ import asyncio
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -900,6 +901,24 @@ class TestVideoAnalysis:
                 frames = _extract_video_frames(str(fake_video), num_frames=2)
 
         assert len(frames) == 2
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            FileNotFoundError("ffprobe"),
+            subprocess.TimeoutExpired("ffprobe", 30),
+        ],
+        ids=["not-installed", "timeout"],
+    )
+    def test_an_ffprobe_that_does_not_run_gives_no_info(self, failure):
+        """A seat without ffprobe loses the metadata, not the whole answer."""
+        with patch("media_processing.subprocess.run", side_effect=failure):
+            assert _get_video_info("clip.mp4") is None
+
+    def test_an_unreadable_ffprobe_report_gives_no_info(self):
+        report = MagicMock(returncode=0, stdout="not json")
+        with patch("media_processing.subprocess.run", return_value=report):
+            assert _get_video_info("clip.mp4") is None
 
     @pytest.mark.asyncio
     async def test_video_routing_with_vision_agent(self, tmp_path, vision_config):

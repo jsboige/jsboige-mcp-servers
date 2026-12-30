@@ -70,7 +70,10 @@ async def _ask_video(tmp_path, question):
     source.write_bytes(b"x")
     frames = [(b"frame-one" * 20, "image/png"), (b"frame-two" * 20, "image/png")]
     agent = _RecordingAgent()
-    with patch.object(sk_agent, "_extract_keyframes", return_value=frames):
+    with (
+        patch.object(sk_agent, "_get_video_info", return_value=None),
+        patch.object(sk_agent, "_extract_keyframes", return_value=frames),
+    ):
         result = await SKAgentManager(SKAgentConfig())._handle_video(
             "ghost", agent, str(source), question, None, include_steps=False
         )
