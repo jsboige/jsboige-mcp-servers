@@ -89,6 +89,7 @@ import {
   getDashboardRetirement,
   listRetiredDashboardKeys,
   listRooSyncDashboardKeysFromPg,
+  listRooSyncDashboardFactsFromPg,
   retireDashboardKeyChecked,
   acquireDashboardSharedLock,
   releaseDashboardSharedLock,
@@ -11130,11 +11131,12 @@ function buildRequestEcho(args: DashboardArgs): DashboardRequestEcho {
 /**
  * Build size metrics from a dashboard object.
  */
-function buildSizes(dashboard: Dashboard): DashboardSizes {
-  const statusLength = dashboard.status.markdown.length;
-  const intercomLength = dashboard.intercom.messages.reduce(
-    (sum, msg) => sum + msg.content.length + 110, 0
-  );
+/**
+ * #5960 — the sizes arithmetic alone, so the batched LIST path (which never
+ * materializes a Dashboard: the PG reader measures the same UTF-16 lengths)
+ * and buildSizes cannot drift apart.
+ */
+function sizesFromLengths(statusLength: number, intercomLength: number): DashboardSizes {
   const totalLength = statusLength + intercomLength + 200;
   return {
     statusLength,
@@ -11144,6 +11146,14 @@ function buildSizes(dashboard: Dashboard): DashboardSizes {
     hardCapBytes: MAX_DASHBOARD_SIZE_BYTES,
     utilizationPct: Math.round((totalLength / MAX_DASHBOARD_SIZE_BYTES) * 1000) / 10
   };
+}
+
+function buildSizes(dashboard: Dashboard): DashboardSizes {
+  const statusLength = dashboard.status.markdown.length;
+  const intercomLength = dashboard.intercom.messages.reduce(
+    (sum, msg) => sum + msg.content.length + 110, 0
+  );
+  return sizesFromLengths(statusLength, intercomLength);
 }
 
 /** #5342 — intercom characters a markdown read serves unless `maxChars` says otherwise. */
@@ -14137,6 +14147,88 @@ async function postCondensationLandingWarn(
   }
 }
 
+/**
+ * #5960 — the vitals of one PG dashboard a list summary needs. The batched
+ * facts read and the per-key read fallback both reduce to this shape, so the
+ * enrichment rules below exist once.
+ */
+interface PgListVitals {
+  key: string;
+  type: string;
+  lastModified: string;
+  lastModifiedBy: Author;
+  messageCount: number;
+  sizes: DashboardSizes;
+}
+
+/**
+ * #5960 — per-key enrichment of one PG list entry: GDrive mirror freshness
+ * (fs.stat alone, no content re-read), #4187 divergence, the #4608 stall and
+ * landing organs, and the summary row itself. The PG dashboard read is NOT
+ * here: it is batched once for the whole list (listRooSyncDashboardFactsFromPg).
+ */
+async function pgListSummary(
+  v: PgListVitals,
+  mirrorOff: boolean
+): Promise<{ summary: DashboardSummary; expectedLag: boolean }> {
+  // #4187 — fraîcheur fichier ↔ miroir PG (fs.stat seul, pas de
+  // re-lecture de contenu) : une entrée divergente porte des compteurs
+  // suspects, l'alarme ne mélange plus les deux surfaces en silence.
+  let fileMtimeMs: number | undefined;
+  try {
+    fileMtimeMs = (await fs.stat(getDashboardPath(v.key))).mtimeMs;
+  } catch {
+    // clé PG-sans-fichier : légitime (dashboard né dégradé, G-B) —
+    // une seule surface, pas une divergence.
+  }
+  const div = classifyMirrorDivergence(
+    v.lastModified,
+    fileMtimeMs,
+    MIRROR_DIVERGENCE_THRESHOLD_MS,
+    mirrorOff
+  );
+  const summary: DashboardSummary = {
+    key: v.key,
+    type: v.type,
+    lastModified: v.lastModified,
+    lastModifiedBy: v.lastModifiedBy,
+    messageCount: v.messageCount,
+    statusLength: v.sizes.statusLength,
+    intercomLength: v.sizes.intercomLength,
+    totalLength: v.sizes.totalLength,
+    utilizationPct: v.sizes.utilizationPct,
+    // #4608 — organe de détection : au-dessus du seuil de condensation
+    // (92 % = PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / MAX), l'horloge de
+    // station est durable et le [WARN] part une seule fois par clé et
+    // par cooldown. Les clés repassées sous le seuil sont désarmées par
+    // markCondenseOutcome (le chemin normal qui les fait descendre).
+    ...(v.sizes.utilizationPct > 92
+      ? await condenseStallSighting(v.key, v.sizes.utilizationPct)
+      : {}),
+    // #4608 — contrôle d'atterrissage : le verdict `ok`/`truncated` de
+    // la dernière passe est comparé au mtime fichier (déjà sous la
+    // main) ; un fichier intact depuis avant la passe au-delà de la
+    // grâce = l'écriture n'a atterri que côté PG → un seul [WARN]
+    // attribué (lastSeat) par cooldown. Zéro lecture PG tant que le
+    // fichier est frais ; miroir coupé = pas d'opinion.
+    ...(await condenseLandingSighting(v.key, fileMtimeMs, mirrorOff)),
+    ...(div.diverged ? {
+      mirrorDiverged: true,
+      // Review ms#1440 : dans cette branche PG, les compteurs servis
+      // viennent TOUJOURS de PG — en file-newer PG est la moitié en
+      // retard (compteurs périmés), en pg-newer PG est la moitié
+      // fraîche (compteurs bons, c'est le fichier qui traîne — ou un
+      // skew d'horloge entre hôtes). L'attribution doit nommer la
+      // surface SERVIE, pas celle qui bouge.
+      mirrorDivergedDetail:
+        div.direction === 'file-newer'
+          ? `fichier GDrive plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de la surface PG, périmée (#4187)`
+          : `miroir PG plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de PG (surface fraîche) ; la moitié fichier est en retard (skew d'horloge entre hôtes possible) (#4187)`,
+    } : {}),
+  };
+  return { summary, expectedLag: div.expected === 'mirror-off' };
+}
+
 async function handleList(requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
   // #3459: fail-closed. A missing store must never be reported as "0 dashboards".
   try {
@@ -14175,69 +14267,47 @@ async function handleList(requestEcho: DashboardRequestEcho): Promise<DashboardR
     const summaries: DashboardSummary[] = [];
     let liveKeys = 0;
     let expectedLagKeys = 0;
+    // #5960 — ONE aggregate PG query for every dashboard instead of one
+    // two-query readDashboardFromPg per key (95 keys = 190 sequential round
+    // trips: 10-12 s measured on po-2026 on 29/12, 97-135 s during the
+    // post-restart PG slowdown). null = batch unavailable (gate off, failure,
+    // timeout) → the historical per-key loop below, unchanged.
+    const facts = await listRooSyncDashboardFactsFromPg();
+    const factsByKey = facts !== null ? new Map(facts.map(f => [f.key, f])) : null;
     for (const key of pgListKeys) {
       if (retiredKeys.has(key)) continue;
       liveKeys++;
       try {
-        const dashboard = await readDashboardFromPg(key);
-        if (dashboard) {
-          const sizes = buildSizes(dashboard);
-          // #4187 — fraîcheur fichier ↔ miroir PG (fs.stat seul, pas de
-          // re-lecture de contenu) : une entrée divergente porte des compteurs
-          // suspects, l'alarme ne mélange plus les deux surfaces en silence.
-          let fileMtimeMs: number | undefined;
-          try {
-            fileMtimeMs = (await fs.stat(getDashboardPath(key))).mtimeMs;
-          } catch {
-            // clé PG-sans-fichier : légitime (dashboard né dégradé, G-B) —
-            // une seule surface, pas une divergence.
+        let vitals: PgListVitals | null = null;
+        if (factsByKey) {
+          const fact = factsByKey.get(key);
+          if (fact) {
+            vitals = {
+              key: fact.key,
+              type: fact.type,
+              lastModified: fact.statusJson.lastModified,
+              lastModifiedBy: fact.statusJson.lastModifiedBy,
+              messageCount: fact.messageCount,
+              sizes: sizesFromLengths(fact.statusChars, fact.intercomChars + fact.messageCount * 110),
+            };
           }
-          const div = classifyMirrorDivergence(
-            dashboard.lastModified,
-            fileMtimeMs,
-            MIRROR_DIVERGENCE_THRESHOLD_MS,
-            mirrorOff
-          );
-          if (div.expected === 'mirror-off') expectedLagKeys++;
-          summaries.push({
-            key: dashboard.key,
-            type: dashboard.type,
-            lastModified: dashboard.lastModified,
-            lastModifiedBy: dashboard.lastModifiedBy,
-            messageCount: dashboard.intercom.messages.length,
-            statusLength: sizes.statusLength,
-            intercomLength: sizes.intercomLength,
-            totalLength: sizes.totalLength,
-            utilizationPct: sizes.utilizationPct,
-            // #4608 — organe de détection : au-dessus du seuil de condensation
-            // (92 % = PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / MAX), l'horloge de
-            // station est durable et le [WARN] part une seule fois par clé et
-            // par cooldown. Les clés repassées sous le seuil sont désarmées par
-            // markCondenseOutcome (le chemin normal qui les fait descendre).
-            ...(sizes.utilizationPct > 92
-              ? await condenseStallSighting(dashboard.key, sizes.utilizationPct)
-              : {}),
-            // #4608 — contrôle d'atterrissage : le verdict `ok`/`truncated` de
-            // la dernière passe est comparé au mtime fichier (déjà sous la
-            // main) ; un fichier intact depuis avant la passe au-delà de la
-            // grâce = l'écriture n'a atterri que côté PG → un seul [WARN]
-            // attribué (lastSeat) par cooldown. Zéro lecture PG tant que le
-            // fichier est frais ; miroir coupé = pas d'opinion.
-            ...(await condenseLandingSighting(dashboard.key, fileMtimeMs, mirrorOff)),
-            ...(div.diverged ? {
-              mirrorDiverged: true,
-              // Review ms#1440 : dans cette branche PG, les compteurs servis
-              // viennent TOUJOURS de PG — en file-newer PG est la moitié en
-              // retard (compteurs périmés), en pg-newer PG est la moitié
-              // fraîche (compteurs bons, c'est le fichier qui traîne — ou un
-              // skew d'horloge entre hôtes). L'attribution doit nommer la
-              // surface SERVIE, pas celle qui bouge.
-              mirrorDivergedDetail:
-                div.direction === 'file-newer'
-                  ? `fichier GDrive plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de la surface PG, périmée (#4187)`
-                  : `miroir PG plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de PG (surface fraîche) ; la moitié fichier est en retard (skew d'horloge entre hôtes possible) (#4187)`,
-            } : {}),
-          });
+        } else {
+          const dashboard = await readDashboardFromPg(key);
+          if (dashboard) {
+            vitals = {
+              key: dashboard.key,
+              type: dashboard.type,
+              lastModified: dashboard.lastModified,
+              lastModifiedBy: dashboard.lastModifiedBy,
+              messageCount: dashboard.intercom.messages.length,
+              sizes: buildSizes(dashboard),
+            };
+          }
+        }
+        if (vitals) {
+          const { summary, expectedLag } = await pgListSummary(vitals, mirrorOff);
+          if (expectedLag) expectedLagKeys++;
+          summaries.push(summary);
         }
       } catch {
         // Skip rows that fail to map — same tolerance as malformed files
