@@ -5633,4 +5633,25 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		expect(opts.limit).toBe(300);
 		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'filePath', candidates_matched: 1, candidates_filtered_out: 1 });
 	});
+
+	// #5824 review (ai-01, 30/12): an EMPTY git listing (index unreadable or behind)
+	// proves nothing — it used to read as "no file under the prefix" and answer
+	// directory_prefix_no_files. The previous #5493 post-filtered path stays.
+	test('an EMPTY git listing keeps the previous post-filtered path instead of answering no file', async () => {
+		const ws = '/ws/5824-emptylist';
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [], untracked: [] } }));
+		mockQdrant.query.mockResolvedValue({ points: [wsPoint('docs/a.md', 0.9), wsPoint('src/b.ts', 0.8)] });
+
+		const result = await handleCodebaseSearch({ query: 'docs', workspace: ws, directory_prefix: 'docs', limit: 6 });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.search_skipped).toBeUndefined();
+		expect(mockEmbeddingCreate).toHaveBeenCalled();
+		expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+		const [, opts] = mockQdrant.query.mock.calls[0];
+		expect(opts.filter.must).toBeUndefined();
+		expect(opts.limit).toBe(300);
+		expect(parsed.results.map((r: any) => r.file_path)).toEqual(['docs/a.md']);
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'filePath', candidates_matched: 1, candidates_filtered_out: 1 });
+	});
 });

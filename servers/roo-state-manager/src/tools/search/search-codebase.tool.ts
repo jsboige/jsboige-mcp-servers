@@ -961,6 +961,10 @@ async function tryTextFallback(
 		// directoryPrefixSegments). The prefix is post-filtered on filePath below.
 		const callerPrefixSegments = directoryPrefix ? directoryPrefixSegments(directoryPrefix) : [];
 		const prefixSegments = [...ancestor.servedPrefixSegments, ...callerPrefixSegments];
+		// #5824 review (ai-01, 30/12): with an ancestor redirect and no caller prefix
+		// (`directoryPrefix` undefined) the block used to name `directory_prefix
+		// 'undefined'` — name the effective prefix instead.
+		const prefixLabel = directoryPrefix && directoryPrefix.trim() ? directoryPrefix : prefixSegments.join('/');
 
 		// Over-fetch so token-matching has headroom
 		const overFetch = Math.min(limit * 4, 200);
@@ -1030,12 +1034,12 @@ async function tryTextFallback(
 					// #5493: report what the directory_prefix filter did on this fallback.
 					...(prefixSegments.length > 0 ? {
 						directory_prefix_filter: {
-							prefix: directoryPrefix,
+							prefix: prefixLabel,
 							segments: prefixSegments,
 							applied: 'filePath',
 							candidates_filtered_out: prefixFilteredOut,
 							...(prefixFilteredOut > 0 && results.length === 0 ? {
-								directory_prefix_warning: `directory_prefix '${directoryPrefix}' excluded all ${prefixFilteredOut} candidate(s) returned by scroll: none carries a filePath under that prefix.`
+								directory_prefix_warning: `directory_prefix '${prefixLabel}' excluded all ${prefixFilteredOut} candidate(s) returned by scroll: none carries a filePath under that prefix.`
 							} : {}),
 						},
 					} : {}),
@@ -2650,6 +2654,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// on top of any caller prefix.
 		const servedPrefixSegments = ancestorResolution ? directoryPrefixSegments(ancestorResolution.pathPrefix) : [];
 		const mainPrefixSegments = [...servedPrefixSegments, ...prefixSegments];
+		// #5824 review (ai-01, 30/12): the prefix the answer names. With an ancestor
+		// redirect and no caller prefix (servedPrefixSegments alone), the caller's
+		// `directory_prefix` is undefined and the no-file answer read
+		// `directory_prefix 'undefined'` — name the served path prefix instead.
+		const directoryPrefixLabel = directory_prefix && directory_prefix.trim() ? directory_prefix : mainPrefixSegments.join('/');
 		// The checkout whose files the served collection indexes: the requested root,
 		// or (#5825) its ancestor — coverage and the re-index remedy name THAT path.
 		const servedRoot = ancestorResolution?.root ?? workspace;
@@ -2668,9 +2677,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		//  - listing unavailable (not a git checkout): same fallback, present behaviour.
 		let prefixQueryFilter: string[] | null = null;
 		let prefixFilterFiles = 0;
+		// #5824 review (ai-01, 30/12): an EMPTY listing proves nothing (index unreadable
+		// or behind) — it used to read as "no file under the prefix" and answer
+		// `directory_prefix_no_files`. Only a non-empty listing may prove that; an
+		// empty one keeps the previous path, like an unavailable listing below.
 		if (mainPrefixSegments.length > 0) {
 			const population = await listWsWriterPopulationPaths(servedRoot).catch(() => null);
-			if (population !== null) {
+			if (population !== null && population.length > 0) {
 				const underPrefix = pathsUnderDirectoryPrefix(population, mainPrefixSegments);
 				if (underPrefix.length === 0) {
 					return buildDirectoryPrefixNoFilesResponse({
@@ -2680,8 +2693,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 						collection: collectionName,
 						collectionResolvedBy,
 						ancestorResolution,
-						directoryPrefix: directory_prefix as string,
-						prefixSegments,
+						directoryPrefix: directoryPrefixLabel,
+						prefixSegments: mainPrefixSegments,
 						servedRoot,
 						closest: closestExistingDirectories(population, mainPrefixSegments),
 						minScore: effectiveMinScore,
