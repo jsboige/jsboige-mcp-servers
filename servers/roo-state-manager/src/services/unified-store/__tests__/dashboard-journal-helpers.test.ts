@@ -103,6 +103,34 @@ describe('G-C escalation message builder (buildListenerEscalationMessage)', () =
     expect(() => buildListenerEscalationMessage({ machineId: '', content: 'x', nowIso: '2026-10-14T00:00:00Z', rand: 'r' })).toThrow();
     expect(() => buildListenerEscalationMessage({ machineId: 'm', content: 'x', nowIso: 'not-a-date', rand: 'r' })).toThrow();
   });
+
+  // #5713 — the leading [TAG] was kept in the text only: no tag on the message.
+  it('#5713 — tags handed to the builder are persisted normalized; omitted when none is handed', () => {
+    const tagged = buildListenerEscalationMessage({
+      machineId: 'myia-po-2023',
+      content: '[WARN][LISTENER] x',
+      nowIso: '2026-10-14T01:23:45.678Z',
+      rand: 'ab12',
+      tags: ['warn'],
+    });
+    expect(tagged.tags).toEqual(['WARN']);
+    expect(tagged.content).toBe('[WARN][LISTENER] x');
+    const untagged = buildListenerEscalationMessage({
+      machineId: 'myia-po-2023',
+      content: '[WARN] x',
+      nowIso: '2026-10-14T01:23:45.678Z',
+      rand: 'ab12',
+    });
+    expect('tags' in untagged).toBe(false);
+    const empty = buildListenerEscalationMessage({
+      machineId: 'myia-po-2023',
+      content: '[WARN] x',
+      nowIso: '2026-10-14T01:23:45.678Z',
+      rand: 'ab12',
+      tags: ['  '],
+    });
+    expect('tags' in empty).toBe(false);
+  });
 });
 
 describe('G-C dashboard state fold (nextDashboardState)', () => {
@@ -449,6 +477,30 @@ describe('#4090 fleet append surface (general targets + stable id)', () => {
     expect(m.id).toBe('myia-po-2023:listener:ic-20261014T012345-ab12');
   });
 
+  // #5713 — the sender notice goes through buildAppendMessage; it carries the tag too.
+  it('#5713 — buildAppendMessage persists the tags it is handed and keeps the historical shape without them', () => {
+    const tagged = buildAppendMessage({
+      machineId: 'myia-web1',
+      workspace: 'listener',
+      content: '[WARN][LISTENER] @a:b : …',
+      messageId: 'listener:undelivered-x',
+      nowIso: '2026-10-21T09:00:02.123Z',
+      rand: 'ab12',
+      tags: ['WARN'],
+    });
+    expect(tagged.tags).toEqual(['WARN']);
+    expect(tagged.content).toBe('[WARN][LISTENER] @a:b : …');
+    const plain = buildAppendMessage({
+      machineId: 'myia-ai-01',
+      workspace: 'qdrant-watchdog',
+      content: '[ERROR][WATCHDOG] down',
+      messageId: 'myia-ai-01:qdrant-watchdog:ic-20261021T0900',
+      nowIso: '2026-10-21T09:00:02.123Z',
+      rand: 'ab12',
+    });
+    expect('tags' in plain).toBe(false);
+  });
+
   it('shouldDeduplicate matches on the message id only', () => {
     const dash = { intercom: { messages: [{ id: 'a' }, { id: 'b' }] } };
     expect(shouldDeduplicate(dash, 'b')).toBe(true);
@@ -465,5 +517,15 @@ describe('#4090 fleet append surface (general targets + stable id)', () => {
     expect(dedupCall).toBeGreaterThan(-1);
     expect(foldCall).toBeGreaterThan(-1);
     expect(dedupCall).toBeLessThan(foldCall);
+  });
+
+  // #5713 — the CLI checked the [TAG] prefix and dropped the tag itself.
+  it('#5713 — the CLI hands the validated tag to both builders (escalation and fleet append)', () => {
+    expect(cliCode4090).toContain('tags: [verdict.tag]');
+    const tagArgs = cliCode4090.split('tags: [verdict.tag]').length - 1;
+    expect(tagArgs).toBe(2);
+    const verdictAt = cliCode4090.indexOf('validateEscalationContent(content)');
+    expect(verdictAt).toBeGreaterThan(-1);
+    expect(cliCode4090.indexOf('tags: [verdict.tag]')).toBeGreaterThan(verdictAt);
   });
 });

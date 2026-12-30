@@ -126,14 +126,28 @@ export function validateEscalationContent(content) {
 // ── Escalation message + dashboard state (site 4, pure halves) ─────────────
 
 /**
+ * #5713 — the [TAG] that prefixes the content is the message's tag, and the
+ * CLI used to keep it only in the text. `tags` handed to a builder is
+ * normalized the way the MCP append tool stores its own (trimmed, upper-case,
+ * empty dropped) and omitted entirely when nothing remains, so a caller that
+ * passes nothing gets the historical message shape byte-for-byte.
+ */
+function messageTags(tags) {
+  if (!Array.isArray(tags)) return undefined;
+  const kept = tags.map((t) => String(t).trim().toUpperCase()).filter((t) => t.length > 0);
+  return kept.length > 0 ? kept : undefined;
+}
+
+/**
  * Build the escalation message at parity with the current
  * `Write-MachineDashboardMessage` conventions: author `<machine>|listener`
  * (here machineId + workspace 'listener'), msg id
  * `<machine>:listener:ic-<yyyyMMddTHHmmss>-<4 rand>`, RFC-3339 stamp.
  *
  * `rand` is injected (not Math.random) so tests are deterministic.
+ * `tags` (#5713): optional, persisted on the message as `tags`.
  */
-export function buildListenerEscalationMessage({ machineId, content, nowIso, rand }) {
+export function buildListenerEscalationMessage({ machineId, content, nowIso, rand, tags }) {
   if (!machineId || typeof machineId !== 'string') {
     throw new Error('buildListenerEscalationMessage: machineId requis');
   }
@@ -145,10 +159,12 @@ export function buildListenerEscalationMessage({ machineId, content, nowIso, ran
   // 20261014T012345Z → compact 20261014T012345 (parity with the PS format
   // 'yyyyMMddTHHmmss' — no seconds fraction, no trailing Z).
   const compact = stamp.replace(/Z$/, '');
+  const keptTags = messageTags(tags);
   return {
     id: `${machineId}:listener:ic-${compact}-${rand}`,
     timestamp: now.toISOString(),
     author: { machineId, workspace: 'listener' },
+    ...(keptTags ? { tags: keptTags } : {}),
     content,
   };
 }
@@ -386,8 +402,9 @@ export function parseAppendArgs(argv) {
  * is the idempotence key the watchdogs need (#4090). Without one, the id
  * follows the listener convention `<machine>:<workspace>:ic-<stamp>-<rand>`.
  * `rand` is injected so tests are deterministic.
+ * `tags` (#5713): optional, persisted on the message as `tags`.
  */
-export function buildAppendMessage({ machineId, workspace, content, messageId, nowIso, rand }) {
+export function buildAppendMessage({ machineId, workspace, content, messageId, nowIso, rand, tags }) {
   if (!machineId || typeof machineId !== 'string') {
     throw new Error('buildAppendMessage: machineId requis');
   }
@@ -397,10 +414,12 @@ export function buildAppendMessage({ machineId, workspace, content, messageId, n
   }
   const ws = workspace || 'listener';
   const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z').replace(/Z$/, '');
+  const keptTags = messageTags(tags);
   return {
     id: messageId || `${machineId}:${ws}:ic-${stamp}-${rand}`,
     timestamp: now.toISOString(),
     author: { machineId, workspace: ws },
+    ...(keptTags ? { tags: keptTags } : {}),
     content,
   };
 }
