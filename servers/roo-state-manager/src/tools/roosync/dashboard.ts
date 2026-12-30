@@ -8337,12 +8337,16 @@ export function truncateBySections(text: string, maxSizeBytes: number, label: st
   let lastIdx = lines.length - 1;
   while (lastIdx > 0 && lines[lastIdx].trim() === '') lastIdx--;
   const keep = new Array<boolean>(lines.length).fill(true);
+  // #5930 (3): a bullet carrying [ASK-USER], [DEGRADED] or [BLOCKED] is never a
+  // cut candidate here, in any section — the blockers section was spared, the
+  // marked bullet elsewhere was not.
+  const markerProtected = markerProtectedLines(lines);
   let size = Buffer.byteLength(text, 'utf8');
 
   // Blockers share: drop blocker lines in blockerDropRank order while the
   // document is over the cap and the section body is over its share — never
   // more than the cap needs. Equal ranks go topmost first; the document's last
-  // non-blank line is never a candidate.
+  // non-blank line is never a candidate. A marker-protected line is skipped.
   let blockersTrimmed = 0;
   const share = blockersMaxShare();
   if (blocages && share !== null) {
@@ -8360,6 +8364,7 @@ export function truncateBySections(text: string, maxSizeBytes: number, label: st
         .map((i) => ({ i, rank: blockerDropRank(lines[i], now) }))
         .sort((a, b) => (a.rank - b.rank) || (a.i - b.i));
       for (const { i } of order) {
+        if (markerProtected.has(i)) continue;
         if (blockBytes <= shareBytes || size <= maxSizeBytes) break;
         const cost = Buffer.byteLength(lines[i], 'utf8') + 1;
         keep[i] = false;
@@ -8371,13 +8376,20 @@ export function truncateBySections(text: string, maxSizeBytes: number, label: st
   }
   // Removable ranges [next, to): the body lines of every section except
   // « Blocages », plus any preamble before the first heading. The last line of
-  // the document is never removable.
+  // the document is never removable. A marker-protected line (#5930 (3)) is
+  // never removable either and does not count in the segment's reclaimable
+  // bytes, so a marked bullet in a section never makes that section "largest".
   const segments: Array<{ next: number; to: number; bytes: number; protected: boolean }> = [];
   const pushSegment = (from: number, to: number, protectedSection = false) => {
     const end = Math.min(to, lastIdx);
     let segBytes = 0;
-    for (let i = from; i < end; i++) segBytes += Buffer.byteLength(lines[i], 'utf8') + 1;
-    if (end > from) segments.push({ next: from, to: end, bytes: segBytes, protected: protectedSection });
+    let removable = 0;
+    for (let i = from; i < end; i++) {
+      if (markerProtected.has(i)) continue;
+      segBytes += Buffer.byteLength(lines[i], 'utf8') + 1;
+      removable++;
+    }
+    if (removable > 0) segments.push({ next: from, to: end, bytes: segBytes, protected: protectedSection });
   };
   if (headingIdx[0] > 0) pushSegment(0, headingIdx[0]);
   for (let k = 0; k < headingIdx.length; k++) {
@@ -8389,6 +8401,10 @@ export function truncateBySections(text: string, maxSizeBytes: number, label: st
       && heading === 'etats transverses';
     pushSegment(headingIdx[k] + 1, to, protect);
   }
+  const advancePastProtected = (seg: { next: number; to: number }) => {
+    while (seg.next < seg.to && markerProtected.has(seg.next)) seg.next++;
+  };
+  for (const seg of segments) advancePastProtected(seg);
 
   // Dropping one line removes the line and one separator, because at least the
   // two headings always remain: size accounting stays exact at the byte.
@@ -8404,6 +8420,7 @@ export function truncateBySections(text: string, maxSizeBytes: number, label: st
     const cost = Buffer.byteLength(lines[seg.next], 'utf8') + 1;
     keep[seg.next] = false;
     seg.next++;
+    advancePastProtected(seg);
     seg.bytes -= cost;
     size -= cost;
   }
@@ -8468,6 +8485,55 @@ const STATUS_BULLET_RE = /^\s*[-*]\s+\S/;
  * restait orphelin dans le statut vivant (motif réel : statuts Argumentum).
  */
 const TOP_LEVEL_BULLET_RE = /^[-*]\s+\S/;
+
+/**
+ * #5930 (3, ai-01 30/12) — marqueurs qu'aucune coupe déterministe ne retire :
+ * une puce qui porte `[ASK-USER]`, `[DEGRADED]` ou `[BLOCKED]` est le signal
+ * opérationnel qu'un lecteur attend (entrée du registre, environnement dégradé,
+ * lane bloquée). La coupe protégeait déjà la section « Blocages » ; une puce
+ * marquée dans une AUTRE section partait encore avec le retrait de puces
+ * (`trimBulletsToCap`) comme avec la coupe mécanique (`truncateBySections`).
+ * Même contrat que findBlocagesSection : les marqueurs de la flotte s'écrivent
+ * en capitales entre crochets.
+ */
+export const PROTECTED_MARKER_RE = /\[(?:ASK-USER|DEGRADED|BLOCKED)\]/;
+
+/** Vrai quand la ligne porte un marqueur protégé (#5930 (3)). */
+export function isMarkerProtectedLine(line: string): boolean {
+  return PROTECTED_MARKER_RE.test(line);
+}
+
+/**
+ * #5930 (3) — indices des lignes qu'une coupe ne retire pas : une puce
+ * marquée est un BLOC (puce de premier niveau + ses lignes de suite jusqu'à la
+ * ligne vide, le titre ou la puce suivante) et le bloc est protégé entier —
+ * retirer la seule puce marquée orphelinerait sa suite. Une ligne marquée hors
+ * de tout bloc (ligne simple du registre) est protégée seule. Les titres ne
+ * sont jamais retirés par les coupes : inutile de les compter ici.
+ */
+export function markerProtectedLines(lines: string[]): Set<number> {
+  const out = new Set<number>();
+  const isHeading = (line: string): boolean => /^#{1,6}\s/.test(line);
+  let i = 0;
+  while (i < lines.length) {
+    if (TOP_LEVEL_BULLET_RE.test(lines[i])) {
+      let end = i;
+      while (end + 1 < lines.length) {
+        const next = lines[end + 1];
+        if (next.trim() === '' || isHeading(next) || TOP_LEVEL_BULLET_RE.test(next)) break;
+        end++;
+      }
+      let marked = false;
+      for (let k = i; k <= end; k++) if (isMarkerProtectedLine(lines[k])) { marked = true; break; }
+      if (marked) for (let k = i; k <= end; k++) out.add(k);
+      i = end + 1;
+    } else {
+      if (isMarkerProtectedLine(lines[i])) out.add(i);
+      i++;
+    }
+  }
+  return out;
+}
 
 /** Mots d'une puce : le marqueur de puce ne compte pas (mesure ai-01 09/11 : « les mots des puces »). */
 function countBulletWords(line: string): number {
@@ -8886,6 +8952,8 @@ export function isLightCapOvershoot(sizeBytes: number, maxSizeBytes: number): bo
  *   keeps its last non-blank line (the recency anchor the floor protects).
  * - The blockers section (findBlocagesSection) is not a trim source: it is the
  *   operational core the floor already protects.
+ * - A block carrying [ASK-USER], [DEGRADED] or [BLOCKED] is never a trim source
+ *   either, even in another section (#5930 (3), ai-01 30/12).
  * - The largest section pays first (ties: the later section); within a section,
  *   dated blocks go before undated ones, oldest stamp first (oldestStampRank),
  *   then undated blocks from the tail — the ordering enforceStatusBudget uses.
@@ -8917,6 +8985,8 @@ export function trimBulletsToCap(text: string, maxSizeBytes: number, now: Date =
 interface BulletBlock {
   first: number;
   last: number;
+  /** #5930 (3): one of its lines carries [ASK-USER], [DEGRADED] or [BLOCKED]. */
+  protectedMarker: boolean;
 }
 
 /**
@@ -8958,7 +9028,7 @@ function dropWholeBulletBlocks(lines: string[], budget: number, now: Date): stri
         if (next.trim() === '' || isHeading(next) || TOP_LEVEL_BULLET_RE.test(next)) break;
         end++;
       }
-      blocks.push({ first: i, last: end });
+      blocks.push({ first: i, last: end, protectedMarker: lines.slice(i, end + 1).some(isMarkerProtectedLine) });
       i = end;
     }
     return blocks;
@@ -8976,7 +9046,8 @@ function dropWholeBulletBlocks(lines: string[], budget: number, now: Date): stri
     const anchors = blocks.filter(b => b.last >= lastNonBlank).length;
     let maxDrops = blocks.length - Math.max(1, anchors);
     if (maxDrops <= 0) continue;
-    const candidates = blocks.filter(b => b.last < lastNonBlank);
+    const candidates = blocks.filter(b => b.last < lastNonBlank
+      && !b.protectedMarker);
     const rankOf = (b: BulletBlock): number => oldestStampRank(lines[b.first], now);
     candidates.sort((a, b) => {
       const ra = rankOf(a); const rb = rankOf(b);
