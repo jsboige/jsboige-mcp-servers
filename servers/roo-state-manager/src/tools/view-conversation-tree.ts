@@ -110,10 +110,14 @@ export function applyHardCap(result: CallToolResult, maxChars: number): CallTool
  *
  * Pas besoin d'un bloc navigation verbeux : le schema MCP documente clairement
  * messageStart/messageEnd. Cet en-tete suffit pour rendre la pagination evidente.
+ *
+ * #5998 — deux totaux cohabitaient sans le dire : `total` compte les ENTREES
+ * rendues (messages + actions d'outil) et la ligne `Messages:` du corps compte
+ * les MESSAGES. Le nom de chaque total est desormais ecrit.
  */
 function injectMessageRangeMetadata(
     result: CallToolResult,
-    range: { start: number; end: number; total: number; truncated: boolean }
+    range: { start: number; end: number; total: number; truncated: boolean; anchor?: string | null }
 ): CallToolResult {
     if (!result.content || result.content.length === 0) return result;
     const first = result.content[0];
@@ -121,7 +125,11 @@ function injectMessageRangeMetadata(
 
     const lines: string[] = [
         `messageRange: { start: ${range.start}, end: ${range.end}, total: ${range.total}, truncated: ${range.truncated} }`,
+        `  -> total = entrées rendues (messages + actions d'outil) ; la ligne "Messages:" du corps compte les messages seuls`,
     ];
+    if (range.anchor) {
+        lines.push(`  -> ${range.anchor}`);
+    }
     if (range.truncated && range.end < range.total) {
         lines.push(`  -> Pour la suite: re-appeler view avec messageStart: ${range.end} (page suivante)`);
     }
@@ -137,6 +145,126 @@ function injectMessageRangeMetadata(
             ...result.content.slice(1)
         ]
     };
+}
+
+// #5998 — ancre par horodatage : la seule identite que la recherche et la vue
+// partagent. Les deux index sont des numerotations distinctes (recherche :
+// lignes JSONL indexees, 1-based ; vue : sequence rendue, messages + actions,
+// triee par horodatage, 0-based) et aucun indice ne se convertit en l'autre.
+const ANCHOR_WINDOW_DEFAULT = 3;
+const ANCHOR_WINDOW_MAX = 50;
+/** Tolerance d'appariement : deux entrees a moins de 2 s sont le meme message. */
+const ANCHOR_SKEW_TOLERANCE_MS = 2000;
+
+interface MessageAnchor {
+    index: number;
+    exact: boolean;
+    skewMs: number;
+}
+
+/** Demi-fenetre autour de l'ancre : 3 par defaut (la fenetre du drill_down), 50 au maxi. */
+function clampAnchorWindow(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return ANCHOR_WINDOW_DEFAULT;
+    return Math.max(0, Math.min(ANCHOR_WINDOW_MAX, Math.floor(value)));
+}
+
+/**
+ * #5998 — retrouver le message par son horodatage dans la sequence servie.
+ * Les actions d'outil n'ont pas d'identite de message : elles sont ignorees
+ * (une action partage l'horodatage du message qui la porte).
+ *
+ * Le plus proche est retenu, et il doit etre LE seul a cette distance : deux
+ * messages equidistants de l'ancre (meme milliseconde, ou deux voisins a egale
+ * distance) rendraient le choix arbitraire. Un pointeur qui ouvre un autre
+ * passage est pire que pas de pointeur — l'ambiguite est rapportee.
+ */
+function findMessageAnchor(
+    sequence: StoredConversation['sequence'],
+    anchorMs: number
+): { anchor: MessageAnchor | null; ambiguous: { count: number; skewMs: number } | null } {
+    let bestIndex = -1;
+    let bestDelta = Number.POSITIVE_INFINITY;
+    let ties = 0;
+    for (let i = 0; i < sequence.length; i++) {
+        const item = sequence[i];
+        if (!('role' in item)) continue;
+        const ts = item.timestamp ? Date.parse(item.timestamp) : Number.NaN;
+        if (!Number.isFinite(ts)) continue;
+        const delta = Math.abs(ts - anchorMs);
+        if (delta < bestDelta) {
+            bestDelta = delta;
+            bestIndex = i;
+            ties = 1;
+        } else if (delta === bestDelta) {
+            ties++;
+        }
+    }
+    if (bestIndex < 0 || bestDelta > ANCHOR_SKEW_TOLERANCE_MS) {
+        return { anchor: null, ambiguous: null };
+    }
+    if (ties > 1) {
+        return { anchor: null, ambiguous: { count: ties, skewMs: bestDelta } };
+    }
+    return { anchor: { index: bestIndex, exact: bestDelta === 0, skewMs: bestDelta }, ambiguous: null };
+}
+
+/**
+ * #5998 — resoudre l'ancre en fenetre de sequence.
+ *
+ * Renvoie null quand l'ancre n'est pas dans la sequence servie : l'appelant
+ * decide alors (repli sur le store, ou echec nommant la cause). Jette une
+ * erreur seulement sur un horodatage illisible.
+ */
+function resolveAnchorWindow(
+    sequence: StoredConversation['sequence'],
+    anchorTimestamp: string,
+    window: unknown,
+    taskId: string,
+    totalMessages: number
+): { start: number; end: number; notice: string; exact: boolean } | null {
+    const anchorMs = Date.parse(anchorTimestamp);
+    if (!Number.isFinite(anchorMs)) {
+        throw new GenericError(
+            `messageTimestamp « ${anchorTimestamp} » n'est pas un horodatage ISO 8601 lisible.`,
+            GenericErrorCode.INVALID_ARGUMENT,
+            { field: 'messageTimestamp' },
+        );
+    }
+    const { anchor, ambiguous } = findMessageAnchor(sequence, anchorMs);
+    if (ambiguous) {
+        throw new GenericError(
+            `messageTimestamp « ${anchorTimestamp} » est ambigu : ${ambiguous.count} messages de « ${taskId} » ` +
+            `sont à ${ambiguous.skewMs} ms de cet horodatage. Choisir le passage avec messageStart/messageEnd.`,
+            GenericErrorCode.INVALID_ARGUMENT,
+            { field: 'messageTimestamp' },
+        );
+    }
+    if (!anchor) return null;
+    const halfWindow = clampAnchorWindow(window);
+    return {
+        start: Math.max(0, anchor.index - halfWindow),
+        end: Math.min(totalMessages, anchor.index + halfWindow + 1),
+        notice: anchor.exact
+            ? `ancre: ${anchorTimestamp} (entrée ${anchor.index} de la séquence)`
+            : `ancre: ${anchorTimestamp} (entrée ${anchor.index} de la séquence, horodatage approché à ${anchor.skewMs} ms)`,
+        exact: anchor.exact,
+    };
+}
+
+/**
+ * #5998 — l'ancre est absente de la sequence servie. La sequence LOCALE d'une
+ * session Claude n'est qu'une fenetre (tete + queue du fichier) : le message
+ * cite peut tres bien etre dans le milieu, donc absent. Le store porte la
+ * session complete — on le tente avant d'echouer.
+ */
+function anchorAbsentError(anchorTimestamp: string, taskId: string, totalMessages: number): GenericError {
+    return new GenericError(
+        `L'ancre ${anchorTimestamp} est absente des ${totalMessages} entrées servies pour « ${taskId} » ` +
+        `(fenêtre locale tronquée, ou store sans ce message). Reprendre la session sur la machine qui l'a produite, ` +
+        `ou paginer avec messageStart/messageEnd.`,
+        GenericErrorCode.INVALID_ARGUMENT,
+        { field: 'messageTimestamp' },
+    );
 }
 
 /**
@@ -356,13 +484,16 @@ function formatSkeletonOnlyResponse(taskId: string, skeleton: StoredConversation
 async function renderFromUnifiedStore(
     taskId: string,
     args: ViewConversationTreeArgs,
-    conversationCache: Map<string, StoredConversation>
+    conversationCache: Map<string, StoredConversation>,
+    // #5998 — false quand ce rendu EST le repli sur le store : le store ne se
+    // redemande pas lui-meme (pas de boucle).
+    allowStoreFallback = true
 ): Promise<CallToolResult | null> {
     const stored = await loadPgConversationBody(taskId);
     if (!stored) return null;
     conversationCache.set(taskId, stored);
     console.log(`[view] Task '${taskId}' served from the unified store (${stored.sequence.length} messages)`);
-    const result = await handleViewConversationTreeExecutionAsync({ ...args, task_id: taskId }, conversationCache);
+    const result = await handleViewConversationTreeExecutionAsync({ ...args, task_id: taskId }, conversationCache, allowStoreFallback);
     const first = result.content?.[0];
     if (first && first.type === 'text') {
         // Actions ARE stored (ms#1396) and the loader unfolds them into the
@@ -377,7 +508,10 @@ async function renderFromUnifiedStore(
  */
 async function handleViewConversationTreeExecutionAsync(
     args: ViewConversationTreeArgs,
-    conversationCache: Map<string, StoredConversation>
+    conversationCache: Map<string, StoredConversation>,
+    // #5998 — false quand le rendu vient deja du store : le repli sur le store
+    // ne doit pas se rejouer (il n'y a pas d'autre source a tenter).
+    allowStoreFallback = true
 ): Promise<CallToolResult> {
     const { view_mode = 'chain', detail_level = 'skeleton', max_output_length = 300000, current_task_id } = args;
     let { truncate = 0 } = args;
@@ -446,7 +580,9 @@ async function handleViewConversationTreeExecutionAsync(
         
         let output = `${indent}▶️ Task: ${skeleton.metadata.title || skeleton.taskId} (ID: ${skeleton.taskId})${currentMarker}\n`;
         output += `${indent}  Parent: ${skeleton.parentTaskId || 'None'}\n`;
-        output += `${indent}  Messages: ${skeleton.metadata.messageCount}\n`;
+        // #5998 — deux totaux cohabitaient sans le dire : ici les MESSAGES, dans
+        // l'en-tete `messageRange` les ENTREES rendues (messages + actions).
+        output += `${indent}  Messages: ${skeleton.metadata.messageCount} (+${skeleton.metadata.actionCount ?? 0} actions d'outil dans la séquence)\n`;
         
         // #2609 V4 — squelette essentiel : un message au contenu vide ne porte
         // aucun signal. Rendre un marqueur `[role]:` vide noie le squelette
@@ -570,7 +706,7 @@ async function handleViewConversationTreeExecutionAsync(
         }
     }
     if (!mainTask) {
-        const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache);
+        const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache, false);
         if (fromStore) return fromStore;
         throw new GenericError(`Task with ID '${task_id}' not found in cache.`, GenericErrorCode.INVALID_ARGUMENT);
     }
@@ -628,7 +764,7 @@ async function handleViewConversationTreeExecutionAsync(
             locationsChecked.push(...claudeLocations.map(loc => loc.projectPath));
 
             if (!claudeProjectPath) {
-                const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache);
+                const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache, false);
                 if (fromStore) return fromStore;
                 console.warn(`[view] Claude task '${task_id}' project dir not found (${locationsChecked.length} locations checked) — showing skeleton only`);
                 return formatSkeletonOnlyResponse(task_id, mainTask);
@@ -661,7 +797,7 @@ async function handleViewConversationTreeExecutionAsync(
                     sessionFileExists = false;
                 }
                 if (!sessionFileExists) {
-                    const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache);
+                    const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache, false);
                     if (fromStore) return fromStore;
                     throw new GenericError(
                         `Claude task '${task_id}' resolved to project '${claudeProjectPath}' but its session file ` +
@@ -731,7 +867,7 @@ async function handleViewConversationTreeExecutionAsync(
                 }
             } else {
                 // Task path not found — graceful degradation instead of hard error
-                const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache);
+                const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache, false);
                 if (fromStore) return fromStore;
                 console.warn(`[view] Task '${task_id}' directory not found in ${storageLocations.length} location(s) — showing skeleton only`);
                 return formatSkeletonOnlyResponse(task_id, mainTask);
@@ -748,6 +884,17 @@ async function handleViewConversationTreeExecutionAsync(
     skeletons = Array.from(conversationCache.values());
     skeletonMap = new Map(skeletons.map(s => [s.taskId, s]));
 
+    // #5998 — le compte d'actions est pris sur la SEQUENCE servie (les entrees
+    // sans role : tool_use, commandes, lectures) : c'est ce que la vue rend.
+    // Le metadonnee d'ecriture le comptait autrement (entrees de commande ou de
+    // lecture seulement, jamais les tool_use d'une session Claude) — d'ou deux
+    // totaux qui divergeaient sans le dire. Il est pose ici, AVANT la
+    // pagination, pour que la fenetre rendue et la conversation entiere
+    // portent le meme compte.
+    const servedActionCount = (mainTask.sequence ?? []).filter(item => !('role' in item)).length;
+    mainTask = { ...mainTask, metadata: { ...mainTask.metadata, actionCount: servedActionCount } };
+    skeletonMap.set(task_id, mainTask);
+
     // #1244 Couche 2.6 — Pagination message-level sur la tache focale
     // Applique avant le dispatch view_mode pour que chain/cluster voient la version paginee.
     const totalMessages = (mainTask.sequence ?? []).length;
@@ -755,8 +902,53 @@ async function handleViewConversationTreeExecutionAsync(
     let effectiveMessageStart = 0;
     let effectiveMessageEnd = totalMessages;
     let isPaged = false;
+    // #5998 — l'ancre (horodatage) l'emporte sur messageStart/messageEnd : c'est
+    // le seul pointeur qui designe le meme message des deux cotes.
+    let anchorNotice: string | null = null;
 
-    if (hasPagingArgs) {
+    const anchorTimestamp = typeof args.messageTimestamp === 'string' ? args.messageTimestamp.trim() : '';
+    if (anchorTimestamp) {
+        const anchorWindow = resolveAnchorWindow(
+            mainTask.sequence ?? [],
+            anchorTimestamp,
+            args.window,
+            task_id,
+            totalMessages,
+        );
+        if (anchorWindow?.exact) {
+            effectiveMessageStart = anchorWindow.start;
+            effectiveMessageEnd = anchorWindow.end;
+            anchorNotice = anchorWindow.notice;
+            isPaged = true;
+        } else if (allowStoreFallback) {
+            // #5998 — appariement local ABSENT ou seulement APPROCHE : la fenetre
+            // locale (tete + queue du fichier) peut contenir un AUTRE message
+            // proche de l'ancre pendant que le message cite est au milieu. Le
+            // store porte la session complete, il fait foi — on le tente UNE fois
+            // (le rendu depuis le store ne redemande pas le store : pas de boucle).
+            const fromStore = await renderFromUnifiedStore(task_id, args, conversationCache, false);
+            if (fromStore) return fromStore;
+            if (anchorWindow) {
+                // le store n'a pas de ligne pour cette tache : l'appariement
+                // local approche reste la seule source disponible.
+                effectiveMessageStart = anchorWindow.start;
+                effectiveMessageEnd = anchorWindow.end;
+                anchorNotice = anchorWindow.notice;
+                isPaged = true;
+            } else {
+                throw anchorAbsentError(anchorTimestamp, task_id, totalMessages);
+            }
+        } else if (anchorWindow) {
+            // rendu deja issu du store (allowStoreFallback=false) : la sequence
+            // servie EST la session complete, l'appariement approche y suffit.
+            effectiveMessageStart = anchorWindow.start;
+            effectiveMessageEnd = anchorWindow.end;
+            anchorNotice = anchorWindow.notice;
+            isPaged = true;
+        } else {
+            throw anchorAbsentError(anchorTimestamp, task_id, totalMessages);
+        }
+    } else if (hasPagingArgs) {
         // #4002 — defence in depth: schema bounds messageStart/messageEnd, the runtime
         // guard rejects NaN/float/negative that the schema bypass could pass through.
         // Mirrors the synchronous pagination block below (Math.max(0, NaN) is NaN,
@@ -775,16 +967,16 @@ async function handleViewConversationTreeExecutionAsync(
             effectiveMessageStart = effectiveMessageEnd;
         }
         isPaged = effectiveMessageStart > 0 || effectiveMessageEnd < totalMessages;
+    }
 
-        if (isPaged) {
-            const pagedMainTask: StoredConversation = {
-                ...mainTask,
-                sequence: (mainTask.sequence ?? []).slice(effectiveMessageStart, effectiveMessageEnd),
-            };
-            // Substituer la version paginee dans la map et la reference principale
-            skeletonMap.set(task_id, pagedMainTask);
-            mainTask = pagedMainTask;
-        }
+    if (isPaged) {
+        const pagedMainTask: StoredConversation = {
+            ...mainTask,
+            sequence: (mainTask.sequence ?? []).slice(effectiveMessageStart, effectiveMessageEnd),
+        };
+        // Substituer la version paginee dans la map et la reference principale
+        skeletonMap.set(task_id, pagedMainTask);
+        mainTask = pagedMainTask;
     }
 
     // #5925 — `detail_level: 'full'` must give the REAL text of the requested
@@ -867,12 +1059,13 @@ async function handleViewConversationTreeExecutionAsync(
     // #1244 Couche 2.6 — Injecter messageRange metadata si pagination explicite
     // #3280 — l'injection PRECEDE le cap final : la borne porte sur la sortie
     // TOTALE (contenu + en-tetes + metadonnees), messageRange inclus.
-    if (hasPagingArgs) {
+    if (hasPagingArgs || anchorNotice) {
         finalResult = injectMessageRangeMetadata(finalResult, {
             start: effectiveMessageStart,
             end: effectiveMessageEnd,
             total: totalMessages,
             truncated: effectiveMessageEnd < totalMessages || effectiveMessageStart > 0,
+            anchor: anchorNotice,
         });
         finalResult = applyHardCap(finalResult, finalCap);
     }
@@ -948,14 +1141,39 @@ function handleViewConversationTreeExecution(
         throw new GenericError(`Task with ID '${task_id}' not found in cache.`, GenericErrorCode.INVALID_ARGUMENT);
     }
 
+    // #5998 — compte d'actions pris sur la sequence servie (avant pagination).
+    const servedActionCount = (mainTask.sequence ?? []).filter(item => !('role' in item)).length;
+    mainTask = { ...mainTask, metadata: { ...mainTask.metadata, actionCount: servedActionCount } };
+    skeletonMap.set(task_id, mainTask);
+
     // #1244 Couche 2.6 — Pagination message-level (version synchrone)
     const totalMessages = (mainTask.sequence ?? []).length;
     const hasPagingArgs = typeof args.messageStart === 'number' || typeof args.messageEnd === 'number';
     let effectiveMessageStart = 0;
     let effectiveMessageEnd = totalMessages;
     let isPaged = false;
+    // #5998 — l'ancre (horodatage) l'emporte sur messageStart/messageEnd.
+    let anchorNotice: string | null = null;
 
-    if (hasPagingArgs) {
+    const anchorTimestamp = typeof args.messageTimestamp === 'string' ? args.messageTimestamp.trim() : '';
+    if (anchorTimestamp) {
+        const anchorWindow = resolveAnchorWindow(
+            mainTask.sequence ?? [],
+            anchorTimestamp,
+            args.window,
+            task_id,
+            totalMessages,
+        );
+        if (!anchorWindow) {
+            // #5998 — le chemin synchrone n'a pas de repli sur le store : il
+            // echoue en nommant la cause.
+            throw anchorAbsentError(anchorTimestamp, task_id, totalMessages);
+        }
+        effectiveMessageStart = anchorWindow.start;
+        effectiveMessageEnd = anchorWindow.end;
+        anchorNotice = anchorWindow.notice;
+        isPaged = true;
+    } else if (hasPagingArgs) {
         // #4002 — defence in depth: schema bounds messageStart/messageEnd, the runtime
         // guard rejects NaN/float/negative that the schema bypass could pass through.
         const startCheck2 = sanitizeInt('messageStart', args.messageStart, { min: 0, max: 1_000_000, fallback: 0 });
@@ -972,15 +1190,15 @@ function handleViewConversationTreeExecution(
             effectiveMessageStart = effectiveMessageEnd;
         }
         isPaged = effectiveMessageStart > 0 || effectiveMessageEnd < totalMessages;
+    }
 
-        if (isPaged) {
-            const pagedMainTask: StoredConversation = {
-                ...mainTask,
-                sequence: (mainTask.sequence ?? []).slice(effectiveMessageStart, effectiveMessageEnd),
-            };
-            skeletonMap.set(task_id, pagedMainTask);
-            mainTask = pagedMainTask;
-        }
+    if (isPaged) {
+        const pagedMainTask: StoredConversation = {
+            ...mainTask,
+            sequence: (mainTask.sequence ?? []).slice(effectiveMessageStart, effectiveMessageEnd),
+        };
+        skeletonMap.set(task_id, pagedMainTask);
+        mainTask = pagedMainTask;
     }
 
     switch (view_mode) {
@@ -1024,12 +1242,13 @@ function handleViewConversationTreeExecution(
 
     // #1244 Couche 2.6 — Injecter messageRange metadata si pagination explicite
     // #3280 — l'injection PRECEDE le cap final (borne sur la sortie TOTALE)
-    if (hasPagingArgs) {
+    if (hasPagingArgs || anchorNotice) {
         finalResult = injectMessageRangeMetadata(finalResult, {
             start: effectiveMessageStart,
             end: effectiveMessageEnd,
             total: totalMessages,
             truncated: effectiveMessageEnd < totalMessages || effectiveMessageStart > 0,
+            anchor: anchorNotice,
         });
         finalResult = applyHardCap(finalResult, finalCap);
     }
@@ -1384,7 +1603,9 @@ function createFormatTaskFunction(detail_level: string, truncate: number, curren
         
         let output = `${indent}▶️ Task: ${skeleton.metadata.title || skeleton.taskId} (ID: ${skeleton.taskId})${currentMarker}\n`;
         output += `${indent}  Parent: ${skeleton.parentTaskId || 'None'}\n`;
-        output += `${indent}  Messages: ${skeleton.metadata.messageCount}\n`;
+        // #5998 — deux totaux cohabitaient sans le dire : ici les MESSAGES, dans
+        // l'en-tete `messageRange` les ENTREES rendues (messages + actions).
+        output += `${indent}  Messages: ${skeleton.metadata.messageCount} (+${skeleton.metadata.actionCount ?? 0} actions d'outil dans la séquence)\n`;
         
         // #2609 V4 — squelette essentiel : un message au contenu vide ne porte
         // aucun signal. Rendre un marqueur `[role]:` vide noie le squelette
@@ -1503,7 +1724,9 @@ export const viewConversationTree = {
             },
             output_file: { type: 'string', description: 'Chemin optionnel pour sauvegarder l\'arbre dans un fichier markdown' },
             messageStart: { type: 'number', description: '#1244 Couche 2.6 — Index 0-based du premier message a inclure dans la vue (inclusif). Permet la pagination message-level pour les longues conversations. Defaut: 0 (debut).' },
-            messageEnd: { type: 'number', description: '#1244 Couche 2.6 — Index 0-based du dernier message a inclure (exclusif). Combiner avec messageStart pour fenetrer la conversation. Si > total, est clampe a total. Defaut: jusqu\'a la fin.' }
+            messageEnd: { type: 'number', description: '#1244 Couche 2.6 — Index 0-based du dernier message a inclure (exclusif). Combiner avec messageStart pour fenetrer la conversation. Si > total, est clampe a total. Defaut: jusqu\'a la fin.' },
+            messageTimestamp: { type: 'string', description: '#5998 — ANCRE par horodatage ISO 8601 du message a afficher. C\'est le pointeur que publie roosync_search (drill_down.messageTimestamp) : l\'horodatage est la seule identite que la recherche et la vue partagent. L\'ancre l\'emporte sur messageStart/messageEnd.' },
+            window: { type: 'number', description: '#5998 — demi-fenetre rendue autour de l\'ancre (defaut 3, maxi 50).' }
         },
     },
     handler: async (args: any, conversationCache: Map<string, StoredConversation>): Promise<CallToolResult> => {
