@@ -110,6 +110,24 @@ describe('mergePartGroups (#5965) — un message coupé en parts se lit comme un
     expect(merged[0].content).toContain('cinquième');
   });
 
+  it('ne fond jamais la part d’un AUTRE auteur dans un message', () => {
+    // Deux lanes écrivent chacune un marqueur à la main, l'une après l'autre : les
+    // marqueurs se suivent (1/2 puis 2/2), les messages n'ont rien à voir. Fondus, le
+    // texte de B serait servi sous le nom de A.
+    const a = { machineId: 'myia-a', workspace: 'w' };
+    const b = { machineId: 'myia-b', workspace: 'w' };
+    const messages = [
+      { id: 'm0', content: part(1, 2, 'texte de A'), author: a },
+      { id: 'm1', content: part(2, 2, 'texte de B'), author: b },
+    ];
+    const merged = mergePartGroups(messages);
+    expect(merged.map((m) => m.author)).toEqual([a, b]);
+    expect(merged[0].content).not.toContain('texte de B');
+    // chaque moitié garde son marqueur : rien ne dit qu'elle est entière
+    expect(merged[0].content.startsWith('**[PART 1/2]**')).toBe(true);
+    expect(merged[1].content.startsWith('**[PART 2/2]**')).toBe(true);
+  });
+
   it('un groupe complet ne garde aucun marqueur', () => {
     const messages = mk([part(1, 3, 'un'), part(2, 3, 'deux'), part(3, 3, 'trois')]);
     const merged = mergePartGroups(messages);

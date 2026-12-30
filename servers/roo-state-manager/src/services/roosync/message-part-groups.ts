@@ -55,6 +55,18 @@ export function parsePartMarker(content: string | undefined | null): PartMarker 
   return { index, total };
 }
 
+/** Ce que le regroupement lit d'un message : son contenu et qui l'a posté. */
+export interface PartCarrier {
+  content?: string | null;
+  author?: { machineId?: string | null; workspace?: string | null } | null;
+}
+
+/** L'auteur d'un message, comparable ; vide quand le message n'en porte pas. */
+function authorKey(message: PartCarrier | undefined): string {
+  const author = message?.author;
+  return author ? `${author.machineId ?? ''}:${author.workspace ?? ''}`.toLowerCase() : '';
+}
+
 /**
  * Groupe de chaque message, dans l'ordre du tableau : `null` pour un message
  * qui n'est pas une part.
@@ -62,15 +74,21 @@ export function parsePartMarker(content: string | undefined | null): PartMarker 
  * Le groupe est identifié par la position de sa première part (`i = 1`) —
  * deux groupes distincts ont donc toujours des identifiants distincts, même
  * quand ils portent le même `N`.
+ *
+ * Les parts d'un message partagent leur auteur : une part d'un AUTRE auteur
+ * n'est jamais la suite, même quand son marqueur s'y prête. Sans cette garde,
+ * le texte d'une lane serait servi sous le nom d'une autre (revue ms#2569).
  */
-export function assignPartGroups(messages: { content?: string | null }[]): (string | null)[] {
+export function assignPartGroups(messages: PartCarrier[]): (string | null)[] {
   const groups: (string | null)[] = new Array(messages.length).fill(null);
   let currentGroup: string | null = null;
   let currentIndex = 0;
   let currentTotal = 0;
+  let currentAuthor = '';
 
   for (let i = 0; i < messages.length; i++) {
     const marker = parsePartMarker(messages[i]?.content);
+    const author = authorKey(messages[i]);
     if (!marker) {
       currentGroup = null;
       currentIndex = 0;
@@ -82,11 +100,13 @@ export function assignPartGroups(messages: { content?: string | null }[]): (stri
       currentGroup = `g${i}-${marker.total}`;
       currentIndex = marker.index;
       currentTotal = marker.total;
+      currentAuthor = author;
       groups[i] = currentGroup;
       continue;
     }
     if (
       currentGroup
+      && author === currentAuthor
       && marker.total === currentTotal
       && marker.index === currentIndex + 1
     ) {
@@ -99,6 +119,7 @@ export function assignPartGroups(messages: { content?: string | null }[]): (stri
     currentGroup = `g${i}-${marker.total}`;
     currentIndex = marker.index;
     currentTotal = marker.total;
+    currentAuthor = author;
     groups[i] = currentGroup;
   }
   return groups;
@@ -137,7 +158,7 @@ export function stripPartMarker(content: string | null | undefined): string {
  * son marqueur de tête : le lecteur doit savoir que le message d'origine est
  * plus long que ce qu'il lit.
  */
-export function mergePartGroups<T extends { content?: string | null }>(messages: T[]): T[] {
+export function mergePartGroups<T extends PartCarrier>(messages: T[]): T[] {
   const groups = assignPartGroups(messages);
   const merged: T[] = [];
 
