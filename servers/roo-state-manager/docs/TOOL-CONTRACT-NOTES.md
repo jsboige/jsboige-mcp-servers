@@ -737,6 +737,27 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
+- Anchor and line fields of a RETURNED hit (#2609, #5875 pt 3): a source hit is rendered
+  as its enclosing block read from the CURRENT file — `start_line`/`end_line`/`lines`
+  are the block range, `match_lines` is where the matched chunk sits NOW. When the
+  stored anchor no longer verifies within ±5 lines (file drifted or shrank since
+  indexing) and the chunk relocates by content — a UNIQUE head match, corroborated by
+  a body line (multi-line chunk) or by full-line containment (single-line chunk) — the
+  hit is re-anchored there and carries `relocated: true` plus `stored_match_lines` (the
+  stale indexed position). `relocated` speaks about RETURNED hits only, and it is
+  absent when: the anchor verified in place or was refined inside the ±5 tolerance
+  (`match_lines` then carries the refined current line, no stored position is
+  reported); the hit was not block-expanded — fixture, archive, data/config or locale
+  file, non-source extension, non-numeric stored anchor, expansion switched off
+  (`CODEBASE_BLOCK_EXPANSION=0`), or the file unreadable/absent/too large — and keeps
+  its stored `start_line`/`end_line` as indexed (a fixture hit carries no line fields
+  at all, #3172); the stored anchor failed verification and could NOT be relocated
+  (content ambiguous, gone, or not self-corroborating) — the raw chunk is returned
+  with its stored lines, unflagged; or the candidate was relocated during the
+  pre-pass but was merged into a higher-ranked window, or fell below the page or
+  `min_score` — nothing is reported about it. The response's `stale_anchors_relocated`
+  counts the RETURNED hits that carry `relocated: true` (a subset of
+  `block_expansion_applied`), present only when above 0.
 - How `workspace` becomes a collection, in this order: its own path-hash ladder (every
   spelling), then the ladders of its GIT ANCESTORS (#5825 — the main worktree of a linked
   worktree, the superproject of a submodule, nearest first), then its own content-match,

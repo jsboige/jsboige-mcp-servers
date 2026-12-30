@@ -1115,6 +1115,22 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         expect(section).toContain('`hostOnlyCount` says how many reloadable keys the process holds from the host: their rotation is invisible to `reload` and needs a process re-spawn.');
         expect(section).toContain('a key the host set at startup outranks `.env` on reload too: it is left untouched and named in `hostOwnedKeys`.');
     });
+
+    // #5875 (pt 3) — the relocated-anchor contract: what `relocated` promises and when it
+    // is absent. It lives in the notes the served description points to (the wire
+    // description is capped at 400 chars by #5341 lot 4); the behavior itself is pinned
+    // by search-codebase.tool.test.ts (relocated hit → flag + stored_match_lines;
+    // within-tolerance refinement and ambiguous relocation → no flag).
+    it('codebase_search notes carry the relocated-anchor contract and its absence cases (#5875 pt 3)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('the hit is re-anchored there and carries `relocated: true` plus `stored_match_lines` (the stale indexed position).');
+        expect(section).toContain('`relocated` speaks about RETURNED hits only, and it is absent when:');
+        expect(section).toContain('the anchor verified in place or was refined inside the ±5 tolerance (`match_lines` then carries the refined current line, no stored position is reported);');
+        expect(section).toContain('the hit was not block-expanded — fixture, archive, data/config or locale file, non-source extension, non-numeric stored anchor, expansion switched off (`CODEBASE_BLOCK_EXPANSION=0`), or the file unreadable/absent/too large — and keeps its stored `start_line`/`end_line` as indexed (a fixture hit carries no line fields at all, #3172);');
+        expect(section).toContain('the stored anchor failed verification and could NOT be relocated (content ambiguous, gone, or not self-corroborating) — the raw chunk is returned with its stored lines, unflagged;');
+        expect(section).toContain('the candidate was relocated during the pre-pass but was merged into a higher-ranked window, or fell below the page or `min_score` — nothing is reported about it.');
+        expect(section).toContain('The response\'s `stale_anchors_relocated` counts the RETURNED hits that carry `relocated: true` (a subset of `block_expansion_applied`), present only when above 0.');
+    });
 });
 
 // #5341 lot 5 — the PARAMETER descriptions of the four largest published tools

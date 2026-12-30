@@ -1181,7 +1181,7 @@ export function buildWorkspaceRedirect(requested: string, collection: string, an
  */
 export const codebaseSearchTool: Tool = {
 	name: 'codebase_search',
-	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux.',
+	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search).',
 	inputSchema: {
 		type: 'object',
 		properties: {
@@ -3155,6 +3155,17 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// #3172 contract: line fields stay omitted), archives (stale-by-design docs)
 			// and data/config files (no block structure); those keep the raw
 			// extractSnippet shape.
+			// #5875 (pt 3) — the RELOCATED-ANCHOR CONTRACT, as written in
+			// docs/TOOL-CONTRACT-NOTES.md#codebase-search: `relocated` speaks about
+			// RETURNED hits only. Absent when the anchor verified in place or was refined
+			// inside the ±5 tolerance (match_lines is then the refined line, no stored
+			// position), when the hit was not block-expanded (fixture/archive/data/locale,
+			// non-source extension, non-numeric anchor, CODEBASE_BLOCK_EXPANSION=0,
+			// unreadable/absent/too-large file — stored lines kept, unflagged), when the
+			// anchor could not be relocated (ambiguous, gone, not self-corroborating —
+			// raw chunk + stored lines, unflagged), or when the candidate was relocated
+			// in the pre-pass but merged away or left off the page (nothing reported).
+			// stale_anchors_relocated counts the returned hits carrying relocated: true.
 			// #2609 V2 follow-up: the expansion now runs in the PRE-PASS above (the merge
 			// needs the block ranges before the cap) — reuse it here, never re-expand.
 			const expanded = hit.expanded;
@@ -3382,6 +3393,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// (relocateAnchor). Index drift stays visible instead of hiding behind
 			// green blocks; each relocated hit carries `relocated: true` and its
 			// stale indexed position in `stored_match_lines`.
+			// #5875 (pt 3): RETURNED hits only — a candidate relocated in the pre-pass
+			// that was merged away or left off the page is not reported (contract:
+			// docs/TOOL-CONTRACT-NOTES.md#codebase-search).
 			...(staleAnchorsRelocated > 0 ? { stale_anchors_relocated: staleAnchorsRelocated } : {}),
 			// #2609 V2 follow-up: overlapping-window merge observability — same-file
 			// chunks whose line windows overlap were folded into the higher-scored window,

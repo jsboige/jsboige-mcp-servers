@@ -136,6 +136,17 @@ describe('search-codebase.tool', () => {
 			const props = codebaseSearchTool.inputSchema.properties as any;
 			expect(props.min_score.type).toBe('number');
 		});
+
+		// #5875 (pt 3): the tool's own contract states the relocated-anchor clause and
+		// points to the notes that carry the whole contract (the served description is
+		// capped at 400 chars by #5341 lot 4 and already ends with the notes pointer).
+		test('description carries the relocated-anchor contract and its notes pointer', () => {
+			const d = codebaseSearchTool.description;
+			expect(d).toContain('porte `relocated: true` et `stored_match_lines`');
+			expect(d).toContain("absent quand l'ancre tient, que le hit n'est pas étendu ou que la relocalisation échoue");
+			expect(d).toContain('`stale_anchors_relocated` compte les hits rendus réadressés');
+			expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#codebase-search');
+		});
 	});
 
 	// ============================================================
