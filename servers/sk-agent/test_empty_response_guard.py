@@ -277,6 +277,7 @@ class TestTypedEmptyErrorAutoInvoke:
         assert result["usage"] == {
             "prompt_tokens": 100 * (limit + 1),
             "completion_tokens": 7 * limit + 9,
+            "prompt_tokens_max": 100,
         }
 
     def test_empty_first_answer_stays_the_plain_error(self):

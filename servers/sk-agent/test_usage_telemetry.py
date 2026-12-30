@@ -264,7 +264,8 @@ def test_usage_meter_sums_every_completion_of_a_call():
     meter = sk_agent.UsageMeter()
     meter.add(_completion(1000, 50))
     meter.add(_completion(1200, 30))
-    assert meter.totals() == {"prompt_tokens": 2200, "completion_tokens": 80}
+    assert meter.totals() == {"prompt_tokens": 2200, "completion_tokens": 80,
+                              "prompt_tokens_max": 1200}
 
 
 def test_usage_meter_keeps_last_value_per_streamed_completion():
@@ -275,7 +276,8 @@ def test_usage_meter_keeps_last_value_per_streamed_completion():
     meter.add(_completion(100, 10, attempt=0))   # earlier chunk, partial
     meter.add(_completion(900, 40, attempt=0))   # final chunk of completion 0
     meter.add(_completion(300, 20, attempt=1))   # completion 1
-    assert meter.totals() == {"prompt_tokens": 1200, "completion_tokens": 60}
+    assert meter.totals() == {"prompt_tokens": 1200, "completion_tokens": 60,
+                              "prompt_tokens_max": 900}
 
 
 def test_usage_meter_reads_dict_shaped_usage():
@@ -284,7 +286,8 @@ def test_usage_meter_reads_dict_shaped_usage():
     meter = sk_agent.UsageMeter()
     meter.add(types.SimpleNamespace(metadata={"usage": {"prompt_tokens": 7,
                                                         "completion_tokens": 3}}))
-    assert meter.totals() == {"prompt_tokens": 7, "completion_tokens": 3}
+    assert meter.totals() == {"prompt_tokens": 7, "completion_tokens": 3,
+                              "prompt_tokens_max": 7}
 
 
 def test_usage_meter_attaches_nothing_when_backend_reported_none():
@@ -301,7 +304,87 @@ def test_usage_meter_attach_reports_totals_on_the_payload():
     meter = sk_agent.UsageMeter()
     meter.add(_completion(5, 2))
     result = meter.attach({"agent_used": "analyst"})
-    assert result["usage"] == {"prompt_tokens": 5, "completion_tokens": 2}
+    assert result["usage"] == {"prompt_tokens": 5, "completion_tokens": 2,
+                               "prompt_tokens_max": 5}
+
+
+def _three_completions(shape):
+    """Prompts 100 / 120 / 80: one reports its cache, one has no details block."""
+    import types
+
+    from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
+
+    details = [PromptTokensDetails(cached_tokens=40), None, PromptTokensDetails()]
+    out = []
+    for prompt, detail in zip((100, 120, 80), details):
+        usage = CompletionUsage(
+            prompt_tokens=prompt, completion_tokens=5, total_tokens=prompt + 5,
+            prompt_tokens_details=detail,
+        )
+        if shape == "dict":
+            usage = usage.model_dump(exclude_none=True)
+        out.append(types.SimpleNamespace(metadata={"usage": usage}))
+    return out
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_usage_meter_reports_largest_prompt_and_cached_tokens(shape):
+    """ms#2127: the sums keep their value, the two new readings sit beside them."""
+    meter = sk_agent.UsageMeter()
+    for completion in _three_completions(shape):
+        meter.add(completion)
+    assert meter.totals() == {"prompt_tokens": 300, "completion_tokens": 15,
+                              "prompt_tokens_max": 120, "cached_tokens": 40}
+
+
+def test_usage_meter_sums_cached_tokens_across_completions():
+    import types
+
+    meter = sk_agent.UsageMeter()
+    for cached in (40, 25):
+        meter.add(types.SimpleNamespace(metadata={"usage": {
+            "prompt_tokens": 100, "completion_tokens": 1,
+            "prompt_tokens_details": {"cached_tokens": cached}}}))
+    assert meter.totals()["cached_tokens"] == 65
+
+
+def test_usage_meter_cached_zero_is_reported_and_unknown_is_absent():
+    """A reported 0 is a measured cache miss; no report is not a 0."""
+    import types
+
+    def usage(cached):
+        details = {} if cached is None else {"cached_tokens": cached}
+        return types.SimpleNamespace(metadata={"usage": {
+            "prompt_tokens": 9, "completion_tokens": 1, "prompt_tokens_details": details}})
+
+    measured, unknown = sk_agent.UsageMeter(), sk_agent.UsageMeter()
+    measured.add(usage(0))
+    unknown.add(usage(None))
+    assert measured.totals()["cached_tokens"] == 0
+    assert "cached_tokens" not in unknown.totals()
+
+
+def test_usage_meter_keeps_last_cached_value_per_streamed_completion():
+    import types
+
+    meter = sk_agent.UsageMeter()
+    for cached in (10, 70):
+        meter.add(types.SimpleNamespace(
+            function_invoke_attempt=0,
+            metadata={"usage": {"prompt_tokens": 90, "completion_tokens": 1,
+                                "prompt_tokens_details": {"cached_tokens": cached}}}))
+    assert meter.totals()["cached_tokens"] == 70
+
+
+def test_log_usage_writes_the_cache_readings(usage_log):
+    sk_agent.log_usage(
+        "call_agent", True, time.monotonic(),
+        usage={"prompt_tokens": 300, "completion_tokens": 15,
+               "prompt_tokens_max": 120, "cached_tokens": 40},
+    )
+    (rec,) = _records(usage_log)
+    assert rec["usage"] == {"prompt_tokens": 300, "completion_tokens": 15,
+                            "prompt_tokens_max": 120, "cached_tokens": 40}
 
 
 EXPECTED_TOOLS = {
@@ -446,6 +529,7 @@ def test_real_sk_loop_sums_usage_across_every_completion():
     assert meter.totals() == {
         "prompt_tokens": 2200,
         "completion_tokens": 12,
+        "prompt_tokens_max": 1200,
     }, "usage must be summed over BOTH completions, not the last one"
 
 
@@ -484,6 +568,7 @@ def test_real_sk_loop_meter_fed_even_without_steps():
     assert meter.totals() == {
         "prompt_tokens": 2200,
         "completion_tokens": 12,
+        "prompt_tokens_max": 1200,
     }, "include_steps=False must not blind the meter"
     assert steps == [], "steps stay empty when the caller did not ask for them"
 

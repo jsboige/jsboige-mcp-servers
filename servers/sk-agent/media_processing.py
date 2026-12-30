@@ -11,6 +11,7 @@ Handles image and video processing:
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import subprocess
@@ -210,8 +211,6 @@ def _get_video_info(video_path: str) -> VideoInfo | None:
         if result.returncode != 0:
             return None
 
-        import json
-
         info = json.loads(result.stdout)
 
         # Find video stream
@@ -247,7 +246,7 @@ def _get_video_info(video_path: str) -> VideoInfo | None:
             has_audio=audio_stream is not None,
         )
 
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, KeyError) as e:
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError) as e:
         log.warning("Failed to get video info: %s", e)
         return None
 
