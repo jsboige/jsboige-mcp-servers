@@ -89,7 +89,14 @@ def cell_output_text(cell: dict) -> str:
             if not nbcd.is_nontext_mime(mime):
                 continue
             blob = _text(data.get(mime))
-            if blob:
+            # A JSON OBJECT under a non-text mime (an ipywidgets view: a model_id that
+            # changes per run) is not a payload to fingerprint. `nontext_marker` hashes a
+            # string, and a dict raised AttributeError. 63f4c6d8a mended the driver's
+            # `nontext_payloads` (App-19-WFC, 28/12); this second copy of the loop let the
+            # same dict through, and the verify stage of that grain ended `verify-error`
+            # twice on 30/12 (01:04Z, 01:26Z) after half an hour of plan, build and
+            # execution. It skips a non-str payload like the driver's does.
+            if isinstance(blob, str) and blob:
                 bits.append(nbcd.nontext_marker(mime, blob))
         bits.append(_text(o.get("traceback")))
         bits.append(str(o.get("evalue") or ""))
