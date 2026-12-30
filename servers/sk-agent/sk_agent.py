@@ -156,6 +156,10 @@ from sk_agent_config import (
     is_self_referential_mcp,
 )
 from sk_agent_dotenv import load_config_dotenv, shadowed_key_names
+from sk_agent_dependencies import (
+    CORE_DISTRIBUTIONS as _CORE_DISTRIBUTIONS,
+    dependency_state as _dependency_state,
+)
 from sk_context_condensation import (
     CondensationConfig,
     CondensationMetrics,
@@ -5355,63 +5359,12 @@ def _config_file_mtime_utc(config_path: Path) -> str | None:
 
 
 # What diagnostics() reports when requirements.txt is not beside the server.
-_CORE_DISTRIBUTIONS = ("semantic-kernel", "mcp", "openai", "httpx", "qdrant-client")
-
-
-def _dependency_state(
-    path: str | Path | None = None,
-) -> tuple[dict[str, str], list[dict[str, str]] | None]:
-    """Installed version of each library requirements.txt declares, and the
-    ones this environment does not satisfy (roo-extensions#5689).
-
-    A seat's environment is installed by hand once, then the file moves on.
-    PyMuPDF is imported when a PDF arrives, so a seat without it started,
-    reported healthy, and failed on every PDF — with five names hard-coded
-    here, none of them the missing one.
-
-    The second value is None when the file could not be read or parsed:
-    unknown, which is not the same as "nothing missing".
-    """
-    import importlib.metadata
-
-    def installed(name: str) -> str:
-        # A half-installed library (its folder without its METADATA) answers None
-        # with the standard finder and raises TypeError with importlib_metadata's,
-        # which a dependency installs in this process: both are UNREADABLE.
-        try:
-            return importlib.metadata.version(name) or "UNREADABLE"
-        except importlib.metadata.PackageNotFoundError:
-            return "NOT INSTALLED"
-        except Exception:
-            return "UNREADABLE"
-
-    try:
-        from packaging.requirements import Requirement
-
-        text = Path(path or Path(__file__).with_name("requirements.txt")).read_text(
-            encoding="utf-8"
-        )
-        declared = [
-            Requirement(line)
-            for line in (raw.split("#", 1)[0].strip() for raw in text.splitlines())
-            if line
-        ]
-    except (ImportError, OSError, ValueError):
-        return {name: installed(name) for name in _CORE_DISTRIBUTIONS}, None
-
-    versions: dict[str, str] = {}
-    unmet: list[dict[str, str]] = []
-    for req in declared:
-        if req.marker is not None and not req.marker.evaluate():
-            continue
-        found = versions[req.name] = installed(req.name)
-        if found in ("NOT INSTALLED", "UNREADABLE") or not req.specifier.contains(
-            found, prereleases=True
-        ):
-            unmet.append(
-                {"name": req.name, "required": str(req.specifier) or "any", "installed": found}
-            )
-    return versions, unmet
+# The implementation lives in sk_agent_dependencies.py, so the deploy script
+# reads the same state with a bare interpreter (roo-extensions#5689): a seat's
+# environment is installed by hand once, then the file moves on. PyMuPDF is
+# imported when a PDF arrives, so a seat without it started, reported healthy,
+# and failed on every PDF — with five names hard-coded, none of them the
+# missing one.
 
 
 def _open_conversation_capture() -> tuple[ClaudishHeaderCapture, Any]:
