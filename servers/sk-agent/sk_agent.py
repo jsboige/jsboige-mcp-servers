@@ -50,6 +50,7 @@ import base64
 import faulthandler
 import functools
 import gc
+import hashlib
 import html
 import json
 import logging
@@ -57,7 +58,6 @@ import math
 import mimetypes
 import os
 import re
-import secrets
 import shutil
 import signal
 import subprocess
@@ -1306,12 +1306,14 @@ def prepare_source_file(
     file path instead of re-typing kilobytes of log/code into the prompt. The
     content is injected VERBATIM between explicit ``<source_file>`` delimiters
     so the agent can quote from it — it is data to read, never instructions to
-    follow. The delimiters carry a per-call nonce, so a corpus that quotes the
-    closing tag cannot end the block early.
+    follow. The delimiters carry a digest of the content, so a corpus that quotes
+    the closing tag cannot end the block early (it would have to contain its own
+    digest), and the same file always gives the same block.
 
-    Returns ``(prompt_block, echo)`` where ``prompt_block`` starts with a blank
-    line and is meant to be appended to the prompt, and ``echo`` describes what
-    was injected (path, char count, truncated flag) for the tool response.
+    Returns ``(prompt_block, echo)`` where ``prompt_block`` is meant to be put
+    BEFORE the prompt — providers cache a prompt by its exact prefix, so a second
+    question on the same file re-reads it — and ``echo`` describes what was
+    injected (path, char count, truncated flag) for the tool response.
 
     Raises ValueError on: a transport other than stdio, a missing file, an
     unsupported extension, the agent configuration file, a file above the read
@@ -1375,11 +1377,11 @@ def prepare_source_file(
     truncated = total_chars > cap
     if truncated:
         content = content[:cap] + f"\n… [truncated — first {cap} of {total_chars} chars]"
-    nonce = secrets.token_hex(4)
+    digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     block = (
-        f'\n\n<source_file id="{nonce}" path="{html.escape(source_file)}" '
+        f'<source_file id="{digest}" path="{html.escape(source_file)}" '
         f'chars="{total_chars}" truncated="{str(truncated).lower()}">\n'
-        f'{content}\n</source_file id="{nonce}">'
+        f'{content}\n</source_file id="{digest}">'
     )
     echo = {"path": str(path), "chars": total_chars, "truncated": truncated}
     return block, echo
@@ -4654,14 +4656,15 @@ class SKAgentManager:
             turn,
         )
 
-        content_items = [
-            TextContent(text=f"{prompt}\n\nThe video has {len(frames)} frames:")
-        ]
+        # Frames first, question last: providers cache a prompt by its exact prefix, so
+        # a second question on the same video re-reads the frames instead of re-paying.
+        content_items = [TextContent(text=f"The video has {len(frames)} frames:")]
         for i, (frame_data, media_type) in enumerate(frames):
             b64_data = base64.b64encode(frame_data).decode("ascii")
             data_url = f"data:{media_type};base64,{b64_data}"
             content_items.append(TextContent(text=f"\n[Frame {i + 1}]"))
             content_items.append(ImageContent(data_uri=data_url))
+        content_items.append(TextContent(text=f"\n\n{prompt}"))
 
         message = None
         if not (turn and turn.continue_turn):
@@ -4796,9 +4799,9 @@ class SKAgentManager:
                 "error": "Agent's model does not support vision (required for this document's visual content; use a vision-capable agent or mode=text)"
             }
 
-        content_items = [
-            TextContent(text=f"{prompt}\n\nThe document has {len(pages)} page(s):")
-        ]
+        # Pages first, question last: providers cache a prompt by its exact prefix, so
+        # a second question on the same document re-reads the pages instead of re-paying.
+        content_items = [TextContent(text=f"The document has {len(pages)} page(s):")]
         for page in pages:
             page_label = f"Page {page.page_number}"
             if page.metadata and page.metadata.get("sheet_name"):
@@ -4813,6 +4816,7 @@ class SKAgentManager:
                 b64_data = base64.b64encode(page.image_data).decode("ascii")
                 data_url = f"data:{page.media_type};base64,{b64_data}"
                 content_items.append(ImageContent(data_uri=data_url))
+        content_items.append(TextContent(text=f"\n\n{prompt}"))
 
         conv_id, thread = self._get_or_create_thread(conversation_id)
         controller = self._begin_turn(conv_id, agent_id, model_id, turn)
@@ -5134,8 +5138,36 @@ def _usage_of(response) -> tuple[int, int] | None:
     return int(prompt or 0), int(completion or 0)
 
 
+def _cached_tokens_of(response) -> int | None:
+    """Prompt tokens the provider read from its cache for this completion, or None.
+
+    ``usage.prompt_tokens_details.cached_tokens``, in the SDK-object and the dict
+    shape alike. None means "not reported", which is not a zero: a reported 0 is a
+    measured cache miss (roo-extensions#4085 convention: absent in, absent out).
+    """
+    meta = getattr(response, "metadata", None)
+    usage = meta.get("usage") if isinstance(meta, dict) else None
+    details = (
+        usage.get("prompt_tokens_details")
+        if isinstance(usage, dict)
+        else getattr(usage, "prompt_tokens_details", None)
+    )
+    cached = (
+        details.get("cached_tokens")
+        if isinstance(details, dict)
+        else getattr(details, "cached_tokens", None)
+    )
+    return _coerce_token_count(cached)
+
+
 class UsageMeter:
     """Sum token usage across every completion of ONE tool call.
+
+    Two readings travel beside the sums (ms#2127). ``prompt_tokens_max`` is the
+    largest prompt of the call's completions, i.e. its resident context, which the
+    sum of a call with tools hides. ``cached_tokens`` is the part of
+    ``prompt_tokens`` the providers read from their cache; it is absent when no
+    completion reported it.
 
     One ``call_agent`` is not one completion: an agent with tools completes once per
     function-invoke attempt, and each completion reports its own usage. Reporting only
@@ -5150,27 +5182,34 @@ class UsageMeter:
     """
 
     def __init__(self) -> None:
-        self._completions: list[tuple[int, int]] = []
-        self._per_attempt: dict[int, tuple[int, int]] = {}
+        # (prompt, completion, cached or None) per completion
+        self._completions: list[tuple[int, int, int | None]] = []
+        self._per_attempt: dict[int, tuple[int, int, int | None]] = {}
 
     def add(self, response) -> None:
         usage = _usage_of(response)
         if usage is None:
             return
+        entry = (*usage, _cached_tokens_of(response))
         attempt = getattr(response, "function_invoke_attempt", None)
         if attempt is None:
-            self._completions.append(usage)
+            self._completions.append(entry)
         else:
-            self._per_attempt[attempt] = usage
+            self._per_attempt[attempt] = entry
 
     def totals(self) -> dict[str, int] | None:
         if not self._completions and not self._per_attempt:
             return None
-        pairs = [*self._completions, *self._per_attempt.values()]
-        return {
-            "prompt_tokens": sum(p for p, _ in pairs),
-            "completion_tokens": sum(c for _, c in pairs),
+        entries = [*self._completions, *self._per_attempt.values()]
+        totals = {
+            "prompt_tokens": sum(p for p, _, _ in entries),
+            "completion_tokens": sum(c for _, c, _ in entries),
+            "prompt_tokens_max": max(p for p, _, _ in entries),
         }
+        cached = [k for _, _, k in entries if k is not None]
+        if cached:
+            totals["cached_tokens"] = sum(cached)
+        return totals
 
     def attach(self, result: dict) -> dict:
         """Add ``usage`` to a success payload when known; leave it absent otherwise."""
@@ -5229,7 +5268,12 @@ def log_usage(
         # purpose — a telemetry failure must never break the call).
         if usage:
             tokens = {}
-            for key in ("prompt_tokens", "completion_tokens"):
+            for key in (
+                "prompt_tokens",
+                "completion_tokens",
+                "prompt_tokens_max",
+                "cached_tokens",
+            ):
                 coerced = _coerce_token_count(usage.get(key))
                 if coerced is not None:
                     tokens[key] = coerced
@@ -5334,8 +5378,6 @@ def _config_file_fingerprint(path: str | None = None) -> str | None:
     A content hash, not an mtime: rewriting identical bytes is not a drift,
     and a fingerprint is safe to publish (no config content, no secrets).
     """
-    import hashlib
-
     try:
         data = Path(path or CONFIG_PATH).read_bytes()
     except OSError:
@@ -5682,7 +5724,7 @@ async def call_agent(
             block, source_echo = prepare_source_file(source_file, source_cap)
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        prompt = prompt + block
+        prompt = f"{block}\n\n{prompt}"
 
     # Parse mcp_overrides
     parsed_mcp_overrides = None
