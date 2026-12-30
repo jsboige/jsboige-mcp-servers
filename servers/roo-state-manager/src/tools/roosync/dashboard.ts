@@ -13047,8 +13047,18 @@ async function handleAppend(
   // #2464 hash payload and the condenseIntercom call keeps all three consistent
   // with the slice that condenseIntercom will actually perform.
   const effectiveKeep = computeKeepCount(updatedDashboard.intercom.messages);
+  // #5965 (revue ai-01 du 30/12) — la frontière d'archivage est calculée AVANT
+  // la porte : une passe ne démarre JAMAIS avec un `toArchive` vide (le groupe
+  // entier reculé ne laisserait rien à archiver et le tableau de bord resterait
+  // au-dessus de son plafond). Même frontière que la passe et que l'empreinte.
+  const { boundary: archiveBoundary } = archiveBoundaryOf(
+    updatedDashboard.intercom.messages,
+    effectiveKeep,
+    Buffer.byteLength(updatedDashboard.status?.markdown || '', 'utf8')
+  );
   const needsCondense = estimatedSize >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES
-    && updatedDashboard.intercom.messages.length > effectiveKeep;
+    && updatedDashboard.intercom.messages.length > effectiveKeep
+    && archiveBoundary > 0;
 
   // #4527 (volet secondaire) — avis de remplissage AVANT la passe de 92 %.
   // Sur TRANSITION seulement : un append par-dessus le seuil ne re-signale pas à
@@ -13974,8 +13984,16 @@ async function sweepArmCondensePass(key: string, holderOverride?: CondenseLockIn
     // mais l'état a pu changer depuis (condensation concurrente atterrie).
     const estimatedSize = estimateDashboardSize(target);
     const effectiveKeep = computeKeepCount(target.intercom.messages);
+    // Même frontière que le CONDENSE-AFTER : une passe ne démarre jamais avec un
+    // `toArchive` vide (#5965, revue ai-01 du 30/12).
+    const { boundary: archiveBoundary } = archiveBoundaryOf(
+      target.intercom.messages,
+      effectiveKeep,
+      Buffer.byteLength(target.status?.markdown || '', 'utf8')
+    );
     const needsCondense = estimatedSize >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES
-      && target.intercom.messages.length > effectiveKeep;
+      && target.intercom.messages.length > effectiveKeep
+      && archiveBoundary > 0;
     if (!needsCondense) {
       // Miroir de la ternaire fill notice (#4527, review po-204) : « plus rien
       // à condenser » couvre deux états distincts. Une taille au-dessus du seuil

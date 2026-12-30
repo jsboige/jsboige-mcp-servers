@@ -1232,6 +1232,40 @@ describe('roosync_dashboard', () => {
       expect(mockChatCreate).toHaveBeenCalled();
     });
 
+    it('archives a lone split message that sits above the cap (#1589, revue ai-01 du 30/12)', async () => {
+      // Revue ai-01 sur ms#2559 (30/12), point 3 : « un message coupé SEUL sur
+      // le tableau de bord, au-dessus du plafond » ne doit JAMAIS rester
+      // « protégé pour toujours » (#1589). La règle #5965 (garder le groupe
+      // entier) s'applique SEULEMENT si le groupe tient dans la part d'intercom
+      // du budget ; sinon le groupe est coupé (archivé) comme avant.
+      //
+      // Le statut est volontairement gros (12 KB) : la part d'intercom du budget
+      // devient petite (47 104 - 200 - statut), le groupe de 12 parts (48 KB)
+      // ne peut donc pas tenir en surface vive -> coupe positionnelle.
+      mockGetChatClient.mockReturnValue({
+        chat: { completions: { create: mockChatCreate } }
+      });
+      mockChatCreate.mockResolvedValue({
+        choices: [{ message: { content: '## Summary\n\nArchived content' } }]
+      });
+
+      await roosyncDashboard({
+        action: 'write',
+        type: 'global',
+        content: `# Init\n${'S'.repeat(12 * 1024)}`
+      });
+      const huge = 'Y'.repeat(47 * 1024);
+      const result = await roosyncDashboard({ action: 'append', type: 'global', content: huge });
+
+      // Le tableau de bord est AU-DESSUS de son plafond : la passe doit donc
+      // archiver quelque chose (jamais un `toArchive` vide).
+      expect(result.splitCount).toBeGreaterThan(10);
+      expect(result.condensed).toBe(true);
+      expect(result.archivedCount).toBeGreaterThan(0);
+      expect(result.messageCount).toBeGreaterThanOrEqual(4);
+      expect(result.messageCount).toBeLessThanOrEqual(10);
+    });
+
     it('keeps the parts of one message together when the archive boundary would cut it (#5965)', async () => {
       // Regression #5965 : la condensation archivait positionnellement, la
       // frontière pouvait tomber ENTRE deux parts d'un même message coupé —
