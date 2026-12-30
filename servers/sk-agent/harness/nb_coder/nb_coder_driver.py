@@ -2011,7 +2011,7 @@ def csharp_sibling(src_nb: Path) -> Path | None:
 
 
 def build_view(nb_path: Path, max_chars: int = 120_000, cited=(),
-               lead_note: str | None = None) -> str:
+               lead_note: str | None = None, order: str | None = None) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
     view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
@@ -2034,6 +2034,8 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=(),
                 and i not in lead):
             lead.append(i)
     if lead:
+        if (order or revision_order()) == "notebook_first":
+            return _build_view_notebook_first(cells, max_chars, lead, lead_note)
         return _build_view_cited_first(cells, max_chars, lead, lead_note)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
@@ -2095,6 +2097,51 @@ def _build_view_cited_first(cells: list, max_chars: int, lead: list[int],
                     "n'invente pas son contenu.")
         parts.append("\n".join(rest))
     return head + "\n\n" + "\n\n".join(parts)
+
+
+def _build_view_notebook_first(cells: list, max_chars: int, lead: list[int],
+                               lead_note: str | None = None) -> str:
+    """build_view's `notebook_first` order: the notebook from cell 0 in its own order, then
+    the lead cells AGAIN — whole, never cut — then the note. The budget is the cited-first
+    one (the lead blocks are reserved before the notebook fills the rest), so the view never
+    grows past `max_chars` (the notes and the index aside); only the order differs, and with
+    it the head of the prompt, which then names nothing that changes from round to round."""
+    def block(i: int) -> str:
+        return f"=== cellule {i} | {cells[i].get('cell_type')} ===\n{_text(cells[i].get('source'))}"
+
+    where = lead_note or "citées au rond précédent"
+    listed = ", ".join(str(i) for i in lead)
+    used = sum(2 + len(block(i)) for i in lead)
+    parts: list[str] = []
+    shown: set[int] = set()
+    for i in range(len(cells)):
+        b = block(i)
+        if used + 2 + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += 2 + len(b)
+        shown.add(i)
+    hidden = [i for i in range(len(cells)) if i not in shown and i not in set(lead)]
+    out = [f"[Vue : {len(cells)} cellules au total ; affichage dans l'ordre du carnet.]"]
+    out.extend(parts)
+    if hidden:
+        rest = [f"ATTENTION — vue TRONQUÉE : {len(hidden)} cellule(s) non affichée(s) ; le "
+                "carnet CONTINUE au-delà de la dernière cellule montrée (ce n'est pas le pied "
+                "de carnet). Index du reste :"]
+        for j in hidden:
+            first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        out.append("\n".join(rest))
+    out.append(f"[Reprise EN ENTIER des cellules {where} ({listed}). Une cellule de la reprise "
+               "peut apparaître deux fois dans cette vue, à sa place dans le carnet et ici : "
+               "c'est la même cellule, même numéro d'en-tête.]")
+    out.extend(block(i) for i in lead)
+    out.append(f"[Ordre de lecture — le carnet est affiché dans l'ordre, depuis la cellule 0 ; "
+               f"les cellules {where} ({listed}) sont reprises EN FIN DE VUE et EN ENTIER.]")
+    return "\n\n".join(out)
 
 
 def series_context(repo: Path, rel: str, max_headers: int = 10) -> str:
@@ -6373,6 +6420,29 @@ async def repair_markdown_defects(sk, args, rec: dict, scratch: Path, src_cells:
 # closes that loop; --revise-from resumes it on an already-built, already-rejected grain.
 REVISION_OUT_CAP = 1_500
 REVISION_VIEW_CAP = 90_000
+# 30/12 (claudish, po-2025): the reviser's view — and the verifier's — led with the cited
+# cells, under a header that NAMES them. Two rounds of one notebook therefore shared almost
+# nothing a provider's prompt cache can reuse (claudish's measure on this seat: 27 000 of
+# ~270 000 characters under GLM, 45 700 of 258 000 under Sol). Replayed the same day on the
+# belt's own rounds -- 209 pairs of consecutive rounds, real notebook states and real cited
+# cells -- the prefix two views share went from 8.0 % of the view (median 0.1 %) to 29.5 %
+# (median 25.7 %): 181 pairs gain 3 244 047 characters, 28 lose 81 768 (the two rounds cite
+# the same cells and an early cell was rewritten: the cited-first lead was the stable part).
+# The order is now the seat's choice, read from the environment (a seat picks it up in its
+# launcher, the harness is not edited): "cited_first" (the default, the order measured on
+# CoursIA#28880) or "notebook_first" (the notebook from cell 0, the cited cells reprised
+# whole at the end — same guarantee, same budget, a head that does not change from round to
+# round).
+REVISION_ORDERS = ("cited_first", "notebook_first")
+
+
+def revision_order() -> str:
+    """The order the views take: "cited_first" (default) or "notebook_first". Read from
+    `NBCODER_REVISION_ORDER` so a seat chooses it without touching the harness; anything but
+    the two names is the default."""
+    raw = (os.environ.get("NBCODER_REVISION_ORDER") or "").strip().lower()
+    return raw if raw in REVISION_ORDERS else REVISION_ORDERS[0]
+
 # ms#2118, decision (a) of 19/12: the window is SHARED between a cell's outputs. Cut as one
 # text, a long first output (a JSON display of 1 466 canonical characters, a 6 800-character
 # log stream) filled the 1 500 characters and hid the decisive stream after it (measured on
@@ -6514,7 +6584,8 @@ def cited_cells(findings) -> list[int]:
 
 
 def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
-                  max_chars: int = REVISION_VIEW_CAP, cited=()) -> str:
+                  max_chars: int = REVISION_VIEW_CAP, cited=(),
+                  order: str | None = None) -> str:
     """The notebook as the REVISER must see it: every cell's source AND, for code cells, the
     execution count and the text really displayed. build_view shows sources only — enough to
     plan a build, not to answer a reviewer who judges displayed values. Cuts are declared.
@@ -6526,7 +6597,14 @@ def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
     199 554 characters, was cut at 90 000, showed 28 cells, the cut falling inside cell 27's
     source; the reviser answered « la source actuelle de cette cellule est tronquée dans le
     message », rewrote nothing, and the grain was released after a second content failure.
-    Without `cited` the output is exactly the old one."""
+    Without `cited` the output is exactly the old one.
+
+    `order` (30/12) — "cited_first" is the order above and the default; "notebook_first" keeps
+    the notebook from cell 0 in its own order and REPRISES the cited cells, whole, at the end
+    of the view. The guarantee is the same (a cited cell is never cut), the budget is the
+    same; only the order differs, and with it the head of the prompt, which then holds
+    nothing that names the round — two rounds of one notebook share their beginning, which is
+    what a provider's prompt cache reuses. None reads `NBCODER_REVISION_ORDER`."""
     blocks = [_revision_block(i, c, out_cap) for i, c in enumerate(_cells(nb_path))]
     first: list[int] = []
     for i in cited:
@@ -6535,6 +6613,8 @@ def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
             first.append(i)
     if not first:
         return _cut("\n\n".join(blocks), max_chars, "vue du carnet")
+    if (order or revision_order()) == "notebook_first":
+        return _revision_view_notebook_first(blocks, first, max_chars)
     head = [blocks[i] for i in first]
     rest_ids = [i for i in range(len(blocks)) if i not in set(first)]
     lead = "\n\n".join(head)
@@ -6557,6 +6637,43 @@ def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
     else:
         note += "]"
     return note + "\n\n" + "\n\n".join(head + [blocks[i] for i in shown_ids])
+
+
+def _revision_view_notebook_first(blocks: list[str], first: list[int], max_chars: int) -> str:
+    """`revision_view`'s `notebook_first` order: the notebook from cell 0 in its own order,
+    then the cited cells AGAIN — whole, never cut — then the note. The budget is the
+    cited-first one (the cited blocks are reserved before the notebook fills the rest), so the
+    view never grows past `max_chars` (the two notes aside); only the order differs, and with
+    it the head of the prompt: it starts at cell 0 and names nothing that changes from round
+    to round, so two rounds of one notebook share their beginning — what a provider's prompt
+    cache reuses (measured 30/12 on this seat by claudish: 27 000 of ~270 000 characters
+    shared under GLM, 45 700 of 258 000 under Sol, the cited-first order being the reason)."""
+    listed = ", ".join(str(i) for i in first)
+    used = sum(2 + len(blocks[i]) for i in first)     # the reprise at the end is reserved
+    parts: list[str] = []
+    shown: set[int] = set()
+    for i, b in enumerate(blocks):
+        if used + 2 + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += 2 + len(b)
+        shown.add(i)
+    hidden = [i for i in range(len(blocks)) if i not in shown and i not in set(first)]
+    out = list(parts)
+    out.append(f"[Reprise EN ENTIER des cellules citées par les constats ({listed}) : ce sont "
+               "leurs sources complètes qu'il faut renvoyer. Une cellule citée peut apparaître "
+               "deux fois dans cette vue, à sa place dans le carnet et ici : c'est la même "
+               "cellule, même numéro d'en-tête.]")
+    out.extend(blocks[i] for i in first)
+    note = (f"[Ordre de lecture — le carnet est affiché dans l'ordre, depuis la cellule 0 ; les "
+            f"cellules citées par les constats ({listed}) sont reprises EN FIN DE VUE et EN "
+            "ENTIER, jamais coupées.")
+    if hidden:
+        named = ", ".join(str(i) for i in hidden[:30]) + (", …" if len(hidden) > 30 else "")
+        note += (f" Budget de {max_chars} caractères épuisé : NON affichées ({len(hidden)}) — "
+                 f"{named}.")
+    out.append(note + "]")
+    return "\n\n".join(out)
 
 
 # 22/11 (w3w+w3x, 105 verify-reject findings read): the FIRST reject cause (25/105) was a
@@ -10076,11 +10193,19 @@ def usage_fields(env: dict) -> dict:
     call_agent (one per tool round), so `prompt_tokens` here is a cumulated cost, not the
     resident context of the last round: the largest round is <= this value. Recorded only
     when the envelope carries it; never zero-filled (a zero would read as a free call).
+
+    `prompt_tokens_max` and `cached_tokens` (30/12, claudish; the second half of ms#2127) are
+    copied the same way once the envelope carries them (ms#2561): the largest single prompt --
+    the resident context the sum hides -- and the part of the prompt the provider read from
+    its cache. Absent when the provider or the hub reports none: through the hub,
+    `cached_tokens` stays absent until claudish#2118 is deployed. A measured `cached_tokens`
+    of 0 is kept: it says that nothing was reread, which is the reading this lever needs.
     """
     usage = env.get("usage")
     if not isinstance(usage, dict):
         return {}
-    out = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens")
+    out = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens",
+                                      "prompt_tokens_max", "cached_tokens")
            if isinstance(usage.get(k), (int, float)) and not isinstance(usage.get(k), bool)}
     return {"usage": out} if out else {}
 
