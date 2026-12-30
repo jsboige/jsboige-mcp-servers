@@ -675,9 +675,13 @@ try {
   let resolvedPath = null;
   if (!deduplicated) {
     const nowIso = new Date().toISOString();
+    // #5713 — the [TAG] that prefixes the content (already validated above)
+    // is persisted as the message's tags, as the MCP append tool does with its
+    // own `tags` argument. Without it a [WARN] escalation carried the word in
+    // its text and no tag at all: a tag-indexed read saw none of the losses.
     message = mode === 'dashboard'
-      ? buildAppendMessage({ machineId, workspace: authorWorkspace, content, messageId, nowIso, rand })
-      : buildListenerEscalationMessage({ machineId, content, nowIso, rand });
+      ? buildAppendMessage({ machineId, workspace: authorWorkspace, content, messageId, nowIso, rand, tags: [verdict.tag] })
+      : buildListenerEscalationMessage({ machineId, content, nowIso, rand, tags: [verdict.tag] });
     next = nextDashboardState(dashboard, message);
 
     // #4915 PG-primary gate — the same gate as `writeDashboardFile`
