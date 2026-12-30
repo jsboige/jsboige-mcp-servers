@@ -298,6 +298,7 @@ describe('#5148 fetchPinnedView (facade)', () => {
     const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
     mockQuery
       .mockResolvedValueOnce({ rows: [{ '1': 1 }] }) // SELECT 1 at init
+      .mockResolvedValueOnce({ rows: [{ indexed: true }] }) // #5969 tags GIN probe
       .mockResolvedValueOnce({
         rows: [headRow({ id: 9, machine: 'myia-ai-01', workspace: 'roo-extensions', content: 'bloc' })],
       });
@@ -314,9 +315,12 @@ describe('#5148 fetchPinnedView (facade)', () => {
       created_at: '2026-12-01T00:00:00.000Z',
     });
 
-    mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] }).mockResolvedValueOnce({
-      rows: [headRow({ id: 9, machine: 'myia-ai-01', workspace: 'roo-extensions', content: 'bloc' })],
-    });
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+      .mockResolvedValueOnce({ rows: [{ indexed: true }] })
+      .mockResolvedValueOnce({
+        rows: [headRow({ id: 9, machine: 'myia-ai-01', workspace: 'roo-extensions', content: 'bloc' })],
+      });
     const view = await fetchPinnedView('global', CAPS);
     delete process.env.UNIFIED_STORE_PG_URL;
     expect(view.gap).toBeNull();
@@ -329,13 +333,14 @@ describe('#5148 fetchPinnedView (facade)', () => {
     resetPinnedReaderForTests();
     mockQuery
       .mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+      .mockResolvedValueOnce({ rows: [{ indexed: true }] }) // #5969 tags GIN probe
       .mockResolvedValueOnce({ rows: [] });
     const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
     await reader.getRooSyncPinnedHeads('global');
     delete process.env.UNIFIED_STORE_PG_URL;
     const sql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
     expect(sql).toContain("archived_at IS NOT NULL");
-    expect(sql).toContain(`tags @> '["PINNED"]'::jsonb`);
+    expect(sql).toContain(`roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]`);
     expect(sql).toContain('DISTINCT ON (author_machine, author_workspace)');
     expect(sql).toContain('id DESC');
   });
@@ -496,15 +501,19 @@ describe('#5148 writeRooSyncPinnedBlock (transaction)', () => {
 
   test('les listings d’archives excluent les lignes de trace épinglées — tag ET id `:pinned-` (pas de lot fantôme, pas de message historique masqué)', async () => {
     const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
-    mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] }).mockResolvedValueOnce({ rows: [] });
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+      .mockResolvedValueOnce({ rows: [{ indexed: true }] }) // #5969 tags GIN probe
+      .mockResolvedValueOnce({ rows: [] });
     await reader.getArchivedRooSyncDashboardBatches('global');
     const firstSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
-    expect(firstSql).toContain(`NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false) AND COALESCE(message_id, '') LIKE '%:pinned-%')`);
+    const antiList = `AND id NOT IN ( SELECT id FROM roosync_dashboard_messages WHERE dashboard_key = $1 AND archived_at IS NOT NULL AND roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[] AND COALESCE(message_id, '') LIKE '%:pinned-%')`;
+    expect(firstSql).toContain(antiList);
 
     mockQuery.mockResolvedValueOnce({ rows: [] });
     await reader.getArchivedRooSyncDashboardBatch('global', '2026-12-01T00:00:00.000Z');
     const secondSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
-    expect(secondSql).toContain(`NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false) AND COALESCE(message_id, '') LIKE '%:pinned-%')`);
+    expect(secondSql).toContain(antiList);
   });
 
   // ─── ms#2097 review points ──────────────────────────────────────
@@ -583,5 +592,139 @@ describe('ms#2097 review N3 — writePinnedBlock (facade)', () => {
     expect(input.machine).toBe('test-machine');
     expect(input.messageId.startsWith('test-machine:test-workspace:pinned-')).toBe(true);
     expect(input.staleDays).toBe(7);
+  });
+});
+
+// ─── #5969 — the pinned tag on the indexed expression ────────────────
+
+describe('#5969 pinned tag on the indexed expression (migration 014)', () => {
+  const PG_INDEX_PROBE = 'pg_index';
+
+  test('index VALID → une seule sonde pour les trois lectures, chacune sur l’expression indexée', async () => {
+    const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+      .mockResolvedValueOnce({ rows: [{ indexed: true }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
+    await reader.getRooSyncPinnedHeads('global');
+    await reader.getArchivedRooSyncDashboardBatches('global');
+    await reader.getArchivedRooSyncDashboardBatch('global', '2026-12-01T00:00:00.000Z');
+
+    const probes = mockQuery.mock.calls.filter(c => String(c[0]).includes(PG_INDEX_PROBE));
+    expect(probes).toHaveLength(1);
+    const probeSql = String(probes[0]![0]);
+    expect(probeSql).toContain("to_regclass('idx_roosync_dash_msgs_tags_lower')");
+    expect(probeSql).not.toContain('leading_token');
+    expect(probeSql).toContain('indisvalid');
+    expect(probeSql).toContain('count(*) = 1');
+
+    const reads = mockQuery.mock.calls.filter(c => !String(c[0]).includes(PG_INDEX_PROBE) && !String(c[0]).includes('SELECT 1'));
+    expect(reads).toHaveLength(3);
+    for (const call of reads) {
+      expect(String(call[0])).toContain(`roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]`);
+    }
+    // les têtes lisent l'expression directement ; les listings d'archives en
+    // font une anti-liste (un NOT(...) négatif ne peut pas prendre le GIN)
+    expect(String(reads[0]![0])).toContain(`AND roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]`);
+    expect(String(reads[1]![0])).toContain('AND id NOT IN (');
+    expect(String(reads[2]![0])).toContain('AND id NOT IN (');
+  });
+
+  test.each([
+    ['répond non', { rows: [{ indexed: false }] }],
+    ['ne rend aucun rang', { rows: [] }],
+    ['sonde en échec', new Error('catalogue illisible')],
+  ] as Array<[string, { rows: unknown[] } | Error]>)('%s → prédicat d’avant, mot pour mot, sans l’expression', async (_name, answer) => {
+    const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+    mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] });
+    if (answer instanceof Error) mockQuery.mockRejectedValueOnce(answer);
+    else mockQuery.mockResolvedValueOnce(answer);
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+
+    await reader.getRooSyncPinnedHeads('global');
+    const headsSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
+    expect(headsSql).toContain(`AND tags @> '["PINNED"]'::jsonb`);
+    expect(headsSql).not.toContain('roosync_dashboard_tags_lower');
+
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    await reader.getArchivedRooSyncDashboardBatches('global');
+    const batchSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
+    expect(batchSql).toContain(`NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false) AND COALESCE(message_id, '') LIKE '%:pinned-%')`);
+    expect(batchSql).not.toContain('roosync_dashboard_tags_lower');
+
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    await reader.getArchivedRooSyncDashboardBatch('global', '2026-12-01T00:00:00.000Z');
+    const rowsSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
+    expect(rowsSql).toContain(`NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false) AND COALESCE(message_id, '') LIKE '%:pinned-%')`);
+    expect(rowsSql).not.toContain('roosync_dashboard_tags_lower');
+  });
+
+  test('une réponse négative est redemandée après le délai de sonde ; une positive vaut pour la vie du lecteur', async () => {
+    const t0 = Date.UTC(2026, 11, 29, 12, 0, 0);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(t0);
+    try {
+      const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+        .mockResolvedValueOnce({ rows: [{ indexed: false }] })
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [] });
+      await reader.getRooSyncPinnedHeads('global');
+      await reader.getArchivedRooSyncDashboardBatches('global');
+      expect(mockQuery.mock.calls.filter(c => String(c[0]).includes(PG_INDEX_PROBE))).toHaveLength(1);
+
+      now.mockReturnValue(t0 + 10 * 60 * 1000 + 1);
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ indexed: true }] })
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [] });
+      await reader.getRooSyncPinnedHeads('global');
+      await reader.getArchivedRooSyncDashboardBatches('global');
+      expect(mockQuery.mock.calls.filter(c => String(c[0]).includes(PG_INDEX_PROBE))).toHaveLength(2);
+      for (const call of mockQuery.mock.calls.slice(-2)) {
+        expect(String(call[0])).toContain('roosync_dashboard_tags_lower(tags)');
+      }
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  // ─── row set: same for the tag as written by the server today ─────
+
+  // The two predicate spellings, evaluated the way PostgreSQL evaluates
+  // them: `tags @> '["PINNED"]'::jsonb` is exact-case JSONB containment,
+  // `roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]` lowercases
+  // every tag first (the SQL function of migration 014).
+  const beforePredicate = (tags: unknown): boolean =>
+    Array.isArray(tags) && tags.includes('PINNED');
+  const indexedPredicate = (tags: unknown): boolean =>
+    Array.isArray(tags) && tags.some(t => String(t).toLowerCase() === 'pinned');
+
+  const corpus: Array<{ name: string; tags: unknown; caseVariant: boolean }> = [
+    { name: 'la forme du writer (#5148)', tags: ['PINNED'], caseVariant: false },
+    { name: 'tag acteur (#5148)', tags: ['PINNED', 'actor:myia-po-2023:roo-extensions'], caseVariant: false },
+    { name: 'autre tag', tags: ['DONE', 'INFO'], caseVariant: false },
+    { name: 'tableau vide', tags: [], caseVariant: false },
+    { name: 'voisin qui contient PINNED', tags: ['PINNED-NOT', 'xPINNEDx'], caseVariant: false },
+    { name: 'graphie minuscule', tags: ['pinned'], caseVariant: true },
+    { name: 'graphie mixte', tags: ['Pinned'], caseVariant: true },
+    { name: 'graphie mêlée à un autre tag', tags: ['DONE', 'pInNeD'], caseVariant: true },
+  ];
+
+  test('même jeu de lignes pour le tag tel que le serveur l’écrit aujourd’hui', () => {
+    for (const row of corpus.filter(r => !r.caseVariant)) {
+      expect(indexedPredicate(row.tags), row.name).toBe(beforePredicate(row.tags));
+    }
+    expect(indexedPredicate(['PINNED'])).toBe(true);
+    expect(indexedPredicate(['PINNED', 'actor:myia-po-2023:roo-extensions'])).toBe(true);
+  });
+
+  test('le delta est exactement la casse : une ligne `pinned` dans une autre graphie est désormais servie', () => {
+    for (const row of corpus.filter(r => r.caseVariant)) {
+      expect(beforePredicate(row.tags), row.name).toBe(false);
+      expect(indexedPredicate(row.tags), row.name).toBe(true);
+    }
   });
 });
