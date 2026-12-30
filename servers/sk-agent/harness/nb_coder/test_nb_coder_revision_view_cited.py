@@ -19,6 +19,7 @@ not fit are NAMED; the prompt states that a cited cell keeps its exact header nu
 the revision loop does pass the findings. No engine, no MCP session, no GitHub.
 """
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -151,3 +152,78 @@ def test_the_revision_loop_passes_the_findings_to_the_view():
     assert flat.count(
         "revision_view(view_path or built_path, cited=cited_cells(findings))") == 1
     assert flat.count("revision_view(") == 2            # the definition + this one call site
+
+
+# --- 30/12: the order of the view is the seat's choice (NBCODER_REVISION_ORDER) ----------
+# The cited-first order leads with the cells the round names, under a header that NAMES them:
+# two rounds of one notebook then share almost nothing a provider's prompt cache reuses
+# (measured on this seat by claudish: 27 000 of ~270 000 characters under GLM, 45 700 of
+# 258 000 under Sol). "notebook_first" keeps the notebook from cell 0 and reprises the cited
+# cells, whole, at the END: the guarantee of CoursIA#28880 is kept, the head stops changing.
+
+def test_the_default_order_is_the_measured_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("NBCODER_REVISION_ORDER", raising=False)
+    assert D.revision_order() == "cited_first"
+    path = _long_nb(tmp_path)
+    assert (D.revision_view(path, cited=[5, 8, 31])
+            == D.revision_view(path, cited=[5, 8, 31], order="cited_first"))
+    assert _heads(D.revision_view(path, cited=[5, 8, 31]))[:3] == [5, 8, 31]
+
+
+def test_the_order_is_read_from_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("NBCODER_REVISION_ORDER", "notebook_first")
+    assert D.revision_order() == "notebook_first"
+    assert _heads(D.revision_view(_long_nb(tmp_path), cited=[5, 8, 31]))[:1] == [0]
+    monkeypatch.setenv("NBCODER_REVISION_ORDER", "nonsense")
+    assert D.revision_order() == "cited_first"
+
+
+def test_notebook_first_keeps_the_notebook_order_and_reprises_the_cited_cells(tmp_path):
+    path = _long_nb(tmp_path)
+    view = D.revision_view(path, cited=[5, 8, 31], order="notebook_first")
+    body, marker, tail = view.partition("[Reprise EN ENTIER")
+    assert body.startswith("=== cellule 0 | code ===\n")      # the head names no cell
+    assert _heads(body) == list(range(len(_heads(body))))    # notebook order, from cell 0
+    assert _heads(tail) == [5, 8, 31]                        # the cited cells again, at the end
+    assert all(_block_whole(tail, i) for i in (5, 8, 31))
+    assert "(5, 8, 31)" in view and marker
+
+
+def test_notebook_first_never_cuts_a_cited_cell(tmp_path):
+    view = D.revision_view(_long_nb(tmp_path), max_chars=2_000, cited=[7, 9],
+                           order="notebook_first")
+    assert _heads(view) == [7, 9]                # nothing else fits; both stay whole
+    assert _block_whole(view, 7) and _block_whole(view, 9)
+    assert "Budget de 2000 caractères épuisé : NON affichées (38) — 0, 1, 2" in view
+    assert "TRONQUÉ" not in view                 # the old blind cut is not applied
+
+
+def test_notebook_first_stays_within_the_budget(tmp_path):
+    view = D.revision_view(_long_nb(tmp_path), max_chars=12_000, cited=[35, 36],
+                           order="notebook_first")
+    assert len(view) <= 12_000 + 900             # the two notes are the only overshoot
+    assert _block_whole(view, 35) and _block_whole(view, 36)
+
+
+def test_notebook_first_shares_its_head_between_two_rounds(tmp_path):
+    """The lever itself: two rounds of one notebook, different cited cells, same beginning."""
+    path = _long_nb(tmp_path)
+    a = D.revision_view(path, cited=[5, 8], order="notebook_first")
+    b = D.revision_view(path, cited=[12, 31], order="notebook_first")
+    shared = len(os.path.commonprefix([a, b]))
+    assert shared > 20_000                       # the notebook's cells, not a header
+    assert "=== cellule 3 | code ===" in a[:shared]
+    old = len(os.path.commonprefix([D.revision_view(path, cited=[5, 8]),
+                                    D.revision_view(path, cited=[12, 31])]))
+    assert old < 100                              # the cited-first head names the round's cells
+
+
+def test_the_verifier_view_takes_the_same_order(tmp_path, monkeypatch):
+    monkeypatch.setenv("NBCODER_REVISION_ORDER", "notebook_first")
+    path = _long_nb(tmp_path)
+    view = D.build_view(path, cited=[5, 8])
+    assert view.startswith("[Vue : 40 cellules au total ; affichage dans l'ordre du carnet.]")
+    body, marker, tail = view.partition("[Reprise EN ENTIER")
+    assert _heads(body) == list(range(len(_heads(body))))
+    assert _heads(tail) == [5, 8]
+    assert marker

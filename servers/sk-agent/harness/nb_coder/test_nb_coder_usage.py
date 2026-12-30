@@ -35,6 +35,17 @@ import nb_coder_driver as d  # noqa: E402
     ({"usage": {"prompt_tokens": "abc", "completion_tokens": 3}},
      {"usage": {"completion_tokens": 3}}),                 # junk drops its own field
     ({"usage": {"prompt_tokens": True}}, {}),              # a bool is not a count
+    # 30/12 (ms#2127, second half): the largest single prompt and the cached part travel too
+    ({"usage": {"prompt_tokens": 4465, "completion_tokens": 618, "prompt_tokens_max": 32000,
+                "cached_tokens": 4096}},
+     {"usage": {"prompt_tokens": 4465, "completion_tokens": 618, "prompt_tokens_max": 32000,
+                "cached_tokens": 4096}}),
+    ({"usage": {"prompt_tokens": 12, "cached_tokens": 0}},
+     {"usage": {"prompt_tokens": 12, "cached_tokens": 0}}),   # a measured 0 is a reading
+    ({"usage": {"prompt_tokens": 12, "cached_tokens": "4096"}},
+     {"usage": {"prompt_tokens": 12}}),                      # junk drops its own field
+    ({"usage": {"prompt_tokens": 12, "prompt_tokens_max": None}},
+     {"usage": {"prompt_tokens": 12}}),                      # unreported stays absent
 ])
 def test_usage_fields_keeps_only_real_counts(env, expected):
     assert d.usage_fields(env) == expected
