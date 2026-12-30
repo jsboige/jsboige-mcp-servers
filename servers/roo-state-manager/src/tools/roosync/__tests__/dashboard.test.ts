@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs, dashboardReadBackoffMs } from '../dashboard.js';
+import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, archiveBoundaryOf, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs, dashboardReadBackoffMs } from '../dashboard.js';
 import { resolveMentionTarget } from '@/utils/dashboard-helpers';
 import { resetChatOpenAIClient } from '@/services/openai';
 
@@ -1230,6 +1230,86 @@ describe('roosync_dashboard', () => {
       expect(result.success).toBe(true);
       // The LLM condense path was exercised (fired on the first append already).
       expect(mockChatCreate).toHaveBeenCalled();
+    });
+
+    it('archives a lone split message that sits above the cap (#1589, revue ai-01 du 30/12)', async () => {
+      // Revue ai-01 sur ms#2559 (30/12), point 3 : « un message coupé SEUL sur
+      // le tableau de bord, au-dessus du plafond » ne doit JAMAIS rester
+      // « protégé pour toujours » (#1589). La règle #5965 (garder le groupe
+      // entier) s'applique SEULEMENT si le groupe tient dans la part d'intercom
+      // du budget ; sinon le groupe est coupé (archivé) comme avant.
+      //
+      // Le statut est volontairement gros (12 KB) : la part d'intercom du budget
+      // devient petite (47 104 - 200 - statut), le groupe de 12 parts (48 KB)
+      // ne peut donc pas tenir en surface vive -> coupe positionnelle.
+      mockGetChatClient.mockReturnValue({
+        chat: { completions: { create: mockChatCreate } }
+      });
+      mockChatCreate.mockResolvedValue({
+        choices: [{ message: { content: '## Summary\n\nArchived content' } }]
+      });
+
+      await roosyncDashboard({
+        action: 'write',
+        type: 'global',
+        content: `# Init\n${'S'.repeat(12 * 1024)}`
+      });
+      const huge = 'Y'.repeat(47 * 1024);
+      const result = await roosyncDashboard({ action: 'append', type: 'global', content: huge });
+
+      // Le tableau de bord est AU-DESSUS de son plafond : la passe doit donc
+      // archiver quelque chose (jamais un `toArchive` vide).
+      expect(result.splitCount).toBeGreaterThan(10);
+      expect(result.condensed).toBe(true);
+      expect(result.archivedCount).toBeGreaterThan(0);
+      expect(result.messageCount).toBeGreaterThanOrEqual(4);
+      expect(result.messageCount).toBeLessThanOrEqual(10);
+    });
+
+    it('keeps the parts of one message together when the archive boundary would cut it (#5965)', async () => {
+      // Regression #5965 : la condensation archivait positionnellement, la
+      // frontière pouvait tomber ENTRE deux parts d'un même message coupé —
+      // la première part partait à l'archive, sa jumelle restait en surface
+      // vive, et le lecteur perdait la moitié du message (6 questions sur 9
+      // hors surface vive pendant ~40 h sur myia-po-2027:Maintenance).
+      //
+      // Le montage place le message coupé (8 KB -> 2 parts) entre 9 messages
+      // anciens et 3 messages récents de 4 KB : la fenêtre de rétention
+      // (CONDENSE_KEEP_MIN=4) s'arrête alors ENTRE les deux parts.
+      mockGetChatClient.mockReturnValue({
+        chat: { completions: { create: mockChatCreate } }
+      });
+      mockChatCreate.mockResolvedValue({
+        choices: [{ message: { content: '## Summary\n\nArchived' } }]
+      });
+
+      await roosyncDashboard({ action: 'write', type: 'global', content: '# Init' });
+      for (let i = 0; i < 9; i++) {
+        await roosyncDashboard({
+          action: 'append',
+          type: 'global',
+          content: `A${i} ${'a'.repeat(3000)}`
+        });
+      }
+      // Le message que le store coupe en 2 parts.
+      await roosyncDashboard({ action: 'append', type: 'global', content: 'G'.repeat(8000) });
+      await roosyncDashboard({ action: 'append', type: 'global', content: `H1 ${'h'.repeat(4000)}` });
+      await roosyncDashboard({ action: 'append', type: 'global', content: `H2 ${'h'.repeat(4000)}` });
+      // Le dernier append franchit le seuil : la passe part avec la frontière
+      // tombant entre les deux parts du message coupé.
+      const result = await roosyncDashboard({
+        action: 'append',
+        type: 'global',
+        content: `H3 ${'h'.repeat(4000)}`
+      });
+
+      expect(result.condensed).toBe(true);
+
+      const readBack = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 0 });
+      const live = readBack.data?.intercom?.messages ?? [];
+      const parts = live.filter(m => /\*\*\[PART \d+\/\d+\]\*\*/.test(m.content ?? ''));
+      // Les deux parts du message, ou aucune — jamais une seule.
+      expect(parts).toHaveLength(2);
     });
 
     it('accumulates archivedCount when preemptive AND reactive condense both fire', async () => {
@@ -2541,6 +2621,53 @@ describe('computeKeepCount (#2598 byte-budgeted keep window)', () => {
     const msgs = mk(40, 3 * 1024);
     const floor = STATUS_CAP + keptBytes(msgs, computeKeepCount(msgs));
     expect(floor).toBeLessThan(PREEMPTIVE_THRESHOLD - 8 * 1024); // >= 8 KB headroom
+  });
+});
+
+// #5965 — la frontière d'archivage, PAR GROUPES : les parts d'un même message
+// voyagent ensemble. La condensation archivait positionnellement : la
+// frontière pouvait tomber ENTRE deux parts d'un message coupé, l'archive
+// emportait la première moitié et sa jumelle restait en surface vive (mesuré
+// le 28/12 sur myia-po-2027:Maintenance : 6 questions sur 9 hors surface vive
+// pendant ~40 h). Exception #1589 : un message qui ne tient pas dans la part du
+// tableau de bord qui revient à l'intercom est coupé comme avant — sinon il
+// resterait « protégé pour toujours ».
+describe('archiveBoundaryOf (#5965 group-aware archive boundary)', () => {
+  const STATUS_BYTES = 100;
+  const mk = (contents: string[]) =>
+    contents.map((content, i) => ({
+      id: `m${i}`,
+      timestamp: `2026-12-29T00:00:${String(i).padStart(2, '0')}Z`,
+      author: { machineId: 'test-machine', workspace: 'test-workspace' },
+      tags: [],
+      content
+    })) as any;
+  const part = (i: number, n: number) => `**[PART ${i}/${n}]**\n\n${'p'.repeat(4000)}`;
+
+  it('garde un groupe entier en surface vive quand il tient dans la part du tableau de bord', () => {
+    const messages = mk(['a', 'b', part(1, 2), part(2, 2), 'c', 'd']);
+    // keep 3 -> la frontière positionnelle tomberait ENTRE les deux parts.
+    const { boundary, keptWhole, cutGroup } = archiveBoundaryOf(messages, 3, STATUS_BYTES);
+    expect(keptWhole).toBe(true);
+    expect(cutGroup).toBe(false);
+    expect(boundary).toBe(2); // le groupe commence à l'index 2
+  });
+
+  it('coupe un message trop gros pour la part du tableau de bord (#1589)', () => {
+    const big = Array.from({ length: 12 }, (_, i) => part(i + 1, 12));
+    const messages = mk([...big, 'c']);
+    const { boundary, keptWhole, cutGroup } = archiveBoundaryOf(messages, 4, STATUS_BYTES);
+    expect(keptWhole).toBe(false);
+    expect(cutGroup).toBe(true);
+    expect(boundary).toBe(messages.length - 4);
+  });
+
+  it('ne coupe rien quand la frontière ne tombe pas dans un groupe', () => {
+    const messages = mk(['a', 'b', 'c', 'd']);
+    const { boundary, keptWhole, cutGroup } = archiveBoundaryOf(messages, 2, STATUS_BYTES);
+    expect(boundary).toBe(2);
+    expect(keptWhole).toBe(false);
+    expect(cutGroup).toBe(false);
   });
 });
 

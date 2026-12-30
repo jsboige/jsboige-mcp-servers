@@ -1,0 +1,186 @@
+/**
+ * #5965 — les parts d'un même message voyagent ensemble.
+ *
+ * Le store découpe tout message de tableau de bord au-delà de 4 096 o en
+ * `[PART n/N]` (`tools/roosync/dashboard.ts`, `splitLargeMessage`). Chaque part
+ * devient un message à part entière, donc une ligne du journal à part
+ * entière. La condensation les archivait POSITIONNELLEMENT
+ * (`messages.slice(0, len - keepCount)`) : rien n'empêchait la frontière de
+ * tomber ENTRE deux parts d'un même message, et l'archivage emportait alors la
+ * première moitié seule. Mesuré le 28/12 sur `myia-po-2027:Maintenance` : 6 de
+ * ses 9 questions hors de la surface vive pendant ~40 h (issue #5965).
+ *
+ * Ce module rend le GROUPE d'un message explicite, à partir du marqueur que
+ * le découpage pose déjà en tête de chaque part :
+ *
+ *   - un message qui porte `**[PART i/N]**` appartient au groupe de la run de
+ *     parts consécutives qui commence à `i = 1` et porte le même `N` ;
+ *   - deux messages distincts ne partagent jamais un groupe (le `i` doit
+ *     croître de 1 d'une part à l'autre) ;
+ *   - un message sans marqueur n'appartient à aucun groupe.
+ *
+ * Il ne décide PAS de la frontière : il donne les DEUX frontières candidates
+ * (le groupe entier gardé en surface vive, ou le groupe coupé comme avant) et
+ * le groupe que la frontière positionnelle couperait. Le choix appartient à
+ * l'appelant, qui connaît la taille du tableau de bord et son seuil — c'est
+ * lui qui peut dire si tenir le groupe entier laisse la surface viable.
+ *
+ * @module services/roosync/message-part-groups
+ * @issue #5965
+ */
+
+/** Marqueur de part posé par `splitLargeMessage` en tête de chaque part. */
+export const PART_MARKER_RE = /^\*\*\[PART (\d+)\/(\d+)\]\*\*/;
+
+/** Une part lue : son rang et le nombre total de parts du message d'origine. */
+export interface PartMarker {
+  /** Rang de la part, à partir de 1. */
+  index: number;
+  /** Nombre total de parts du message d'origine. */
+  total: number;
+}
+
+/**
+ * Lit le marqueur de part d'un contenu. `null` quand le message n'est pas une
+ * part (le message n'a pas été découpé, ou son marqueur a été masqué).
+ */
+export function parsePartMarker(content: string | undefined | null): PartMarker | null {
+  if (!content) return null;
+  const match = PART_MARKER_RE.exec(content);
+  if (!match) return null;
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isInteger(index) || !Number.isInteger(total)) return null;
+  if (index < 1 || total < 1 || index > total) return null;
+  return { index, total };
+}
+
+/**
+ * Groupe de chaque message, dans l'ordre du tableau : `null` pour un message
+ * qui n'est pas une part.
+ *
+ * Le groupe est identifié par la position de sa première part (`i = 1`) —
+ * deux groupes distincts ont donc toujours des identifiants distincts, même
+ * quand ils portent le même `N`.
+ */
+export function assignPartGroups(messages: { content?: string | null }[]): (string | null)[] {
+  const groups: (string | null)[] = new Array(messages.length).fill(null);
+  let currentGroup: string | null = null;
+  let currentIndex = 0;
+  let currentTotal = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const marker = parsePartMarker(messages[i]?.content);
+    if (!marker) {
+      currentGroup = null;
+      currentIndex = 0;
+      currentTotal = 0;
+      continue;
+    }
+    if (marker.index === 1) {
+      // Première part : un groupe neuf, nommé par sa position.
+      currentGroup = `g${i}-${marker.total}`;
+      currentIndex = marker.index;
+      currentTotal = marker.total;
+      groups[i] = currentGroup;
+      continue;
+    }
+    if (
+      currentGroup
+      && marker.total === currentTotal
+      && marker.index === currentIndex + 1
+    ) {
+      // Part suivante du groupe courant.
+      currentIndex = marker.index;
+      groups[i] = currentGroup;
+      continue;
+    }
+    // Part orpheline (son `i = 1` n'est pas là) : groupe à elle seule.
+    currentGroup = `g${i}-${marker.total}`;
+    currentIndex = marker.index;
+    currentTotal = marker.total;
+    groups[i] = currentGroup;
+  }
+  return groups;
+}
+
+/** Le groupe qu'une frontière positionnelle couperait en deux. */
+export interface StraddledGroup {
+  /** Index de la première part du groupe. */
+  first: number;
+  /** Index de la dernière part du groupe. */
+  last: number;
+  /** Nombre de parts du groupe. */
+  partCount: number;
+  /** Taille du groupe (octets de contenu). */
+  sizeBytes: number;
+}
+
+/** Les deux frontières candidates, et le groupe que la positionnelle coupe. */
+export interface ArchiveBoundaryCandidates {
+  /**
+   * Frontière RECULÉE : le groupe entier reste en surface vive (les messages
+   * qui le précèdent partent à l'archive).
+   */
+  whole: number;
+  /**
+   * Frontière POSITIONNELLE : le groupe est coupé comme avant (#1589) — la
+   * première part part à l'archive, sa jumelle reste en surface vive.
+   */
+  cut: number;
+  /** Le groupe coupé par la frontière positionnelle (null si elle n'en coupe aucun). */
+  straddled: StraddledGroup | null;
+}
+
+/**
+ * Les DEUX frontières candidates de l'archivage (#5965).
+ *
+ * - `whole` : la frontière recule jusqu'à la première part du groupe coupé —
+ *   le message reste ENTIER en surface vive, il partira d'un bloc à la passe
+ *   suivante (la frontière, elle, avance avec les nouveaux messages).
+ * - `cut` : la frontière positionnelle d'avant (`len - keepCount`) — elle coupe
+ *   le groupe en deux.
+ *
+ * Quand la frontière positionnelle ne coupe aucun groupe, les deux candidats
+ * coïncident et `straddled` est `null`.
+ *
+ * `sizeOf` mesure la taille d'un ensemble de messages (octets) — c'est
+ * l'appelant qui connaît la mesure du tableau de bord (en-tête + contenu).
+ */
+export function archiveBoundaryCandidates<T extends { content?: string | null }>(
+  messages: T[],
+  keepCount: number,
+  sizeOf: (messages: T[]) => number
+): ArchiveBoundaryCandidates {
+  const boundary = messages.length - keepCount;
+  if (boundary <= 0) {
+    return { whole: 0, cut: 0, straddled: null };
+  }
+  if (boundary >= messages.length) {
+    return { whole: messages.length, cut: messages.length, straddled: null };
+  }
+
+  const groups = assignPartGroups(messages);
+  const leftGroup = groups[boundary - 1];
+  const rightGroup = groups[boundary];
+  if (!leftGroup || !rightGroup || leftGroup !== rightGroup) {
+    return { whole: boundary, cut: boundary, straddled: null };
+  }
+
+  // La frontière coupe un groupe : on en mesure les bornes.
+  let first = boundary - 1;
+  while (first > 0 && groups[first - 1] === leftGroup) first--;
+  let last = boundary;
+  while (last + 1 < messages.length && groups[last + 1] === leftGroup) last++;
+
+  return {
+    whole: first,
+    cut: boundary,
+    straddled: {
+      first,
+      last,
+      partCount: last - first + 1,
+      sizeBytes: sizeOf(messages.slice(first, last + 1))
+    }
+  };
+}

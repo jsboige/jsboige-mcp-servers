@@ -169,6 +169,14 @@ import {
   checkRepairedScope,
   formatRepairedScopeAdvisory,
 } from '../../services/roosync/dashboard-append-guards.js';
+// #5965 — les parts d'un même message voyagent ensemble : la frontière
+// d'archivage recule pour ne pas couper un groupe (une part partie à l'archive
+// pendant que sa jumelle reste en surface vive, c'est une question perdue pour
+// l'user) — sauf groupe trop gros pour la surface vive (#1589, voir
+// `archiveBoundaryOf`).
+import {
+  archiveBoundaryCandidates,
+} from '../../services/roosync/message-part-groups.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -249,6 +257,11 @@ const KEEP_INTERCOM_BUDGET_BYTES = 16 * 1024;      // 16 KB target for retained 
 // forces condense of ~50 messages at LLM speed; pre-condensing at 92% keeps
 // the working set smaller and shifts the latency into more predictable slots.
 const PREEMPTIVE_CONDENSE_THRESHOLD_BYTES = Math.floor(MAX_DASHBOARD_SIZE_BYTES * 0.92); // ~46 KB
+
+// #5965 — en-têtes de tableau de bord (frontmatter + marqueurs) : la MÊME
+// mesure que `estimateDashboardSize`, pour que la part de tableau de bord qui
+// revient à l'intercom soit comparable au seuil de condensation.
+const DASHBOARD_OVERHEAD_BYTES = 200;
 
 // #4527 (volet secondaire) — signal AVANT la passe de 92 %. Le dashboard
 // workspace d'ai-01 était monté à 77,8 % sans qu'aucune ligne ne le dise :
@@ -3827,9 +3840,12 @@ export async function verifyCondenseLanding(
  * passes dans l'autre.
  */
 function condensePayloadHashOf(dashboard: Dashboard, effectiveKeep: number): string {
-  const toArchiveCount = dashboard.intercom.messages.length - effectiveKeep;
+  // #5965 — même frontière que `condenseIntercom` (par groupes) : une empreinte
+  // calculée sur un autre ensemble ne prouve plus ce que la passe saute.
+  const statusBytes = Buffer.byteLength(dashboard.status?.markdown || '', 'utf8');
+  const { boundary } = archiveBoundaryOf(dashboard.intercom.messages, effectiveKeep, statusBytes);
   const condensePayload = dashboard.intercom.messages
-    .slice(0, toArchiveCount)
+    .slice(0, boundary)
     .map(m => `${m.timestamp || ''}|${m.content || ''}`)
     .join('\n')
     + '\n[STATUS]\n'
@@ -10214,8 +10230,44 @@ async function condenseIntercom(
   const safeMessages = redactMessagesForPublication(key, messages);
   const previousStatus = maskSecretText(dashboard.status.markdown);
 
-  const toArchive = safeMessages.slice(0, safeMessages.length - keepCount);
-  const toKeep = safeMessages.slice(safeMessages.length - keepCount);
+  // #5965 — la frontière d'archivage est PAR GROUPE : un message coupé en
+  // parts ne se sépare jamais (une part à l'archive pendant que sa jumelle
+  // reste en surface vive = la moitié du message perdue pour l'user ; mesuré
+  // le 28/12 sur myia-po-2027:Maintenance, 6 questions sur 9 hors surface vive
+  // pendant ~40 h). Un groupe qui tient dans la part du tableau de bord qui
+  // revient à l'intercom reste ENTIER en surface vive : il sera archivé d'un
+  // bloc à la passe suivante, dont la frontière est plus loin. Un message trop
+  // gros pour cette part est coupé comme avant (#1589) — sinon il resterait
+  // « protégé pour toujours ».
+  const statusBytes = Buffer.byteLength(dashboard.status?.markdown || '', 'utf8');
+  const { boundary, keptWhole, cutGroup } = archiveBoundaryOf(messages, keepCount, statusBytes);
+  const toArchive = safeMessages.slice(0, boundary);
+  const toKeep = safeMessages.slice(boundary);
+  if (keptWhole) {
+    logger.info('Archive boundary kept a split message whole (#5965)', {
+      key,
+      archived: toArchive.length,
+      kept: toKeep.length
+    });
+  } else if (cutGroup) {
+    logger.info('Archive boundary cut an oversized message (#1589 — kept as before)', {
+      key,
+      archived: toArchive.length,
+      kept: toKeep.length
+    });
+  }
+
+  if (toArchive.length === 0) {
+    // Rien à archiver : la fenêtre de rétention tient tout l'intercom. Pas
+    // d'appel LLM (il n'y a rien à résumer) — la passe est un no-op.
+    if (diagnostic) {
+      diagnostic.outcome = 'no-op';
+      diagnostic.elapsedMs = Date.now() - condensationStart;
+      diagnostic.archivedMessageCount = 0;
+    }
+    logger.info('Condensation skipped — nothing to archive (#5965 group boundary)', { key });
+    return dashboard;
+  }
 
   // #1792: If circuit breaker is open, skip the PRIMARY LLM calls.
   // #2719 (22/09): ...but not the cloud tier. The breaker measures the primary; skipping
@@ -11909,14 +11961,69 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
  */
 function estimateDashboardSize(dashboard: Dashboard): number {
   // Approximate: frontmatter (~200B) + status + messages serialized as markdown
-  let size = 200; // frontmatter overhead
+  let size = DASHBOARD_OVERHEAD_BYTES;
   size += Buffer.byteLength(dashboard.status.markdown || '', 'utf8');
-  for (const msg of dashboard.intercom.messages) {
+  size += intercomBytes(dashboard.intercom.messages);
+  return size;
+}
+
+/**
+ * #5965 — taille (octets) d'un ensemble de messages d'intercom, MÊME mesure
+ * que `estimateDashboardSize` (en-tête de message ~110 o + contenu).
+ *
+ * La mesure est partagée pour que la part de tableau de bord qui revient à
+ * l'intercom (`threshold - en-têtes - statut`) soit comparable au seuil.
+ */
+function intercomBytes(messages: Pick<IntercomMessage, 'content'>[]): number {
+  let size = 0;
+  for (const msg of messages) {
     // Each message: header (~100B) + content + separator (~10B)
     size += 110;
     size += Buffer.byteLength(msg.content || '', 'utf8');
   }
   return size;
+}
+
+/**
+ * #5965 — la frontière d'archivage, PAR GROUPES.
+ *
+ * La condensation archivait positionnellement (`slice(0, len - keepCount)`) :
+ * la frontière pouvait tomber ENTRE deux parts d'un même message, l'archive
+ * emportait la première moitié et sa jumelle restait en surface vive (mesuré le
+ * 28/12 sur `myia-po-2027:Maintenance` : 6 questions sur 9 hors surface vive
+ * pendant ~40 h — une question archivée n'est pas une question posée).
+ *
+ * Ici, la frontière RECULE jusqu'à la première part du groupe coupé : le
+ * message reste ENTIER en surface vive, et il part d'un bloc à la passe
+ * suivante (la frontière, elle, avance avec les nouveaux messages).
+ *
+ * Une exception, qui garde #1589 : si le groupe entier ne tient pas dans la
+ * part de tableau de bord qui revient à l'intercom, il est COUPÉ comme avant.
+ * Un message plus gros que la fenêtre de rétention ne doit pas laisser le
+ * tableau de bord au-dessus de son seuil (« protégé pour toujours ») : ses
+ * parties les plus anciennes partent à l'archive, sa fin reste lisible.
+ *
+ * La même fonction sert aux deux appelants (la passe et son empreinte de
+ * payload) : une empreinte calculée sur un autre ensemble ne prouve plus ce
+ * que la passe saute.
+ */
+export function archiveBoundaryOf(
+  messages: IntercomMessage[],
+  keepCount: number,
+  statusBytes: number
+): { boundary: number; keptWhole: boolean; cutGroup: boolean } {
+  const candidates = archiveBoundaryCandidates(messages, keepCount, intercomBytes);
+  if (!candidates.straddled) {
+    // La frontière ne coupe aucun groupe : le découpage positionnel suffit.
+    return { boundary: candidates.cut, keptWhole: false, cutGroup: false };
+  }
+  // Ce qui revient à l'intercom si le groupe entier reste en surface vive.
+  const intercomShare = PREEMPTIVE_CONDENSE_THRESHOLD_BYTES - (DASHBOARD_OVERHEAD_BYTES + statusBytes);
+  const keptBytes = intercomBytes(messages.slice(candidates.whole));
+  if (keptBytes <= intercomShare) {
+    return { boundary: candidates.whole, keptWhole: true, cutGroup: false };
+  }
+  return { boundary: candidates.cut, keptWhole: false, cutGroup: true };
 }
 
 /**
@@ -13142,8 +13249,18 @@ async function handleAppend(
   // #2464 hash payload and the condenseIntercom call keeps all three consistent
   // with the slice that condenseIntercom will actually perform.
   const effectiveKeep = computeKeepCount(updatedDashboard.intercom.messages);
+  // #5965 (revue ai-01 du 30/12) — la frontière d'archivage est calculée AVANT
+  // la porte : une passe ne démarre JAMAIS avec un `toArchive` vide (le groupe
+  // entier reculé ne laisserait rien à archiver et le tableau de bord resterait
+  // au-dessus de son plafond). Même frontière que la passe et que l'empreinte.
+  const { boundary: archiveBoundary } = archiveBoundaryOf(
+    updatedDashboard.intercom.messages,
+    effectiveKeep,
+    Buffer.byteLength(updatedDashboard.status?.markdown || '', 'utf8')
+  );
   const needsCondense = estimatedSize >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES
-    && updatedDashboard.intercom.messages.length > effectiveKeep;
+    && updatedDashboard.intercom.messages.length > effectiveKeep
+    && archiveBoundary > 0;
 
   // #4527 (volet secondaire) — avis de remplissage AVANT la passe de 92 %.
   // Sur TRANSITION seulement : un append par-dessus le seuil ne re-signale pas à
@@ -14069,8 +14186,16 @@ async function sweepArmCondensePass(key: string, holderOverride?: CondenseLockIn
     // mais l'état a pu changer depuis (condensation concurrente atterrie).
     const estimatedSize = estimateDashboardSize(target);
     const effectiveKeep = computeKeepCount(target.intercom.messages);
+    // Même frontière que le CONDENSE-AFTER : une passe ne démarre jamais avec un
+    // `toArchive` vide (#5965, revue ai-01 du 30/12).
+    const { boundary: archiveBoundary } = archiveBoundaryOf(
+      target.intercom.messages,
+      effectiveKeep,
+      Buffer.byteLength(target.status?.markdown || '', 'utf8')
+    );
     const needsCondense = estimatedSize >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES
-      && target.intercom.messages.length > effectiveKeep;
+      && target.intercom.messages.length > effectiveKeep
+      && archiveBoundary > 0;
     if (!needsCondense) {
       // Miroir de la ternaire fill notice (#4527, review po-204) : « plus rien
       // à condenser » couvre deux états distincts. Une taille au-dessus du seuil
