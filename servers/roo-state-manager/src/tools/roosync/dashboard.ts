@@ -89,6 +89,7 @@ import {
   getDashboardRetirement,
   listRetiredDashboardKeys,
   listRooSyncDashboardKeysFromPg,
+  listRooSyncDashboardFactsFromPg,
   retireDashboardKeyChecked,
   acquireDashboardSharedLock,
   releaseDashboardSharedLock,
@@ -168,6 +169,14 @@ import {
   checkRepairedScope,
   formatRepairedScopeAdvisory,
 } from '../../services/roosync/dashboard-append-guards.js';
+// #5965 — les parts d'un même message voyagent ensemble : la frontière
+// d'archivage recule pour ne pas couper un groupe (une part partie à l'archive
+// pendant que sa jumelle reste en surface vive, c'est une question perdue pour
+// l'user) — sauf groupe trop gros pour la surface vive (#1589, voir
+// `archiveBoundaryOf`).
+import {
+  archiveBoundaryCandidates,
+} from '../../services/roosync/message-part-groups.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -248,6 +257,11 @@ const KEEP_INTERCOM_BUDGET_BYTES = 16 * 1024;      // 16 KB target for retained 
 // forces condense of ~50 messages at LLM speed; pre-condensing at 92% keeps
 // the working set smaller and shifts the latency into more predictable slots.
 const PREEMPTIVE_CONDENSE_THRESHOLD_BYTES = Math.floor(MAX_DASHBOARD_SIZE_BYTES * 0.92); // ~46 KB
+
+// #5965 — en-têtes de tableau de bord (frontmatter + marqueurs) : la MÊME
+// mesure que `estimateDashboardSize`, pour que la part de tableau de bord qui
+// revient à l'intercom soit comparable au seuil de condensation.
+const DASHBOARD_OVERHEAD_BYTES = 200;
 
 // #4527 (volet secondaire) — signal AVANT la passe de 92 %. Le dashboard
 // workspace d'ai-01 était monté à 77,8 % sans qu'aucune ligne ne le dise :
@@ -1239,7 +1253,7 @@ export async function cloudCondenseWithRetry(
     provenance?: string;
   },
 ): Promise<
-  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number }
+  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number; viaLightTrim?: boolean }
   | { error: string; attempts: number; usage?: LLMTokenUsage; candidates?: { content: string; model: string; cut: boolean }[] }
   | null
 > {
@@ -1323,6 +1337,36 @@ export async function cloudCondenseWithRetry(
           // Decision 2: the answer is weighed as a candidate — the caller decides
           // (it must be smaller than what the caller already has).
           candidates.push({ content: answerText, model: result.model, cut: !result.ok });
+        }
+      }
+
+      // #5930 (2): a COMPLETE, guard-valid answer that overshoots the cap by a
+      // LIGHT margin (isLightCapOvershoot — measured on 180 real answers) is
+      // brought under it here by dropping whole bullets: no corrective pass, no
+      // tighter pass, no new model call. When whole bullets cannot get under the
+      // cap (prose answer, protected blocks alone over the cap) this does
+      // nothing and the historical passes below keep their turn.
+      if (result.ok && overCap && opts.maxSizeBytes !== undefined
+        && isLightCapOvershoot(Buffer.byteLength(result.content, 'utf8'), opts.maxSizeBytes)) {
+        const lightReason = (opts.tightenedPass !== undefined || opts.corrective !== undefined)
+          ? null // the guard block above already validated this answer
+          : (opts.validate ? opts.validate(result.content) : null);
+        if (lightReason === null) {
+          const trimmed = trimBulletsToCap(result.content, opts.maxSizeBytes);
+          if (trimmed !== null) {
+            logger.info(`#5930 light overshoot — whole bullets removed, no new model call${opts.provenance ? ' ' + opts.provenance : ''}`, {
+              model: result.model,
+              beforeKB: `${(Buffer.byteLength(result.content, 'utf8') / 1024).toFixed(1)}KB`,
+              afterKB: `${(Buffer.byteLength(trimmed, 'utf8') / 1024).toFixed(1)}KB`,
+              capKB: `${(opts.maxSizeBytes / 1024).toFixed(1)}KB`,
+              ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            const usage = result.usage ? addTokenUsage(answeredUsageTotal, result.usage) : answeredUsageTotal;
+            return {
+              content: trimmed, elapsedMs: result.elapsedMs, model: result.model,
+              ...(usage ? { usage } : {}), viaLightTrim: true,
+            };
+          }
         }
       }
 
@@ -3796,9 +3840,12 @@ export async function verifyCondenseLanding(
  * passes dans l'autre.
  */
 function condensePayloadHashOf(dashboard: Dashboard, effectiveKeep: number): string {
-  const toArchiveCount = dashboard.intercom.messages.length - effectiveKeep;
+  // #5965 — même frontière que `condenseIntercom` (par groupes) : une empreinte
+  // calculée sur un autre ensemble ne prouve plus ce que la passe saute.
+  const statusBytes = Buffer.byteLength(dashboard.status?.markdown || '', 'utf8');
+  const { boundary } = archiveBoundaryOf(dashboard.intercom.messages, effectiveKeep, statusBytes);
   const condensePayload = dashboard.intercom.messages
-    .slice(0, toArchiveCount)
+    .slice(0, boundary)
     .map(m => `${m.timestamp || ''}|${m.content || ''}`)
     .join('\n')
     + '\n[STATUS]\n'
@@ -7353,7 +7400,7 @@ export async function condenseTextIfTooLarge(
       if (cfSize <= maxSizeBytes) {
         // #4872 (decision 1): the answer may come from the TIGHTER pass — the line
         // says which, the closure measurement reads them.
-        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
+        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : cfCloud.viaLightTrim ? 'light bullet trim condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
       keepCandidate(cfCloud.content, cfSize, false);
@@ -7492,6 +7539,21 @@ RÈGLES :
 
       if (newSize <= maxSizeBytes) return condensed;  // converged under cap — done
 
+      // #5930 (2): a primary answer that only slightly overshoots the cap is
+      // brought under it by whole bullets — no second, tighter attempt. Same
+      // threshold and same helper as the cloud chain.
+      if (isLightCapOvershoot(newSize, maxSizeBytes)) {
+        const lightTrimmed = trimBulletsToCap(condensed, maxSizeBytes);
+        if (lightTrimmed !== null) {
+          logger.info(`#5930 light overshoot — whole bullets removed from ${label} (attempt ${attempt}), no retry ${prov}`, {
+            beforeKB: `${(newSize / 1024).toFixed(1)}KB`,
+            afterKB: `${(Buffer.byteLength(lightTrimmed, 'utf8') / 1024).toFixed(1)}KB`,
+            capKB: `${capKb}KB`,
+          });
+          return lightTrimmed;
+        }
+      }
+
       // Still over cap: keep the smallest candidate seen, then retry tighter (or fall through).
       keepCandidate(condensed, newSize, false);
       logger.warn(`Auto-condense ${label} attempt ${attempt} still over cap`, {
@@ -7522,7 +7584,7 @@ RÈGLES :
     if (fbCloud && 'content' in fbCloud) {
       const fbSize = Buffer.byteLength(fbCloud.content, 'utf8');
       if (fbSize <= maxSizeBytes) {
-        logger.info(`#2719 cloud fallback condensed ${label} under cap`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
+        logger.info(`#2719 cloud fallback condensed ${label} under cap${fbCloud.viaLightTrim ? ' (light bullet trim)' : ''}`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
         return fbCloud.content;
       }
       keepCandidate(fbCloud.content, fbSize, false);
@@ -8791,6 +8853,153 @@ export function truncateToMaxSize(text: string, maxSizeBytes: number, label: str
 }
 
 /**
+ * #5930 (2) — light overshoot: how far above its cap a COMPLETE answer may sit
+ * and still be brought under it by dropping whole bullets — no corrective or
+ * tighter pass, no new model call. Measured on po-2026's RSM logs (180 over-cap
+ * answers, 22-29/12, all on the 5 KB summary cap: 70 primary + 110 corrective):
+ * ratio quantiles p10 1.04, p20 1.10, p25 1.14, p50 1.32, p75 1.68, max 3.04.
+ * 37 answers (21 %) sit at or below 1.10 — the issue's own case (5.2 KB for a
+ * 5 KB cap = 1.04) included, with its 5.1-5.5 KB neighbours. Above 1.10 the
+ * excess is >= 0.5 KB at that cap and whole-bullet removal starts to cut real
+ * content: there the corrective / tighter passes keep their turn.
+ */
+export const LIGHT_OVERSHOOT_MAX_RATIO = 1.10;
+
+/** True when `sizeBytes` overshoots `maxSizeBytes` by at most the light margin. */
+export function isLightCapOvershoot(sizeBytes: number, maxSizeBytes: number): boolean {
+  return sizeBytes > maxSizeBytes && sizeBytes <= Math.floor(maxSizeBytes * LIGHT_OVERSHOOT_MAX_RATIO);
+}
+
+/**
+ * #5930 (2) — bring a slightly over-cap text under its cap by dropping WHOLE
+ * bullets, section headings intact, with NO LLM call. Returns the trimmed text
+ * (prefixed by the floor's own `... N lignes omises` head marker, its bytes
+ * budgeted inside the cap — same contract as truncateWithOmissionMarker), or
+ * null when whole bullets cannot bring the text under the cap: the caller then
+ * keeps its historical path (corrective/tighter pass, then the floor).
+ *
+ * Rules, each pinned by a test:
+ * - A BLOCK is a top-level bullet (`- `/`* `) plus its continuation lines
+ *   (plain text or indented sub-bullets): a block leaves whole, a sub-bullet is
+ *   never orphaned.
+ * - Headings never leave; a section never loses its LAST block; the document
+ *   keeps its last non-blank line (the recency anchor the floor protects).
+ * - The blockers section (findBlocagesSection) is not a trim source: it is the
+ *   operational core the floor already protects.
+ * - The largest section pays first (ties: the later section); within a section,
+ *   dated blocks go before undated ones, oldest stamp first (oldestStampRank),
+ *   then undated blocks from the tail — the ordering enforceStatusBudget uses.
+ * - Nothing removable (prose, or protected blocks alone over the cap) returns
+ *   null rather than a partial or a truncated line.
+ */
+export function trimBulletsToCap(text: string, maxSizeBytes: number, now: Date = new Date()): string | null {
+  if (Buffer.byteLength(text, 'utf8') <= maxSizeBytes) return text;
+  const lines = text.split('\n');
+  // The marker's own width grows with the digit count: rerun until the count
+  // stabilises, like truncateWithOmissionMarker (a wider count only shrinks
+  // the body budget).
+  let removed = 0;
+  let body: string | null = null;
+  for (let pass = 0; pass < 4; pass++) {
+    const reserve = removed > 0 ? Buffer.byteLength(`… ${removed} lignes omises\n`, 'utf8') : 0;
+    body = dropWholeBulletBlocks(lines, Math.max(0, maxSizeBytes - reserve), now);
+    if (body === null) return null;
+    const nextRemoved = lines.length - body.split('\n').length;
+    if (nextRemoved === removed) break;
+    removed = nextRemoved;
+  }
+  if (body === null || removed === 0) return null;
+  const out = `… ${removed} lignes omises\n${body}`;
+  return Buffer.byteLength(out, 'utf8') <= maxSizeBytes ? out : null;
+}
+
+/** One bullet block: a top-level bullet line plus its continuation lines. */
+interface BulletBlock {
+  first: number;
+  last: number;
+}
+
+/**
+ * #5930 (2) — the deterministic core of trimBulletsToCap: drop whole blocks (in
+ * the documented order) until `lines` fits `budget` bytes. Null when the budget
+ * cannot be met by dropping blocks.
+ */
+function dropWholeBulletBlocks(lines: string[], budget: number, now: Date): string | null {
+  let size = Buffer.byteLength(lines.join('\n'), 'utf8');
+  if (size <= budget) return lines.join('\n');
+  const isHeading = (line: string): boolean => /^#{1,6}\s/.test(line);
+
+  // Sections: a heading opens one (it runs to the next heading); a preamble
+  // before the first heading is a section of its own.
+  const headingIdx: number[] = [];
+  for (let i = 0; i < lines.length; i++) if (isHeading(lines[i])) headingIdx.push(i);
+  const sections: Array<{ first: number; last: number }> = [];
+  if (headingIdx.length === 0) sections.push({ first: 0, last: lines.length });
+  else {
+    if (headingIdx[0] > 0) sections.push({ first: 0, last: headingIdx[0] });
+    headingIdx.forEach((h, k) => sections.push({ first: h, last: k + 1 < headingIdx.length ? headingIdx[k + 1] : lines.length }));
+  }
+
+  // Recency anchor: the last non-blank line of the document stays.
+  let lastNonBlank = lines.length - 1;
+  while (lastNonBlank > 0 && lines[lastNonBlank].trim() === '') lastNonBlank--;
+  const blocages = findBlocagesSection(lines);
+
+  const blocksOf = (s: number): BulletBlock[] => {
+    const { first, last } = sections[s];
+    if (blocages && first === blocages.start) return [];
+    const blocks: BulletBlock[] = [];
+    let i = isHeading(lines[first]) ? first + 1 : first;
+    for (; i < last; i++) {
+      if (!TOP_LEVEL_BULLET_RE.test(lines[i])) continue;
+      let end = i;
+      while (end + 1 < last) {
+        const next = lines[end + 1];
+        if (next.trim() === '' || isHeading(next) || TOP_LEVEL_BULLET_RE.test(next)) break;
+        end++;
+      }
+      blocks.push({ first: i, last: end });
+      i = end;
+    }
+    return blocks;
+  };
+
+  // Largest section first (ties: the later one).
+  const sectionBytes = sections.map(s => Buffer.byteLength(lines.slice(s.first, s.last).join('\n'), 'utf8'));
+  const order = sections.map((_, s) => s).sort((a, b) => sectionBytes[b] - sectionBytes[a] || b - a);
+
+  const dropped = new Set<number>();
+  for (const s of order) {
+    if (size <= budget) break;
+    const blocks = blocksOf(s);
+    if (blocks.length < 2) continue; // a section never loses its last block
+    const anchors = blocks.filter(b => b.last >= lastNonBlank).length;
+    let maxDrops = blocks.length - Math.max(1, anchors);
+    if (maxDrops <= 0) continue;
+    const candidates = blocks.filter(b => b.last < lastNonBlank);
+    const rankOf = (b: BulletBlock): number => oldestStampRank(lines[b.first], now);
+    candidates.sort((a, b) => {
+      const ra = rankOf(a); const rb = rankOf(b);
+      const aDated = ra !== Number.MIN_SAFE_INTEGER;
+      const bDated = rb !== Number.MIN_SAFE_INTEGER;
+      if (aDated !== bDated) return aDated ? -1 : 1;
+      return aDated ? ra - rb : b.first - a.first;
+    });
+    for (const b of candidates) {
+      if (size <= budget || maxDrops <= 0) break;
+      for (let i = b.first; i <= b.last; i++) {
+        if (dropped.has(i)) continue;
+        dropped.add(i);
+        size -= Buffer.byteLength(lines[i], 'utf8') + 1; // its line + the newline after it
+      }
+      maxDrops--;
+    }
+  }
+  if (size > budget || dropped.size === 0) return null;
+  return lines.filter((_, i) => !dropped.has(i)).join('\n');
+}
+
+/**
  * #4434 review (b): the deterministic floor returns a document that LOOKS
  * complete — nothing in it says lines were dropped, and a reader cannot tell
  * a truncated status from a whole one. Wrap the floor with an omission marker
@@ -10021,8 +10230,44 @@ async function condenseIntercom(
   const safeMessages = redactMessagesForPublication(key, messages);
   const previousStatus = maskSecretText(dashboard.status.markdown);
 
-  const toArchive = safeMessages.slice(0, safeMessages.length - keepCount);
-  const toKeep = safeMessages.slice(safeMessages.length - keepCount);
+  // #5965 — la frontière d'archivage est PAR GROUPE : un message coupé en
+  // parts ne se sépare jamais (une part à l'archive pendant que sa jumelle
+  // reste en surface vive = la moitié du message perdue pour l'user ; mesuré
+  // le 28/12 sur myia-po-2027:Maintenance, 6 questions sur 9 hors surface vive
+  // pendant ~40 h). Un groupe qui tient dans la part du tableau de bord qui
+  // revient à l'intercom reste ENTIER en surface vive : il sera archivé d'un
+  // bloc à la passe suivante, dont la frontière est plus loin. Un message trop
+  // gros pour cette part est coupé comme avant (#1589) — sinon il resterait
+  // « protégé pour toujours ».
+  const statusBytes = Buffer.byteLength(dashboard.status?.markdown || '', 'utf8');
+  const { boundary, keptWhole, cutGroup } = archiveBoundaryOf(messages, keepCount, statusBytes);
+  const toArchive = safeMessages.slice(0, boundary);
+  const toKeep = safeMessages.slice(boundary);
+  if (keptWhole) {
+    logger.info('Archive boundary kept a split message whole (#5965)', {
+      key,
+      archived: toArchive.length,
+      kept: toKeep.length
+    });
+  } else if (cutGroup) {
+    logger.info('Archive boundary cut an oversized message (#1589 — kept as before)', {
+      key,
+      archived: toArchive.length,
+      kept: toKeep.length
+    });
+  }
+
+  if (toArchive.length === 0) {
+    // Rien à archiver : la fenêtre de rétention tient tout l'intercom. Pas
+    // d'appel LLM (il n'y a rien à résumer) — la passe est un no-op.
+    if (diagnostic) {
+      diagnostic.outcome = 'no-op';
+      diagnostic.elapsedMs = Date.now() - condensationStart;
+      diagnostic.archivedMessageCount = 0;
+    }
+    logger.info('Condensation skipped — nothing to archive (#5965 group boundary)', { key });
+    return dashboard;
+  }
 
   // #1792: If circuit breaker is open, skip the PRIMARY LLM calls.
   // #2719 (22/09): ...but not the cloud tier. The breaker measures the primary; skipping
@@ -11130,11 +11375,12 @@ function buildRequestEcho(args: DashboardArgs): DashboardRequestEcho {
 /**
  * Build size metrics from a dashboard object.
  */
-function buildSizes(dashboard: Dashboard): DashboardSizes {
-  const statusLength = dashboard.status.markdown.length;
-  const intercomLength = dashboard.intercom.messages.reduce(
-    (sum, msg) => sum + msg.content.length + 110, 0
-  );
+/**
+ * #5960 — the sizes arithmetic alone, so the batched LIST path (which never
+ * materializes a Dashboard: the PG reader measures the same UTF-16 lengths)
+ * and buildSizes cannot drift apart.
+ */
+function sizesFromLengths(statusLength: number, intercomLength: number): DashboardSizes {
   const totalLength = statusLength + intercomLength + 200;
   return {
     statusLength,
@@ -11144,6 +11390,14 @@ function buildSizes(dashboard: Dashboard): DashboardSizes {
     hardCapBytes: MAX_DASHBOARD_SIZE_BYTES,
     utilizationPct: Math.round((totalLength / MAX_DASHBOARD_SIZE_BYTES) * 1000) / 10
   };
+}
+
+function buildSizes(dashboard: Dashboard): DashboardSizes {
+  const statusLength = dashboard.status.markdown.length;
+  const intercomLength = dashboard.intercom.messages.reduce(
+    (sum, msg) => sum + msg.content.length + 110, 0
+  );
+  return sizesFromLengths(statusLength, intercomLength);
 }
 
 /** #5342 — intercom characters a markdown read serves unless `maxChars` says otherwise. */
@@ -11707,14 +11961,69 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
  */
 function estimateDashboardSize(dashboard: Dashboard): number {
   // Approximate: frontmatter (~200B) + status + messages serialized as markdown
-  let size = 200; // frontmatter overhead
+  let size = DASHBOARD_OVERHEAD_BYTES;
   size += Buffer.byteLength(dashboard.status.markdown || '', 'utf8');
-  for (const msg of dashboard.intercom.messages) {
+  size += intercomBytes(dashboard.intercom.messages);
+  return size;
+}
+
+/**
+ * #5965 — taille (octets) d'un ensemble de messages d'intercom, MÊME mesure
+ * que `estimateDashboardSize` (en-tête de message ~110 o + contenu).
+ *
+ * La mesure est partagée pour que la part de tableau de bord qui revient à
+ * l'intercom (`threshold - en-têtes - statut`) soit comparable au seuil.
+ */
+function intercomBytes(messages: Pick<IntercomMessage, 'content'>[]): number {
+  let size = 0;
+  for (const msg of messages) {
     // Each message: header (~100B) + content + separator (~10B)
     size += 110;
     size += Buffer.byteLength(msg.content || '', 'utf8');
   }
   return size;
+}
+
+/**
+ * #5965 — la frontière d'archivage, PAR GROUPES.
+ *
+ * La condensation archivait positionnellement (`slice(0, len - keepCount)`) :
+ * la frontière pouvait tomber ENTRE deux parts d'un même message, l'archive
+ * emportait la première moitié et sa jumelle restait en surface vive (mesuré le
+ * 28/12 sur `myia-po-2027:Maintenance` : 6 questions sur 9 hors surface vive
+ * pendant ~40 h — une question archivée n'est pas une question posée).
+ *
+ * Ici, la frontière RECULE jusqu'à la première part du groupe coupé : le
+ * message reste ENTIER en surface vive, et il part d'un bloc à la passe
+ * suivante (la frontière, elle, avance avec les nouveaux messages).
+ *
+ * Une exception, qui garde #1589 : si le groupe entier ne tient pas dans la
+ * part de tableau de bord qui revient à l'intercom, il est COUPÉ comme avant.
+ * Un message plus gros que la fenêtre de rétention ne doit pas laisser le
+ * tableau de bord au-dessus de son seuil (« protégé pour toujours ») : ses
+ * parties les plus anciennes partent à l'archive, sa fin reste lisible.
+ *
+ * La même fonction sert aux deux appelants (la passe et son empreinte de
+ * payload) : une empreinte calculée sur un autre ensemble ne prouve plus ce
+ * que la passe saute.
+ */
+export function archiveBoundaryOf(
+  messages: IntercomMessage[],
+  keepCount: number,
+  statusBytes: number
+): { boundary: number; keptWhole: boolean; cutGroup: boolean } {
+  const candidates = archiveBoundaryCandidates(messages, keepCount, intercomBytes);
+  if (!candidates.straddled) {
+    // La frontière ne coupe aucun groupe : le découpage positionnel suffit.
+    return { boundary: candidates.cut, keptWhole: false, cutGroup: false };
+  }
+  // Ce qui revient à l'intercom si le groupe entier reste en surface vive.
+  const intercomShare = PREEMPTIVE_CONDENSE_THRESHOLD_BYTES - (DASHBOARD_OVERHEAD_BYTES + statusBytes);
+  const keptBytes = intercomBytes(messages.slice(candidates.whole));
+  if (keptBytes <= intercomShare) {
+    return { boundary: candidates.whole, keptWhole: true, cutGroup: false };
+  }
+  return { boundary: candidates.cut, keptWhole: false, cutGroup: true };
 }
 
 /**
@@ -12940,8 +13249,18 @@ async function handleAppend(
   // #2464 hash payload and the condenseIntercom call keeps all three consistent
   // with the slice that condenseIntercom will actually perform.
   const effectiveKeep = computeKeepCount(updatedDashboard.intercom.messages);
+  // #5965 (revue ai-01 du 30/12) — la frontière d'archivage est calculée AVANT
+  // la porte : une passe ne démarre JAMAIS avec un `toArchive` vide (le groupe
+  // entier reculé ne laisserait rien à archiver et le tableau de bord resterait
+  // au-dessus de son plafond). Même frontière que la passe et que l'empreinte.
+  const { boundary: archiveBoundary } = archiveBoundaryOf(
+    updatedDashboard.intercom.messages,
+    effectiveKeep,
+    Buffer.byteLength(updatedDashboard.status?.markdown || '', 'utf8')
+  );
   const needsCondense = estimatedSize >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES
-    && updatedDashboard.intercom.messages.length > effectiveKeep;
+    && updatedDashboard.intercom.messages.length > effectiveKeep
+    && archiveBoundary > 0;
 
   // #4527 (volet secondaire) — avis de remplissage AVANT la passe de 92 %.
   // Sur TRANSITION seulement : un append par-dessus le seuil ne re-signale pas à
@@ -13867,8 +14186,16 @@ async function sweepArmCondensePass(key: string, holderOverride?: CondenseLockIn
     // mais l'état a pu changer depuis (condensation concurrente atterrie).
     const estimatedSize = estimateDashboardSize(target);
     const effectiveKeep = computeKeepCount(target.intercom.messages);
+    // Même frontière que le CONDENSE-AFTER : une passe ne démarre jamais avec un
+    // `toArchive` vide (#5965, revue ai-01 du 30/12).
+    const { boundary: archiveBoundary } = archiveBoundaryOf(
+      target.intercom.messages,
+      effectiveKeep,
+      Buffer.byteLength(target.status?.markdown || '', 'utf8')
+    );
     const needsCondense = estimatedSize >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES
-      && target.intercom.messages.length > effectiveKeep;
+      && target.intercom.messages.length > effectiveKeep
+      && archiveBoundary > 0;
     if (!needsCondense) {
       // Miroir de la ternaire fill notice (#4527, review po-204) : « plus rien
       // à condenser » couvre deux états distincts. Une taille au-dessus du seuil
@@ -14137,6 +14464,88 @@ async function postCondensationLandingWarn(
   }
 }
 
+/**
+ * #5960 — the vitals of one PG dashboard a list summary needs. The batched
+ * facts read and the per-key read fallback both reduce to this shape, so the
+ * enrichment rules below exist once.
+ */
+interface PgListVitals {
+  key: string;
+  type: string;
+  lastModified: string;
+  lastModifiedBy: Author;
+  messageCount: number;
+  sizes: DashboardSizes;
+}
+
+/**
+ * #5960 — per-key enrichment of one PG list entry: GDrive mirror freshness
+ * (fs.stat alone, no content re-read), #4187 divergence, the #4608 stall and
+ * landing organs, and the summary row itself. The PG dashboard read is NOT
+ * here: it is batched once for the whole list (listRooSyncDashboardFactsFromPg).
+ */
+async function pgListSummary(
+  v: PgListVitals,
+  mirrorOff: boolean
+): Promise<{ summary: DashboardSummary; expectedLag: boolean }> {
+  // #4187 — fraîcheur fichier ↔ miroir PG (fs.stat seul, pas de
+  // re-lecture de contenu) : une entrée divergente porte des compteurs
+  // suspects, l'alarme ne mélange plus les deux surfaces en silence.
+  let fileMtimeMs: number | undefined;
+  try {
+    fileMtimeMs = (await fs.stat(getDashboardPath(v.key))).mtimeMs;
+  } catch {
+    // clé PG-sans-fichier : légitime (dashboard né dégradé, G-B) —
+    // une seule surface, pas une divergence.
+  }
+  const div = classifyMirrorDivergence(
+    v.lastModified,
+    fileMtimeMs,
+    MIRROR_DIVERGENCE_THRESHOLD_MS,
+    mirrorOff
+  );
+  const summary: DashboardSummary = {
+    key: v.key,
+    type: v.type,
+    lastModified: v.lastModified,
+    lastModifiedBy: v.lastModifiedBy,
+    messageCount: v.messageCount,
+    statusLength: v.sizes.statusLength,
+    intercomLength: v.sizes.intercomLength,
+    totalLength: v.sizes.totalLength,
+    utilizationPct: v.sizes.utilizationPct,
+    // #4608 — organe de détection : au-dessus du seuil de condensation
+    // (92 % = PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / MAX), l'horloge de
+    // station est durable et le [WARN] part une seule fois par clé et
+    // par cooldown. Les clés repassées sous le seuil sont désarmées par
+    // markCondenseOutcome (le chemin normal qui les fait descendre).
+    ...(v.sizes.utilizationPct > 92
+      ? await condenseStallSighting(v.key, v.sizes.utilizationPct)
+      : {}),
+    // #4608 — contrôle d'atterrissage : le verdict `ok`/`truncated` de
+    // la dernière passe est comparé au mtime fichier (déjà sous la
+    // main) ; un fichier intact depuis avant la passe au-delà de la
+    // grâce = l'écriture n'a atterri que côté PG → un seul [WARN]
+    // attribué (lastSeat) par cooldown. Zéro lecture PG tant que le
+    // fichier est frais ; miroir coupé = pas d'opinion.
+    ...(await condenseLandingSighting(v.key, fileMtimeMs, mirrorOff)),
+    ...(div.diverged ? {
+      mirrorDiverged: true,
+      // Review ms#1440 : dans cette branche PG, les compteurs servis
+      // viennent TOUJOURS de PG — en file-newer PG est la moitié en
+      // retard (compteurs périmés), en pg-newer PG est la moitié
+      // fraîche (compteurs bons, c'est le fichier qui traîne — ou un
+      // skew d'horloge entre hôtes). L'attribution doit nommer la
+      // surface SERVIE, pas celle qui bouge.
+      mirrorDivergedDetail:
+        div.direction === 'file-newer'
+          ? `fichier GDrive plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de la surface PG, périmée (#4187)`
+          : `miroir PG plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de PG (surface fraîche) ; la moitié fichier est en retard (skew d'horloge entre hôtes possible) (#4187)`,
+    } : {}),
+  };
+  return { summary, expectedLag: div.expected === 'mirror-off' };
+}
+
 async function handleList(requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
   // #3459: fail-closed. A missing store must never be reported as "0 dashboards".
   try {
@@ -14175,69 +14584,47 @@ async function handleList(requestEcho: DashboardRequestEcho): Promise<DashboardR
     const summaries: DashboardSummary[] = [];
     let liveKeys = 0;
     let expectedLagKeys = 0;
+    // #5960 — ONE aggregate PG query for every dashboard instead of one
+    // two-query readDashboardFromPg per key (95 keys = 190 sequential round
+    // trips: 10-12 s measured on po-2026 on 29/12, 97-135 s during the
+    // post-restart PG slowdown). null = batch unavailable (gate off, failure,
+    // timeout) → the historical per-key loop below, unchanged.
+    const facts = await listRooSyncDashboardFactsFromPg();
+    const factsByKey = facts !== null ? new Map(facts.map(f => [f.key, f])) : null;
     for (const key of pgListKeys) {
       if (retiredKeys.has(key)) continue;
       liveKeys++;
       try {
-        const dashboard = await readDashboardFromPg(key);
-        if (dashboard) {
-          const sizes = buildSizes(dashboard);
-          // #4187 — fraîcheur fichier ↔ miroir PG (fs.stat seul, pas de
-          // re-lecture de contenu) : une entrée divergente porte des compteurs
-          // suspects, l'alarme ne mélange plus les deux surfaces en silence.
-          let fileMtimeMs: number | undefined;
-          try {
-            fileMtimeMs = (await fs.stat(getDashboardPath(key))).mtimeMs;
-          } catch {
-            // clé PG-sans-fichier : légitime (dashboard né dégradé, G-B) —
-            // une seule surface, pas une divergence.
+        let vitals: PgListVitals | null = null;
+        if (factsByKey) {
+          const fact = factsByKey.get(key);
+          if (fact) {
+            vitals = {
+              key: fact.key,
+              type: fact.type,
+              lastModified: fact.statusJson.lastModified,
+              lastModifiedBy: fact.statusJson.lastModifiedBy,
+              messageCount: fact.messageCount,
+              sizes: sizesFromLengths(fact.statusChars, fact.intercomChars + fact.messageCount * 110),
+            };
           }
-          const div = classifyMirrorDivergence(
-            dashboard.lastModified,
-            fileMtimeMs,
-            MIRROR_DIVERGENCE_THRESHOLD_MS,
-            mirrorOff
-          );
-          if (div.expected === 'mirror-off') expectedLagKeys++;
-          summaries.push({
-            key: dashboard.key,
-            type: dashboard.type,
-            lastModified: dashboard.lastModified,
-            lastModifiedBy: dashboard.lastModifiedBy,
-            messageCount: dashboard.intercom.messages.length,
-            statusLength: sizes.statusLength,
-            intercomLength: sizes.intercomLength,
-            totalLength: sizes.totalLength,
-            utilizationPct: sizes.utilizationPct,
-            // #4608 — organe de détection : au-dessus du seuil de condensation
-            // (92 % = PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / MAX), l'horloge de
-            // station est durable et le [WARN] part une seule fois par clé et
-            // par cooldown. Les clés repassées sous le seuil sont désarmées par
-            // markCondenseOutcome (le chemin normal qui les fait descendre).
-            ...(sizes.utilizationPct > 92
-              ? await condenseStallSighting(dashboard.key, sizes.utilizationPct)
-              : {}),
-            // #4608 — contrôle d'atterrissage : le verdict `ok`/`truncated` de
-            // la dernière passe est comparé au mtime fichier (déjà sous la
-            // main) ; un fichier intact depuis avant la passe au-delà de la
-            // grâce = l'écriture n'a atterri que côté PG → un seul [WARN]
-            // attribué (lastSeat) par cooldown. Zéro lecture PG tant que le
-            // fichier est frais ; miroir coupé = pas d'opinion.
-            ...(await condenseLandingSighting(dashboard.key, fileMtimeMs, mirrorOff)),
-            ...(div.diverged ? {
-              mirrorDiverged: true,
-              // Review ms#1440 : dans cette branche PG, les compteurs servis
-              // viennent TOUJOURS de PG — en file-newer PG est la moitié en
-              // retard (compteurs périmés), en pg-newer PG est la moitié
-              // fraîche (compteurs bons, c'est le fichier qui traîne — ou un
-              // skew d'horloge entre hôtes). L'attribution doit nommer la
-              // surface SERVIE, pas celle qui bouge.
-              mirrorDivergedDetail:
-                div.direction === 'file-newer'
-                  ? `fichier GDrive plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de la surface PG, périmée (#4187)`
-                  : `miroir PG plus frais de ${Math.round((div.gapMs ?? 0) / 60000)} min — les compteurs servis viennent de PG (surface fraîche) ; la moitié fichier est en retard (skew d'horloge entre hôtes possible) (#4187)`,
-            } : {}),
-          });
+        } else {
+          const dashboard = await readDashboardFromPg(key);
+          if (dashboard) {
+            vitals = {
+              key: dashboard.key,
+              type: dashboard.type,
+              lastModified: dashboard.lastModified,
+              lastModifiedBy: dashboard.lastModifiedBy,
+              messageCount: dashboard.intercom.messages.length,
+              sizes: buildSizes(dashboard),
+            };
+          }
+        }
+        if (vitals) {
+          const { summary, expectedLag } = await pgListSummary(vitals, mirrorOff);
+          if (expectedLag) expectedLagKeys++;
+          summaries.push(summary);
         }
       } catch {
         // Skip rows that fail to map — same tolerance as malformed files

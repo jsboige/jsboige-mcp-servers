@@ -52,7 +52,8 @@
       "context_window": 131072,
       "default_headers": {
         "x-claudish-lane": "nb-coder",
-        "X-Claudish-Machine": "<seat machine name>"
+        "X-Claudish-Machine": "<seat machine name>",
+        "X-Claudish-Workspace": "<seat workspace name>"
       },
       "description": "Claudish stable alias `nb-luna` via the seat sidecar — backend chosen by claudish (#1055 g3), invisible to this config; carries the nb-coder lane + seat attribution headers (g4)."
     },
@@ -69,7 +70,8 @@
       "context_window": 131072,
       "default_headers": {
         "x-claudish-lane": "nb-coder",
-        "X-Claudish-Machine": "<seat machine name>"
+        "X-Claudish-Machine": "<seat machine name>",
+        "X-Claudish-Workspace": "<seat workspace name>"
       },
       "description": "Claudish stable alias `nb-minimax` via the seat sidecar — backend chosen by claudish (#1055 g3), invisible to this config; carries the nb-coder lane + seat attribution headers (g4)."
     },
@@ -86,7 +88,8 @@
       "context_window": 131072,
       "default_headers": {
         "x-claudish-lane": "nb-coder",
-        "X-Claudish-Machine": "<seat machine name>"
+        "X-Claudish-Machine": "<seat machine name>",
+        "X-Claudish-Workspace": "<seat workspace name>"
       },
       "description": "Claudish stable alias `nb-haiku` via the seat sidecar — backend chosen by claudish (#1055 g3), invisible to this config; carries the nb-coder lane + seat attribution headers (g4). NOT PUBLISHED yet (see _comment)."
     }

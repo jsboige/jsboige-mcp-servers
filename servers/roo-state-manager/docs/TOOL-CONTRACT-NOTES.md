@@ -723,9 +723,11 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   reports the demoted score and `min_score` filters on it, so a demoted hit can fall
   under the threshold.
 - The candidate lot is a fixed size, whatever the page asked (#5820): the vector query
-  retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix`
-  (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the
-  one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493). Before,
+  retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix`
+  that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be
+  read for (not a git checkout, see the `directory_prefix` bullet below) or one holding
+  more than 5,000 files, still `limit × 10` up to the 500 cap when that is larger (the
+  #5825 prefix on an ancestor's collection is that same post-filter). Before,
   the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a
   target whose raw rank sat below the quoting tests, docs or copies never reached the
   re-ranking at all. The lot only feeds the re-ranking above — maluses, block-overlap
@@ -734,9 +736,48 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged`
   count the hits the walk examined — echoes past a full page are not looked at, so not
   counted.
+- `directory_prefix` goes INTO the Qdrant query (#5824): the workspace's own files under
+  the prefix (the checkout's git-visible listing plus its first-hand submodule
+  `mcps/internal`; each path spelled with both separators, because the payload stores the
+  writer's native form) become a keyword `filePath` filter, so the vector query ranks
+  that prefix's corpus and the lot is the normal one (150). Measured on the roo-extensions
+  collection: an unfiltered 300-candidate pool held 1 of the 599 `docs` files and returned
+  nothing; the filtered query returns documents passages. The response then reports
+  `applied: "query"`, `filter_files` (the files the filter carried) and
+  `candidates_filtered_out: 0`. Two warnings guard the filtered path: a prefix that holds
+  fewer files than `limit` and returns fewer hits than `limit` (thin match), and a
+  filtered query where no candidate reaches `min_score` (an empty page, not an absence of
+  match). A prefix that holds NO file of the workspace answers at once, without an
+  embedding or a vector query: `status: "success"`, `results: []`,
+  `search_skipped: "directory_prefix_no_files"`, `applied: "none"`, `closest_directories`
+  naming the closest existing folders (children of the deepest existing ancestor of the
+  prefix, nearest name first) and a `directory_prefix_warning` repeating them. When the
+  listing is unavailable or the prefix holds more than 5,000 files, the #5493 post-filtered
+  pool stays the path (`applied: "filePath"`).
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
+- Anchor and line fields of a RETURNED hit (#2609, #5875 pt 3): a source hit is rendered
+  as its enclosing block read from the CURRENT file — `start_line`/`end_line`/`lines`
+  are the block range, `match_lines` is where the matched chunk sits NOW. When the
+  stored anchor no longer verifies within ±5 lines (file drifted or shrank since
+  indexing) and the chunk relocates by content — a UNIQUE head match, corroborated by
+  a body line (multi-line chunk) or by full-line containment (single-line chunk) — the
+  hit is re-anchored there and carries `relocated: true` plus `stored_match_lines` (the
+  stale indexed position). `relocated` speaks about RETURNED hits only, and it is
+  absent when: the anchor verified in place or was refined inside the ±5 tolerance
+  (`match_lines` then carries the refined current line, no stored position is
+  reported); the hit was not block-expanded — fixture, archive, data/config or locale
+  file, non-source extension, non-numeric stored anchor, expansion switched off
+  (`CODEBASE_BLOCK_EXPANSION=0`), or the file unreadable/absent/too large — and keeps
+  its stored `start_line`/`end_line` as indexed (a fixture hit carries no line fields
+  at all, #3172); the stored anchor failed verification and could NOT be relocated
+  (content ambiguous, gone, or not self-corroborating) — the raw chunk is returned
+  with its stored lines, unflagged; or the candidate was relocated during the
+  pre-pass but was merged into a higher-ranked window, or fell below the page or
+  `min_score` — nothing is reported about it. The response's `stale_anchors_relocated`
+  counts the RETURNED hits that carry `relocated: true` (a subset of
+  `block_expansion_applied`), present only when above 0.
 - How `workspace` becomes a collection, in this order: its own path-hash ladder (every
   spelling), then the ladders of its GIT ANCESTORS (#5825 — the main worktree of a linked
   worktree, the superproject of a submodule, nearest first), then its own content-match,

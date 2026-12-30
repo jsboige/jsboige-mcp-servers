@@ -2011,7 +2011,7 @@ def csharp_sibling(src_nb: Path) -> Path | None:
 
 
 def build_view(nb_path: Path, max_chars: int = 120_000, cited=(),
-               lead_note: str | None = None) -> str:
+               lead_note: str | None = None, order: str | None = None) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
     view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
@@ -2034,6 +2034,8 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=(),
                 and i not in lead):
             lead.append(i)
     if lead:
+        if (order or revision_order()) == "notebook_first":
+            return _build_view_notebook_first(cells, max_chars, lead, lead_note)
         return _build_view_cited_first(cells, max_chars, lead, lead_note)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
@@ -2095,6 +2097,51 @@ def _build_view_cited_first(cells: list, max_chars: int, lead: list[int],
                     "n'invente pas son contenu.")
         parts.append("\n".join(rest))
     return head + "\n\n" + "\n\n".join(parts)
+
+
+def _build_view_notebook_first(cells: list, max_chars: int, lead: list[int],
+                               lead_note: str | None = None) -> str:
+    """build_view's `notebook_first` order: the notebook from cell 0 in its own order, then
+    the lead cells AGAIN — whole, never cut — then the note. The budget is the cited-first
+    one (the lead blocks are reserved before the notebook fills the rest), so the view never
+    grows past `max_chars` (the notes and the index aside); only the order differs, and with
+    it the head of the prompt, which then names nothing that changes from round to round."""
+    def block(i: int) -> str:
+        return f"=== cellule {i} | {cells[i].get('cell_type')} ===\n{_text(cells[i].get('source'))}"
+
+    where = lead_note or "citées au rond précédent"
+    listed = ", ".join(str(i) for i in lead)
+    used = sum(2 + len(block(i)) for i in lead)
+    parts: list[str] = []
+    shown: set[int] = set()
+    for i in range(len(cells)):
+        b = block(i)
+        if used + 2 + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += 2 + len(b)
+        shown.add(i)
+    hidden = [i for i in range(len(cells)) if i not in shown and i not in set(lead)]
+    out = [f"[Vue : {len(cells)} cellules au total ; affichage dans l'ordre du carnet.]"]
+    out.extend(parts)
+    if hidden:
+        rest = [f"ATTENTION — vue TRONQUÉE : {len(hidden)} cellule(s) non affichée(s) ; le "
+                "carnet CONTINUE au-delà de la dernière cellule montrée (ce n'est pas le pied "
+                "de carnet). Index du reste :"]
+        for j in hidden:
+            first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        out.append("\n".join(rest))
+    out.append(f"[Reprise EN ENTIER des cellules {where} ({listed}). Une cellule de la reprise "
+               "peut apparaître deux fois dans cette vue, à sa place dans le carnet et ici : "
+               "c'est la même cellule, même numéro d'en-tête.]")
+    out.extend(block(i) for i in lead)
+    out.append(f"[Ordre de lecture — le carnet est affiché dans l'ordre, depuis la cellule 0 ; "
+               f"les cellules {where} ({listed}) sont reprises EN FIN DE VUE et EN ENTIER.]")
+    return "\n\n".join(out)
 
 
 def series_context(repo: Path, rel: str, max_headers: int = 10) -> str:
@@ -6373,6 +6420,29 @@ async def repair_markdown_defects(sk, args, rec: dict, scratch: Path, src_cells:
 # closes that loop; --revise-from resumes it on an already-built, already-rejected grain.
 REVISION_OUT_CAP = 1_500
 REVISION_VIEW_CAP = 90_000
+# 30/12 (claudish, po-2025): the reviser's view — and the verifier's — led with the cited
+# cells, under a header that NAMES them. Two rounds of one notebook therefore shared almost
+# nothing a provider's prompt cache can reuse (claudish's measure on this seat: 27 000 of
+# ~270 000 characters under GLM, 45 700 of 258 000 under Sol). Replayed the same day on the
+# belt's own rounds -- 209 pairs of consecutive rounds, real notebook states and real cited
+# cells -- the prefix two views share went from 8.0 % of the view (median 0.1 %) to 29.5 %
+# (median 25.7 %): 181 pairs gain 3 244 047 characters, 28 lose 81 768 (the two rounds cite
+# the same cells and an early cell was rewritten: the cited-first lead was the stable part).
+# The order is now the seat's choice, read from the environment (a seat picks it up in its
+# launcher, the harness is not edited): "cited_first" (the default, the order measured on
+# CoursIA#28880) or "notebook_first" (the notebook from cell 0, the cited cells reprised
+# whole at the end — same guarantee, same budget, a head that does not change from round to
+# round).
+REVISION_ORDERS = ("cited_first", "notebook_first")
+
+
+def revision_order() -> str:
+    """The order the views take: "cited_first" (default) or "notebook_first". Read from
+    `NBCODER_REVISION_ORDER` so a seat chooses it without touching the harness; anything but
+    the two names is the default."""
+    raw = (os.environ.get("NBCODER_REVISION_ORDER") or "").strip().lower()
+    return raw if raw in REVISION_ORDERS else REVISION_ORDERS[0]
+
 # ms#2118, decision (a) of 19/12: the window is SHARED between a cell's outputs. Cut as one
 # text, a long first output (a JSON display of 1 466 canonical characters, a 6 800-character
 # log stream) filled the 1 500 characters and hid the decisive stream after it (measured on
@@ -6514,7 +6584,8 @@ def cited_cells(findings) -> list[int]:
 
 
 def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
-                  max_chars: int = REVISION_VIEW_CAP, cited=()) -> str:
+                  max_chars: int = REVISION_VIEW_CAP, cited=(),
+                  order: str | None = None) -> str:
     """The notebook as the REVISER must see it: every cell's source AND, for code cells, the
     execution count and the text really displayed. build_view shows sources only — enough to
     plan a build, not to answer a reviewer who judges displayed values. Cuts are declared.
@@ -6526,7 +6597,14 @@ def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
     199 554 characters, was cut at 90 000, showed 28 cells, the cut falling inside cell 27's
     source; the reviser answered « la source actuelle de cette cellule est tronquée dans le
     message », rewrote nothing, and the grain was released after a second content failure.
-    Without `cited` the output is exactly the old one."""
+    Without `cited` the output is exactly the old one.
+
+    `order` (30/12) — "cited_first" is the order above and the default; "notebook_first" keeps
+    the notebook from cell 0 in its own order and REPRISES the cited cells, whole, at the end
+    of the view. The guarantee is the same (a cited cell is never cut), the budget is the
+    same; only the order differs, and with it the head of the prompt, which then holds
+    nothing that names the round — two rounds of one notebook share their beginning, which is
+    what a provider's prompt cache reuses. None reads `NBCODER_REVISION_ORDER`."""
     blocks = [_revision_block(i, c, out_cap) for i, c in enumerate(_cells(nb_path))]
     first: list[int] = []
     for i in cited:
@@ -6535,6 +6613,8 @@ def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
             first.append(i)
     if not first:
         return _cut("\n\n".join(blocks), max_chars, "vue du carnet")
+    if (order or revision_order()) == "notebook_first":
+        return _revision_view_notebook_first(blocks, first, max_chars)
     head = [blocks[i] for i in first]
     rest_ids = [i for i in range(len(blocks)) if i not in set(first)]
     lead = "\n\n".join(head)
@@ -6557,6 +6637,43 @@ def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
     else:
         note += "]"
     return note + "\n\n" + "\n\n".join(head + [blocks[i] for i in shown_ids])
+
+
+def _revision_view_notebook_first(blocks: list[str], first: list[int], max_chars: int) -> str:
+    """`revision_view`'s `notebook_first` order: the notebook from cell 0 in its own order,
+    then the cited cells AGAIN — whole, never cut — then the note. The budget is the
+    cited-first one (the cited blocks are reserved before the notebook fills the rest), so the
+    view never grows past `max_chars` (the two notes aside); only the order differs, and with
+    it the head of the prompt: it starts at cell 0 and names nothing that changes from round
+    to round, so two rounds of one notebook share their beginning — what a provider's prompt
+    cache reuses (measured 30/12 on this seat by claudish: 27 000 of ~270 000 characters
+    shared under GLM, 45 700 of 258 000 under Sol, the cited-first order being the reason)."""
+    listed = ", ".join(str(i) for i in first)
+    used = sum(2 + len(blocks[i]) for i in first)     # the reprise at the end is reserved
+    parts: list[str] = []
+    shown: set[int] = set()
+    for i, b in enumerate(blocks):
+        if used + 2 + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += 2 + len(b)
+        shown.add(i)
+    hidden = [i for i in range(len(blocks)) if i not in shown and i not in set(first)]
+    out = list(parts)
+    out.append(f"[Reprise EN ENTIER des cellules citées par les constats ({listed}) : ce sont "
+               "leurs sources complètes qu'il faut renvoyer. Une cellule citée peut apparaître "
+               "deux fois dans cette vue, à sa place dans le carnet et ici : c'est la même "
+               "cellule, même numéro d'en-tête.]")
+    out.extend(blocks[i] for i in first)
+    note = (f"[Ordre de lecture — le carnet est affiché dans l'ordre, depuis la cellule 0 ; les "
+            f"cellules citées par les constats ({listed}) sont reprises EN FIN DE VUE et EN "
+            "ENTIER, jamais coupées.")
+    if hidden:
+        named = ", ".join(str(i) for i in hidden[:30]) + (", …" if len(hidden) > 30 else "")
+        note += (f" Budget de {max_chars} caractères épuisé : NON affichées ({len(hidden)}) — "
+                 f"{named}.")
+    out.append(note + "]")
+    return "\n\n".join(out)
 
 
 # 22/11 (w3w+w3x, 105 verify-reject findings read): the FIRST reject cause (25/105) was a
@@ -10076,11 +10193,19 @@ def usage_fields(env: dict) -> dict:
     call_agent (one per tool round), so `prompt_tokens` here is a cumulated cost, not the
     resident context of the last round: the largest round is <= this value. Recorded only
     when the envelope carries it; never zero-filled (a zero would read as a free call).
+
+    `prompt_tokens_max` and `cached_tokens` (30/12, claudish; the second half of ms#2127) are
+    copied the same way once the envelope carries them (ms#2561): the largest single prompt --
+    the resident context the sum hides -- and the part of the prompt the provider read from
+    its cache. Absent when the provider or the hub reports none: through the hub,
+    `cached_tokens` stays absent until claudish#2118 is deployed. A measured `cached_tokens`
+    of 0 is kept: it says that nothing was reread, which is the reading this lever needs.
     """
     usage = env.get("usage")
     if not isinstance(usage, dict):
         return {}
-    out = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens")
+    out = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens",
+                                      "prompt_tokens_max", "cached_tokens")
            if isinstance(usage.get(k), (int, float)) and not isinstance(usage.get(k), bool)}
     return {"usage": out} if out else {}
 
@@ -11438,6 +11563,18 @@ def operator_revision_pr_lines(entries) -> str:
     return "".join(out)
 
 
+def operator_notebook_pr_lines(entry) -> str:
+    """PR-body line for an APPLIED operator notebook (ms#2208): the whole notebook came
+    from the lane's operator instead of the coder, zero coder turn. Disclosed next to the
+    « Révision opérateur » lines; a run that did not record one emits nothing."""
+    if not isinstance(entry, dict) or not entry.get("sha256"):
+        return ""
+    return (f"- **Carnet opérateur** : carnet complet fourni par l'opérateur de la lane "
+            f"({entry.get('cells')} cellules dont {entry.get('code_cells')} de code, sha256 "
+            f"`{str(entry.get('sha256'))[:16]}`), exécuté par le harnais en noyau neuf puis "
+            "jugé par le vérificateur indépendant — aucun tour de codeur.\n")
+
+
 def conformance_pr_lines(conf: dict | None) -> list[str]:
     """The lines of a PR body about the conformance entry of a Rust port."""
     conf, lines = conf or {}, []
@@ -12076,8 +12213,10 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
            f"{', '.join(str(r.get('findings_in')) for r in rec['revisions'])}), chaque tour "
            f"réexécuté en noyau neuf et re-vérifié.\n" if rec.get("revisions") else "")
         + operator_revision_pr_lines(rec.get("operator_revisions"))
-        + f"- **Trace** : conversation producteur `{rec.get('conversation_id')}`, "
-        f"conversation vérificateur `{(rec.get('verify') or {}).get('conversation_id')}`, "
+        + operator_notebook_pr_lines(rec.get("operator_notebook"))
+        + ("- **Trace** : conversation producteur aucune, " if rec.get("operator_notebook")
+           else f"- **Trace** : conversation producteur `{rec.get('conversation_id')}`, ")
+        + f"conversation vérificateur `{(rec.get('verify') or {}).get('conversation_id')}`, "
         f"run record complet dans le out-dir du harnais.\n"
         + integration_pr_lines(entry.get("integration"))
         + ("\n- Jumeau source modifié **en markdown seul** sur `main` depuis la construction "
@@ -13459,6 +13598,27 @@ def source_view(src_nb: Path, view: Path) -> Path:
     view.write_text(json.dumps(front.without_front_matter(nb), ensure_ascii=False, indent=1)
                     + "\n", encoding="utf-8")
     return view
+
+
+def _without_front_matter(path: Path) -> Path:
+    """`path` rewritten without the Quarto front-matter cell, when it carries one.
+
+    The RUN path reads its source through `source_view`: the front-matter cell is not a
+    cell of the port. The ADMISSION path (ms#2208, `_operator_notebook_gap`) read the same
+    source RAW, from origin/main -- so a source that opens with that cell was measured
+    with one cell more than the run would count, and the two gates asked for structures
+    that cannot both hold (the operator's notebook had to carry N cells to be admitted
+    and N-1 to be accepted). Measured 29/12 on CoursIA: 56 of the 1612 `-Python.ipynb`
+    pages carry that cell, and the campaign puts it there series by series (22/12,
+    CoursIA#33150). One rule, one place: this helper applies the same count the run
+    applies, in place, on the temporary copy the admission reads."""
+    front = _load_front_matter_module()
+    nb = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not front.front_matter_count(nb):
+        return path
+    path.write_text(json.dumps(front.without_front_matter(nb), ensure_ascii=False, indent=1)
+                    + "\n", encoding="utf-8")
+    return path
 
 
 def source_origin(rec: dict, wt_path: Path, src_nb: Path) -> Path:
@@ -14981,6 +15141,34 @@ async def run(args, rec: dict) -> dict:
         else:
             rec["verdict"] = f"notebook-not-found:{target_nb}"
             return rec
+    op_nb = (Path(args.operator_notebook).resolve()
+             if getattr(args, "operator_notebook", None) else None)
+    if op_nb is not None:
+        # ms#2208: a whole notebook built by the lane operator replaces the coder. Admitted
+        # only when verify_structure_create answers ok against the source twin at the
+        # worktree's head; anything else is refused before any model turn. (_preflight
+        # asks the same question before the reservation when the driver runs through main.
+        # Both read the source through the same rule: the front-matter cell a Python
+        # notebook may open with is not a cell of the port -- `_without_front_matter`
+        # for the admission, `source_view` for the run.)
+        if not create_mode:
+            rec["verdict"] = "refused-operator-notebook-not-creation"
+            return rec
+        if not op_nb.is_file():
+            rec["verdict"] = f"refused-operator-notebook-missing:{op_nb}"
+            return rec
+        structure = verify_structure_create(src_nb, op_nb)
+        nb_obj = json.loads(op_nb.read_text(encoding="utf-8"))
+        nb_cells = nb_obj.get("cells") or []
+        rec["operator_notebook"] = {
+            "path": str(op_nb),
+            "sha256": hashlib.sha256(op_nb.read_bytes()).hexdigest(),
+            "cells": len(nb_cells),
+            "code_cells": sum(1 for c in nb_cells if c.get("cell_type") == "code")}
+        if not structure.get("ok"):
+            rec["operator_notebook"]["structure"] = structure
+            rec["verdict"] = "refused-operator-notebook-structure"
+            return rec
     kernel = series_kernel(wt_path, args.notebook)
     if create_mode:
         # The target is absent, so the path map can only describe its Python neighbours.
@@ -15023,6 +15211,18 @@ async def run(args, rec: dict) -> dict:
             rec["verdict"] = mismatch or ("create-no-canonical-meta:"
                                           f"{Path(args.notebook).parent.as_posix()}")
             return rec
+    if create_mode:
+        rec["create_metadata"] = {"kernelspec": (twin_meta.get("kernelspec") or {}).get("name"),
+                                  "language_version": (twin_meta.get("language_info") or {}).get("version")}
+        if op_nb is not None:
+            op_meta = nb_obj.get("metadata") or {}
+            actual = {"kernelspec": (op_meta.get("kernelspec") or {}).get("name"),
+                      "language_version": (op_meta.get("language_info") or {}).get("version")}
+            if actual != rec["create_metadata"]:
+                rec["operator_notebook"]["metadata_mismatch"] = {
+                    "expected": rec["create_metadata"], "actual": actual}
+                rec["verdict"] = "refused-operator-notebook-metadata"
+                return rec
     rec["kernel"] = kernel
     rec["src_nb"] = str(src_nb)
     # The kernel runs where the DELIVERABLE will live: a from-spec twin sits in the out
@@ -15074,65 +15274,74 @@ async def run(args, rec: dict) -> dict:
                 return rec
             # ---- stage 1 PLAN (correction) / CREATION PLAN (--source-nb)
             t1 = time.time()
-            if from_spec:
-                prompt = spec_creation_prompt(args.issue, issue_eff, args.notebook, kernel,
-                                              ctx, view, conventions)
-            elif create_mode:
-                prompt = creation_prompt(args.issue, issue_eff, args.notebook, args.source_nb,
-                                         kernel, ctx, view, conventions, cs_view,
-                                         modules=local_modules(origin_nb))
+            if op_nb is not None:
+                # ms#2208: the operator's notebook replaces the coder; no plan turn.
+                plan, conv, exec_idx = {}, None, []
+                rec["plan"] = {"operator_notebook": True, "plan": [], "execute_cells": []}
+                rec["stage1_s"] = 0.0
             else:
-                prompt = plan_prompt(args.issue, issue_eff, args.notebook, kernel,
-                                     ctx, view, conventions)
-            env = await sk_call_retry(sk, args, rec, "1-plan", prompt, None)
-            conv = env.get("conversation_id")
-            rec["conversation_id"] = conv      # the agentic trace the PR body must carry
-            plan, env = await parse_or_repair(sk, args, rec, "1-plan", env, conv)
-            rec["plan"] = plan
-            if not plan:
-                # raw tail persisted for offline diagnosis (17/11: the unparsed 16 268-char
-                # retry left only response_chars — no way to see WHERE parsing broke)
-                rec["stage1_raw_tail"] = (env.get("response") or "")[-3000:]
-            rec["stage1_s"] = round(time.time() - t1, 1)
-            if args.max_stage < 2:
-                rec["verdict"] = ("stage1-only" if plan
-                                  else defer_refusal(env)
-                                  or f"stage1-{call_failure(env) or 'unparsed'}")
-                return rec
-            if not plan:
-                # a mid-flight gate refusal defers (scheduler retries with backoff),
-                # everything else that killed the plan call stays terminal — 18/11
-                # wave-1c #27103 burned terminally on exactly this distinction. A provider
-                # 429 defers for the same reason (23/11), and so does a cut transport (26/11).
-                rec["verdict"] = (defer_refusal(env)
-                                  or f"stage1-{call_failure(env) or 'unparsed'}")
-                return rec
-            exec_idx = plan.get("execute_cells") or []
-            if midrun_claim_abort(args, rec, "plan"):
-                return rec
+                if from_spec:
+                    prompt = spec_creation_prompt(args.issue, issue_eff, args.notebook, kernel,
+                                                  ctx, view, conventions)
+                elif create_mode:
+                    prompt = creation_prompt(args.issue, issue_eff, args.notebook, args.source_nb,
+                                             kernel, ctx, view, conventions, cs_view,
+                                             modules=local_modules(origin_nb))
+                else:
+                    prompt = plan_prompt(args.issue, issue_eff, args.notebook, kernel,
+                                         ctx, view, conventions)
+                env = await sk_call_retry(sk, args, rec, "1-plan", prompt, None)
+                conv = env.get("conversation_id")
+                rec["conversation_id"] = conv      # the agentic trace the PR body must carry
+                plan, env = await parse_or_repair(sk, args, rec, "1-plan", env, conv)
+                rec["plan"] = plan
+                if not plan:
+                    # raw tail persisted for offline diagnosis (17/11: the unparsed 16 268-char
+                    # retry left only response_chars — no way to see WHERE parsing broke)
+                    rec["stage1_raw_tail"] = (env.get("response") or "")[-3000:]
+                rec["stage1_s"] = round(time.time() - t1, 1)
+                if args.max_stage < 2:
+                    rec["verdict"] = ("stage1-only" if plan
+                                      else defer_refusal(env)
+                                      or f"stage1-{call_failure(env) or 'unparsed'}")
+                    return rec
+                if not plan:
+                    # a mid-flight gate refusal defers (scheduler retries with backoff),
+                    # everything else that killed the plan call stays terminal — 18/11
+                    # wave-1c #27103 burned terminally on exactly this distinction. A provider
+                    # 429 defers for the same reason (23/11), and so does a cut transport (26/11).
+                    rec["verdict"] = (defer_refusal(env)
+                                      or f"stage1-{call_failure(env) or 'unparsed'}")
+                    return rec
+                exec_idx = plan.get("execute_cells") or []
+                if midrun_claim_abort(args, rec, "plan"):
+                    return rec
 
             # ---- stage 2 BUILD (correction: copy of the target) / CREATION (skeleton + all cells)
             t2 = time.time()
             scratch = Path(scratch_nb)
             if scratch.exists():
                 scratch.unlink()
-            if create_mode:
+            if op_nb is not None:
+                # ms#2208: the operator's notebook IS the build -- copied as is, no coder
+                # turn; the harness still re-proves its structure before executing it.
+                shutil.copy2(op_nb, scratch)
+            elif create_mode:
                 meta = twin_meta
-                rec["create_metadata"] = {"kernelspec": (twin_meta.get("kernelspec") or {}).get("name"),
-                                          "language_version":
-                                              (meta.get("language_info") or {}).get("version")}
                 skeleton = {"cells": [], "metadata": meta,
                             "nbformat": 4, "nbformat_minor": 5}
                 scratch.write_text(json.dumps(skeleton, ensure_ascii=False, indent=1) + "\n",
                                    encoding="utf-8")
             else:
                 shutil.copy2(src_nb, scratch)     # outputs preserved: nothing to re-create
-            sha_before = _sha(scratch)
+            sha_before = None if op_nb is not None else _sha(scratch)
             src_cells = _cells(src_nb)
             cs_cells = _cells(cs_nb) if cs_nb else None
-            rec["write_mode"] = args.write_mode
+            rec["write_mode"] = "operator" if op_nb is not None else args.write_mode
             env2: dict = {}                # correction branch fills it; creation never reads it
-            if create_mode:
+            if op_nb is not None:
+                rec["build_model_answer"] = {"parsed": None, "operator_notebook": True}
+            elif create_mode:
                 # from-spec: no prose pin — the [SPEC] cells describe, they are not
                 # authoritative text (a twin's prose pin would copy the placeholders).
                 built = await create_segments(sk, args, rec, conv, plan.get("cells") or [],
@@ -15173,7 +15382,8 @@ async def run(args, rec: dict) -> dict:
                 arm_github_wait(rec)
             rec["built_notebook"] = {"path": scratch_nb, "exists": exists,
                                      "bytes": scratch.stat().st_size if exists else 0,
-                                     "changed": exists and _sha(scratch) != sha_before}
+                                     "changed": exists and (sha_before is None
+                                                            or _sha(scratch) != sha_before)}
             # A dead stage-2 call leaves the copy untouched: 'build-no-change' would then blame
             # the model for an edit it was never asked to make (same lie as stage 1, F5).
             if not exists:
@@ -15226,7 +15436,8 @@ async def run(args, rec: dict) -> dict:
                         rec["execution"] = (await execute_cells(pm, scratch, kid, exec_targets)
                                             if exec_targets else [])
                         # ---- repair loop on REAL kernel errors (repair_kernel_errors)
-                        if exec_targets and rec.get("execution") and args.repair_rounds > 0:
+                        if (exec_targets and rec.get("execution") and args.repair_rounds > 0
+                                and op_nb is None):
                             kid, conv = await repair_kernel_errors(
                                 sk, pm, args, rec, scratch,
                                 args.kernel_override or kernel["kernel_name"], exec_dir,
@@ -15234,9 +15445,11 @@ async def run(args, rec: dict) -> dict:
                         # ---- markdown prose repair (repair_markdown_defects): foreign-script
                         # corruption (creation) and coordination references (both modes) are
                         # REPAIRABLE in-session; the stage-3 gates stay the judges.
-                        conv = await repair_markdown_defects(sk, args, rec, scratch, src_cells,
-                                                             conv, conventions, create_mode,
-                                                             from_spec)
+                        # An operator notebook is taken as supplied: zero coder turn.
+                        if op_nb is None:
+                            conv = await repair_markdown_defects(sk, args, rec, scratch,
+                                                                 src_cells, conv, conventions,
+                                                                 create_mode, from_spec)
                     # kernel hygiene: an hourly cadence must not leak one kernel per run
                     if rec.get("kernel_id"):
                         rec["kernel_stop"] = await pm_call(
@@ -15597,6 +15810,129 @@ def _launch_target_gap(args) -> dict | None:
     return None
 
 
+def _operator_canonical_meta_at(repo: Path, rev: str, args) -> dict:
+    """Resolve the same creation metadata as run(), from the immutable admission tree."""
+    listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-rz", "--name-only", rev],
+                             capture_output=True, timeout=60, check=True).stdout
+    paths = sorted(p.decode("utf-8") for p in listing.split(b"\0") if p.endswith(b".ipynb"))
+    target = str(args.notebook).replace("\\", "/")
+    parent = Path(target).parent.as_posix()
+    name = Path(target).name
+    stem = Path(target).stem
+    tag = stem.rsplit("-", 1)[1] if "-" in stem else ""
+
+    def read_meta(path):
+        p = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{path}"],
+                           capture_output=True, timeout=60, check=True)
+        try:
+            meta = json.loads(p.stdout).get("metadata") or {}
+            return {k: meta[k] for k in ("kernelspec", "language_info") if k in meta}
+        except (ValueError, AttributeError, TypeError):
+            return {}
+
+    meta_rel = getattr(args, "meta_from", None)
+    meta = read_meta(str(meta_rel).replace("\\", "/")) if meta_rel else {}
+    same_dir = [p for p in paths if Path(p).parent.as_posix() == parent and Path(p).name != name]
+    tagged = [p for p in same_dir if tag and Path(p).name.endswith(f"-{tag}.ipynb")]
+    if not meta:
+        for p in tagged:
+            meta = read_meta(p)
+            if meta:
+                break
+    need = getattr(args, "kernel_override", None) or tag_kernel(target)
+    if need and (meta.get("kernelspec") or {}).get("name") != need:
+        pools = [tagged, same_dir, [p for p in paths if p.startswith("MyIA.AI.Notebooks/")
+                                   and tag and p.endswith(f"-{tag}.ipynb")]]
+        seen = set()
+        for pool in pools:
+            for p in pool:
+                if p in seen or Path(p).name == name:
+                    continue
+                seen.add(p)
+                candidate = read_meta(p)
+                if (candidate.get("kernelspec") or {}).get("name") == need:
+                    return candidate
+    return meta
+
+
+def _operator_notebook_gap(args) -> dict | None:
+    """Admit --operator-notebook against the source twin BEFORE any reservation, claim or token.
+
+    ms#2208: a whole notebook built by the lane operator replaces the coder, and is admitted
+    only when the creation's own structure predicate (`verify_structure_create`: same cell
+    count, same type signature, no empty code cell, no stale output) answers ok against the
+    source twin at origin/main -- the ref `prepare_worktree` cuts the worktree from. Read
+    before the reservation: an unadmitted notebook must never lock the grain or reach the
+    engine. No ok answer (missing or unreadable notebook, unreadable twin, git failure), no
+    admission.
+    The twin is read through `_without_front_matter`: the run counts the source without
+    the Quarto front-matter cell, so the admission must count it the same way (29/12).
+    """
+    rel = getattr(args, "operator_notebook", None)
+    if not rel or args.revise_from or args.verify_from:
+        return None
+    norm = str(rel).replace("\\", "/")
+    op = Path(rel)
+    if not op.is_file():
+        return {"reason": "operator-notebook-missing", "operator_notebook": norm}
+    repo = Path(args.repo)
+    twin_rel = str(args.source_nb).replace("\\", "/") if args.source_nb else ""
+    try:
+        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace",
+                                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=120)
+        if fetched.returncode != 0:
+            return {"reason": "origin-main-unreadable", "operator_notebook": norm,
+                    "error": (fetched.stderr or "")[:200]}
+        rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                              "origin/main^{commit}"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=60).stdout.strip()
+        if not rev:
+            return {"reason": "origin-main-unreadable", "operator_notebook": norm}
+        if not twin_rel:
+            return {"reason": "source-twin-absent", "operator_notebook": norm,
+                    "origin_main": rev[:10]}
+        twin = subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{twin_rel}"],
+                              capture_output=True, timeout=60)
+        if twin.returncode != 0:
+            return {"reason": "source-twin-unreadable", "operator_notebook": norm,
+                    "source_nb": twin_rel, "origin_main": rev[:10]}
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".ipynb", delete=False) as fh:
+                fh.write(twin.stdout)
+                tmp = Path(fh.name)
+            structure = verify_structure_create(_without_front_matter(tmp), op)
+        except Exception as e:
+            return {"reason": "operator-notebook-unreadable", "operator_notebook": norm,
+                    "error": f"{type(e).__name__}: {e}"[:200], "origin_main": rev[:10]}
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        if not structure.get("ok"):
+            return {"reason": "structure-mismatch", "operator_notebook": norm,
+                    "source_nb": twin_rel, "origin_main": rev[:10], "structure": structure}
+        canonical = _operator_canonical_meta_at(repo, rev, args)
+        built = json.loads(op.read_text(encoding="utf-8")).get("metadata") or {}
+        expected = {"kernelspec": (canonical.get("kernelspec") or {}).get("name"),
+                    "language_version": (canonical.get("language_info") or {}).get("version")}
+        actual = {"kernelspec": (built.get("kernelspec") or {}).get("name"),
+                  "language_version": (built.get("language_info") or {}).get("version")}
+        need = getattr(args, "kernel_override", None) or tag_kernel(args.notebook)
+        if not expected["kernelspec"] or (need and expected["kernelspec"] != need) or actual != expected:
+            return {"reason": "metadata-mismatch", "operator_notebook": norm,
+                    "origin_main": rev[:10], "expected": expected, "actual": actual,
+                    "required_kernel": need}
+        return None
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"reason": "origin-main-unreadable", "operator_notebook": norm,
+                "error": f"{type(e).__name__}: {e}"[:200]}
+
+
 def _preflight(ap, args) -> None:
     """Refuse before any spend when a wired path cannot exist (F3, vllm#441).
 
@@ -15640,8 +15976,9 @@ def _preflight(ap, args) -> None:
     drift = None if missing else _server_drift()
     credential = [] if (missing or drift) else _seat_credential_gaps(args)
     target_gap = None if (missing or drift or credential) else _launch_target_gap(args)
-    unknown = [] if (missing or drift or credential or target_gap) else _unknown_agents(args)
-    if not missing and not drift and not credential and not target_gap and not unknown:
+    op_gap = None if (missing or drift or credential or target_gap) else _operator_notebook_gap(args)
+    unknown = [] if (missing or drift or credential or target_gap or op_gap) else _unknown_agents(args)
+    if not missing and not drift and not credential and not target_gap and not op_gap and not unknown:
         return
     if missing:
         verdict = "refused-wiring-unresolved"
@@ -15683,6 +16020,24 @@ def _preflight(ap, args) -> None:
                       "names no twin — a creation grain passes --source-nb <repo-relative twin> "
                       "(or --from-spec with --meta-from); a correction names a notebook that "
                       "exists on origin/main")
+    elif op_gap:
+        verdict = "refused-operator-notebook-structure"
+        gap = op_gap
+        st = gap.get("structure") or {}
+        reason = gap.get("reason")
+        if reason == "structure-mismatch":
+            detail = (f"--operator-notebook {gap.get('operator_notebook')} is not an aligned "
+                      f"twin of {gap.get('source_nb')} at origin/main ({gap.get('origin_main')}): "
+                      f"verify_structure_create ok=false (cells {st.get('built_cells')}/"
+                      f"{st.get('src_cells')}, type_signature_ok {st.get('type_signature_ok')}, "
+                      f"empty_code_cells {st.get('empty_code_cells')}, stale_outputs "
+                      f"{st.get('stale_outputs')}) — refused before any reservation, claim or "
+                      "token")
+        else:
+            detail = (f"--operator-notebook {gap.get('operator_notebook')} cannot be admitted "
+                      f"({reason}{': ' + str(gap.get('error')) if gap.get('error') else ''}) — "
+                      "it is admitted only if verify_structure_create answers ok against the "
+                      "source twin at origin/main")
     else:
         verdict = "refused-agent-unknown"
         detail = ("an agent this launch names is not one the seat's config defines — name an "
@@ -15697,6 +16052,8 @@ def _preflight(ap, args) -> None:
         fields["credential_missing"] = credential
     if target_gap:
         fields["target_gap"] = target_gap
+    if op_gap:
+        fields["operator_notebook_gap"] = op_gap
     if unknown:
 
         fields["agent_unknown"] = unknown
@@ -15832,7 +16189,8 @@ def default_revise_rounds(args) -> int:
     (`--revise-rounds N`). Every other run keeps the historical default of 2."""
     if getattr(args, "revise_rounds", None) is not None:
         return int(args.revise_rounds)
-    return 0 if getattr(args, "operator_cells", None) else REVISE_ROUNDS_DEFAULT
+    return 0 if (getattr(args, "operator_cells", None)
+                 or getattr(args, "operator_notebook", None)) else REVISE_ROUNDS_DEFAULT
 
 
 def revise_rounds_of(args) -> int:
@@ -16024,6 +16382,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "verifies it independently; a reject takes the normal review "
                          "rounds. Traced in the run record and disclosed in the PR body. "
                          "(--intention never reaches a prompt: it is claim text only)")
+    ap.add_argument("--operator-notebook", default=None,
+                    help="creation-mode run only (--source-nb, not a resume): path to a "
+                         "notebook built by the lane operator instead of the coder. Admitted "
+                         "only if verify_structure_create answers ok against the source twin "
+                         "at origin/main; the harness then executes it in a fresh kernel, "
+                         "gates it, verifies it independently and delivers it as any build "
+                         "(zero coder turn)")
     ap.add_argument("--verify-from", default=None,
                     help="recover a grain whose VERIFIER CRASHED (trace verdict "
                          "verify-error, e.g. the GitHub REST bucket ran out mid-run), or an "
@@ -16093,6 +16458,17 @@ def main() -> int:
     if args.operator_cells and not args.revise_from:
         ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
                  "--verify-from recovery has no prior judgment for the operator to answer")
+    if args.operator_notebook and (args.revise_from or args.verify_from):
+        ap.error("--operator-notebook is a fresh creation run only: a resume re-runs the "
+                 "trace's build (use --operator-cells to correct it)")
+    if args.operator_notebook and not args.source_nb:
+        ap.error("--operator-notebook requires --source-nb <twin>: the notebook is admitted "
+                 "against the source twin (verify_structure_create)")
+    if args.operator_notebook and args.spec_mode == "run":
+        ap.error("--operator-notebook and --spec-mode run are exclusive: the operator's "
+                 "notebook replaces the coder, no spec or coder turn is paid")
+    if args.operator_notebook and args.max_stage < 2:
+        ap.error("--operator-notebook requires --max-stage >= 2")
     if args.revise_from and args.max_stage < 4:
         ap.error("--revise-from needs --max-stage >= 4 (the review loop re-verifies)")
     if args.revise_from and args.verify_from:
@@ -16204,7 +16580,8 @@ def main() -> int:
                                "calls": len(rec.get("calls") or []),
                                "revisions": len(rec.get("revisions") or []),
                                "revised_from": bool(args.revise_from or args.verify_from),
-                               "operator_cells": bool(getattr(args, "operator_cells", None))},
+                               "operator_cells": bool(getattr(args, "operator_cells", None)),
+                               "operator_notebook": bool(getattr(args, "operator_notebook", None))},
                               ensure_ascii=False) + "\n")
     print(json.dumps({k: rec.get(k) for k in
                       ("issue", "verdict", "stage0_s", "stage1_s", "stage2_s", "stage4_s",

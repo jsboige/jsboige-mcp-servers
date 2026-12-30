@@ -22,6 +22,30 @@ $VenvDir = "$SkAgentDir\venv"
 $ConfigFile = "$SkAgentDir\sk_agent_config.json"
 $WrapperFile = "$SkAgentDir\sk_agent.ps1"
 
+# Résolution de l'interpréteur — la MÊME règle que run-sk-agent.ps1
+# (venv > conda > PATH). Le déploiement doit corriger l'environnement qui sert
+# réellement le serveur, pas un autre (#5689).
+function Resolve-SkAgentPython {
+    param([string]$SkAgentDir)
+
+    $VenvPython = Join-Path $SkAgentDir "venv\Scripts\python.exe"
+    if (Test-Path $VenvPython) {
+        return @{ Path = $VenvPython; IsVenv = $true }
+    }
+    $CondaPython = Join-Path $env:USERPROFILE "miniconda3\python.exe"
+    if (Test-Path $CondaPython) {
+        return @{ Path = $CondaPython; IsVenv = $false }
+    }
+    $SystemPython = Get-Command python -ErrorAction SilentlyContinue
+    if ($SystemPython) {
+        $SystemPath = $SystemPython.Path
+        if (-not $SystemPath) { $SystemPath = $SystemPython.Source }
+        if ($SystemPath) { return @{ Path = $SystemPath; IsVenv = $false } }
+        return @{ Path = "python"; IsVenv = $false }
+    }
+    return $null
+}
+
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host " sk-agent Deployment - $MachineId" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
@@ -51,28 +75,33 @@ if (-not $SkipVenv) {
     Write-Host "[2/5] Skipping venv creation (-SkipVenv)" -ForegroundColor Gray
 }
 
-# 3. Installer les dépendances
-Write-Host "[3/5] Installing dependencies..." -ForegroundColor Yellow
-$pip = "$VenvDir\Scripts\pip.exe"
-
-# Vérifier si semantic-kernel est installé. PS 5.1 : un redirect 2>$null sur un
-# exe natif qui écrit sur stderr (pip show -> "WARNING: Package(s) not found")
-# lève une NativeCommandError TERMINANTE sous $ErrorActionPreference='Stop'
-# (#3411, mesuré po-2028) — on baisse l'EAP le temps de l'appel et on décide
-# sur $LASTEXITCODE, pas sur la forme de la sortie.
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$skCheck = & $pip show semantic-kernel 2>$null
-$skInstalled = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevEap
-if ($skInstalled) {
-    $skVersion = ($skCheck | Where-Object { $_ -match '^Version:\s*(.+)' } | ForEach-Object { $Matches[1] } | Select-Object -First 1)
-    Write-Host "  ✓ semantic-kernel already installed: $skVersion" -ForegroundColor Green
-} else {
-    Write-Host "  Installing semantic-kernel..." -ForegroundColor Cyan
-    & $pip install "semantic-kernel[mcp]>=1.39" "mcp>=1.26,<2" "openai>=1.109" "Pillow>=10.0" "httpx>=0.27" "qdrant-client"
-    Write-Host "  ✓ Dependencies installed" -ForegroundColor Green
+# 3. Installer les dépendances — requirements.txt EST la liste (#5689)
+#
+# Avant : six paquets écrits à la main, installés seulement si `semantic-kernel`
+# était absent. Le fichier en déclare dix : un siège qui déployait aujourd'hui
+# en manquait quatre (uvicorn, PyMuPDF, python-docx, pydantic), sans que rien
+# ne le dise. La liste est donc lue DANS le fichier, à chaque passage.
+Write-Host "[3/6] Installing dependencies from requirements.txt..." -ForegroundColor Yellow
+$RequirementsFile = "$SkAgentDir\requirements.txt"
+if (-not (Test-Path $RequirementsFile)) {
+    throw "requirements.txt absent: $RequirementsFile"
 }
+
+$Python = Resolve-SkAgentPython -SkAgentDir $SkAgentDir
+if ($null -eq $Python) {
+    throw "no python found (venv, miniconda3, PATH)"
+}
+$PythonLabel = if ($Python.IsVenv) { " (venv)" } else { " (outside a venv: --user)" }
+Write-Host "  Interpreter: $($Python.Path)$PythonLabel" -ForegroundColor Gray
+
+$InstallArgs = @("-m", "pip", "install")
+if (-not $Python.IsVenv) { $InstallArgs += "--user" }
+$InstallArgs += @("-r", $RequirementsFile)
+& $Python.Path @InstallArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "pip install -r requirements.txt failed (exit $LASTEXITCODE)"
+}
+Write-Host "  ✓ Dependencies installed from requirements.txt" -ForegroundColor Green
 
 # 3b. Venv dédié markitdown (#3411) — markitdown-mcp exige mcp>=2.1.1 ; le venv
 # principal reste sous mcp<2 (sk_agent.py utilise l'API mcp 1.x,
@@ -91,9 +120,29 @@ if (-not $SkipVenv) {
     Write-Host "  ✓ venv-markitdown ready (markitdown MCP)" -ForegroundColor Green
 }
 
-# 4. Créer la config si nécessaire
+# 4. Vérifier l'état réel — dependencies_unmet (#5689)
+#
+# Le même code que diagnostics() : la liste est relue dans l'environnement qui
+# vient d'être installé, et le déploiement échoue si une bibliothèque déclarée
+# manque. Un état INCONNU (fichier illisible) échoue aussi : inconnu n'est pas
+# « rien ne manque ».
+Write-Host "[4/6] Checking dependencies_unmet..." -ForegroundColor Yellow
+& $Python.Path "$SkAgentDir\sk_agent_dependencies.py" --requirements "$RequirementsFile"
+$DependencyExit = $LASTEXITCODE
+if ($DependencyExit -eq 1) {
+    throw "dependencies_unmet is not empty: this environment does not satisfy requirements.txt (the unmet lines are above)"
+}
+if ($DependencyExit -eq 2) {
+    throw "the dependency state is unknown (requirements.txt unreadable or unparsable): the deploy cannot be declared green"
+}
+if ($DependencyExit -ne 0) {
+    throw "the dependency check failed (exit $DependencyExit)"
+}
+Write-Host "  ✓ Every declared library is installed and satisfies its version" -ForegroundColor Green
+
+# 5. Créer la config si nécessaire
 if (-not $SkipConfig) {
-    Write-Host "[4/5] Setting up configuration..." -ForegroundColor Yellow
+    Write-Host "[5/6] Setting up configuration..." -ForegroundColor Yellow
 
     # ms#1519: source de vérité unique — servir le template TRACKÉ quand il est présent.
     # Avant : hash inline figé à l'ère glm-4.6v, un siège neuf démarrait avec des modèles
@@ -152,11 +201,11 @@ if (-not $SkipConfig) {
         Write-Host "  ⚠ Config created (inline fallback) - PLEASE EDIT API KEYS: $ConfigFile" -ForegroundColor Yellow
     }
 } else {
-    Write-Host "[4/5] Skipping config creation (-SkipConfig)" -ForegroundColor Gray
+    Write-Host "[5/6] Skipping config creation (-SkipConfig)" -ForegroundColor Gray
 }
 
 # 5. Créer le wrapper PowerShell si nécessaire
-Write-Host "[5/5] Setting up PowerShell wrapper..." -ForegroundColor Yellow
+Write-Host "[6/6] Setting up PowerShell wrapper..." -ForegroundColor Yellow
 
 $WrapperContent = @'
 # sk_agent.ps1 - Wrapper PowerShell pour sk-agent

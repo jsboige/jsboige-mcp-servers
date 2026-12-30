@@ -586,6 +586,9 @@ ADMISSION_FAILURE_PREFIXES = (
     # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
     # spec's, never the engine's, so it judges nothing about the capacity either.
     "refused-revise-spec-without-tolerances",
+    # ms#2208: a --operator-notebook not admitted by verify_structure_create is refused
+    # before any reservation, claim or token. It asks the engine nothing.
+    "refused-operator-notebook",
     # 29/12 (CoursIA#35257): a tolerance row of the spec that no port can satisfy, read on the
     # Python twin before any model call. Same remedy as above: the spec's.
     "refused-spec-stale-tolerance-row",

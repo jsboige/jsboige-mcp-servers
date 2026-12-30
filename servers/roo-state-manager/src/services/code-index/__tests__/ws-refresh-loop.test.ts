@@ -260,6 +260,7 @@ function syntheticReport(overrides: Partial<WsIndexWriterReport> = {}): WsIndexW
 		points_deleted: 2,
 		points_written: 3,
 		chunks_embedded: 3,
+		chunks_reused: 0,
 		batches: 1,
 		batches_failed: 0,
 		truncated: false,
@@ -346,6 +347,35 @@ describe('checkWsRefreshOnce — bookkeeping', () => {
 		expect(result.state.indexed_head).toBeNull();
 		expect(result.state.last_run?.status).toBe('partial');
 		expect(result.state.last_error).toMatch(/doc\.md/);
+	});
+
+	// #5671 — the writer report already counts the blocks it reused; the state
+	// file did not carry them, so a caller reading the state could not tell
+	// what was left alone from what was written.
+	test('#5671: the state file carries the blocks the writer reused', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const deps: WsRefreshCheckDeps = {
+			...fx.deps,
+			runWriter: async () => syntheticReport({ points_written: 3, chunks_reused: 42 }),
+		};
+		const result = await checkWsRefreshOnce(deps);
+		expect(result.reason).toBe('refreshed');
+		expect(result.state.last_run?.chunks_reused).toBe(42);
+		// On disk: the state file the next host resumes from.
+		const persisted = readWsRefreshState(fx.statePath);
+		expect(persisted?.last_run?.chunks_reused).toBe(42);
+	});
+
+	test('#5671: a writer that reports no reuse leaves a zero, not an absence', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const withoutReuse = syntheticReport() as Partial<WsIndexWriterReport>;
+		delete withoutReuse.chunks_reused;
+		const deps: WsRefreshCheckDeps = {
+			...fx.deps,
+			runWriter: async () => withoutReuse as WsIndexWriterReport,
+		};
+		const result = await checkWsRefreshOnce(deps);
+		expect(result.state.last_run?.chunks_reused).toBe(0);
 	});
 
 	// #5655: the writer says 'success' when every block it PLANNED landed, even

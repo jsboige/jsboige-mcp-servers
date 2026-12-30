@@ -1038,7 +1038,7 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         const section = unwrapped(notesOf('codebase-search'));
         expect(section).toContain('a real `file:line` pointing at the source, not a data/config copy.');
         expect(section).toContain('data/config files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95; the pattern also covers the Python test names `test_*.py` and `*_test.py`).');
-        expect(section).toContain("The candidate lot is a fixed size, whatever the page asked (#5820): the vector query retrieves 150 candidates for every call, 300 when the call carries a `directory_prefix` (still `limit × 10` up to the 500 cap when that is larger — a prefix, the caller's or the one #5825 puts on an ancestor's collection, is a post-filter on the lot, #5493).");
+        expect(section).toContain("The candidate lot is a fixed size, whatever the page asked (#5820): the vector query retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix` that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be read for (not a git checkout, see the `directory_prefix` bullet below) or one holding more than 5,000 files, still `limit × 10` up to the 500 cap when that is larger (the #5825 prefix on an ancestor's collection is that same post-filter).");
         expect(section).toContain('Before, the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a target whose raw rank sat below the quoting tests, docs or copies never reached the re-ranking at all.');
         expect(section).toContain('`score` reports the demoted score and `min_score` filters on it, so a demoted hit can fall under the threshold.');
         expect(section).toContain('A fixture hit carries no line fields: its stored lines point at the JSON container, not at the embedded code, so the tool omits them rather than render numbers that lead nowhere (#3172).');
@@ -1048,6 +1048,14 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         const section = unwrapped(notesOf('codebase-search'));
         expect(section).toContain('Archived documents take the archive malus, ×0.7, wherever they sit — a path segment `archive` or `_archive` (since #5820 PR 2; was `docs/archive/` alone; segment-exact, so `archives/` and `archive-configuration/` are not in the class).');
         expect(section).toContain('the page is the one a walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged` count the hits the walk examined — echoes past a full page are not looked at, so not counted.');
+    });
+
+    it('codebase_search notes carry the directory_prefix query-filter contract (#5824)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('`directory_prefix` goes INTO the Qdrant query (#5824): the workspace\'s own files under the prefix (the checkout\'s git-visible listing plus its first-hand submodule `mcps/internal`; each path spelled with both separators, because the payload stores the writer\'s native form) become a keyword `filePath` filter, so the vector query ranks that prefix\'s corpus and the lot is the normal one (150).');
+        expect(section).toContain('The response then reports `applied: "query"`, `filter_files` (the files the filter carried) and `candidates_filtered_out: 0`.');
+        expect(section).toContain('A prefix that holds NO file of the workspace answers at once, without an embedding or a vector query: `status: "success"`, `results: []`, `search_skipped: "directory_prefix_no_files"`, `applied: "none"`, `closest_directories` naming the closest existing folders (children of the deepest existing ancestor of the prefix, nearest name first) and a `directory_prefix_warning` repeating them.');
+        expect(section).toContain('When the listing is unavailable or the prefix holds more than 5,000 files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).');
     });
 
     it('roosync_compare_config notes keep the per-level severity mapping of the baseline comparison', () => {
@@ -1114,6 +1122,22 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         expect(section).toContain('with no readable `.env` — the nominal state under `mcp-wrapper.cjs`, where the host serves the keys — nothing is reloaded,');
         expect(section).toContain('`hostOnlyCount` says how many reloadable keys the process holds from the host: their rotation is invisible to `reload` and needs a process re-spawn.');
         expect(section).toContain('a key the host set at startup outranks `.env` on reload too: it is left untouched and named in `hostOwnedKeys`.');
+    });
+
+    // #5875 (pt 3) — the relocated-anchor contract: what `relocated` promises and when it
+    // is absent. It lives in the notes the served description points to (the wire
+    // description is capped at 400 chars by #5341 lot 4); the behavior itself is pinned
+    // by search-codebase.tool.test.ts (relocated hit → flag + stored_match_lines;
+    // within-tolerance refinement and ambiguous relocation → no flag).
+    it('codebase_search notes carry the relocated-anchor contract and its absence cases (#5875 pt 3)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('the hit is re-anchored there and carries `relocated: true` plus `stored_match_lines` (the stale indexed position).');
+        expect(section).toContain('`relocated` speaks about RETURNED hits only, and it is absent when:');
+        expect(section).toContain('the anchor verified in place or was refined inside the ±5 tolerance (`match_lines` then carries the refined current line, no stored position is reported);');
+        expect(section).toContain('the hit was not block-expanded — fixture, archive, data/config or locale file, non-source extension, non-numeric stored anchor, expansion switched off (`CODEBASE_BLOCK_EXPANSION=0`), or the file unreadable/absent/too large — and keeps its stored `start_line`/`end_line` as indexed (a fixture hit carries no line fields at all, #3172);');
+        expect(section).toContain('the stored anchor failed verification and could NOT be relocated (content ambiguous, gone, or not self-corroborating) — the raw chunk is returned with its stored lines, unflagged;');
+        expect(section).toContain('the candidate was relocated during the pre-pass but was merged into a higher-ranked window, or fell below the page or `min_score` — nothing is reported about it.');
+        expect(section).toContain('The response\'s `stale_anchors_relocated` counts the RETURNED hits that carry `relocated: true` (a subset of `block_expansion_applied`), present only when above 0.');
     });
 });
 

@@ -543,3 +543,103 @@ describe('#4872 — the tighter pass and the non-converged candidates (decisions
     expect(line).toMatch(/\[pid=\d+ vintage=[^\]\s]+\]/);
   });
 });
+
+/**
+ * #5930 (2) — a complete, guard-valid answer that overshoots the cap by a LIGHT
+ * margin (measured: p20 = 1.10 of 180 real over-cap answers) is trimmed by
+ * WHOLE bullets — headings intact, no new model call: no corrective pass, no
+ * tighter pass, no retry. When whole bullets cannot fix it (prose), the
+ * historical passes keep their turn unchanged.
+ */
+describe('#5930 (2) — a light overshoot is trimmed by whole bullets, with NO new model call', () => {
+  const cloudReply = (content: string) => ({ choices: [{ message: { content }, finish_reason: 'stop' }] });
+  const HEADINGS = ['themes principaux', 'actions et resultats', 'decisions et metriques', 'etats transverses'];
+  const headingLines = HEADINGS.map(h => `## ${h}`).join('\n') + '\n';
+  /** Bullet-structured answer ≈ 2.1 KB: ≈ 1.03 × CAP — in the light margin. */
+  const lightBulletAnswer = headingLines + Array.from({ length: 20 }, () => `- ${'X'.repeat(98)}`).join('\n');
+  /** Same, HEAVY: ≈ 2.9 KB ≈ 1.42 × CAP — above the light margin. */
+  const heavyBulletAnswer = headingLines + Array.from({ length: 20 }, () => `- ${'X'.repeat(138)}`).join('\n');
+  /** Over-cap source carrying the four sections and ≥3 bullets (contract active). */
+  const sourceWithSections = headingLines + Array.from({ length: 20 }, () => `- S${'s'.repeat(298)}`).join('\n');
+
+  async function captureConsoleError<T>(run: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
+    const entries: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: any[]) => {
+      entries.push(args.map(String).join(' '));
+    });
+    try {
+      const result = await run();
+      return { result, lines: entries.flatMap(e => e.split('\n')) };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('fixtures: light is inside the measured margin, heavy is outside it', () => {
+    expect(bytes(lightBulletAnswer)).toBeGreaterThan(CAP);
+    expect(bytes(lightBulletAnswer)).toBeLessThanOrEqual(Math.floor(CAP * 1.10));
+    expect(bytes(heavyBulletAnswer)).toBeGreaterThan(Math.floor(CAP * 1.10));
+  });
+
+  it('cloudFirst Summary (contract active): light overshoot → ONE cloud call, no corrective pass, sections intact', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate.mockResolvedValue(cloudReply(lightBulletAnswer));
+    const { result: out, lines } = await captureConsoleError(() =>
+      condenseTextIfTooLarge(sourceWithSections, CAP, 'Summary', undefined, HEADINGS, true));
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(1); // the answer only: no corrective/tighter pass
+    expect(mockChatCreate).not.toHaveBeenCalled(); // the primary never gets a turn
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+    const marker = /^… (\d+) lignes omises\n/.exec(out);
+    expect(marker, 'the trimmed output must announce its omission').not.toBeNull();
+    for (const h of HEADINGS) expect(out).toContain(`## ${h}`); // every section heading intact
+    const bulletsLeft = out.split('\n').filter(l => /^- /.test(l)).length;
+    expect(bulletsLeft).toBe(20 - Number(marker![1])); // whole bullets out; the count is TRUE
+    expect(bulletsLeft).toBeLessThan(20); // at least one bullet left
+    expect(lines.some(l => l.includes('#5930 light overshoot — whole bullets removed, no new model call'))).toBe(true);
+    expect(lines.some(l => l.includes('light bullet trim condensed'))).toBe(true);
+    expect(lines.some(l => l.includes('corrective pass'))).toBe(false); // no pass was bought
+  });
+
+  it('cloudFirst Status (no contract): light overshoot → ONE cloud call, the tighter pass never runs', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate.mockResolvedValue(cloudReply(lightBulletAnswer));
+    const { result: out, lines } = await captureConsoleError(() =>
+      condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true));
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(1);
+    expect(mockChatCreate).not.toHaveBeenCalled();
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+    expect(out).toContain('## themes principaux'); // headings intact
+    expect(out).toMatch(/^… \d+ lignes omises\n/);
+    expect(lines.some(l => l.includes('#5930 light overshoot — whole bullets removed, no new model call'))).toBe(true);
+  });
+
+  it('cloudFirst Status: a HEAVY overshoot keeps the historical passes (answer + tighter pass)', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate.mockResolvedValue(cloudReply(heavyBulletAnswer));
+    const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(2); // the answer + its tighter pass
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+  });
+
+  it('primary (cloud inert): light overshoot → ONE primary call, attempt 2 never runs', async () => {
+    mockChatCreate.mockResolvedValue({ choices: [{ message: { content: lightBulletAnswer } }] });
+    const { result: out, lines } = await captureConsoleError(() =>
+      condenseTextIfTooLarge(oversizedText, CAP, 'Status'));
+    expect(mockChatCreate).toHaveBeenCalledTimes(1); // no tighter second attempt
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+    expect(out).toMatch(/^… \d+ lignes omises\n/);
+    expect(out).toContain('## etats transverses');
+    expect(lines.some(l => l.includes('#5930 light overshoot — whole bullets removed from Status (attempt 1), no retry'))).toBe(true);
+  });
+
+  it('a light overshoot that whole bullets cannot fix keeps the historical path (prose → tighter pass)', async () => {
+    const proseLight = 'ligne de prose sans puce\n'.repeat(90); // 2250 B: over CAP, inside 1.10, no bullets
+    expect(bytes(proseLight)).toBeGreaterThan(CAP);
+    expect(bytes(proseLight)).toBeLessThanOrEqual(Math.floor(CAP * 1.10));
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate.mockResolvedValue(cloudReply(proseLight));
+    const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(2); // the tighter pass still runs
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+  });
+});

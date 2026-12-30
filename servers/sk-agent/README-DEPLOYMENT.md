@@ -64,10 +64,9 @@ python -m venv venv
 ```powershell
 # Windows
 .\venv\Scripts\pip install -r requirements.txt
-
-# Or manually:
-pip install "semantic-kernel[mcp]>=1.39" "mcp>=1.26,<2" "uvicorn>=0.30" "openai>=1.109" "Pillow>=10.0" "httpx>=0.27" "qdrant-client"
 ```
+
+`requirements.txt` is the list. `deploy-sk-agent.ps1` installs it at every run and fails when the environment does not satisfy it, so the declared set and the installed set cannot drift apart (#5689). A package list written here or inside a script is a third list — it was the one that was wrong: it held six of the ten.
 
 ### 4. Create Configuration File
 

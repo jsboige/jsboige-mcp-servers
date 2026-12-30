@@ -95,7 +95,11 @@ import {
 	selectRankedHits,
 	// #5493: directory_prefix is enforced by a filePath post-filter (ws-* points carry no pathSegments)
 	directoryPrefixSegments,
-	filePathMatchesDirectoryPrefix
+	filePathMatchesDirectoryPrefix,
+	// #5824: directory_prefix goes INTO the Qdrant query
+	pathsUnderDirectoryPrefix,
+	filePathFilterVariants,
+	closestExistingDirectories
 } from '../search-codebase.tool.js';
 
 describe('search-codebase.tool', () => {
@@ -135,6 +139,17 @@ describe('search-codebase.tool', () => {
 		test('has min_score property', () => {
 			const props = codebaseSearchTool.inputSchema.properties as any;
 			expect(props.min_score.type).toBe('number');
+		});
+
+		// #5875 (pt 3): the tool's own contract states the relocated-anchor clause and
+		// points to the notes that carry the whole contract (the served description is
+		// capped at 400 chars by #5341 lot 4 and already ends with the notes pointer).
+		test('description carries the relocated-anchor contract and its notes pointer', () => {
+			const d = codebaseSearchTool.description;
+			expect(d).toContain('porte `relocated: true` et `stored_match_lines`');
+			expect(d).toContain("absent quand l'ancre tient, que le hit n'est pas étendu ou que la relocalisation échoue");
+			expect(d).toContain('`stale_anchors_relocated` compte les hits rendus réadressés');
+			expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#codebase-search');
 		});
 	});
 
@@ -5348,5 +5363,274 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(expandHitBlock('src/foo.ts', 1, 'whatever', '/ws', cache)).toBeNull();
 			expect(mockStatSync).toHaveBeenCalledTimes(1);
 		});
+	});
+});
+
+// ============================================================
+// #5824 — directory_prefix INTO the Qdrant query (ai-01 GO, 2026-12-27)
+// ============================================================
+describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
+	let prevSeatSearchTimeout: string | undefined;
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		mockGetQdrantClient.mockReturnValue(mockQdrant);
+		mockExistsSync.mockImplementation(() => true);
+		mockReaddirSync.mockImplementation(() => []);
+		mockReadFileSync.mockImplementation(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); });
+		mockStatSync.mockImplementation(() => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); });
+		mockExecFile.mockImplementation(gitFails);
+		mockQdrant.getCollection.mockReset();
+		mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 1000 });
+		mockQdrant.query.mockReset();
+		mockQdrant.scroll.mockReset();
+		mockQdrant.scroll.mockResolvedValue({ points: [] });
+		mockQdrant.facet.mockReset();
+		mockEmbeddingCreate.mockReset();
+		mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
+		clearCoverageCache();
+		prevSeatSearchTimeout = process.env.QDRANT_SEARCH_TIMEOUT_MS;
+		delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
+		process.env.EMBEDDING_API_KEY = 'test-key';
+		resetCodebaseEmbeddingBreaker();
+		resetCodebaseEmbeddingClient();
+	});
+
+	afterEach(() => {
+		delete process.env.EMBEDDING_API_KEY;
+		if (prevSeatSearchTimeout === undefined) delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
+		else process.env.QDRANT_SEARCH_TIMEOUT_MS = prevSeatSearchTimeout;
+		mockExecFile.mockImplementation(gitFails);
+		resetCodebaseEmbeddingBreaker();
+		clearCoverageCache();
+	});
+
+	// git ls-files for the workspace root and its populated first-hand submodule;
+	// every other git call (config, ancestry) fails like a non-git path.
+	const gitListing = (repos: Record<string, { tracked: string[]; untracked?: string[] }>) =>
+		(_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout?: string) => void) => {
+			const repo = repos[args[1]];
+			if (!repo || !args.includes('ls-files')) {
+				cb(Object.assign(new Error(`unexpected git call: ${args.join(' ')}`), { code: 128 }));
+				return;
+			}
+			if (args.includes('--others')) cb(null, (repo.untracked ?? []).join('\0'));
+			else cb(null, repo.tracked.join('\0') + (repo.tracked.length ? '\0' : ''));
+		};
+
+	const wsPoint = (filePath: string, score = 0.8) => ({
+		score,
+		payload: { filePath, codeChunk: `chunk of ${filePath}`, startLine: 1, endLine: 2 }
+	});
+
+	describe('helpers', () => {
+		test('pathsUnderDirectoryPrefix is segment-wise from the root, and the empty prefix keeps the population', () => {
+			const population = ['docs/a.md', 'docs/b/c.md', 'src/d.ts', 'mcps/internal/servers/docs/x.md'];
+			expect(pathsUnderDirectoryPrefix(population, ['docs'])).toEqual(['docs/a.md', 'docs/b/c.md']);
+			expect(pathsUnderDirectoryPrefix(population, [])).toEqual(population);
+		});
+
+		test('filePathFilterVariants emits both separator spellings, deduped', () => {
+			expect(filePathFilterVariants(['docs/a.md', 'docs/b/c.md'])).toEqual([
+				'docs/a.md', 'docs\\a.md', 'docs/b/c.md', 'docs\\b\\c.md',
+			]);
+			expect(filePathFilterVariants(['README.md'])).toEqual(['README.md']);
+		});
+
+		test('closestExistingDirectories suggests the nearest siblings of the missing segment, missing segment first', () => {
+			const population = [
+				'mcps/internal/servers/jupyter-papermill-mcp-server/README.md',
+				'mcps/internal/servers/other/x.js',
+				'mcps/internal/servers/y/z.ts',
+				'src/a.ts',
+				'docs/a.md',
+			];
+			expect(closestExistingDirectories(population, ['mcps', 'internal', 'servers', 'jupyter-mcp-server']))
+				.toEqual(['mcps/internal/servers/jupyter-papermill-mcp-server', 'mcps/internal/servers/other', 'mcps/internal/servers/y']);
+			// no prefix segment exists: the top-level folders, the nearest name first
+			expect(closestExistingDirectories(population, ['docz'])).toEqual(['docs', 'mcps', 'src']);
+			expect(closestExistingDirectories(population, ['mcps', 'internal', 'servers', 'jupyter-mcp-server'], 1))
+				.toEqual(['mcps/internal/servers/jupyter-papermill-mcp-server']);
+		});
+	});
+
+	test('p24 shape: directory_prefix "docs" filters the QUERY on the workspace docs files and returns their passages', async () => {
+		const ws = '/ws/5824-p24';
+		const docsFiles = [
+			'docs/architecture/team-pipeline.md',
+			'docs/harness/a.md', 'docs/harness/b.md', 'docs/harness/c.md',
+			'docs/harness/d.md', 'docs/harness/e.md', 'docs/harness/f.md', 'docs/harness/g.md',
+		];
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [...docsFiles, 'src/a.ts', 'src/b.ts', 'mcps/internal'] } }));
+		mockQdrant.query.mockResolvedValue({
+			points: [
+				wsPoint('docs/architecture/team-pipeline.md', 0.82),
+				wsPoint('docs/harness/a.md', 0.78),
+				wsPoint('docs/harness/b.md', 0.74),
+			]
+		});
+
+		const result = await handleCodebaseSearch({ query: 'team pipeline stages', workspace: ws, directory_prefix: 'docs', limit: 6 });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results.map((r: any) => r.file_path)).toEqual([
+			'docs/architecture/team-pipeline.md', 'docs/harness/a.md', 'docs/harness/b.md',
+		]);
+		// The filter went INTO the query: keyword filePath any-list, both separators, only docs files.
+		expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+		const [, opts] = mockQdrant.query.mock.calls[0];
+		expect(opts.limit).toBe(150);
+		expect(opts.filter.must).toEqual([{ key: 'filePath', match: { any: expect.arrayContaining([
+			'docs/architecture/team-pipeline.md', 'docs\\architecture\\team-pipeline.md',
+			'docs\\harness\\g.md', 'docs/harness/g.md',
+		]) } }]);
+		expect(opts.filter.must[0].match.any).not.toContain('src/a.ts');
+		expect(opts.filter.must_not).toEqual(expect.any(Array));
+		expect(parsed.directory_prefix_filter).toMatchObject({
+			prefix: 'docs',
+			segments: ['docs'],
+			applied: 'query',
+			filter_files: 8,
+			query_limit: 150,
+			candidates_matched: 3,
+			candidates_filtered_out: 0,
+		});
+		expect(parsed.directory_prefix_warning).toBeUndefined();
+	});
+
+	test('p30 shape: a prefix holding 6 files keeps a warning when it returns fewer hits than the limit', async () => {
+		const ws = '/ws/5824-p30';
+		const sub = join(ws, 'mcps/internal');
+		const inner = [
+			'servers/jupyter-mcp-server/README.md',
+			'servers/jupyter-mcp-server/jest.config.js',
+			'servers/jupyter-mcp-server/package.json',
+			'servers/jupyter-mcp-server/package-lock.json',
+			'servers/jupyter-mcp-server/__tests__/a.test.js',
+			'servers/jupyter-mcp-server/__tests__/b.test.js',
+		];
+		mockExecFile.mockImplementation(gitListing({
+			[ws]: { tracked: ['mcps/internal', 'src/a.ts', 'README.md'] },
+			[sub]: { tracked: inner },
+		}));
+		mockQdrant.query.mockResolvedValue({
+			points: [wsPoint('mcps/internal/servers/jupyter-mcp-server/package.json', 0.55)]
+		});
+
+		const result = await handleCodebaseSearch({
+			query: 'papermill async job logs progress notebook execution timeout',
+			workspace: ws,
+			directory_prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			limit: 10,
+			min_score: 0.3,
+		});
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results_count).toBe(1);
+		expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+		const [, opts] = mockQdrant.query.mock.calls[0];
+		expect(opts.filter.must[0].match.any).toEqual(expect.arrayContaining([
+			'mcps/internal/servers/jupyter-mcp-server/package.json',
+			'mcps\\internal\\servers\\jupyter-mcp-server\\package.json',
+		]));
+		expect(opts.filter.must[0].match.any).toHaveLength(12);
+		expect(parsed.directory_prefix_filter).toMatchObject({
+			prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			applied: 'query',
+			filter_files: 6,
+			query_limit: 150,
+			candidates_matched: 1,
+			candidates_filtered_out: 0,
+		});
+		expect(parsed.directory_prefix_warning).toMatch(/holds only 6 workspace file\(s\)/);
+		expect(parsed.directory_prefix_warning).toMatch(/kept 1 candidate\(s\), fewer than the requested limit 10/);
+	});
+
+	test('a prefix that holds NO workspace file answers at once with the closest folders, without embedding or query', async () => {
+		const ws = '/ws/5824-nofile';
+		const sub = join(ws, 'mcps/internal');
+		mockExecFile.mockImplementation(gitListing({
+			[ws]: { tracked: ['docs/a.md', 'src/c.ts', 'mcps/internal'] },
+			[sub]: { tracked: ['servers/jupyter-papermill-mcp-server/README.md', 'servers/other/x.js'] },
+		}));
+
+		const result = await handleCodebaseSearch({
+			query: 'papermill async job logs progress',
+			workspace: ws,
+			directory_prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			limit: 10,
+		});
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results_count).toBe(0);
+		expect(parsed.results).toEqual([]);
+		expect(parsed.search_skipped).toBe('directory_prefix_no_files');
+		expect(parsed.collection_resolved_by).toEqual(expect.any(String));
+		expect(parsed.directory_prefix_filter).toMatchObject({
+			prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			applied: 'none',
+			workspace_files_under_prefix: 0,
+			closest_directories: [
+				'mcps/internal/servers/jupyter-papermill-mcp-server',
+				'mcps/internal/servers/other',
+			],
+		});
+		expect(parsed.directory_prefix_warning).toMatch(/holds no file of the workspace/);
+		expect(parsed.directory_prefix_warning).toMatch(/mcps\/internal\/servers\/jupyter-papermill-mcp-server/);
+		expect(mockQdrant.query).not.toHaveBeenCalled();
+		expect(mockEmbeddingCreate).not.toHaveBeenCalled();
+	});
+
+	test('a query-filtered call where no candidate reaches min_score warns instead of reading as an absence of match', async () => {
+		const ws = '/ws/5824-zero';
+		const docsFiles = Array.from({ length: 8 }, (_, i) => `docs/h${i}.md`);
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [...docsFiles, 'src/a.ts'] } }));
+		mockQdrant.query.mockResolvedValue({ points: [] });
+
+		const result = await handleCodebaseSearch({ query: 'anything', workspace: ws, directory_prefix: 'docs', limit: 6 });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results_count).toBe(0);
+		// No retry: the query was filtered and returned nothing — the post-filter excluded nothing.
+		expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'query', filter_files: 8, candidates_matched: 0, candidates_filtered_out: 0 });
+		expect(parsed.directory_prefix_warning).toMatch(/holds 8 workspace file\(s\); the query was filtered to them and no candidate reached min_score/);
+	});
+
+	test('above 5,000 files under the prefix the filter is not sent and the #5493 post-filtered pool stays the path', async () => {
+		const ws = '/ws/5824-big';
+		const big = Array.from({ length: 5001 }, (_, i) => `docs/f${i}.md`);
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [...big, 'src/a.ts'] } }));
+		mockQdrant.query.mockResolvedValue({
+			points: [wsPoint('docs/f0.md', 0.9), wsPoint('src/a.ts', 0.89)]
+		});
+
+		const result = await handleCodebaseSearch({ query: 'big prefix', workspace: ws, directory_prefix: 'docs', limit: 6 });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results.map((r: any) => r.file_path)).toEqual(['docs/f0.md']);
+		expect(mockQdrant.query).toHaveBeenCalledTimes(1);
+		const [, opts] = mockQdrant.query.mock.calls[0];
+		expect(opts.filter.must).toBeUndefined();
+		expect(opts.limit).toBe(300);
+		expect(parsed.directory_prefix_filter).toMatchObject({
+			applied: 'filePath',
+			query_limit: 300,
+			candidates_matched: 1,
+			candidates_filtered_out: 1,
+		});
+		expect(parsed.directory_prefix_filter.filter_files).toBeUndefined();
+	});
+
+	test('a workspace whose listing cannot be read keeps the #5493 post-filtered pool (no filePath filter on the query)', async () => {
+		mockQdrant.query.mockResolvedValue({ points: [wsPoint('docs/a.md', 0.9), wsPoint('src/b.ts', 0.8)] });
+
+		const result = await handleCodebaseSearch({ query: 'docs', workspace: '/ws/5824-nogit', directory_prefix: 'docs', limit: 6 });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.results.map((r: any) => r.file_path)).toEqual(['docs/a.md']);
+		const [, opts] = mockQdrant.query.mock.calls[0];
+		expect(opts.filter.must).toBeUndefined();
+		expect(opts.limit).toBe(300);
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'filePath', candidates_matched: 1, candidates_filtered_out: 1 });
 	});
 });
