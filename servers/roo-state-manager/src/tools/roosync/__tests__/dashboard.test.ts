@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, archiveBoundaryOf, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs, dashboardReadBackoffMs } from '../dashboard.js';
+import { roosyncDashboard, MentionSchema, detectStatusContradictions, reconcileStatusContradictions, resetCondenseCircuitBreaker, computeKeepCount, archiveBoundaryOf, acquireAppendLock, releaseAppendLock, getAppendLockPath, getCondenseLockPath, readCondenseLockHolderInfo, preDeleteUnreadableArchiveName, llmInitialBackoffMs, dashboardReadBackoffMs, getDashboardPath } from '../dashboard.js';
 import { resolveMentionTarget } from '@/utils/dashboard-helpers';
 import { resetChatOpenAIClient } from '@/services/openai';
 
@@ -1307,9 +1307,15 @@ describe('roosync_dashboard', () => {
 
       const readBack = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 0 });
       const live = readBack.data?.intercom?.messages ?? [];
-      const parts = live.filter(m => /\*\*\[PART \d+\/\d+\]\*\*/.test(m.content ?? ''));
-      // Les deux parts du message, ou aucune — jamais une seule.
-      expect(parts).toHaveLength(2);
+      // #5965 — la LECTURE ressoude les parts d'un même message : elle ne
+      // sert jamais une part seule. L'état BRUT (les parts telles qu'elles
+      // sont persistées) se lit dans le fichier du tableau de bord.
+      const partsServed = live.filter(m => /\*\*\[PART \d+\/\d+\]\*\*/.test(m.content ?? ''));
+      expect(partsServed).toHaveLength(0);
+      const raw = readFileSync(getDashboardPath('global'), 'utf8');
+      const partsInStore = (raw.match(/\*\*\[PART \d+\/\d+\]\*\*/g) ?? []).length;
+      // Les deux parts du message coupé sont en surface vive — ou aucune.
+      expect([0, 2]).toContain(partsInStore);
     });
 
     it('accumulates archivedCount when preemptive AND reactive condense both fire', async () => {
@@ -1390,10 +1396,50 @@ describe('roosync_dashboard', () => {
       expect(result.success).toBe(true);
       expect(result.splitCount).toBeGreaterThan(1);
       expect(result.messageCount).toBe(result.splitCount);
-      // Each part should be tagged with the PART marker for readers.
+      // #5965 — la LECTURE ressoude les parts : le message est servi ENTIER,
+      // comme UNE seule entrée, sans marqueur de part (le marqueur était un
+      // artefact du découpage interne, pas du contenu du message).
       const dashboard = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 0 });
-      const firstMsg = dashboard.data?.intercom?.messages?.[0];
-      expect(firstMsg?.content).toMatch(/^\*\*\[PART 1\//);
+      const served = dashboard.data?.intercom?.messages ?? [];
+      expect(served).toHaveLength(1);
+      expect(served[0].content).not.toMatch(/\[PART/);
+      expect(served[0].content).toContain('## Section 1');
+      expect(served[0].content).toContain('## Section 20');
+    });
+
+    it('serves a split message as ONE message and counts it once (#5965)', async () => {
+      await roosyncDashboard({ action: 'write', type: 'global', content: '# Init' });
+      const body = Array.from({ length: 20 }, (_, i) => `## BIG ${i + 1}\n${'b'.repeat(600)}`).join('\n\n');
+
+      const appended = await roosyncDashboard({ action: 'append', type: 'global', content: body });
+      expect(appended.splitCount).toBeGreaterThan(1);
+
+      const read = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 0 });
+      const served = read.data?.intercom?.messages ?? [];
+      // Un message, pas N parts.
+      expect(served).toHaveLength(1);
+      // Et le compteur suit : le groupe compte pour un.
+      expect(read.messageCount).toBe(1);
+    });
+
+    it('never serves a part of a split message alone when the budget cuts (#5965)', async () => {
+      await roosyncDashboard({ action: 'write', type: 'global', content: '# Init' });
+      const body = Array.from({ length: 20 }, (_, i) => `## BIG ${i + 1}\n${'b'.repeat(600)}`).join('\n\n');
+      await roosyncDashboard({ action: 'append', type: 'global', content: body });
+      await roosyncDashboard({ action: 'append', type: 'global', content: 'recent court' });
+
+      const read = await roosyncDashboard({ action: 'read', type: 'global', maxChars: 500 });
+      const served = read.data?.intercom?.messages ?? [];
+      // Aucune part servie seule.
+      expect(served.every(m => !/\[PART/.test(m.content ?? ''))).toBe(true);
+      // Le groupe coupé n'est servi qu'ENTIER : son contenu est là en entier,
+      // ou il n'est pas là du tout.
+      const big = served.find(m => (m.content ?? '').includes('## BIG 1'));
+      if (big) {
+        expect(big.content).toContain('## BIG 20');
+      }
+      // Le compteur compte deux messages : le groupe et le message court.
+      expect(read.messageCount).toBe(2);
     });
 
     it('hard-slices individual lines that exceed the cap', async () => {
