@@ -134,3 +134,74 @@ describe('#5998 — le pointeur de la recherche et la numerotation de la vue, su
         expect(text).toContain('total = entrées rendues (messages + actions d\'outil)');
     });
 });
+
+/**
+ * #5998 — critere 2 de l'issue : une SECONDE session, avec 3 messages vides,
+ * verifie que l'ecart entre les deux numerotations CROIT avec les messages
+ * vides (la recherche les saute, la vue les compte) et que l'ancre reste
+ * exacte.
+ */
+describe('#5998 — session a 3 messages vides : l\'ecart croit, l\'ancre reste exacte', () => {
+    const ANCHOR2_TEXT = 'Reponse avec la decision: floor 12.18';
+    const ANCHOR2_TIMESTAMP = '2026-06-16T11:00:04.000Z';
+    const SESSION2_LINES = [
+        { type: 'user', timestamp: '2026-06-16T11:00:00.000Z', cwd: 'd:/test', message: { role: 'user', content: 'Question initiale' } },
+        // trois lignes assistant qui ne portent QUE du thinking : la recherche les saute, la vue les compte
+        { type: 'assistant', timestamp: '2026-06-16T11:00:01.000Z', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'interne 1' }] } },
+        { type: 'assistant', timestamp: '2026-06-16T11:00:02.000Z', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'interne 2' }] } },
+        { type: 'assistant', timestamp: '2026-06-16T11:00:03.000Z', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'interne 3' }] } },
+        { type: 'assistant', timestamp: ANCHOR2_TIMESTAMP, message: { role: 'assistant', content: [{ type: 'text', text: ANCHOR2_TEXT }] } },
+        { type: 'user', timestamp: '2026-06-16T11:00:05.000Z', message: { role: 'user', content: 'Demande de suite' } },
+    ];
+
+    let projectDir: string;
+    let taskId: string;
+
+    beforeAll(async () => {
+        projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rsm-5998-empty-'));
+        await fs.writeFile(
+            path.join(projectDir, 'session.jsonl'),
+            SESSION2_LINES.map(l => JSON.stringify(l)).join('\n') + '\n',
+            'utf-8',
+        );
+        taskId = 'claude-d--test--5998-empty';
+    });
+
+    afterAll(async () => {
+        if (projectDir) await fs.rm(projectDir, { recursive: true, force: true });
+    });
+
+    test('l\'ecart entre les numerotations croit avec les messages vides', async () => {
+        const chunks = await extractChunksFromClaudeSession(taskId, projectDir);
+        const anchorChunk = chunks.find(c => c.content.includes('floor 12.18'));
+        const searchMessageIndex = anchorChunk?.message_index;
+
+        const stored = (await ClaudeStorageDetector.analyzeConversation(taskId, projectDir))!;
+        const viewAnchorIndex = stored.sequence.findIndex(
+            item => ('role' in item) && item.timestamp === ANCHOR2_TIMESTAMP,
+        );
+
+        // Le message ancre est le 2e retenu par la recherche (user=1, ancre=2 :
+        // les 3 thinking sont sautes) et la 5e entree de la vue (index 4).
+        expect(searchMessageIndex).toBe(2);
+        expect(viewAnchorIndex).toBe(4);
+        // L'ancien pointeur (search - 1) tombe 3 entrees avant le message cite.
+        expect(viewAnchorIndex - (searchMessageIndex! - 1)).toBe(3);
+    });
+
+    test('l\'ancre par horodatage ouvre le message cite dans la session a 3 messages vides', async () => {
+        const stored = (await ClaudeStorageDetector.analyzeConversation(taskId, projectDir))!;
+        const cache = new Map<string, StoredConversation>([[taskId, stored]]);
+
+        const result = await viewConversationTree.handler(
+            { task_id: taskId, detail_level: 'skeleton', messageTimestamp: ANCHOR2_TIMESTAMP, window: 0 },
+            cache as any,
+        );
+
+        const text = firstText(result as CallToolResult);
+        expect(text).toContain(ANCHOR2_TEXT);
+        expect(text).toContain(`ancre: ${ANCHOR2_TIMESTAMP}`);
+        // la fenetre d=0 rend la seule entree ancree : le message de tete n'est pas rendu
+        expect(text).not.toContain('[👤 User]: Question initiale');
+    });
+});
