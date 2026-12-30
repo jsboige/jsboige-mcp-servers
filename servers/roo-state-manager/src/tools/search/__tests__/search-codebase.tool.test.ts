@@ -5546,6 +5546,100 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		expect(parsed.directory_prefix_warning).toMatch(/kept 1 candidate\(s\), fewer than the requested limit 10/);
 	});
 
+	// #5824 point 4, p30 replayed on the served build (30/12 22:07Z): 150 raw candidates
+	// at or above min_score, every one a package-lock.json chunk demoted under the floor
+	// by the data-file malus — 0 result and NO warning. The four warnings read the raw
+	// pool, and the raw pool was full; the page is built after them.
+	const p30Pool = (files: string[], scoreOf: (file: string, i: number) => number) => ({
+		points: files.map((file, i) => wsPoint(file, scoreOf(file, i))),
+	});
+	const p30Listing = (ws: string) => {
+		const sub = join(ws, 'mcps/internal');
+		mockExecFile.mockImplementation(gitListing({
+			[ws]: { tracked: ['mcps/internal', 'src/a.ts', 'README.md'] },
+			[sub]: { tracked: [
+				'servers/jupyter-mcp-server/README.md',
+				'servers/jupyter-mcp-server/jest.config.js',
+				'servers/jupyter-mcp-server/package.json',
+				'servers/jupyter-mcp-server/package-lock.json',
+				'servers/jupyter-mcp-server/__tests__/a.test.js',
+				'servers/jupyter-mcp-server/__tests__/b.test.js',
+			] },
+		}));
+	};
+
+	test('p30 replayed: a full pool whose candidates all fall under min_score after de-ranking answers 0 result with a warning', async () => {
+		const ws = '/ws/5824-p30-full';
+		p30Listing(ws);
+		const base = 'mcps/internal/servers/jupyter-mcp-server/';
+		mockQdrant.query.mockResolvedValue(p30Pool(
+			Array.from({ length: 12 }, () => `${base}package-lock.json`),
+			(_file, i) => 0.55 + i * 0.01,
+		));
+
+		const result = await handleCodebaseSearch({
+			query: 'papermill async job logs progress notebook execution timeout',
+			workspace: ws,
+			directory_prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			limit: 10,
+			min_score: 0.5,
+		});
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results_count).toBe(0);
+		expect(parsed.directory_prefix_filter).toMatchObject({
+			prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			applied: 'query',
+			filter_files: 6,
+			candidates_matched: 12,
+		});
+		expect(parsed.directory_prefix_warning).toMatch(/holds 6 workspace file\(s\); the query was filtered to them and 12 candidate\(s\) stand under min_score 0\.5 once de-ranked — none remains on the page/);
+		expect(parsed.directory_prefix_warning).toMatch(/lower min_score, widen the prefix, or drop directory_prefix/);
+	});
+
+	test('p30 shape on a full pool: de-ranking that cuts the page below the limit keeps the thin warning', async () => {
+		const ws = '/ws/5824-p30-thin';
+		p30Listing(ws);
+		const base = 'mcps/internal/servers/jupyter-mcp-server/';
+		mockQdrant.query.mockResolvedValue(p30Pool([
+			`${base}README.md`,
+			`${base}jest.config.js`,
+			...Array.from({ length: 8 }, () => `${base}package-lock.json`),
+		], (file) => (file.endsWith('package-lock.json') ? 0.55 : 0.8)));
+
+		const result = await handleCodebaseSearch({
+			query: 'papermill async job logs progress notebook execution timeout',
+			workspace: ws,
+			directory_prefix: 'mcps/internal/servers/jupyter-mcp-server',
+			limit: 10,
+			min_score: 0.5,
+		});
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results_count).toBe(2);
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'query', filter_files: 6, candidates_matched: 10 });
+		expect(parsed.directory_prefix_warning).toMatch(/holds only 6 workspace file\(s\)/);
+		expect(parsed.directory_prefix_warning).toMatch(/: 8 candidate\(s\) stand under min_score 0\.5 once de-ranked, 2 remain, fewer than the requested limit 10/);
+	});
+
+	test('a full pool that de-ranking leaves at the limit stays silent', async () => {
+		const ws = '/ws/5824-full-kept';
+		mockExecFile.mockImplementation(gitListing({
+			[ws]: { tracked: [...Array.from({ length: 10 }, (_, i) => `docs/f${i}.md`), 'src/a.ts'] },
+		}));
+		mockQdrant.query.mockResolvedValue(p30Pool(
+			Array.from({ length: 10 }, (_, i) => `docs/f${i}.md`),
+			(_file, i) => 0.9 - i * 0.01,
+		));
+
+		const result = await handleCodebaseSearch({ query: 'ten documents', workspace: ws, directory_prefix: 'docs', limit: 10, min_score: 0.5 });
+		const parsed = JSON.parse(result.content[0].text);
+		expect(parsed.status).toBe('success');
+		expect(parsed.results_count).toBe(10);
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'query', filter_files: 10, candidates_matched: 10 });
+		expect(parsed.directory_prefix_warning).toBeUndefined();
+	});
+
 	test('a prefix that holds NO workspace file answers at once with the closest folders, without embedding or query', async () => {
 		const ws = '/ws/5824-nofile';
 		const sub = join(ws, 'mcps/internal');
