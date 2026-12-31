@@ -73,7 +73,9 @@ def test_exported_variable_keeps_priority(tmp_path, monkeypatch):
 def test_without_dotenv_nothing_changes(tmp_path, monkeypatch):
     _seat(tmp_path, monkeypatch, dotenv=None)
     assert D.load_seat_dotenv() == []
-    assert VAR not in os.environ
+    # Named first: a failing assert on os.environ itself prints every value (#5047).
+    names = set(os.environ)
+    assert VAR not in names
     gaps = D._seat_credential_gaps(_args())
     assert gaps and VAR in gaps[0]
     assert "sk-" not in gaps[0], "the refusal names the variable, never a value"
