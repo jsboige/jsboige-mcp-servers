@@ -424,12 +424,15 @@ class TestAsyncJobService:
         monkeypatch.delenv("JUPYTER_CONFIG_DIR", raising=False)
         manager = AsyncJobService()
         env = manager._build_complete_environment()
+        # Membership failures otherwise render the entire mapping in pytest's
+        # assertion explanation. --showlocals can still display env itself.
+        env_names = set(env)
 
-        assert "CONDA_DEFAULT_ENV" in env
+        assert "CONDA_DEFAULT_ENV" in env_names
         assert env["DOTNET_NOLOGO"] == "1"
-        assert "PYTHONPATH" in env
-        assert "ROO_WORKSPACE_DIR" in env
-        assert "PATH" in env
+        assert "PYTHONPATH" in env_names
+        assert "ROO_WORKSPACE_DIR" in env_names
+        assert "PATH" in env_names
         # Fix async (rapport po-2028 2026-11-09) : toutes les variables Python/
         # conda dérivent de l'interpréteur résolu — plus aucun chemin utilisateur
         # hardcodé, PYTHONPATH dérivé de l'arbre source (plus de littéral D:/dev)
@@ -440,8 +443,8 @@ class TestAsyncJobService:
         # #1939 : JUPYTER_DATA_DIR n'est plus épinglé. Dans jupyter_core cette
         # variable *remplace* le répertoire utilisateur au lieu de s'y ajouter :
         # l'enfant async ne voyait plus que le kernel de l'env (21 → 1 mesurés).
-        assert "JUPYTER_DATA_DIR" not in env
-        assert "JUPYTER_CONFIG_DIR" not in env
+        assert "JUPYTER_DATA_DIR" not in env_names
+        assert "JUPYTER_CONFIG_DIR" not in env_names
         # Littéral mort d'origine, forme exacte : la source pré-#1716 posait
         # "CONDA_PREFIX": "C:/Users/jsboi/.conda/envs/mcp-jupyter-py310". Une
         # garde par sous-chaîne ("C:/Users/jsboi" not in ...) faux-positivait
