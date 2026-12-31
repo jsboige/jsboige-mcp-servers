@@ -12,6 +12,7 @@ import asyncio
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -186,6 +187,44 @@ def test_an_agent_gets_the_two_tools_its_prompt_names(services):
     assert manager._memory_plugins["alpha"] is plugin
     names = {p.name for p in plugin["save"].metadata.parameters}
     assert names == {"text", "key"}
+
+
+def test_several_facts_saved_at_once_in_a_new_memory_are_all_kept():
+    """Measured on Qdrant 1.21: a collection exists before it takes a point."""
+
+    class Slow:
+        def __init__(self):
+            self._client, self._ready = QdrantClient(location=":memory:"), False
+            # The server takes parallel calls, its in-memory twin does not.
+            self._one_by_one = threading.Lock()
+
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                if name == "upsert" and not self._ready:
+                    raise RuntimeError("500: no Active replica, please retry")
+                with self._one_by_one:
+                    answer = getattr(self._client, name)(*args, **kwargs)
+                if name == "create_collection":
+                    time.sleep(0.2)
+                    self._ready = True
+                return answer
+
+            return call
+
+    client = Slow()
+    store = sk_agent_memory.AgentQdrantStore(SIZE, "", 0, client=client)
+    memory = SemanticTextMemory(storage=store, embeddings_generator=_Embeddings())
+    plugin = sk_agent_memory.agent_memory_plugin(memory, "p-alpha")
+
+    async def scenario():
+        async def save(i):
+            await asyncio.sleep(i * 0.02)  # some arrive during the creation
+            await plugin["save"].invoke(Kernel(), text=f"fact {i}", key=str(i))
+
+        await asyncio.gather(*[save(i) for i in range(5)])
+
+    asyncio.run(scenario())
+    assert client.count("p-alpha").count == 5
 
 
 def test_a_slow_qdrant_does_not_freeze_the_server():

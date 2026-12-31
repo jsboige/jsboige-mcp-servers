@@ -60,11 +60,18 @@ class AgentQdrantStore(QdrantMemoryStore):
             url=url, port=port, api_key=api_key
         )
         self._default_vector_size = vector_size
+        self._creation = asyncio.Lock()
 
-    async def does_collection_exist(self, collection_name: str) -> bool:
+    async def _exists(self, collection_name: str) -> bool:
         return await asyncio.to_thread(
             self._qdrantclient.collection_exists, collection_name
         )
+
+    async def does_collection_exist(self, collection_name: str) -> bool:
+        # A collection exists before it takes a point. Qdrant 1.21 answers 500
+        # to a save sent meanwhile, and a model saves several facts at once.
+        async with self._creation:
+            return await self._exists(collection_name)
 
     async def upsert(self, collection_name: str, record: MemoryRecord) -> str:
         point = await self._convert_from_memory_record(
@@ -82,18 +89,22 @@ class AgentQdrantStore(QdrantMemoryStore):
     async def create_collection(self, collection_name: str) -> None:
         # The parent RE-creates: of two first saves at the same time, the
         # second one dropped the collection the first had just filled.
-        try:
-            await asyncio.to_thread(
-                self._qdrantclient.create_collection,
-                collection_name=collection_name,
-                vectors_config=qdrant_models.VectorParams(
-                    size=self._default_vector_size,
-                    distance=qdrant_models.Distance.COSINE,
-                ),
-            )
-        except Exception:
-            if not await self.does_collection_exist(collection_name):
-                raise
+        async with self._creation:
+            if await self._exists(collection_name):
+                return
+            try:
+                await asyncio.to_thread(
+                    self._qdrantclient.create_collection,
+                    collection_name=collection_name,
+                    vectors_config=qdrant_models.VectorParams(
+                        size=self._default_vector_size,
+                        distance=qdrant_models.Distance.COSINE,
+                    ),
+                )
+            except Exception:
+                # Another process was faster.
+                if not await self._exists(collection_name):
+                    raise
 
     async def get_nearest_matches(
         self,
