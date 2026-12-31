@@ -19,6 +19,7 @@ import asyncio
 import json
 from typing import Annotated, Any
 
+import httpx
 import openai
 from semantic_kernel.functions import KernelPlugin, kernel_function
 from semantic_kernel.memory.memory_record import MemoryRecord
@@ -40,7 +41,11 @@ PROBE_TIMEOUT_S = 5.0
 
 
 class AgentQdrantStore(QdrantMemoryStore):
-    """semantic-kernel's Qdrant store, with its key and a search that exists."""
+    """semantic-kernel's Qdrant store, with its key and a search that exists.
+
+    The client is synchronous. Each call leaves the event loop, or a slow
+    Qdrant would freeze every conversation of the server.
+    """
 
     def __init__(
         self,
@@ -56,11 +61,30 @@ class AgentQdrantStore(QdrantMemoryStore):
         )
         self._default_vector_size = vector_size
 
+    async def does_collection_exist(self, collection_name: str) -> bool:
+        return await asyncio.to_thread(
+            self._qdrantclient.collection_exists, collection_name
+        )
+
+    async def upsert(self, collection_name: str, record: MemoryRecord) -> str:
+        point = await self._convert_from_memory_record(
+            collection_name=collection_name, record=record
+        )
+        # wait=True: a refused or failed write raises here.
+        await asyncio.to_thread(
+            self._qdrantclient.upsert,
+            collection_name=collection_name,
+            points=[point],
+            wait=True,
+        )
+        return point.id
+
     async def create_collection(self, collection_name: str) -> None:
         # The parent RE-creates: of two first saves at the same time, the
         # second one dropped the collection the first had just filled.
         try:
-            self._qdrantclient.create_collection(
+            await asyncio.to_thread(
+                self._qdrantclient.create_collection,
                 collection_name=collection_name,
                 vectors_config=qdrant_models.VectorParams(
                     size=self._default_vector_size,
@@ -82,14 +106,15 @@ class AgentQdrantStore(QdrantMemoryStore):
         # An agent may recall before it ever saved: nothing known, not an error.
         if not await self.does_collection_exist(collection_name):
             return []
-        points = self._qdrantclient.query_points(
+        found = await asyncio.to_thread(
+            self._qdrantclient.query_points,
             collection_name=collection_name,
             query=[float(x) for x in embedding],
             limit=limit,
             score_threshold=min_relevance_score,
             with_payload=True,
             with_vectors=with_embeddings,
-        ).points
+        )
         return [
             (
                 MemoryRecord(
@@ -105,7 +130,7 @@ class AgentQdrantStore(QdrantMemoryStore):
                 ),
                 p.score,
             )
-            for p in points
+            for p in found.points
         ]
 
     async def _get_existing_record_by_payload_id(
@@ -113,7 +138,8 @@ class AgentQdrantStore(QdrantMemoryStore):
     ) -> Any | None:
         # Exact match. The parent matches text, which on an unindexed field is
         # a substring: saving "door" would overwrite "door-colour".
-        points, _ = self._qdrantclient.scroll(
+        points, _ = await asyncio.to_thread(
+            self._qdrantclient.scroll,
             collection_name=collection_name,
             scroll_filter=qdrant_models.Filter(
                 must=[
@@ -187,12 +213,21 @@ def agent_memory_plugin(memory: Any, collection: str) -> KernelPlugin:
 
 def _failure(exc: BaseException) -> dict[str, Any]:
     """Type a failure. Never the message: it can carry a URL or a key."""
+    exc = getattr(exc, "source", exc)  # qdrant-client wraps the httpx error
     code = getattr(exc, "status_code", None)
     if code in (401, 403):
         return {"state": "refused", "http_status": code}
     if isinstance(code, int):
         return {"state": "http_error", "http_status": code}
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, openai.APITimeoutError)):
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            httpx.TimeoutException,
+            openai.APITimeoutError,
+        ),
+    ):
         return {"state": "timeout"}
     return {"state": "failed", "error_type": type(exc).__name__}
 

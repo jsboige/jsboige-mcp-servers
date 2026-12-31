@@ -15,6 +15,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -22,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import sk_agent  # noqa: E402
 import sk_agent_memory  # noqa: E402
 from qdrant_client import QdrantClient  # noqa: E402
+from qdrant_client.http.exceptions import ResponseHandlingException  # noqa: E402
 from semantic_kernel import Kernel  # noqa: E402
 from semantic_kernel.memory import SemanticTextMemory  # noqa: E402
 from sk_agent_config import _parse_config  # noqa: E402
@@ -51,6 +53,7 @@ def services():
 
     class Handler(BaseHTTPRequestHandler):
         size = SIZE
+        broken = False
 
         def _answer(self):
             self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -61,6 +64,8 @@ def services():
             seen.append((self.path, key))
             if key != GOOD:
                 return self._send(401, {"error": f"refused {key}"})
+            if self.broken:
+                return self._send(503, {"error": "overloaded"})
             if self.path.endswith("/embeddings"):
                 data = [{"object": "embedding", "index": 0, "embedding": [0.5] * self.size}]
                 return self._send(200, {"object": "list", "model": "m", "data": data})
@@ -155,6 +160,8 @@ def test_a_saved_fact_is_recalled_by_its_agent_only():
         assert set(
             json.loads(await recall(again, "the door is green", relevance=0.1, limit=5))
         ) == {"the door is green", "the door is locked"}
+        # Below the asked relevance, nothing comes back.
+        assert await recall(again, "zzz", relevance=0.99) == ""
         # The same key replaces, it does not pile up.
         await alpha["save"].invoke(kernel, text="the door is open", key="door")
         assert client.count("p-alpha").count == 2
@@ -179,6 +186,42 @@ def test_an_agent_gets_the_two_tools_its_prompt_names(services):
     assert manager._memory_plugins["alpha"] is plugin
     names = {p.name for p in plugin["save"].metadata.parameters}
     assert names == {"text", "key"}
+
+
+def test_a_slow_qdrant_does_not_freeze_the_server():
+    """The client is synchronous: called on the loop, it stops everyone."""
+    loop_thread = threading.get_ident()
+    called_from = {}
+
+    class Recorder:
+        def __init__(self, client):
+            self._client = client
+
+        def __getattr__(self, name):
+            def call(*args, **kwargs):
+                called_from.setdefault(name, set()).add(threading.get_ident())
+                return getattr(self._client, name)(*args, **kwargs)
+
+            return call
+
+    store = sk_agent_memory.AgentQdrantStore(
+        SIZE, "", 0, client=Recorder(QdrantClient(location=":memory:"))
+    )
+    memory = SemanticTextMemory(storage=store, embeddings_generator=_Embeddings())
+    plugin = sk_agent_memory.agent_memory_plugin(memory, "p-alpha")
+
+    async def scenario():
+        kernel = Kernel()
+        await plugin["save"].invoke(kernel, text="the door is green", key="door")
+        await plugin["recall"].invoke(kernel, ask="the door is green")
+
+    asyncio.run(scenario())
+    assert {"collection_exists", "create_collection", "scroll", "upsert"} <= set(
+        called_from
+    )
+    assert "query_points" in called_from
+    on_the_loop = sorted(n for n, t in called_from.items() if loop_thread in t)
+    assert on_the_loop == []
 
 
 # --- diagnostics ------------------------------------------------------------
@@ -236,6 +279,20 @@ def test_diagnostics_sees_vectors_of_another_size(services, monkeypatch):
         "expected": SIZE,
         "got": SIZE * 2,
     }
+
+
+def test_diagnostics_asks_once_and_types_a_server_error(services, monkeypatch):
+    services.handler.broken = True
+    data, _ = _diagnose(monkeypatch, _config(services.server_address[1]))
+    broken = {"state": "http_error", "http_status": 503}
+    assert (data["memory"]["embeddings"], data["memory"]["qdrant"]) == (broken, broken)
+    # A retry would spend the 5 s and turn the answer into "timeout".
+    assert [p for p, _ in services.seen].count("/v1/embeddings") == 1
+
+
+def test_a_timeout_wrapped_by_qdrant_client_is_a_timeout():
+    wrapped = ResponseHandlingException(httpx.ReadTimeout("http://address"))
+    assert sk_agent_memory._failure(wrapped) == {"state": "timeout"}
 
 
 def test_diagnostics_does_not_wait_for_a_silent_service(monkeypatch):
