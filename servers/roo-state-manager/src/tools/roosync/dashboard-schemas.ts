@@ -249,8 +249,9 @@ export const DashboardArgsSchema = z.object({
   intercomLimit: integerLiteral(z.number()).optional()
     .describe('Max messages to return (default: all)'),
   // #5342 — a read is bounded in characters, and pages back from messageEnd.
+  // user_questions pages forward from lanesFrom.
   maxChars: integerLiteral(z.number().int().nonnegative()).optional()
-    .describe('read: intercom budget in characters (markdown default 8000, json none); 0 = no limit'),
+    .describe('read, user_questions: character budget (read: markdown default 8000, json none; user_questions: default 16000); 0 = no limit'),
   // #5727 — .min(1), not .positive(): with target openApi3 zod-to-json-schema emits the
   // draft-04 boolean `exclusiveMinimum: true`, which the Anthropic API rejects (the whole
   // tool is then dropped from the session). .min(1) emits a numeric `minimum: 1`.
@@ -258,6 +259,8 @@ export const DashboardArgsSchema = z.object({
     .describe('read: position (1 = oldest) of the newest message to serve; pages back'),
   mentionsOnly: z.boolean().optional()
     .describe('(read) Only messages mentioning local machine/agent'),
+  lanesFrom: z.string().optional()
+    .describe('user_questions: first lane served (id) - resume pointer of a cut read'),
   format: z.enum(['markdown', 'json']).optional()
     .describe('read/read_overview: output format (default markdown).'),
 

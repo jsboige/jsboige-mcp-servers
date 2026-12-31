@@ -1023,6 +1023,168 @@ export function summarizeUserQuestionsView(view: UserQuestionsView): string {
 }
 
 // ---------------------------------------------------------------------------
+// Lecture bornée (roo-extensions #5342, case 2)
+// ---------------------------------------------------------------------------
+
+/**
+ * #5342 — budget en caractères d'une lecture `user_questions`, par défaut.
+ *
+ * L'action n'a pas de forme markdown : ce défaut vaut pour TOUTE lecture —
+ * `read` ne borne que la sienne. Sans borne, la vue partait entière (68 439
+ * caractères sur 46 lanes, mesuré sur `myia-po-2024` le 31/12).
+ *
+ * Le double du défaut markdown de `read` (`DEFAULT_READ_INTERCOM_CHARS`),
+ * pour une raison mesurée : chaque page coûte un lancer du collecteur
+ * (3,99 s puis 18,6 s, deux lancers sur ce siège le 31/12 ; 15,6 à 267,7 s le
+ * 12/12). Sur la vue mesurée, 8 000 donnent 13 pages, 16 000 en donnent 6.
+ * `maxChars: 0` sert tout ; un plafond plus bas (`lanesFrom` + `maxChars`)
+ * lit une seule lane.
+ */
+export const DEFAULT_USER_QUESTIONS_CHARS = 16_000;
+
+/** #5342 — lanes restantes nommées dans le bloc `truncation` ; au-delà, leur seul compte. */
+export const MAX_LISTED_REMAINING_LANES = 40;
+
+export interface UserQuestionsPageArgs {
+  maxChars?: number;
+  /** Première lane servie (son id, inclus) : le pointeur `resume` d'une lecture coupée. */
+  lanesFrom?: string;
+}
+
+/**
+ * #5342 — ce qu'une lecture `user_questions` laisse hors de sa réponse.
+ *
+ * Présent dès que `lanes` ne porte pas toute la liste, et placé AVANT la vue :
+ * une sortie coupée garde ses premières clés (#5042). `earlierLanes +
+ * servedLanes + remainingLanes = totalLanes` : une page coupée ne se lit
+ * jamais « c'est tout ».
+ */
+export interface UserQuestionsTruncation {
+  /** Lanes de cette réponse. */
+  servedLanes: number;
+  /** Longueur de la liste entière. */
+  totalLanes: number;
+  /** Lanes d'avant `lanesFrom` : hors du champ demandé, ou servies par les pages précédentes. */
+  earlierLanes: number;
+  /** Lanes d'après cette page. */
+  remainingLanes: number;
+  /** Questions listées dans les lanes restantes, et leurs ouvertes. */
+  remainingQuestions: number;
+  remainingOpen: number;
+  /** Ids des lanes restantes, dans l'ordre, tant qu'elles sont 40 ou moins. */
+  remainingLaneIds: string[];
+  /**
+   * Caractères de la vue SERVIE, tels que le bord MCP la rend (JSON indenté de
+   * deux espaces) — en-tête, `off_global` et `warnings` compris. Au-dessus de
+   * `budgetChars` quand la première lane dépasse le budget : servie entière.
+   */
+  servedChars: number;
+  /** Le budget appliqué. */
+  budgetChars: number;
+  /** Même appel avec ce `lanesFrom` sert la suite ; `null` = rien après cette page. */
+  resume: { lanesFrom: string } | null;
+}
+
+/** Marge d'une lane sous `userQuestions.lanes` dans le JSON du bord MCP (indentation de deux espaces). */
+const LANE_INDENT_CHARS = 6;
+
+/**
+ * Taille de la vue TELLE QUE le bord MCP la rend (`registry.ts` :
+ * `JSON.stringify(…, null, 2)`), enveloppée comme dans la réponse. Les
+ * caractères se comptent sur le rendu, pas sur une ligne compacte : ce qui
+ * remplit une fenêtre de lecture, c'est le rendu.
+ */
+function renderedViewChars(view: UserQuestionsView): number {
+  return JSON.stringify({ userQuestions: view }, null, 2).length;
+}
+
+/** Taille d'une lane dans ce même rendu : marge de six espaces par ligne, virgule et saut de ligne. */
+function renderedLaneChars(lane: UserQuestionsLane): number {
+  const json = JSON.stringify(lane, null, 2);
+  return json.length + LANE_INDENT_CHARS * json.split('\n').length + 2;
+}
+
+/**
+ * #5342 — prend une page de lanes dans la vue, par lanes entières.
+ *
+ * `totals` et `provenance` restent ceux de la vue ENTIÈRE (ce qui existe) ;
+ * seuls `lanes` sont la page (ce que cette réponse porte). Le budget porte sur
+ * la vue rendue, en-tête compris. Trois règles, pour que la lecture reprenne
+ * sans rien perdre ni rien répéter :
+ *   - une lane n'est jamais coupée ;
+ *   - une page n'est jamais vide : sa première lane est servie entière, même
+ *     plus grande que le budget — le bloc le dit par `servedChars` ;
+ *   - une page ne commence qu'à une lane qu'un id désigne seule : une lane
+ *     sans identifiant, ou de même id que la précédente (sortie mal formée du
+ *     collecteur), reste avec celle-ci.
+ *
+ * Attend `view.lanes` triées par id, comme `formatUserQuestionsView` les rend.
+ */
+export function pageUserQuestionsView(
+  view: UserQuestionsView,
+  args: UserQuestionsPageArgs = {},
+): { view: UserQuestionsView; truncation?: UserQuestionsTruncation } {
+  const lanes = view.lanes;
+  const budget = args.maxChars ?? DEFAULT_USER_QUESTIONS_CHARS;
+  const anchor = args.lanesFrom?.trim() ?? '';
+  const found = anchor === '' ? 0 : lanes.findIndex((lane) => lane.lane >= anchor);
+  const start = found === -1 ? lanes.length : found;
+
+  const headChars = renderedViewChars({ ...view, lanes: [] });
+  let end = start;
+  let lanesChars = 0;
+  while (end < lanes.length) {
+    const cost = renderedLaneChars(lanes[end]);
+    // La première lane d'une page est servie ; une lane qu'aucun id ne désigne
+    // seule reste avec la précédente.
+    const canBreakHere = end > start && lanes[end].lane !== '' && lanes[end].lane !== lanes[end - 1].lane;
+    if (budget > 0 && canBreakHere && headChars + lanesChars + cost > budget) break;
+    lanesChars += cost;
+    end++;
+  }
+
+  const remaining = lanes.slice(end);
+  if (start === 0 && remaining.length === 0) return { view };
+
+  const paged: UserQuestionsView = { ...view, lanes: lanes.slice(start, end) };
+  return {
+    view: paged,
+    truncation: {
+      servedLanes: end - start,
+      totalLanes: lanes.length,
+      earlierLanes: start,
+      remainingLanes: remaining.length,
+      remainingQuestions: remaining.reduce((sum, lane) => sum + lane.questions.length, 0),
+      remainingOpen: remaining.reduce((sum, lane) => sum + lane.open, 0),
+      remainingLaneIds: remaining.slice(0, MAX_LISTED_REMAINING_LANES).map((lane) => lane.lane),
+      servedChars: renderedViewChars(paged),
+      budgetChars: budget,
+      resume: remaining.length > 0 ? { lanesFrom: remaining[0].lane } : null,
+    },
+  };
+}
+
+/**
+ * #5342 — la page servie, en une phrase simple : ce qui reste et par où le
+ * lire. `lanesFrom` : l'ancre demandée, pour nommer une page vide.
+ */
+export function describeUserQuestionsTruncation(truncation: UserQuestionsTruncation, lanesFrom?: string): string {
+  const sizes = truncation.servedChars > truncation.budgetChars
+    ? `${truncation.servedChars} caractères pour un plafond de ${truncation.budgetChars}, dépassé par une lane servie entière`
+    : `${truncation.servedChars} caractères pour un plafond de ${truncation.budgetChars}`;
+  const head = `${truncation.servedLanes} lane(s) servie(s) sur ${truncation.totalLanes} (${sizes})`;
+  // Une page vide se dit : elle ne se lit jamais « zéro question » — `totals`
+  // porte ceux de la vue entière.
+  if (truncation.servedLanes === 0 && truncation.remainingLanes === 0) {
+    return `${head} — aucune lane à partir de « ${lanesFrom ?? ''} » : les ${truncation.earlierLanes} sont avant.`;
+  }
+  if (truncation.remainingLanes === 0) return `${head} — rien après cette page.`;
+  return `${head} — ${truncation.remainingLanes} lane(s) restante(s), hors de cette réponse : `
+    + `${truncation.remainingOpen} question(s) ouverte(s), ${truncation.remainingQuestions} listée(s). `
+    + `Suite : même appel avec lanesFrom: "${truncation.resume?.lanesFrom}". Tout servir : maxChars: 0.`;
+}
+
+// ---------------------------------------------------------------------------
 // Entrée du handler
 // ---------------------------------------------------------------------------
 

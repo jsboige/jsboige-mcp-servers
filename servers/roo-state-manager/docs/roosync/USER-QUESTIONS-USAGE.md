@@ -1,6 +1,6 @@
 # 📊 `roosync_dashboard(action: "user_questions")` — les questions posées au user
 
-**Version** : tranches 1–3 de roo-extensions#5295, volets 1 et 2 de roo-extensions #5509
+**Version** : tranches 1–3 de roo-extensions#5295, volets 1 et 2 de roo-extensions #5509, lecture bornée (roo-extensions #5342, case 2)
 **Serveur MCP** : roo-state-manager
 **Nature** : **lecture seule** — l'action n'écrit rien, ni sur un dashboard ni ailleurs.
 
@@ -158,6 +158,51 @@ phrase).
 Mesuré sur `myia-po-2024` le 13/12 : la sortie `--json` du collecteur pèse 76 Ko
 sans les textes de questions, 225 Ko avec ; la vue servie, 67 Ko — le texte de
 la question n'y entre pas.
+
+---
+
+## 📏 La lecture est bornée (roo-extensions #5342, case 2)
+
+Avant cette borne, la vue partait entière : **68 439 caractères pour 46 lanes**
+(109 questions, 71 ouvertes), mesuré sur `myia-po-2024` le 31/12.
+
+| Réglage | Effet |
+|---|---|
+| `maxChars` | budget en caractères de la vue servie, **défaut 16 000** ; `0` = sans borne |
+| `lanesFrom` | id de la première lane servie (inclus) — le pointeur `resume` d'une lecture coupée |
+
+- **Par lanes entières** : une lane n'est jamais coupée. La première lane d'une
+  page est servie même quand elle dépasse le budget — le bloc le dit alors par
+  `servedChars` > `budgetChars`.
+- **Les caractères se comptent sur le rendu** : le JSON indenté de deux espaces
+  que renvoie le bord MCP, en-tête, `off_global` et `warnings` compris.
+- **`totals` et `provenance` décrivent la vue ENTIÈRE** (ce qui existe) ;
+  `lanes` porte la page (ce que cette réponse porte). Une page coupée ne se
+  lit jamais « c'est tout ».
+- **Un bloc `truncation` précède `userQuestions`** dès que des lanes manquent
+  — une sortie coupée garde ses premières clés. Absent quand tout tient :
+
+```text
+truncation  { servedLanes, totalLanes, earlierLanes, remainingLanes,
+              remainingQuestions, remainingOpen, remainingLaneIds (40 au plus),
+              servedChars, budgetChars, resume: { lanesFrom } | null }
+```
+
+`earlierLanes + servedLanes + remainingLanes = totalLanes`.
+
+- **Lire la suite** : même appel avec le `lanesFrom` de `resume`, jusqu'à
+  `resume: null`. Un pointeur après la dernière lane rend une page **vide et
+  dite** (`servedLanes: 0`, `remainingLanes: 0`), jamais une autre page.
+- **Lire une seule lane** : `lanesFrom: "<id>"` et un `maxChars` bas — la
+  première lane est toujours servie entière.
+- **Tout servir** : `maxChars: 0`.
+
+**Le défaut vaut le double de celui de `read`** (8 000), pour une raison
+mesurée : chaque page coûte **un lancer du collecteur** — 3,99 s puis 18,6 s,
+deux lancers sur `myia-po-2024` le 31/12 ; 15,6 à 267,7 s le 12/12. Sur la vue
+mesurée, la fonction de page elle-même donne **13 pages à 8 000, 6 à 16 000**
+(chaque lane servie une fois, dans les deux marches). Une lecture entière se
+paie donc en lancers : choisir `maxChars` selon ce que l'on vient lire.
 
 ---
 
@@ -415,7 +460,9 @@ l'issue et n'est pas contrôlé.
 - **Les préfixes de sonde ne se lisent qu'en minuscules** : `PR:…` ne se lit
   pas comme une sonde mal formée, mais comme `probe-absent`.
 - **Pas de regroupement des appels simultanés** : un appel = un collecteur
-  (effet non mesuré).
+  (effet non mesuré). La vue n'est pas gardée d'une page à l'autre : une marche
+  complète (6 pages au défaut sur la vue du 31/12) lance le collecteur à
+  chaque page — mesuré, et à peser avant de tout relire.
 - **L'enfant hérite de l'environnement du serveur** : le collecteur résout
   lui-même son fichier d'environnement (risque supposé, non mesuré).
 
@@ -431,6 +478,9 @@ l'issue et n'est pas contrôlé.
   n'y est **jamais** lancé, le lanceur est injecté. Sa sortie réelle sur un
   dashboard synthétique y est rejouée :
   `__tests__/fixtures/user-questions-question-text.json`.
+- `src/tools/roosync/__tests__/user-questions-bound.test.ts` — la lecture bornée
+  (roo-extensions #5342, case 2) : 24 tests, la vue y est construite, jamais
+  collectée.
 - `src/services/roosync/__tests__/user-question-death-probe.test.ts` — la
   grammaire des sondes et `peekDeathProbe` (ce qu'une sonde dit avant tout
   lecteur).

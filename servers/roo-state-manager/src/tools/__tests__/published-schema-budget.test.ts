@@ -177,6 +177,17 @@
  * (239), inputSchema 4 898 → 5 189 (+291: two properties with their
  * descriptions), properties 57 → 59. FROZEN_TOTAL follows: 42 129 → 42 420
  * (+291).
+ *
+ * DELIBERATE RAISE — roo-extensions#5342 (bounded `user_questions` read), 2026-12-31, by
+ * myia-po-2024 under the coordinator's issue file of 2026-12-31 (point 6, case 2: a volume
+ * beyond the budget, its truncation and its pointer): `roosync_dashboard` publishes one
+ * more paging parameter, `lanesFrom` — the id of the first lane served, the `resume`
+ * pointer of a cut `user_questions` read — and the `maxChars` description names that
+ * action and its default (16 000: every page costs one collector run). Measured:
+ * description unchanged (321), inputSchema 5 141 → 5 297 (+156), properties 27 → 28. The
+ * schema is paid once per session; the reply it bounds was 68 439 characters on 46 lanes
+ * at each read, with no bound of its own (myia-po-2024, 31/12). FROZEN_TOTAL follows:
+ * 42 420 → 42 576 (+156).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -210,7 +221,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5141, properties: 27 },
+    roosync_dashboard: { description: 321, inputSchema: 5297, properties: 28 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
@@ -229,7 +240,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * raise of `roosync_dashboard` and the #5998 raise of `conversation_browser` (see
  * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 42_420;
+const FROZEN_TOTAL = 42_576;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

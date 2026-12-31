@@ -1180,7 +1180,9 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(Object.keys(propsOf(roosyncDashboardDefinition))).toEqual([
             'action', 'type', 'machineId', 'workspace', 'section', 'intercomLimit',
             'maxChars', 'messageEnd', // roo-extensions#5342, a bounded and paged read
-            'mentionsOnly', 'format',
+            'mentionsOnly',
+            'lanesFrom', // roo-extensions#5342, a bounded and paged user_questions read
+            'format',
             'content', 'author', 'createIfNotExists', 'messageId', 'tags', 'since', 'aggregate', 'teamStage',
             'teamStageData', 'mentions', 'crossPost', 'archiveFile', 'sourceKey', 'deleteSource', 'baseline',
             'outputDir', 'mode',
