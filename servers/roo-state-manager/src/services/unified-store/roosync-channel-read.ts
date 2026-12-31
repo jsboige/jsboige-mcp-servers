@@ -152,6 +152,9 @@ export function mapRowToListItem(row: RooSyncMessageRow): MessageListItem {
   const autoDestruct = row.options?.auto_destruct;
   if (autoDestruct !== undefined) item.auto_destruct = autoDestruct;
   if (row.destroyed_at) item.destroyed_at = row.destroyed_at;
+  // #6040 B — l'échéance d'un message à durée de vie (dans `options`).
+  const expiresAt = row.options?.expires_at;
+  if (expiresAt !== undefined) item.expires_at = expiresAt;
   return item;
 }
 
@@ -433,6 +436,10 @@ export function channelSweepBodyChars(): number | undefined {
  * #4302 — the WHOLE channel pool from PG (cleanupExpiredMessages,
  * sendExpiryReminders), parity with the GDrive pool those scans iterate
  * today: every non-archived, non-destroyed message regardless of recipient.
+ * #6040 B — one exception: with `autoDestructOnly` AND `includeArchived`, the
+ * destroy sweep receives every non-destroyed row carrying `options.expires_at`,
+ * archived or not (a read message is archived at 7 days, before a long
+ * lifetime ends). The reminder sweep never asks for it.
  *
  * @param opts Body projection (#4731). The sweeps pass
  *   `{ bodyChars: channelSweepBodyChars() }`; omitted, the read keeps its

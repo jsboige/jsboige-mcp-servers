@@ -115,9 +115,11 @@ describe('#6040 C — attachments_get ne rend pas la valeur d\'une pièce de cl�
         // La valeur est ÉCRITE dans le chemin demandé — elle ne sort pas dans le
         // résultat de l'outil.
         expect(mockWriteFile).toHaveBeenCalledTimes(1);
-        const [path, written] = mockWriteFile.mock.calls[0];
+        const [path, written, writeOpts] = mockWriteFile.mock.calls[0];
         expect(path).toBe('/tmp/cle.txt');
         expect(written.toString()).toBe(value);
+        // Revue ms#2581 : la copie naît en 0o600 — lisible par son seul propriétaire.
+        expect(writeOpts).toEqual({ mode: 0o600 });
 
         expect(text).toContain('/tmp/cle.txt');
         expect(text).toContain('Pièce de clé');

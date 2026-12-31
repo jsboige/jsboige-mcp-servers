@@ -300,9 +300,30 @@ describe('#4731 lever (a) — background sweeps never fail the interactive inbox
 
     expect(mocks.wholeCalls).toBe(2);
     expect(mocks.wholeOpts).toEqual([
-      { bodyChars: 0, autoDestructOnly: true },
+      // #6040 B — the destroy sweep also asks for the archived rows that
+      // carry a deadline; the reminder sweep keeps the live set.
+      { bodyChars: 0, autoDestructOnly: true, includeArchived: true },
       { bodyChars: 0, autoDestructOnly: true },
     ]);
+  });
+
+  test('#6040 B — the destroy sweep reads the ARCHIVED rows, the reminder sweep does not', async () => {
+    // A read message is archived at 7 days (`autoArchiveOld`, run just before
+    // this sweep on an inbox read). With the live set alone, a message
+    // archived before its deadline was never destroyed — 97 such messages on
+    // the store at the review of ms#2581. An archived message sends no
+    // reminder, so the reminder sweep must NOT ask for them: dropping
+    // `includeArchived` from the first call turns this red, adding it to the
+    // second turns it red too.
+    setPgPrimaryEnv();
+    mocks.wholeFails = false;
+
+    await manager.cleanupExpiredMessages();
+    await manager.sendExpiryReminders();
+
+    expect(mocks.wholeCalls).toBe(2);
+    expect(mocks.wholeOpts.map((o) => (o as { includeArchived?: boolean }).includeArchived ?? false))
+      .toEqual([true, false]);
   });
 
   test('#4731 lever 6 — both sweeps ask for the auto-destruct rows only (server-side filter)', async () => {

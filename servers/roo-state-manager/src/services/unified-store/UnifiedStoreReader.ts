@@ -60,6 +60,16 @@ export interface RooSyncMailboxReadOptions {
    * every other caller keeps the full live set.
    */
   autoDestructOnly?: boolean;
+  /**
+   * Whole-channel reads only, and only with `autoDestructOnly` (#6040 B).
+   * Asks for the ARCHIVED rows too: the set becomes every non-destroyed row
+   * carrying `options.expires_at`, whatever its `status`. The destroy sweep
+   * asks for it — a read message is archived at 7 days (`autoArchiveOld`),
+   * and the live set hid it: a message archived before its deadline was
+   * never destroyed. The reminder sweep never asks for it: an archived
+   * message sends no reminder.
+   */
+  includeArchived?: boolean;
 }
 
 /**
@@ -342,6 +352,9 @@ export interface IUnifiedStoreReader {
    * does; the sweeps pass `{ bodyChars: 0, autoDestructOnly: true }`
    * (neither consumer reads it, and neither can act on a row without an
    * auto-destruct key).
+   *
+   * #6040 B — the destroy sweep adds `includeArchived`: it also receives
+   * the archived rows that carry a deadline. The reminder sweep does not.
    */
   getRooSyncChannelMessages(opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]>;
 

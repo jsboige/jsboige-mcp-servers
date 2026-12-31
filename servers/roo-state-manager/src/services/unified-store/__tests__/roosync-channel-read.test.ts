@@ -908,6 +908,71 @@ describe('PgUnifiedStoreReader channel SQL shape', () => {
     expect(sql).not.toContain("options ? '");
   });
 
+  test('whole-channel read with autoDestructOnly + includeArchived also selects the ARCHIVED rows carrying a deadline (#6040 B)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    // The destroy sweep's read (cleanupExpiredMessages). A read message is
+    // archived at 7 days (`autoArchiveOld`, run just before that sweep on an
+    // inbox read); with the live set alone, a message archived before its
+    // deadline was never destroyed — 97 such messages on the store at the
+    // review of ms#2581.
+    await reader.getRooSyncChannelMessages({ bodyChars: 0, autoDestructOnly: true, includeArchived: true });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+    const where = sql.slice(sql.indexOf('WHERE'), sql.indexOf('ORDER BY'));
+
+    // Every non-destroyed row carrying `options.expires_at`, whatever its status.
+    expect(where).toContain("options ? 'expires_at'");
+    expect(where).toContain('destroyed_at IS NULL');
+    expect(where).not.toContain('status');
+    // The sweep decides on `expires_at` alone (cleanupExpiredIn): the two
+    // other keys of the live filter are not asked for here.
+    expect(where).not.toContain("options ? 'auto_destruct'");
+    expect(where).not.toContain("options ? 'destruct_after'");
+    // Projection and ordering are those of every sweep read.
+    expect(sql).toContain("'' AS body");
+    expect(sql).toContain('ORDER BY created_at DESC');
+    expect(sql).not.toContain('SELECT *');
+    expect(mockQuery.mock.calls.at(-1)![1]).toEqual([]);
+  });
+
+  test('the live auto-destruct set is unchanged: archived rows stay out of the reminder sweep (#6040 B)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    // Without `includeArchived` — what sendExpiryReminders asks for — the
+    // filter is the one pinned above for #4731 lever 6, archived rows excluded.
+    await reader.getRooSyncChannelMessages({ bodyChars: 0, autoDestructOnly: true });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+    const where = sql.slice(sql.indexOf('WHERE'), sql.indexOf('ORDER BY'));
+
+    expect(where).toContain("status <> 'archived'");
+    expect(where).toContain('destroyed_at IS NULL');
+    for (const key of ['expires_at', 'auto_destruct', 'destruct_after']) {
+      expect(where).toContain(`options ? '${key}'`);
+    }
+  });
+
+  test('includeArchived without autoDestructOnly widens nothing (#6040 B)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    // The option is defined for the destroy sweep only. Alone, the read keeps
+    // its default: the live set, no row filter.
+    await reader.getRooSyncChannelMessages({ bodyChars: 0, includeArchived: true });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+
+    expect(sql).toContain("status <> 'archived'");
+    expect(sql).toContain('destroyed_at IS NULL');
+    expect(sql).not.toContain("options ? '");
+  });
+
   test('by-id lookup is a primary-key select', async () => {
     const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
     const reader = new PgUnifiedStoreReader({

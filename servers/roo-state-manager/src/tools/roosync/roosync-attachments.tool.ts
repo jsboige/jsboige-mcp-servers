@@ -328,7 +328,11 @@ Décodez le base64 côté client (blob). Pour une copie **sur l'hôte**, fournis
     if (knownMeta && isSecretShapedFilename(knownMeta.originalName)) {
       secretShaped = true;
       const { content, meta } = await manager.readAttachment(uuid);
-      await writeFile(args.targetPath, content);
+      // `mode: 0o600` (revue ms#2581) : la copie naît lisible par son seul
+      // propriétaire — un fichier de clé en 0o644 l'expose à tout compte de
+      // l'hôte. S'applique à la CRÉATION (POSIX) ; un fichier déjà présent
+      // garde son mode, et Windows n'applique pas ces bits.
+      await writeFile(args.targetPath, content, { mode: 0o600 });
       logger.info('📥 Attachment (pièce de clé) écrit, valeur non rendue', {
         uuid,
         targetPath: args.targetPath,

@@ -182,9 +182,11 @@ function inboxMarkdownRow(msg: MessageListItem): string {
   const maxSubjectLength = 120;
   let shortSubject = msg.subject.length > maxSubjectLength ? msg.subject.substring(0, maxSubjectLength) + '...' : msg.subject;
   // Auto-destruct indicator (#629, porté par la ligne de liste depuis #5819)
+  // #6040 B — la même marque pour un message à durée de vie sans
+  // `auto_destruct` (pièce de clé) : l'échéance se voit dès la liste.
   if (msg.destroyed_at) {
     shortSubject = `💀 ${shortSubject}`;
-  } else if (msg.auto_destruct) {
+  } else if (msg.auto_destruct || msg.expires_at) {
     shortSubject = `⏳ ${shortSubject}`;
   }
   return `| ${msg.id} | ${msg.from} | ${msg.to} | ${shortSubject} | ${getPriorityIcon(msg.priority)} ${msg.priority} | ${getStatusIcon(msg.status)} ${msg.status} | ${formatDate(msg.timestamp)} |\n`;
@@ -684,19 +686,37 @@ Le message n'a pas été trouvé dans :
     result += markReadWarning;
   }
 
-  // Auto-destruct info (#629)
-  if ((message as any).auto_destruct) {
-    result += `\n**🔥 Auto-destruct :** OUI`;
-    if ((message as any).destruct_after_read_by?.length) {
-      result += ` (après lecture par: ${(message as any).destruct_after_read_by.join(', ')})`;
+  // Auto-destruct info (#629) — et échéance d'un message à durée de vie
+  // (#6040 B). Avant : le bloc ne s'affichait qu'avec `auto_destruct` ; un
+  // message à pièce de clé porte une échéance et PAS `auto_destruct` (la
+  // destruction à la lecture y est désactivée), le destinataire ne voyait
+  // donc jamais la date à laquelle la pièce disparaît.
+  const lifetime = message as {
+    auto_destruct?: boolean;
+    destruct_after_read_by?: string[];
+    expires_at?: string;
+    destroyed_at?: string;
+    destroyed_reason?: string;
+  };
+  if (lifetime.auto_destruct || lifetime.expires_at) {
+    if (lifetime.auto_destruct) {
+      result += `\n**🔥 Auto-destruct :** OUI`;
+      if (lifetime.destruct_after_read_by?.length) {
+        result += ` (après lecture par: ${lifetime.destruct_after_read_by.join(', ')})`;
+      }
     }
-    if ((message as any).expires_at) {
-      const expiresAt = new Date((message as any).expires_at);
+    if (lifetime.expires_at) {
+      const expiresAt = new Date(lifetime.expires_at);
       const isExpired = expiresAt.getTime() < Date.now();
-      result += `\n**⏰ Expiration :** ${formatDateFull((message as any).expires_at)}${isExpired ? ' ⚠️ EXPIRÉ' : ''}`;
+      // `⏰ Expiration` reste la ligne d'un message `auto_destruct` (tests
+      // existants) ; la ligne propre à une durée de vie dit ce qu'elle est :
+      // détruit à la date, lu ou non.
+      result += lifetime.auto_destruct
+        ? `\n**⏰ Expiration :** ${formatDateFull(lifetime.expires_at)}${isExpired ? ' ⚠️ EXPIRÉ' : ''}`
+        : `\n**⏳ Durée de vie :** détruit le ${formatDateFull(lifetime.expires_at)}${isExpired ? ' ⚠️ EXPIRÉ' : ''} — lu ou non, pièce jointe comprise`;
     }
-    if ((message as any).destroyed_at) {
-      result += `\n**💀 Détruit :** ${formatDateFull((message as any).destroyed_at)} (raison: ${(message as any).destroyed_reason || 'inconnue'})`;
+    if (lifetime.destroyed_at) {
+      result += `\n**💀 Détruit :** ${formatDateFull(lifetime.destroyed_at)} (raison: ${lifetime.destroyed_reason || 'inconnue'})`;
     }
     result += `\n`;
   }

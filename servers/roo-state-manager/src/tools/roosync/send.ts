@@ -206,10 +206,13 @@ function keyPieceInfo(
     destruct_after?: string;
     expires_at?: string;
   },
-  keyPieces: string[]
+  keyPieces: string[],
+  // Revue ms#2581 (Hermes P3) : la durée demandée, celle que
+  // `lifetimeOptions` a retenue — pas celle lue sur le message rangé.
+  requestedTtl?: string
 ): string {
   if (keyPieces.length === 0) return '';
-  const ttl = message.destruct_after ?? SECRET_ATTACHMENT_DEFAULT_TTL;
+  const ttl = requestedTtl ?? message.destruct_after ?? SECRET_ATTACHMENT_DEFAULT_TTL;
   const expires = message.expires_at
     ? ` (expire le ${formatDateFull(message.expires_at)})`
     : '';
@@ -438,7 +441,7 @@ async function sendNewMessage(
     ? `\n**🔥 Auto-destruction :** Activée${message.destruct_after ? ` (TTL: ${message.destruct_after})` : ''}${message.destruct_after_read_by ? ` (après lecture par: ${message.destruct_after_read_by.join(', ')})` : ' (après lecture par destinataire)'}${message.expires_at ? `\n**⏰ Expire :** ${formatDateFull(message.expires_at)}` : ''}`
     : '';
   // #6040 B — la durée de vie de la pièce de clé, lisible par l'expéditeur.
-  const keyPieceLifetimeInfo = keyPieceInfo(message, lifetime.keyPieces);
+  const keyPieceLifetimeInfo = keyPieceInfo(message, lifetime.keyPieces, lifetime.ttl);
   const attachmentDetail = attachmentRefs
     .map(a => `  - \`${a.uuid}\` → ${a.filename} (${a.sizeBytes} octets)`)
     .join('\n');
@@ -716,7 +719,7 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
     ? `\n**🔥 Auto-destruction :** Activée${replyMessageObj.destruct_after ? ` (TTL: ${replyMessageObj.destruct_after})` : ''}${replyMessageObj.destruct_after_read_by ? ` (après lecture par: ${replyMessageObj.destruct_after_read_by.join(', ')})` : ' (après lecture par destinataire)'}${replyMessageObj.expires_at ? `\n**⏰ Expire :** ${formatDateFull(replyMessageObj.expires_at)}` : ''}`
     : '';
   // #6040 B — la durée de vie de la pièce de clé, lisible par l'expéditeur.
-  const keyPieceLifetimeInfo = keyPieceInfo(replyMessageObj, lifetime.keyPieces);
+  const keyPieceLifetimeInfo = keyPieceInfo(replyMessageObj, lifetime.keyPieces, lifetime.ttl);
   // #5884 — PG-primaire armé et insert refusé : la réponse n'est pas partie
   // dans PostgreSQL, seulement sur le Drive — plus un succès plat.
   const replyDriveOnly = getChannelMessageStorageOutcome(replyMessageObj) === 'drive-only';

@@ -96,16 +96,24 @@ const WATCHED_ENV = [
 let savedEnv: Record<string, string | undefined> = {};
 
 const DESTROYED_AT = '2026-12-26T08:00:00.000Z';
+/**
+ * Échéance d'un message à durée de vie (#6040 B) : demain, pour que le
+ * balayage pré-liste (`cleanupExpiredMessages`) ne le détruise pas.
+ */
+const LIFETIME_DEADLINE = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
 /**
- * Trois messages : simple, armé (`auto_destruct`), déjà détruit (corps vidé et
- * `destroyed_at` posé — la forme que `destroyMessage` laisse dans l'inbox).
+ * Quatre messages : simple, armé (`auto_destruct`), à durée de vie (#6040 B :
+ * une échéance SANS `auto_destruct` — la forme d'une livraison de pièce de
+ * clé), déjà détruit (corps vidé et `destroyed_at` posé — la forme que
+ * `destroyMessage` laisse dans l'inbox).
  * Horodatages relatifs à « maintenant » : le nettoyage pré-liste
  * (`autoArchiveOld(7, true)`) ne doit jamais archiver le semis.
  */
 const SEED = [
   { id: 'msg-plain', subject: 'Plain subject', status: 'unread' },
   { id: 'msg-armed', subject: 'Armed subject', status: 'unread', auto_destruct: true },
+  { id: 'msg-lifetime', subject: 'Lifetime subject', status: 'unread', destruct_after: '7d', expires_at: LIFETIME_DEADLINE },
   { id: 'msg-destroyed', subject: 'Destroyed subject', status: 'unread', destroyed_at: DESTROYED_AT, destroyed_reason: 'read_by_recipient' },
 ] as const;
 
@@ -128,6 +136,10 @@ async function seedInbox(): Promise<void> {
       status: m.status,
     };
     if ('auto_destruct' in m) message.auto_destruct = m.auto_destruct;
+    if ('expires_at' in m) {
+      message.destruct_after = m.destruct_after;
+      message.expires_at = m.expires_at;
+    }
     if ('destroyed_at' in m) {
       message.destroyed_at = m.destroyed_at;
       message.destroyed_reason = m.destroyed_reason;
@@ -187,19 +199,32 @@ describe('roosync_messages inbox — marques d\'autodestruction dans une liste (
     await seedInbox();
     const { messages } = await inboxJson();
     const byId = new Map(messages.map((m) => [m.id as string, m]));
-    expect([...byId.keys()].sort()).toEqual(['msg-armed', 'msg-destroyed', 'msg-plain']);
+    expect([...byId.keys()].sort()).toEqual(['msg-armed', 'msg-destroyed', 'msg-lifetime', 'msg-plain']);
 
     expect(byId.get('msg-armed')).toMatchObject({ auto_destruct: true, destroyed_at: null });
     expect(byId.get('msg-destroyed')).toMatchObject({ auto_destruct: null, destroyed_at: DESTROYED_AT });
     expect(byId.get('msg-plain')).toMatchObject({ auto_destruct: null, destroyed_at: null });
+    // #6040 B — la forme d'une ligne JSON reste celle gelée par #5342 : un
+    // message à durée de vie n'y ajoute aucune clé. Son échéance se lit dans
+    // le détail du message (`action: "message"`).
+    expect(byId.get('msg-lifetime')).toMatchObject({ auto_destruct: null, destroyed_at: null });
+    for (const m of messages) {
+      expect(Object.keys(m)).toEqual([
+        'id', 'from', 'subject', 'priority', 'status', 'timestamp', 'preview', 'destroyed_at', 'auto_destruct',
+      ]);
+    }
   });
 
-  it('markdown : la table préfixe le sujet — 💀 détruit, ⏳ armé, rien sur un message simple', async () => {
+  it('markdown : la table préfixe le sujet — 💀 détruit, ⏳ armé ou à durée de vie, rien sur un message simple', async () => {
     await seedInbox();
     const markdown = await inboxMarkdown();
 
     expect(rowOf(markdown, 'msg-destroyed')).toContain('| 💀 Destroyed subject |');
     expect(rowOf(markdown, 'msg-armed')).toContain('| ⏳ Armed subject |');
+    // #6040 B — une échéance sans `auto_destruct` (pièce de clé) porte la même
+    // marque : avant ce correctif, la ligne ne se distinguait pas d'un message
+    // simple et l'échéance était invisible sur la liste.
+    expect(rowOf(markdown, 'msg-lifetime')).toContain('| ⏳ Lifetime subject |');
     expect(rowOf(markdown, 'msg-plain')).toContain('| Plain subject |');
     // Sous-chaînes, pas une classe `[...]` : sans `/u` celle-ci éclate les
     // paires de substitution et mordrait sur « 📝 » (D83D partagé avec 💀).

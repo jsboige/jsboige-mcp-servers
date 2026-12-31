@@ -508,9 +508,20 @@ Paths are relative to `servers/roo-state-manager/`.
 - `destruct_after` (roo-extensions#6040): alone, without `auto_destruct`, it is a lifetime
   and nothing else — the message and its pieces are destroyed when the lifetime ends,
   never because it was read. Before, it was ignored without `auto_destruct`.
+  - The deadline survives the archive (PostgreSQL read path): a read message is archived
+    once it is 7 days old, and the sweep that destroys at the deadline reads the archived
+    messages too. Before, an archived message was never destroyed. Reminders are not sent
+    for an archived message. A seat that reads the channel from the files keeps the
+    folder path, which lists the inbox only: there, an archived message is not swept.
+  - The recipient sees the deadline: the inbox table (markdown) marks the subject with
+    `⏳`, as for an auto-destruct message, and `mode: "message"` adds a
+    `⏳ Durée de vie` line carrying the date. The JSON row keeps its shape (#5342): it
+    has no key for the deadline.
 - `targetPath` (roo-extensions#6040): a key piece is never rendered inline. Without
   `targetPath`, `attachments_get` refuses and names the piece. With `targetPath`, the
-  value is written to that path (server side) and the result carries only the
+  value is written to that path (server side) — the file is created readable by its
+  owner only (`0o600`; an existing file keeps its mode, Windows does not apply these
+  bits) — and the result carries only the
   metadata, the destination, the size and a truncated SHA-256 (`sha256:` + 12 hex
   characters) — compare it with your local copy. A key therefore never enters a
   conversation through a tool result. A piece whose metadata cannot be read is not

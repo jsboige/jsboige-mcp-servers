@@ -871,10 +871,24 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // expires_at + auto_destruct; expiryReminderMinutesLeft: the same plus
     // destruct_after), so a live row without any of these keys is fetched
     // for nothing. `options` is JSONB NOT NULL DEFAULT '{}' (migrations/005).
+    // #6040 B — the destroy sweep also reads the ARCHIVED rows: a read message
+    // is archived at 7 days (`autoArchiveOld`, run just before this sweep on
+    // an inbox read), and a message archived before its deadline — by that
+    // pass or by hand — was kept forever. No condition on `status`; the sweep
+    // decides on `options.expires_at` alone. The reminder sweep keeps the
+    // live set: an archived message sends no reminder. This set cannot be
+    // served by the partial index idx_roosync_messages_channel_live, whose
+    // predicate carries `status <> 'archived'` (migrations/011): 82 ms
+    // against 26 ms for the live set, measured on the 114,254-row store by
+    // the review of ms#2581 (myia-ai-01, 31/12). The sweep runs on an inbox
+    // read at most every 5 minutes (`read.ts`), or on demand (`manage`).
     const liveSetFilter = opts?.autoDestructOnly === true
-      ? `status <> 'archived'
+      ? (opts?.includeArchived === true
+        ? `destroyed_at IS NULL
+         AND options ? 'expires_at'`
+        : `status <> 'archived'
          AND destroyed_at IS NULL
-         AND (options ? 'expires_at' OR options ? 'auto_destruct' OR options ? 'destruct_after')`
+         AND (options ? 'expires_at' OR options ? 'auto_destruct' OR options ? 'destruct_after')`)
       : `status <> 'archived'
          AND destroyed_at IS NULL`;
 

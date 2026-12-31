@@ -342,6 +342,41 @@ describe('roosync_read', () => {
             const result = await roosyncRead({ mode: 'message', message_id: 'msg-ad' });
             expect(result.content[0].text).toContain('Auto-destruct');
             expect(result.content[0].text).toContain('Expiration');
+            // #6040 B — la ligne « Durée de vie » est celle d'un message SANS
+            // `auto_destruct` ; un message auto-destructeur garde la sienne.
+            expect(result.content[0].text).not.toContain('Durée de vie');
+        });
+
+        it('shows the deadline of a lifetime message that carries no auto_destruct (#6040 B)', async () => {
+            // The shape of a key-piece delivery: a lifetime, no destruction on
+            // read. Before this fix the block below required `auto_destruct`,
+            // and the recipient never saw the date the piece disappears.
+            mockGetMessage.mockResolvedValue({
+                id: 'msg-life', from: 'ai-01', to: 'po-2025', subject: 'Pièce de clé', priority: 'MEDIUM',
+                status: 'unread', timestamp: '2026-05-04T00:00:00.000Z', body: 'La pièce jointe porte la valeur',
+                destruct_after: '7d', expires_at: '2099-01-01T00:00:00.000Z',
+            });
+            const result = await roosyncRead({ mode: 'message', message_id: 'msg-life' });
+            const text = result.content[0].text;
+            expect(text).toContain('**⏳ Durée de vie :** détruit le 2099-01-01T00:00:00.000Z');
+            expect(text).not.toContain('EXPIRÉ');
+            // Not a destruction-on-read message: its block stays out.
+            expect(text).not.toContain('Auto-destruct');
+            expect(text).not.toContain('Expiration :');
+        });
+
+        it('shows a lifetime message destroyed at its deadline, and hides its body (#6040 B)', async () => {
+            mockGetMessage.mockResolvedValue({
+                id: 'msg-life-dead', from: 'ai-01', to: 'po-2025', subject: 'Pièce de clé', priority: 'MEDIUM',
+                status: 'archived', timestamp: '2026-05-04T00:00:00.000Z', body: 'La pièce jointe porte la valeur',
+                destruct_after: '7d', expires_at: '2026-05-04T12:00:00.000Z',
+                destroyed_at: '2026-05-04T12:00:01.000Z', destroyed_reason: 'ttl_expired',
+            });
+            const result = await roosyncRead({ mode: 'message', message_id: 'msg-life-dead' });
+            const text = result.content[0].text;
+            expect(text).toContain('**⏳ Durée de vie :** détruit le 2026-05-04T12:00:00.000Z ⚠️ EXPIRÉ');
+            expect(text).toContain('**💀 Détruit :** 2026-05-04T12:00:01.000Z (raison: ttl_expired)');
+            expect(text).not.toContain('La pièce jointe porte la valeur');
         });
 
         it('shows destroyed placeholder', async () => {

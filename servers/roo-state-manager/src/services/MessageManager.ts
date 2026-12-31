@@ -339,6 +339,13 @@ export interface MessageListItem {
 
   /** Horodatage ISO-8601 de destruction (#5819). Absent tant que le message vit. */
   destroyed_at?: string;
+
+  /**
+   * Échéance ISO-8601 d'un message à durée de vie (#6040 B). Absent quand le
+   * message n'en porte pas. `read.ts` la montre au destinataire : sans elle,
+   * un message à pièce de clé semblait ne jamais expirer.
+   */
+  expires_at?: string;
 }
 
 /**
@@ -363,6 +370,9 @@ function toInboxListItem(message: Message): MessageListItem {
   // (avant ce correctif, `read.ts` les lisait sur une ligne qui ne les portait pas).
   if (message.auto_destruct !== undefined) item.auto_destruct = message.auto_destruct;
   if (message.destroyed_at !== undefined) item.destroyed_at = message.destroyed_at;
+  // #6040 B — l'échéance voyage avec la ligne de liste, même marque que la
+  // projection PG (`mapRowToListItem`).
+  if (message.expires_at !== undefined) item.expires_at = message.expires_at;
   return item;
 }
 
@@ -2891,9 +2901,19 @@ export class MessageManager {
       // #4731 lever 6 — the rows without any auto-destruct key are left out
       // of the query: this sweep cannot act on them. Not a projection, so
       // the kill-switch above does not turn it off.
+      // #6040 B — `includeArchived` : ce balayage reçoit aussi les rangées
+      // ARCHIVÉES portant une échéance. Un message lu est archivé à 7 jours
+      // (`autoArchiveOld`, lancé juste avant ce balayage sur une lecture
+      // d'inbox) ; le jeu « vivant » le lui cachait, et un message archivé
+      // avant son échéance — par cette passe ou à la main — n'était jamais
+      // détruit. Revue ms#2581 (myia-ai-01, 31/12) : 97 messages archivés à
+      // échéance passée, jamais détruits. Le balayage tranche sur
+      // `options.expires_at` seul. Les RAPPELS gardent le jeu vivant : un
+      // message archivé ne rappelle rien.
       const pgPool = await readWholeChannelFromPg(pgReader, {
         bodyChars: channelSweepBodyChars(),
         autoDestructOnly: true,
+        includeArchived: true,
       });
       noteChannelPgSweepDuration(Date.now() - startedAt);
       if (pgPool !== null) {
@@ -2987,6 +3007,8 @@ export class MessageManager {
       // #4731 — same bodyless projection and same row filter as the cleanup
       // sweep (see above). `destruct_after` is one of the filtered keys, so
       // every row expiryReminderMinutesLeft can act on is kept.
+      // #6040 B — PAS `includeArchived` : un message archivé (lu, 7 jours)
+      // ne reçoit pas de rappel. Le jeu vivant suffit ici.
       const pgPool = await readWholeChannelFromPg(pgReader, {
         bodyChars: channelSweepBodyChars(),
         autoDestructOnly: true,
