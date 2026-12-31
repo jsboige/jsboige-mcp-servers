@@ -9,6 +9,10 @@
 
 import { MessageManager, getMessageManager } from '../../services/MessageManager.js';
 import { AttachmentManager } from '../../services/roosync/AttachmentManager.js';
+import {
+  isSecretShapedFilename,
+  SECRET_ATTACHMENT_DEFAULT_TTL,
+} from '../../services/roosync/secret-attachment.js';
 import { getSharedStatePath } from '../../utils/shared-state-path.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
@@ -140,6 +144,76 @@ interface RooSyncSendArgs {
   // routeur : amend mute un message existant, ne crée rien — le retry y est
   // naturellement convergent, une clé d'idempotence n'a pas de cible).
   messageId?: string;
+}
+
+/**
+ * #6040 B — la durée de vie d'une livraison.
+ *
+ * Une pièce dont le NOM annonce une clé part avec une durée de vie (7 jours par
+ * défaut — celle que l'expéditeur demande si il en demande une) et SANS
+ * destruction à la lecture : le message est marqué lu AVANT que la pièce soit
+ * récupérée, et une destruction à la lecture perdrait la clé (#6040).
+ *
+ * Une livraison qui ne porte aucune pièce de clé garde le comportement d'avant :
+ * `auto_destruct` vaut ce que l'expéditeur a demandé, et rien d'autre.
+ */
+function lifetimeOptions(args: RooSyncSendArgs): {
+  options: {
+    auto_destruct?: boolean;
+    destruct_after_read_by?: string[];
+    destruct_after?: string;
+  } | undefined;
+  keyPieces: string[];
+  ttl?: string;
+} {
+  const keyPieces = (args.attachments ?? [])
+    .map((a) => a.filename ?? a.path)
+    .filter((name) => isSecretShapedFilename(name));
+  const ttl =
+    args.destruct_after ??
+    (keyPieces.length > 0 ? SECRET_ATTACHMENT_DEFAULT_TTL : undefined);
+  // La destruction à la lecture est désactivée pour une pièce de clé : le
+  // message est marqué lu avant que la pièce soit récupérée — la clé serait
+  // perdue. Le reste du message garde le TTL demandé.
+  const autoDestruct = args.auto_destruct === true && keyPieces.length === 0;
+  if (!autoDestruct && !ttl) {
+    return { options: undefined, keyPieces };
+  }
+  return {
+    options: {
+      ...(autoDestruct
+        ? {
+            auto_destruct: true,
+            ...(args.destruct_after_read_by
+              ? { destruct_after_read_by: args.destruct_after_read_by }
+              : {}),
+          }
+        : {}),
+      ...(ttl ? { destruct_after: ttl } : {}),
+    },
+    keyPieces,
+    ttl,
+  };
+}
+
+/**
+ * #6040 B — la ligne de durée de vie d'une livraison de pièce de clé.
+ * L'expéditeur voit ce que sa pièce devient : une durée de vie, pas une
+ * destruction à la lecture.
+ */
+function keyPieceInfo(
+  message: {
+    destruct_after?: string;
+    expires_at?: string;
+  },
+  keyPieces: string[]
+): string {
+  if (keyPieces.length === 0) return '';
+  const ttl = message.destruct_after ?? SECRET_ATTACHMENT_DEFAULT_TTL;
+  const expires = message.expires_at
+    ? ` (expire le ${formatDateFull(message.expires_at)})`
+    : '';
+  return `\n**🔐 Pièce de clé :** ${keyPieces.map((n) => `\`${n}\``).join(', ')} — durée de vie **${ttl}**${expires}, **destruction à la lecture désactivée** (#6040 : le message est marqué lu avant que la pièce soit récupérée — la clé serait perdue).`;
 }
 
 /**
@@ -286,11 +360,10 @@ async function sendNewMessage(
   }
 
   // Build auto-destruct options (#629)
-  const autoDestructOpts = args.auto_destruct ? {
-    auto_destruct: true,
-    destruct_after_read_by: args.destruct_after_read_by,
-    destruct_after: args.destruct_after
-  } : undefined;
+  // #6040 B — une livraison de pièce de clé porte une durée de vie (7 jours par
+  // défaut) et jamais une destruction à la lecture.
+  const lifetime = lifetimeOptions(args);
+  const autoDestructOpts = lifetime.options;
 
   // #3654 — instrumentation côté serveur : mesurer la durée RÉELLE du write
   // (sendMessage = persistance GDrive + miroir PG, ce qui pend en cas de
@@ -364,6 +437,8 @@ async function sendNewMessage(
   const autoDestructInfo = message.auto_destruct
     ? `\n**🔥 Auto-destruction :** Activée${message.destruct_after ? ` (TTL: ${message.destruct_after})` : ''}${message.destruct_after_read_by ? ` (après lecture par: ${message.destruct_after_read_by.join(', ')})` : ' (après lecture par destinataire)'}${message.expires_at ? `\n**⏰ Expire :** ${formatDateFull(message.expires_at)}` : ''}`
     : '';
+  // #6040 B — la durée de vie de la pièce de clé, lisible par l'expéditeur.
+  const keyPieceLifetimeInfo = keyPieceInfo(message, lifetime.keyPieces);
   const attachmentDetail = attachmentRefs
     .map(a => `  - \`${a.uuid}\` → ${a.filename} (${a.sizeBytes} octets)`)
     .join('\n');
@@ -398,7 +473,7 @@ async function sendNewMessage(
 **Sujet :** ${message.subject}
 **Priorité :** ${getPriorityIcon(message.priority)} ${message.priority}
 **Timestamp :** ${formatDate(message.timestamp)}
-${args.tags && args.tags.length > 0 ? `**Tags :** ${args.tags.join(', ')}\n` : ''}${args.thread_id ? `**Thread :** ${args.thread_id}\n` : ''}${args.reply_to ? `**En réponse à :** ${args.reply_to}\n` : ''}${autoDestructInfo}${attachmentInfo}${failedAttachmentInfo}
+${args.tags && args.tags.length > 0 ? `**Tags :** ${args.tags.join(', ')}\n` : ''}${args.thread_id ? `**Thread :** ${args.thread_id}\n` : ''}${args.reply_to ? `**En réponse à :** ${args.reply_to}\n` : ''}${autoDestructInfo}${keyPieceLifetimeInfo}${attachmentInfo}${failedAttachmentInfo}
 ${driveOnly
     ? `⚠️ **Message NON livré** : gardé sur le Drive seulement ; **${message.to} ne peut pas le lire**. Renvoyer avec le même \`messageId\` : \`${message.id}\`.`
     : `Le message a été livré dans l'inbox de **${args.to}**.`}${pgRefusedBody}
@@ -581,11 +656,8 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
   // toutes les actions, mais le reply ne les transmettait pas — même classe
   // de drop silencieux que les attachments (accepté-puis-perdu sous succès
   // exit 0). Miroir exact de sendNewMessage (#629).
-  const autoDestructOpts = args.auto_destruct ? {
-    auto_destruct: true,
-    destruct_after_read_by: args.destruct_after_read_by,
-    destruct_after: args.destruct_after
-  } : undefined;
+  const lifetime = lifetimeOptions(args);
+  const autoDestructOpts = lifetime.options;
   // #1170 — la clé d'idempotence VOYAGE jusqu'à la persistance (leçon review
   // #1157 : consultée seule, elle ne pouvait jamais absorber un retry).
   const replyMessageObj = await messageManager.sendMessage(
@@ -643,6 +715,8 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
   const autoDestructInfo = replyMessageObj.auto_destruct
     ? `\n**🔥 Auto-destruction :** Activée${replyMessageObj.destruct_after ? ` (TTL: ${replyMessageObj.destruct_after})` : ''}${replyMessageObj.destruct_after_read_by ? ` (après lecture par: ${replyMessageObj.destruct_after_read_by.join(', ')})` : ' (après lecture par destinataire)'}${replyMessageObj.expires_at ? `\n**⏰ Expire :** ${formatDateFull(replyMessageObj.expires_at)}` : ''}`
     : '';
+  // #6040 B — la durée de vie de la pièce de clé, lisible par l'expéditeur.
+  const keyPieceLifetimeInfo = keyPieceInfo(replyMessageObj, lifetime.keyPieces);
   // #5884 — PG-primaire armé et insert refusé : la réponse n'est pas partie
   // dans PostgreSQL, seulement sur le Drive — plus un succès plat.
   const replyDriveOnly = getChannelMessageStorageOutcome(replyMessageObj) === 'drive-only';
@@ -679,7 +753,7 @@ Impossible de répondre car le message original n'a pas été trouvé dans :
 **Priorité :** ${replyPriorityIcon} ${priority}
 **Tags :** ${replyTags.map(t => `\`${t}\``).join(', ')}
 **Thread ID :** \`${threadId}\`
-**En réponse à :** \`${args.message_id}\`${autoDestructInfo}
+**En réponse à :** \`${args.message_id}\`${autoDestructInfo}${keyPieceLifetimeInfo}
 
 ---
 

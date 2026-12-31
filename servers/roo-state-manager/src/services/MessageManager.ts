@@ -1682,6 +1682,16 @@ export class MessageManager {
         ...(options.destruct_after_read_by ? { destruct_after_read_by: options.destruct_after_read_by } : {}),
         ...(options.destruct_after ? { destruct_after: options.destruct_after } : {}),
         ...(expiresAt ? { expires_at: expiresAt } : {})
+      } : {}),
+      // #6040 B — TTL SEUL (sans `auto_destruct`) : le message expire à
+      // l'échéance mais n'est PAS détruit à la lecture. Une livraison de pièce
+      // de clé a besoin de cette forme : le destinataire marque le message lu
+      // AVANT de récupérer la pièce — une destruction à la lecture perdrait la
+      // clé. `destruct_after` seul ne faisait RIEN avant ce changement (la
+      // durée de vie était ignorée sans `auto_destruct`) : il la porte enfin.
+      ...(!options?.auto_destruct && options?.destruct_after ? {
+        destruct_after: options.destruct_after,
+        ...(expiresAt ? { expires_at: expiresAt } : {})
       } : {})
     };
 
@@ -2920,7 +2930,12 @@ export class MessageManager {
   private async cleanupExpiredIn(messages: Iterable<Message>, now: Date): Promise<number> {
     let destroyed = 0;
     for (const message of messages) {
-      if (message.auto_destruct && message.expires_at && !message.destroyed_at) {
+      // #6040 B — la destruction à l'échéance ne dépend plus de
+      // `auto_destruct` : un message qui porte une DUREE DE VIE (expires_at)
+      // est détruit à l'échéance, lu ou non. `auto_destruct` reste le seul
+      // déclencheur de la destruction À LA LECTURE — une pièce de clé ne doit
+      // jamais disparaître parce que le destinataire a lu le message.
+      if (message.expires_at && !message.destroyed_at) {
         if (new Date(message.expires_at) <= now) {
           await this.destroyMessage(message.id, 'ttl_expired');
           destroyed++;
@@ -3044,8 +3059,10 @@ export class MessageManager {
    * reminder is due, else null. Threshold: max(5 minutes, TTL × 10%).
    */
   private expiryReminderMinutesLeft(message: Message, now: number): number | null {
-    // Only for auto-destruct messages with TTL that haven't been destroyed or reminded
-    if (!message.auto_destruct || !message.expires_at || !message.destruct_after ||
+    // Only for messages with a TTL that haven't been destroyed or reminded
+    // (#6040 B — la durée de vie ne dépend plus de `auto_destruct` : une pièce
+    // de clé expire à l'échéance, et son porteur doit être prévenu).
+    if (!message.expires_at || !message.destruct_after ||
         message.destroyed_at || message.reminder_sent) {
       return null;
     }

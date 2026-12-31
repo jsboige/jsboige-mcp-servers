@@ -115,8 +115,11 @@ describe('roosync_get_attachment', () => {
   });
 
   test('returns content inline (base64) when targetPath is omitted (#1105)', async () => {
+    // #6040 C — la pièce de ce test porte un nom NEUTRE : une pièce dont le
+    // nom annonce une clé n'est plus rendue en inline (voir
+    // secret-attachment-get.test.ts, qui épingle ce refus).
     const mockMeta = {
-      uuid: 'uuid-inline', originalName: 'secret.txt', sizeBytes: 5,
+      uuid: 'uuid-inline', originalName: 'notes.txt', sizeBytes: 5,
       mimeType: 'text/plain', uploadedAt: '2026-03-13T09:00:00Z', uploaderMachineId: 'myia-po-2025', messageId: 'msg-1'
     };
     mockReadAttachment.mockResolvedValue({ content: Buffer.from('hello'), meta: mockMeta });

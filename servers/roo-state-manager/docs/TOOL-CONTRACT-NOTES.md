@@ -492,6 +492,29 @@ Paths are relative to `servers/roo-state-manager/`.
   `attachments_delete`. For `attachments_get`, `message_id` + `filename` is the
   alternative when the UUID is unknown; `filename` is resolved through the attachments of
   the given `message_id`.
+- `attachments` (roo-extensions#6040): a piece whose NAME announces a key or a token
+  (`key`, `token`, `secret`, `credential`, `password`, `auth`, `.env`, `.pem`, `.key`,
+  `id_rsa`…, read as whole words of the file name — `keyboard.js` and `tokenizer.json`
+  are not) is a key piece, and a key piece follows two rules.
+  - It leaves with a LIFETIME: `destruct_after` defaults to `7d` when the sender gives
+    none. The sender's own `destruct_after` is honoured.
+  - It is NEVER destroyed on read: `auto_destruct` and `destruct_after_read_by` are
+    dropped for that send, even when asked. The recipient marks the message read before it
+    fetches the piece — a destruction on read would lose the key. The send result says so
+    on its `Pièce de clé` line.
+  The name is the only criterion: a key in a plainly named piece is not recognised, and a
+  plainly false positive (a document called `secret-withdrawal-procedure.md`) costs only
+  the 7-day lifetime and the inline refusal.
+- `destruct_after` (roo-extensions#6040): alone, without `auto_destruct`, it is a lifetime
+  and nothing else — the message and its pieces are destroyed when the lifetime ends,
+  never because it was read. Before, it was ignored without `auto_destruct`.
+- `targetPath` (roo-extensions#6040): a key piece is never rendered inline. Without
+  `targetPath`, `attachments_get` refuses and names the piece. With `targetPath`, the
+  value is written to that path (server side) and the result carries only the
+  metadata, the destination, the size and a truncated SHA-256 (`sha256:` + 12 hex
+  characters) — compare it with your local copy. A key therefore never enters a
+  conversation through a tool result. A piece whose metadata cannot be read is not
+  classified and takes the ordinary path, which renders no value either.
 - `as` (#3591): caller identity assertion for gateway seats — the mcp-remote chain
   resolves the caller server-side as the proxy host. Format `machine` or
   `machine:workspace`; honoured only when the server env `ROOSYNC_TRUSTED_CALLER_IDS`

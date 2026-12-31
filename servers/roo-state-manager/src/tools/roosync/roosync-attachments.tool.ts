@@ -14,7 +14,9 @@ import { getMessageManager } from '../../services/MessageManager.js';
 import { getSharedStatePath, assertSharedStoreAccessible } from '../../utils/shared-state-path.js';
 import { getAttachmentPgReader, scanAttachmentMetadataFromPg } from '../../services/unified-store/roosync-attachment-pg.js';
 import { getChannelMessageFromPg } from '../../services/unified-store/roosync-channel-read.js';
+import { isSecretShapedFilename, truncatedDigest } from '../../services/roosync/secret-attachment.js';
 import { createLogger } from '@vibesync/core/utils/logger';
+import { writeFile } from 'fs/promises';
 
 const logger = createLogger('RooSyncAttachmentTools');
 
@@ -219,6 +221,9 @@ export async function roosyncGetAttachment(
   // `attachments_list`, qui timeout sur les stores saturés. `(message_id,
   // filename)` le résout en O(1) depuis les refs du message, sans listing.
   let uuid = args.uuid;
+  // #6040 C — posé quand la pièce écrite est une pièce de clé : le conseil
+  // d'erreur ne doit pas alors proposer le mode inline (refusé par construction).
+  let secretShaped = false;
   if (!uuid) {
     if (!args.message_id || !args.filename) {
       return { content: [{ type: 'text', text: '❌ Paramètre `uuid` requis (ou `message_id` + `filename` — #3256).' }] };
@@ -248,6 +253,30 @@ export async function roosyncGetAttachment(
     // lieu d'un ENOENT déguisé en échec de source.
     if (!args.targetPath) {
       const { content, meta } = await manager.readAttachment(uuid);
+      // #6040 C — une pièce dont le NOM annonce une clé n'est pas RENDUE : la
+      // valeur partirait en base64 dans le contexte de l'appelant (constat
+      // #5917 : une pièce de clé est ressortie en base64 dans une
+      // conversation). Elle s'écrit dans le chemin demandé ; le résultat ne
+      // porte que sa taille et son empreinte tronquée.
+      if (isSecretShapedFilename(meta.originalName)) {
+        const text = `🔐 **Pièce de clé — contenu non rendu (#6040)**
+
+| Champ | Valeur |
+|-------|--------|
+| **UUID** | \`${meta.uuid}\` |
+| **Fichier** | ${meta.originalName} |
+| **Taille** | ${formatSize(content.length)} |
+| **Type** | ${meta.mimeType} |
+| **Uploadé le** | ${meta.uploadedAt} |
+| **Par** | ${meta.uploaderMachineId} |
+| **Message lié** | ${meta.messageId || '—'} |
+
+🚫 **Le contenu n'est pas rendu** — le nom de la pièce annonce une clé, et une valeur de clé ne transite pas dans un résultat d'outil (elle y resterait lisible par tout le monde).
+
+💡 **Relancez avec \`targetPath\`** : la valeur sera écrite dans ce chemin (côté serveur), et le résultat ne rendra que sa taille et son empreinte tronquée.
+\`roosync_messages\` → \`action: "attachments_get"\`, \`uuid: ${meta.uuid}\`, \`targetPath: <chemin sur l'hôte RooSync>\` (chemin serveur, pas un chemin de votre client distant).`;
+        return { content: [{ type: 'text', text }] };
+      }
       // #3997 — refus au-delà du plafond : le blob ne doit pas gonfler le
       // contexte de l'appelant. La sortie reste un succès de lecture serveur,
       // mais SANS le contenu — la copie fichier est le chemin prévu.
@@ -292,6 +321,38 @@ Décodez le base64 côté client (blob). Pour une copie **sur l'hôte**, fournis
       return { content: [{ type: 'text', text }] };
     }
 
+    // #6040 C — copie SIDE-SERVEUR. Une pièce de clé est ÉCRITE (la valeur va
+    // dans le chemin demandé) et le résultat ne rend que sa TAILLE et son
+    // EMPREINTE TRONQUÉE : la valeur ne sort jamais dans un résultat d'outil.
+    const knownMeta = await manager.getAttachmentMetadata(uuid);
+    if (knownMeta && isSecretShapedFilename(knownMeta.originalName)) {
+      secretShaped = true;
+      const { content, meta } = await manager.readAttachment(uuid);
+      await writeFile(args.targetPath, content);
+      logger.info('📥 Attachment (pièce de clé) écrit, valeur non rendue', {
+        uuid,
+        targetPath: args.targetPath,
+        sizeBytes: content.length,
+      });
+      const text = `✅ **Pièce de clé récupérée (écrite, non rendue)**
+
+| Champ | Valeur |
+|-------|--------|
+| **UUID** | \`${meta.uuid}\` |
+| **Fichier** | ${meta.originalName} |
+| **Taille** | ${formatSize(content.length)} |
+| **Empreinte (tronquée)** | \`sha256:${truncatedDigest(content)}\` |
+| **Type** | ${meta.mimeType} |
+| **Uploadé le** | ${meta.uploadedAt} |
+| **Par** | ${meta.uploaderMachineId} |
+| **Message lié** | ${meta.messageId || '—'} |
+
+📁 **Copié vers :** \`${args.targetPath}\`
+
+🔐 **La valeur n'est pas rendue** (#6040) : elle est dans le fichier écrit. L'empreinte tronquée permet de vérifier que la copie est bien celle attendue (comparez-la à votre copie locale).`;
+      return { content: [{ type: 'text', text }] };
+    }
+
     const meta = await manager.getAttachment(uuid, args.targetPath);
 
     const text = `✅ **Pièce jointe récupérée**
@@ -314,8 +375,13 @@ Décodez le base64 côté client (blob). Pour une copie **sur l'hôte**, fournis
     logger.error('❌ roosync_get_attachment error', error instanceof Error ? error : new Error(msg));
     const code = (error as { code?: string } | null)?.code;
     const isEnoent = code === 'ENOENT';
+    // #6040 C — pour une pièce de clé, le mode inline N'EST PAS une sortie de
+    // secours : il est refusé par construction. Le conseil « omettez
+    // targetPath » y mènerait l'appelant d'un refus à l'autre.
     const enoentHint = isEnoent
-      ? `\n\n⚠️ **ENOENT sur la destination ?** \`targetPath\` est résolu **côté serveur** (hôte RooSync), pas chez le client.\nUn chemin de client distant (ex: \`/opt/data/...\` POSIX) n'existe pas sur cet hôte.\n→ **Omettez \`targetPath\`** pour recevoir le contenu en base64 dans ce résultat MCP.`
+      ? (secretShaped
+        ? `\n\n⚠️ **ENOENT sur la destination ?** \`targetPath\` est résolu **côté serveur** (hôte RooSync), pas chez le client.\nUn chemin de client distant (ex: \`/opt/data/...\` POSIX) n'existe pas sur cet hôte.\n→ **Pièce de clé (#6040) : le mode inline est refusé** — donnez un chemin accessible en écriture sur l'hôte serveur.`
+        : `\n\n⚠️ **ENOENT sur la destination ?** \`targetPath\` est résolu **côté serveur** (hôte RooSync), pas chez le client.\nUn chemin de client distant (ex: \`/opt/data/...\` POSIX) n'existe pas sur cet hôte.\n→ **Omettez \`targetPath\`** pour recevoir le contenu en base64 dans ce résultat MCP.`)
       : '';
     const destCheck = args.targetPath
       ? `- Le répertoire cible \`${args.targetPath}\` est-il accessible en écriture **sur cet hôte serveur** ?\n  (pas sur la machine du client — voir note ci-dessus)`

@@ -883,6 +883,59 @@ describe('MessageManager', () => {
       ).rejects.toThrow('Invalid destruct_after format');
     });
 
+    // #6040 B — TTL SEUL : la durée de vie porte sans `auto_destruct`.
+    // Avant, `destruct_after` seul ne produisait AUCUNE date d'expiration : la
+    // livraison d'une pièce de clé restait dans le store pour toujours.
+    test('destruct_after alone sets expires_at, without auto_destruct (#6040)', async () => {
+      const before = Date.now();
+      const msg = await messageManager.sendMessage(
+        'machine-a', 'machine2', 'Cle', 'Cle de service', 'HIGH',
+        undefined, undefined, undefined,
+        { destruct_after: '2h' }
+      );
+
+      expect(msg.auto_destruct).toBeUndefined();
+      expect(msg.destruct_after).toBe('2h');
+      expect(msg.expires_at).toBeDefined();
+      const expiresMs = new Date(msg.expires_at!).getTime();
+      expect(expiresMs).toBeGreaterThanOrEqual(before + 2 * 60 * 60 * 1000 - 5000);
+      expect(expiresMs).toBeLessThanOrEqual(before + 2 * 60 * 60 * 1000 + 5000);
+    });
+
+    test('a TTL-only message survives the read of its recipient (#6040)', async () => {
+      const msg = await messageManager.sendMessage(
+        'machine-a', 'machine2', 'Cle', 'Cle de service', 'HIGH',
+        undefined, undefined, undefined,
+        { destruct_after: '2h' }
+      );
+
+      await messageManager.markAsRead(msg.id, 'machine2');
+
+      const read = await messageManager.getMessage(msg.id);
+      expect(read!.body).toBe('Cle de service');
+      expect(read!.destroyed_at).toBeUndefined();
+    });
+
+    test('cleanupExpiredMessages destroys a TTL-only message at expiry (#6040)', async () => {
+      const msg = await messageManager.sendMessage(
+        'machine-a', 'machine2', 'Cle', 'Cle de service', 'HIGH',
+        undefined, undefined, undefined,
+        { destruct_after: '1m' }
+      );
+
+      const filePath = join(testSharedStatePath, 'messages/inbox', `${msg.id}.json`);
+      const content = JSON.parse(await fs.readFile(filePath, 'utf-8'));
+      content.expires_at = new Date(Date.now() - 60000).toISOString();
+      await fs.writeFile(filePath, JSON.stringify(content, null, 2));
+
+      const count = await messageManager.cleanupExpiredMessages();
+      expect(count).toBe(1);
+
+      const destroyed = await messageManager.getMessage(msg.id);
+      expect(destroyed!.body).toBe('[DESTROYED]');
+      expect(destroyed!.destroyed_reason).toBe('ttl_expired');
+    });
+
     test('should set destruct_after_read_by list', async () => {
       const msg = await messageManager.sendMessage(
         'machine-a', 'machine2', 'Multi-reader', 'Secret', 'HIGH',
