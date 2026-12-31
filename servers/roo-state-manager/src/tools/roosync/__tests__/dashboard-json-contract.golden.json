@@ -606,6 +606,79 @@
   },
   "message": "string"
  },
+ "user_questions.cut": {
+  "action": "'user_questions'",
+  "key": "string",
+  "type": "'global'",
+  "request": {"action":"'user_questions'","section":"null","intercomLimit":"null"},
+  "success": "boolean",
+  "truncation": {
+   "servedLanes": "number",
+   "totalLanes": "number",
+   "earlierLanes": "number",
+   "remainingLanes": "number",
+   "remainingQuestions": "number",
+   "remainingOpen": "number",
+   "remainingLaneIds": ["string"],
+   "servedChars": "number",
+   "budgetChars": "number",
+   "resume": {"lanesFrom":"string"}
+  },
+  "userQuestions": {
+   "generated_at": "string",
+   "provenance": {
+    "source": "string",
+    "degraded": "boolean",
+    "label": "null",
+    "journal": {
+     "read": "boolean",
+     "served": "boolean",
+     "reason": "null",
+     "count": "number",
+     "elapsed_s": "number",
+     "pages": "number",
+     "unserved": []
+    },
+    "lane_sources": {"live":"number","journal":"number"}
+   },
+   "totals": {
+    "lanes": "number",
+    "questions_listed": "number",
+    "open": "number",
+    "closed": "number",
+    "vivante": "number",
+    "caduque": "number",
+    "indeterminee": "number",
+    "off_global": "number",
+    "unparsed_lanes": "number",
+    "superseded_entries": "number"
+   },
+   "lanes": [
+    {
+     "lane": "string",
+     "entry": {"dashboard":"string","ts":"string","age_days":"number","source":"string"},
+     "locator": "string",
+     "status": "string",
+     "open": "number",
+     "closed": "number",
+     "unparsed_format": "boolean",
+     "questions": [
+      {
+       "qid": "string",
+       "age_days": "number",
+       "state": "string",
+       "excerpt": "string",
+       "probe": {"verdict":"string","cause":"string","reason":"string"}
+      }
+     ]
+    }
+   ],
+   "off_global": [],
+   "warnings": [],
+   "elapsed_ms": "number"
+  },
+  "message": "string"
+ },
  "user_questions.degraded": {
   "action": "'user_questions'",
   "key": "string",

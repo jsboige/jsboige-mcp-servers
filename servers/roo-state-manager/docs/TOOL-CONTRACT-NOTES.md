@@ -221,6 +221,19 @@ Paths are relative to `servers/roo-state-manager/`.
   timeout carries the same two fields (roo-extensions#5960).
 - `user_questions` (#5295) is a read-only view of the questions asked to the user; a
   degraded view names its cause. Details: `docs/roosync/USER-QUESTIONS-USAGE.md`.
+- `user_questions` is bounded too (#5342), and it has no markdown form: a read
+  serves WHOLE lanes under `maxChars` characters (default 16000; `0` = no limit),
+  counted on the rendered reply. `totals` and `provenance` describe the WHOLE
+  view — what exists — while `lanes` holds the page — what this reply carries.
+  When lanes are left out, a `truncation` block precedes the view, as on a cut
+  `read`: lanes served, before and after (`earlierLanes + servedLanes +
+  remainingLanes = totalLanes`), questions outside this reply, the ids of the
+  remaining lanes (40 at most). To go on: same call with the `lanesFrom` it
+  gives — the id of the first lane to serve — until `resume` is `null`; a
+  pointer past the last lane gives an empty page that says so, never another
+  one. One lane: `lanesFrom` and a small `maxChars`. The first lane of a page is
+  always served whole, even when it exceeds the budget. Every page costs one
+  collector run: the default is twice that of `read` for that reason.
 - Team pipeline stages are supported on `append` (`teamStage`, `teamStageData`).
 - For agent-parseable output, pass `format: "json"` on `read`/`read_overview`; the
   default is human-readable markdown.

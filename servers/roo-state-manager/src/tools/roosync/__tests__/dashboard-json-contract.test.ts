@@ -338,6 +338,11 @@ const CASES: ContractCase[] = [
   { name: 'user_questions.served', expect: 'ok',
     setup: () => { mockCollectUserQuestions.mockResolvedValue({ kind: 'served', view: QUESTIONS_VIEW }); },
     args: { action: 'user_questions' } },
+  // #5342 — bounded read: `truncation` appears when something is left out, only
+  // then, and before the view (a cut output keeps its first keys, #5042).
+  { name: 'user_questions.cut', expect: 'ok',
+    setup: () => { mockCollectUserQuestions.mockResolvedValue({ kind: 'served', view: QUESTIONS_CUT_VIEW }); },
+    args: { action: 'user_questions', maxChars: 1, lanesFrom: 'machine-b|workspace' } },
   { name: 'user_questions.degraded', expect: 'refused',
     setup: () => {
       mockCollectUserQuestions.mockResolvedValue({
@@ -445,6 +450,24 @@ const QUESTIONS_VIEW = {
     indeterminee: 0, off_global: 0, unparsed_lanes: 0, superseded_entries: 0,
   },
   lanes: [], off_global: [], warnings: [], elapsed_ms: 5,
+};
+
+/** #5342 — three lanes : la page coupée en sert une du milieu, une avant, une après. */
+const QUESTIONS_CUT_VIEW = {
+  generated_at: '2026-12-31T12:00:00Z',
+  provenance: QUESTIONS_VIEW.provenance,
+  totals: { ...QUESTIONS_VIEW.totals, lanes: 3, questions_listed: 3, open: 3, indeterminee: 3 },
+  lanes: ['a', 'b', 'c'].map((id) => ({
+    lane: `machine-${id}|workspace`,
+    entry: { dashboard: 'global', ts: '2026-12-30T10:00:00Z', age_days: 1, source: 'live' },
+    locator: `global · machine-${id}|workspace · 2026-12-30T10:00:00Z`,
+    status: 'open', open: 1, closed: 0, unparsed_format: false,
+    questions: [{
+      qid: `Q-${id.toUpperCase()}`, age_days: 1, state: 'open', excerpt: `Question ${id.toUpperCase()}`,
+      probe: { verdict: 'INDÉTERMINÉE', cause: 'reader-absent', reason: 'aucun lecteur pour cette sonde' },
+    }],
+  })),
+  off_global: [], warnings: [], elapsed_ms: 5,
 };
 
 const ctx: Ctx = {

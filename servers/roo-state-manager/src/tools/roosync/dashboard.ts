@@ -62,8 +62,11 @@ import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
 // (un seul parseur — le collecteur ; cette action ne fait que reformater).
 import {
   collectUserQuestions,
+  describeUserQuestionsTruncation,
+  pageUserQuestionsView,
   summarizeUserQuestionsView,
   type UserQuestionsDegraded,
+  type UserQuestionsTruncation,
   type UserQuestionsView,
 } from './user-questions.js';
 // #3226(a): global read cursor — advances ONLY on an effective read of the
@@ -11090,8 +11093,12 @@ export interface DashboardResult {
   type: string;
   request?: DashboardRequestEcho;
   sizes?: DashboardSizes;
-  /** #5342 — absent when the read left nothing out. */
-  truncation?: DashboardReadTruncation;
+  /**
+   * #5342 — what a read left out; absent when nothing was left out. `read`:
+   * the intercom page (`DashboardReadTruncation`). `user_questions`: the lanes
+   * page (`UserQuestionsTruncation`). The action tells them apart.
+   */
+  truncation?: DashboardReadTruncation | UserQuestionsTruncation;
   data?: Partial<Dashboard>;
   messageCount?: number;
   condensed?: boolean;
@@ -11667,7 +11674,7 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // (entrées `ASK-USER` du `global`) par le collecteur — pas une clé de
   // dashboard, donc pas de `type` requis.
   if (args.action === 'user_questions') {
-    return handleUserQuestions(requestEcho);
+    return handleUserQuestions(args, requestEcho);
   }
 
   // #1935 Cluster B: refresh delegates to the inventory tool (no dashboard key).
@@ -16358,7 +16365,7 @@ async function readArchiveFromPg(
  * PG ou miroir G:) est celle que le collecteur rapporte ; un repli ne se lit
  * jamais comme une vue complète.
  */
-async function handleUserQuestions(requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
+async function handleUserQuestions(args: DashboardArgs, requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
   const outcome = await collectUserQuestions();
   const base = {
     action: 'user_questions',
@@ -16381,11 +16388,19 @@ async function handleUserQuestions(requestEcho: DashboardRequestEcho): Promise<D
     };
   }
   const view = outcome.view;
+  // #5342 — la lecture est bornée (`maxChars`, 16 000 par défaut) et reprend par
+  // `lanesFrom`. Le bloc de coupe précède la vue : une sortie coupée garde ses
+  // premières clés (#5042). Il n'existe que quand la réponse porte moins que
+  // toute la liste.
+  const page = pageUserQuestionsView(view, args);
+  const cut = page.truncation;
   return {
     ...base,
     success: true,
-    userQuestions: view,
-    message: summarizeUserQuestionsView(view),
+    ...(cut ? { truncation: cut } : {}),
+    userQuestions: page.view,
+    message: summarizeUserQuestionsView(page.view)
+      + (cut ? ` Lecture bornée : ${describeUserQuestionsTruncation(cut, args.lanesFrom)}` : ''),
   };
 }
 
