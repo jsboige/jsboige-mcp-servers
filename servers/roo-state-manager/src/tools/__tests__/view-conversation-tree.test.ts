@@ -269,14 +269,23 @@ describe('viewConversationTree.handler', () => {
       expect(result.content[0].type).toBe('text');
     });
 
-    test('inclut le nombre de messages dans la sortie', async () => {
+    test('inclut le nombre de messages servis, pas celui de la métadonnée (#5998)', async () => {
       const cache = makeCache([
         makeSkeleton({ taskId: 'task-1', metadata: { messageCount: 5 } as any })
       ]);
 
       const result = await viewConversationTree.handler({ task_id: 'task-1' }, cache);
 
-      expect(result.content[0].text).toContain('5');
+      expect(result.content[0].text).toContain('Messages: 1 (');
+    });
+
+    test('sans séquence, le nombre de messages reste celui de la métadonnée', async () => {
+      const skeleton = makeSkeleton({ taskId: 'task-1', metadata: { messageCount: 5 } as any });
+      (skeleton as any).sequence = undefined;
+
+      const result = viewConversationTree.handler({ task_id: 'task-1' }, makeCache([skeleton]));
+
+      await expect(result.then(r => r.content[0].text)).resolves.toMatch(/Messages: +5/);
     });
   });
 

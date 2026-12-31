@@ -75,6 +75,12 @@ Paths are relative to `servers/roo-state-manager/`.
   `window` (default 3) is the half-window rendered around it. An anchor absent
   from the served sequence fails loudly, naming the cause (truncated local
   window, or a store without that message) — it never renders something else.
+  Two messages at the same distance are refused as ambiguous, with one exception:
+  at the same millisecond an empty message gives way to the one that carries text
+  (the search never indexes an empty message).
+- The view header counts messages and actions on the **served sequence** (#5998):
+  their sum is `messageRange.total`, the only bound of `messageStart`/`messageEnd`.
+  `list` still shows the write-time `messageCount`, which can differ.
 - `includeArchives`: includes the cross-machine GDrive archives (Tier 3) in a `list`
   result; the archive cache must have been loaded (`waitForArchives` blocks until it is).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to

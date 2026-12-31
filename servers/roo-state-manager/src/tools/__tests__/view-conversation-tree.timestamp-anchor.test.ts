@@ -201,4 +201,49 @@ describe('view : ancre par horodatage (#5998)', () => {
         expect(text).toContain('total = entrées rendues (messages + actions d\'outil)');
         expect(text).toContain('Messages: 7 (+3 actions d\'outil dans la séquence)');
     });
+
+    test('les deux totaux tombent juste même quand la métadonnée est périmée', async () => {
+        // Mesuré le 31/12 sur une session de myia-po-2027 : `Messages: 3615` pour
+        // 13 570 messages servis, à côté de `total: 18587`.
+        const stale = { ...anchorTask, metadata: { ...anchorTask.metadata, messageCount: 2, actionCount: 0 } };
+        const result = await viewConversationTree.handler(
+            { task_id: stale.taskId, detail_level: 'skeleton', messageTimestamp: '2026-06-16T10:00:03Z' },
+            new Map([[stale.taskId, stale]]) as any,
+        );
+        const text = firstText(result as CallToolResult);
+        const total = Number(/total: (\d+)/.exec(text)?.[1]);
+        const [, messages, actions] = /Messages: (\d+) \(\+(\d+) actions/.exec(text) ?? [];
+        expect(total).toBe(10);
+        expect(Number(messages) + Number(actions)).toBe(total);
+    });
+
+    describe('deux messages à la même milliseconde', () => {
+        const at = '2026-06-16T10:00:03Z';
+        const twin = (contents: string[]) => {
+            const [head, ...rest] = anchorTask.sequence!;
+            const twins = contents.map(content => ({ role: 'assistant' as const, content, timestamp: at, isTruncated: false }));
+            const others = rest.filter(item => item.timestamp !== at);
+            return { ...anchorTask, sequence: [head, ...twins, ...others] };
+        };
+        const open = (task: typeof anchorTask) => viewConversationTree.handler(
+            { task_id: task.taskId, detail_level: 'skeleton', messageTimestamp: at, window: 0 },
+            new Map([[task.taskId, task]]) as any,
+        );
+
+        test('le jumeau vide cède au message qui porte le texte, dans les deux ordres', async () => {
+            for (const contents of [['', 'Le passage cité'], ['Le passage cité', '  ']]) {
+                const text = firstText(await open(twin(contents)) as CallToolResult);
+                expect(text).toContain('Le passage cité');
+                expect(text).toContain(`ancre: ${at}`);
+            }
+        });
+
+        test('deux textes à la même milliseconde restent un refus', async () => {
+            await expect(open(twin(['Un texte', 'Un autre texte']))).rejects.toThrow(/2 messages .* sont à 0 ms/);
+        });
+
+        test('deux messages vides à la même milliseconde restent un refus', async () => {
+            await expect(open(twin(['', '']))).rejects.toThrow(/ambigu/);
+        });
+    });
 });
