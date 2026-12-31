@@ -575,13 +575,24 @@ resume, restart replay, rollback, lock, gates), run by the CI job
 
 ## Vector Memory
 
-When `memory.enabled: true` on an agent, it gets a `TextMemoryPlugin` with:
-- **`memory-save(text, key, collection)`**: Store information
-- **`memory-recall(ask, collection, relevance, limit)`**: Semantic search
+When `memory.enabled: true` on an agent that has the `memory` capability, it gets two tools (`sk_agent_memory.py`):
+- **`memory-save(text, key)`**: Store information; the same key replaces the previous text
+- **`memory-recall(ask, relevance, limit)`**: Semantic search
 
-Storage priority: Qdrant (persistent) -> VolatileMemoryStore (in-memory fallback).
+Storage priority: Qdrant (persistent) -> VolatileMemoryStore (in-memory fallback, lost at restart).
 
-Each agent has its own collection: `{prefix}-{collection}` (e.g., `sk-agent-analyst-memory`).
+Each agent has its own collection: `{prefix}-{collection}` (e.g., `sk-agent-analyst-memory`). The model does not choose it: it cannot read or write another agent's memory, nor any other collection the Qdrant key opens.
+
+**Configured is not answering.** `diagnostics` → `features.memory` / `features.qdrant` only say that the libraries are installed. `diagnostics` → `memory` runs one real embedding and asks Qdrant for each agent's collection, with the same clients and keys as the agents (5 s at most):
+
+| `memory.state` | Meaning |
+|---|---|
+| `ok` | both services answer |
+| `down` | saves and recalls fail; `embeddings` and `qdrant` say which one and why: `refused` (401/403), `http_error`, `timeout`, `wrong_size` (vectors of another size than `embeddings.dimensions`), `failed` |
+| `volatile` | works, without Qdrant: lost at restart |
+| `not_configured` | no agent has a memory; nothing is asked |
+
+The top-level `status` stays about the server itself: an agent without its memory still answers.
 
 ## Environment Variables
 

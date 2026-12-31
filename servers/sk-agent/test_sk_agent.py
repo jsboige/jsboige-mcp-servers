@@ -1141,7 +1141,7 @@ class TestMemorySetup:
 
     @pytest.mark.asyncio
     async def test_setup_memory_creates_qdrant_store(self):
-        """_setup_memory creates QdrantMemoryStore when available."""
+        """_setup_memory creates the Qdrant store when available."""
         config = self._make_memory_config()
         manager = sk_agent.SKAgentManager(config)
         agent_cfg = config.agents[0]
@@ -1149,10 +1149,10 @@ class TestMemorySetup:
 
         with patch.object(sk_agent, "HAS_QDRANT", True), patch.object(
             sk_agent, "HAS_MEMORY", True
-        ), patch("sk_agent.QdrantMemoryStore") as MockQdrant, patch(
+        ), patch("sk_agent.AgentQdrantStore") as MockQdrant, patch(
             "sk_agent.SemanticTextMemory"
         ) as MockMemory, patch(
-            "sk_agent.TextMemoryPlugin"
+            "sk_agent.agent_memory_plugin"
         ) as MockPlugin, patch(
             "sk_agent.OpenAITextEmbedding"
         ) as MockEmb, patch(
@@ -1187,7 +1187,7 @@ class TestMemorySetup:
         ), patch("sk_agent.VolatileMemoryStore") as MockVolatile, patch(
             "sk_agent.SemanticTextMemory"
         ) as MockMemory, patch(
-            "sk_agent.TextMemoryPlugin"
+            "sk_agent.agent_memory_plugin"
         ) as MockPlugin, patch(
             "sk_agent.OpenAITextEmbedding"
         ) as MockEmb, patch(
@@ -1213,10 +1213,10 @@ class TestMemorySetup:
 
         with patch.object(sk_agent, "HAS_QDRANT", True), patch.object(
             sk_agent, "HAS_MEMORY", True
-        ), patch("sk_agent.QdrantMemoryStore") as MockQdrant, patch(
+        ), patch("sk_agent.AgentQdrantStore") as MockQdrant, patch(
             "sk_agent.SemanticTextMemory"
         ) as MockMemory, patch(
-            "sk_agent.TextMemoryPlugin"
+            "sk_agent.agent_memory_plugin"
         ) as MockPlugin, patch(
             "sk_agent.OpenAITextEmbedding"
         ), patch(
@@ -1225,13 +1225,14 @@ class TestMemorySetup:
             MockQdrant.return_value = MagicMock()
             mock_memory = MagicMock()
             MockMemory.return_value = mock_memory
-            MockPlugin.return_value = MagicMock()
-
             await manager._setup_memory(agent_cfg, kernel)
 
-            # Verify collection is stored
-            assert "mem-agent" in manager._memory_stores
-            assert manager._memory_stores["mem-agent"] is mock_memory
+            # The plugin is bound to the collection, and kept for the
+            # ephemeral agents (roo-extensions#6019).
+            MockPlugin.assert_called_once_with(
+                mock_memory, "test-prefix-my-collection"
+            )
+            assert manager._memory_plugins["mem-agent"] is MockPlugin.return_value
 
     @pytest.mark.asyncio
     async def test_setup_memory_creates_embeddings_generator(self):
@@ -1243,10 +1244,10 @@ class TestMemorySetup:
 
         with patch.object(sk_agent, "HAS_QDRANT", True), patch.object(
             sk_agent, "HAS_MEMORY", True
-        ), patch("sk_agent.QdrantMemoryStore"), patch(
+        ), patch("sk_agent.AgentQdrantStore"), patch(
             "sk_agent.SemanticTextMemory"
         ) as MockMemory, patch(
-            "sk_agent.TextMemoryPlugin"
+            "sk_agent.agent_memory_plugin"
         ), patch(
             "sk_agent.OpenAITextEmbedding"
         ) as MockEmb, patch(
@@ -1271,7 +1272,7 @@ class TestMemorySetup:
         with patch.object(sk_agent, "HAS_QDRANT", True), patch.object(
             sk_agent, "HAS_MEMORY", True
         ), patch(
-            "sk_agent.QdrantMemoryStore", side_effect=Exception("Connection refused")
+            "sk_agent.AgentQdrantStore", side_effect=Exception("Connection refused")
         ):
             result = await manager._setup_memory(agent_cfg, kernel)
             assert result is None
