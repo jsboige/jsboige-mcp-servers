@@ -99,6 +99,8 @@ import {
   type RooSyncLockHolderLiveness,
 } from '../../services/unified-store/roosync-dashboard-store.js';
 import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
+// #5960 — where a census read was when its window closed (type only: no runtime import).
+import type { CensusPredicate, CensusStep } from '../../services/unified-store/PgUnifiedStoreReader.js';
 // #5884 — a read served by the file because the PG read FAILED says so; the
 // failure travels back through the call itself (separate module: the store
 // itself is mocked with a fixed export list by many suites).
@@ -11241,6 +11243,19 @@ export interface DashboardResult {
    */
   pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
   /**
+   * #5960 — (census) on `pgCensusWindow: 'timeout'` only: the step that was
+   * running when the window closed — `connection`, `probe` (the question « are
+   * the indexes of migration 014 VALID? ») or `statement`. Absent on any other
+   * reason: the three steps used to write the same `timeout`.
+   */
+  pgCensusStep?: CensusStep;
+  /**
+   * #5960 — (census) same case: the predicate the census statement was sent
+   * on — `index` (the indexes of migration 014), `before` (the predicate of
+   * before), or `null` when the statement was never reached.
+   */
+  pgCensusPredicate?: CensusPredicate | null;
+  /**
    * #5148 — (read) the lanes' pinned blocks, alphabetical by lane. Present on
    * `section:'pinned'` (all blocks, served) and on `section:'all'` whenever
    * blocks exist; absent otherwise, so a store with no pinned blocks keeps the
@@ -16375,6 +16390,26 @@ async function handleUserQuestions(requestEcho: DashboardRequestEcho): Promise<D
 }
 
 /**
+ * #5960 — the prose twin of `pgCensusStep` / `pgCensusPredicate`: which step
+ * of the census read was running when its window closed. Empty when no step
+ * is known (any reason other than a lost window).
+ */
+function censusLostStepNote(step: CensusStep | undefined, predicate: CensusPredicate | null | undefined): string {
+  if (step === undefined) return '';
+  const on = predicate === 'index'
+    ? ", sur les index de la migration 014"
+    : predicate === 'before' ? ", sur le prédicat d'avant la migration" : "";
+  if (step === 'connection') {
+    // A connection that dies under the statement leaves the predicate known.
+    return predicate === null || predicate === undefined
+      ? " Étape perdue : la connexion."
+      : ` Étape perdue : la connexion, pendant l'énoncé du census${on}.`;
+  }
+  if (step === 'probe') return " Étape perdue : la sonde des index — l'énoncé n'a pas été envoyé.";
+  return ` Étape perdue : l'énoncé du census${on}.`;
+}
+
+/**
  * #5002 — `census` : the archived journal rows carrying the asked tags.
  *
  * The escalation organ is stateless: it reads the live intercom plus the
@@ -16388,6 +16423,10 @@ async function handleUserQuestions(requestEcho: DashboardRequestEcho): Promise<D
  * is `success:false` with the reason in `pgCensusWindow` — never a shorter
  * list that would read as « no other declaration ». What an unserved census
  * means for a verdict is the caller's decision, not this handler's.
+ *
+ * #5960 — a census that lost its window also says which step was running and
+ * which predicate the statement was sent on (`pgCensusStep`,
+ * `pgCensusPredicate`, and the same in `message`).
  */
 async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
   const tags = (args.tags ?? []).map(t => t.trim()).filter(Boolean);
@@ -16406,21 +16445,31 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
       message: `census refusé : 'since' n'est pas une date ISO-8601 lisible ('${since}')`,
     };
   }
-  const unserved = (gap: ArchivePgGap): DashboardResult => ({
-    success: false,
-    action: 'census',
-    key,
-    type,
-    request: requestEcho,
-    pgCensusWindow: gap ?? 'error',
-    message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
-      + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
-  });
+  const unserved = (
+    gap: ArchivePgGap,
+    step?: CensusStep,
+    predicate?: CensusPredicate | null,
+  ): DashboardResult => {
+    // #5960 — where the read was when its window closed; absent on any other reason.
+    const lost = gap === 'timeout' && step !== undefined ? step : undefined;
+    return {
+      success: false,
+      action: 'census',
+      key,
+      type,
+      request: requestEcho,
+      pgCensusWindow: gap ?? 'error',
+      ...(lost !== undefined ? { pgCensusStep: lost, pgCensusPredicate: predicate ?? null } : {}),
+      message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
+        + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`
+        + censusLostStepNote(lost, predicate),
+    };
+  };
   const scope = `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`;
   // #5042 — counts only: the same rows, no body travels.
   if (args.aggregate === true) {
-    const { counts, gap } = await fetchTaggedDashboardCounts(tags, since, key || null);
-    if (gap !== null || counts === null) return unserved(gap);
+    const { counts, gap, step, predicate } = await fetchTaggedDashboardCounts(tags, since, key || null);
+    if (gap !== null || counts === null) return unserved(gap, step, predicate);
     return {
       success: true,
       action: 'census',
@@ -16435,8 +16484,8 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
       censusCounts: counts,
     };
   }
-  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
-  if (gap !== null || messages === null) return unserved(gap);
+  const { messages, gap, step, predicate } = await fetchTaggedDashboardMessages(tags, since, key || null);
+  if (gap !== null || messages === null) return unserved(gap, step, predicate);
   // #5042 — the summary fields BEFORE the rows: a 30-day census of `global` is
   // 4.86 MB, the tool output is cut at 300 000 characters, and a count placed
   // after the rows was cut with them.

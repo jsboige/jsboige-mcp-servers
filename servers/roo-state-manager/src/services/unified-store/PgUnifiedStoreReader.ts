@@ -133,6 +133,53 @@ const LEADING_TOKEN_INDEX = 'idx_roosync_dash_msgs_leading_token';
 const CENSUS_INDEX_PROBE_TTL_MS = 10 * 60 * 1000;
 
 /**
+ * #5960 — a probe that FAILS is asked again at the next call after this delay.
+ * The failure is not a negative answer: the store was not heard. Until 31/12 it
+ * was kept like one, so one failed probe kept the host ten minutes on the
+ * predicate of before — every body of the key. That is the suspected cause of
+ * the three lost windows of 29/12; the trace of that day could not tell, which
+ * is what `CensusTrace` is for.
+ */
+const CENSUS_INDEX_PROBE_RETRY_MS = 30 * 1000;
+
+/**
+ * #5960 — what an index probe got. `yes` stands for the reader's life; `no` is
+ * the store's answer (absent, or not VALID), asked again after
+ * CENSUS_INDEX_PROBE_TTL_MS; `failed` is no answer at all (the question itself
+ * broke: dead connection, deadline, no pool), asked again at the next call
+ * after CENSUS_INDEX_PROBE_RETRY_MS.
+ */
+type IndexProbeAnswer = 'yes' | 'no' | 'failed';
+
+/**
+ * The memory of one index probe: its last answer, and when it was asked.
+ * `asked` counts the questions still out: a caller that gave up on one (its
+ * window closed first) leaves no other trace of the failure.
+ */
+interface IndexProbeState {
+  answer: IndexProbeAnswer | null;
+  at: number | null;
+  asked: number;
+}
+
+/** #5960 — the three steps a census read goes through, one after the other on its single connection. */
+export type CensusStep = 'connection' | 'probe' | 'statement';
+
+/** #5960 — the predicate the census statement was sent on: the indexes of migration 014, or the one of before. */
+export type CensusPredicate = 'index' | 'before';
+
+/**
+ * #5960 — where a census read is. The reader writes it as the read advances;
+ * the caller that gives up on the read reads it back. One object per read, never
+ * a field of the reader: two censuses can run on the same reader.
+ */
+export interface CensusTrace {
+  step: CensusStep;
+  /** `null` until the statement is sent. */
+  predicate: CensusPredicate | null;
+}
+
+/**
  * #5969 — the pinned tag predicate, in its two spellings. With the tags GIN
  * index of migration 014 VALID the predicate is written on the indexed
  * expression (`@> '{pinned}'::text[]` is the operator leg the GIN index
@@ -222,12 +269,10 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   private pool: pg.Pool | null = null;
   private readonly config: UnifiedStoreReaderConfig;
   private initialized = false;
-  /** #5382 — the last answer of isTagCensusIndexed(), and when it was asked. */
-  private tagCensusIndexed = false;
-  private tagCensusIndexedAt: number | null = null;
-  /** #5969 — the last answer of isTagsLowerIndexed(), and when it was asked. */
-  private tagsLowerIndexed = false;
-  private tagsLowerIndexedAt: number | null = null;
+  /** #5382 — the last answer of the census index probe, and when it was asked. */
+  private readonly tagCensusProbe: IndexProbeState = { answer: null, at: null, asked: 0 };
+  /** #5969 — the last answer of the pinned tag index probe, and when it was asked. */
+  private readonly tagsLowerProbe: IndexProbeState = { answer: null, at: null, asked: 0 };
   /** Clients the pool opened and no read has taken yet: the first taker did not reuse a connection. */
   private readonly unusedClients = new WeakSet<pg.PoolClient>();
   private lastMailboxQueryTiming: MailboxQueryTiming | null = null;
@@ -1106,8 +1151,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * CENSUS_INDEX_PROBE_TTL_MS (the migration may land under a running host).
    * `to_regclass` answers NULL for an index that does not exist, so the same
    * question serves a store before and after the migration; a probe that
-   * fails is a negative answer — the census then runs on the predicate of
-   * before, which needs nothing from migration 014.
+   * fails is not a negative answer — it is asked again after
+   * CENSUS_INDEX_PROBE_RETRY_MS (#5960), and meanwhile the census runs on the
+   * predicate of before, which needs nothing from migration 014.
    *
    * The lifetime of a positive answer is what makes rolling the migration BACK
    * a two-step operation: the hosts must be restarted before the objects go,
@@ -1115,25 +1161,62 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * that no longer holds the function. See the rollback note in migration 014.
    */
   private async isTagCensusIndexed(): Promise<boolean> {
-    if (this.tagCensusIndexed) return true;
-    const now = Date.now();
-    if (this.tagCensusIndexedAt !== null && now - this.tagCensusIndexedAt < CENSUS_INDEX_PROBE_TTL_MS) {
-      return false;
-    }
-    this.tagCensusIndexedAt = now;
-    const pool = this.pool;
-    if (!pool) return false;
-    try {
+    return this.askIndexProbe(this.tagCensusProbe, async pool => {
       const result = await pool.query(
         `SELECT count(*) = 2 AND bool_and(indisvalid) AS indexed
          FROM pg_index
          WHERE indexrelid IN (to_regclass('${TAGS_LOWER_INDEX}'), to_regclass('${LEADING_TOKEN_INDEX}'))`,
       );
-      this.tagCensusIndexed = result.rows[0]?.indexed === true;
-    } catch {
-      this.tagCensusIndexed = false;
+      return result.rows[0]?.indexed === true;
+    });
+  }
+
+  /**
+   * #5960 — one index probe and its memory, shared by the two probes below.
+   *
+   * A positive answer stands for the reader's life. A negative one is asked
+   * again after CENSUS_INDEX_PROBE_TTL_MS: the migration may land under a
+   * running host. A probe that FAILS — dead connection, deadline exceeded, no
+   * pool — is no answer: nothing was heard from the store. It used to be kept
+   * ten minutes like a real « no », and the call that met it — then every call
+   * for ten minutes — read every body of the key on the predicate of before.
+   * Three censuses of `global` lost their window on 29/12 (14:33Z, 14:34Z,
+   * 15:17Z); nothing in the trace of that day says whether this was the cause
+   * (roo-extensions #5960). It is now asked again at the next call after
+   * CENSUS_INDEX_PROBE_RETRY_MS. The call that met the failure reads the
+   * predicate of before.
+   *
+   * A question still out counts as failed: its caller may have given up on it
+   * (the census window closes at 3 s). So the moment a question is sent is
+   * noted before it is awaited, and a read arriving during the next
+   * CENSUS_INDEX_PROBE_RETRY_MS does not ask it again — it reads the predicate
+   * of before; one that arrives later asks again. A late answer is still
+   * recorded: a real one beats a failure.
+   */
+  private async askIndexProbe(
+    state: IndexProbeState,
+    question: (pool: pg.Pool) => Promise<boolean>,
+  ): Promise<boolean> {
+    if (state.answer === 'yes') return true;
+    const now = Date.now();
+    const unread = state.answer === 'failed' || state.asked > 0;
+    const delay = unread ? CENSUS_INDEX_PROBE_RETRY_MS : CENSUS_INDEX_PROBE_TTL_MS;
+    if (state.at !== null && now - state.at < delay) return false;
+    state.at = now;
+    const pool = this.pool;
+    if (!pool) {
+      state.answer = 'failed';
+      return false;
     }
-    return this.tagCensusIndexed;
+    state.asked += 1;
+    try {
+      state.answer = (await question(pool)) ? 'yes' : 'no';
+    } catch {
+      state.answer = 'failed';
+    } finally {
+      state.asked -= 1;
+    }
+    return state.answer === 'yes';
   }
 
   /**
@@ -1147,28 +1230,19 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * keeps the predicate of before, word for word, like the census. A VALID
    * index implies the function exists: the index expression depends on it.
    * Same lifecycle as the census probe: a positive answer stands for the
-   * reader's life, a negative one is asked again after the census delay.
+   * reader's life, a negative one is asked again after the census delay, a
+   * failure after CENSUS_INDEX_PROBE_RETRY_MS (#5960 — the pinned read of
+   * `global` timed out on two seats the same morning).
    */
   private async isTagsLowerIndexed(): Promise<boolean> {
-    if (this.tagsLowerIndexed) return true;
-    const now = Date.now();
-    if (this.tagsLowerIndexedAt !== null && now - this.tagsLowerIndexedAt < CENSUS_INDEX_PROBE_TTL_MS) {
-      return false;
-    }
-    this.tagsLowerIndexedAt = now;
-    const pool = this.pool;
-    if (!pool) return false;
-    try {
+    return this.askIndexProbe(this.tagsLowerProbe, async pool => {
       const result = await pool.query(
         `SELECT count(*) = 1 AND bool_and(indisvalid) AS indexed
          FROM pg_index
          WHERE indexrelid = to_regclass('${TAGS_LOWER_INDEX}')`,
       );
-      this.tagsLowerIndexed = result.rows[0]?.indexed === true;
-    } catch {
-      this.tagsLowerIndexed = false;
-    }
-    return this.tagsLowerIndexed;
+      return result.rows[0]?.indexed === true;
+    });
   }
 
   /**
@@ -1210,16 +1284,25 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * so a token quoted in prose does not match; the caller still classifies
    * every row with its own rule. The optional bounds are appended as plain
    * predicates (no `OR $n IS NULL` form) so each shape keeps an obvious plan.
+   *
+   * #5960 — `trace` says where the read is: the connection, the index probe,
+   * then the statement, and which predicate that statement was sent on. The
+   * caller that gives up on the read answers with it.
    */
   async getRooSyncDashboardMessagesByTags(
     tags: string[],
     sinceIso: string | null,
     key: string | null,
+    trace: CensusTrace = { step: 'connection', predicate: null },
   ): Promise<RooSyncDashboardMessageRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const { where, params } = tagCensusWhere(tags, sinceIso, key, await this.isTagCensusIndexed(), false);
+    trace.step = 'probe';
+    const indexed = await this.isTagCensusIndexed();
+    trace.predicate = indexed ? 'index' : 'before';
+    trace.step = 'statement';
+    const { where, params } = tagCensusWhere(tags, sinceIso, key, indexed, false);
     const result = await this.pool.query(
       `SELECT * FROM roosync_dashboard_messages
        WHERE ${where}
@@ -1243,12 +1326,18 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     tags: string[],
     sinceIso: string | null,
     key: string | null,
+    /** #5960 — where the read is, for the caller that gives up on it (same trace as the full census). */
+    trace: CensusTrace = { step: 'connection', predicate: null },
   ): Promise<DashboardTagCensusRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
+    trace.step = 'probe';
+    const indexed = await this.isTagCensusIndexed();
+    trace.predicate = indexed ? 'index' : 'before';
+    trace.step = 'statement';
     // the SELECT list reads the pattern (the token of every served row)
-    const { where, params } = tagCensusWhere(tags, sinceIso, key, await this.isTagCensusIndexed(), true);
+    const { where, params } = tagCensusWhere(tags, sinceIso, key, indexed, true);
     const result = await this.pool.query(
       `SELECT dashboard_key, author_machine, author_workspace, tags, created_at,
               (regexp_match(content, $2::text, 'i'))[3] AS leading_token

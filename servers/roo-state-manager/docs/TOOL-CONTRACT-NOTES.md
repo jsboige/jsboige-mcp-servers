@@ -213,7 +213,12 @@ Paths are relative to `servers/roo-state-manager/`.
   as the leading `[TAG]` token of the body (`leadingTokens: true`) — of any age.
   `success: false` with `pgCensusWindow` when PG did not answer; never a partial list.
   Without `type` it scans every dashboard and can time out on a cold cache — pass `type`
-  (plus `machineId`/`workspace`) to read one dashboard per call.
+  (plus `machineId`/`workspace`) to read one dashboard per call. On a lost window
+  (`pgCensusWindow: 'timeout'`) the answer also says which step was running
+  (`pgCensusStep`: `connection`, `probe` — the question « are the indexes of
+  migration 014 VALID? » — or `statement`) and which predicate the statement was
+  sent on (`pgCensusPredicate`: `index`, `before`, `null`); the journal line of the
+  timeout carries the same two fields (roo-extensions#5960).
 - `user_questions` (#5295) is a read-only view of the questions asked to the user; a
   degraded view names its cause. Details: `docs/roosync/USER-QUESTIONS-USAGE.md`.
 - Team pipeline stages are supported on `append` (`teamStage`, `teamStageData`).
