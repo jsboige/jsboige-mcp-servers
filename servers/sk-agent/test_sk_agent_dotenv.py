@@ -182,7 +182,9 @@ def test_without_dotenv_nothing_changes(tmp_path, monkeypatch):
     cfg_path = _write_seat(tmp_path, None)
     cfg = load_config(str(cfg_path))
     assert cfg.models[0].resolve_api_key() == "no-key"
-    assert "TEST_DOTENV_MODEL_KEY" not in os.environ
+    # Named first: a failing assert on os.environ itself prints every value (#5047).
+    names = set(os.environ)
+    assert "TEST_DOTENV_MODEL_KEY" not in names
 
 
 # ------------------------------------------- stale .env over a working key
