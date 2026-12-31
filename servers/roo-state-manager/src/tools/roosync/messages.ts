@@ -116,13 +116,13 @@ export const MessagesArgsSchema = z.object({
   message_id: z.string().optional().describe('ID du message cible — requis pour actions reply/amend/mark_read/archive/message/attachments_list/get/delete. Alias rétro-compatible de reply_to accepté pour reply/amend. #3029'),
   new_content: z.string().optional().describe('Nouveau contenu (requis pour amend)'),
   reason: z.string().optional().describe('Raison de la modification (amend)'),
-  auto_destruct: z.boolean().optional().describe('Auto-destruction apres lecture'),
+  auto_destruct: z.boolean().optional().describe('Auto-destruction apres lecture. #6040 : ignore pour une livraison de piece de cle (piece dont le nom annonce une cle) — le message est marque lu avant que la piece soit recuperee, une destruction a la lecture perdrait la cle'),
   destruct_after_read_by: z.array(z.string()).optional().describe('Machines devant lire avant destruction'),
-  destruct_after: z.string().optional().describe('TTL avant destruction (ex: 30m, 2h, 1d)'),
+  destruct_after: z.string().optional().describe('TTL avant destruction (ex: 30m, 2h, 1d). Seul (sans auto_destruct) = duree de vie sans destruction a la lecture (#6040)'),
   attachments: z.array(z.object({
     path: z.string(),
     filename: z.string().optional()
-  })).optional().describe('Pieces jointes (pour send)'),
+  })).optional().describe('Pieces jointes (pour send/reply). #6040 : une piece dont le NOM annonce une cle part avec 7 jours de vie par defaut, sans destruction a la lecture, et attachments_get n en rend jamais la valeur'),
 
   // --- Read/Inbox params ---
   status: z.enum(['unread', 'read', 'all']).optional().describe('Filtrer inbox par statut (defaut: all)'),
@@ -150,7 +150,7 @@ export const MessagesArgsSchema = z.object({
   // --- Attachments params ---
   uuid: z.string().optional().describe('UUID piece jointe (requis pour attachments_get/delete). Pour attachments_get, alternative #3256 : message_id + filename si l UUID est inconnu'),
   filename: z.string().optional().describe('#3256 — alternative a uuid pour attachments_get : nom du fichier, resolu via les refs du message_id fourni'),
-  targetPath: z.string().optional().describe('Chemin destination pour attachments_get — #1105 : omettez-le pour recevoir le contenu en base64 dans le résultat MCP (client distant ; plafond inline 1 MB, #3997 : au-delà la lecture inline est refusée et exige targetPath), fournissez-le pour une copie SIDE-SERVEUR (chemin de l hôte RooSync, pas du client)'),
+  targetPath: z.string().optional().describe('Chemin destination pour attachments_get — #1105 : omettez-le pour recevoir le contenu en base64 dans le résultat MCP (client distant ; plafond inline 1 MB, #3997 : au-delà la lecture inline est refusée et exige targetPath), fournissez-le pour une copie SIDE-SERVEUR (chemin de l hôte RooSync, pas du client). #6040 : une pièce dont le NOM annonce une clé n est JAMAIS rendue en inline — targetPath est requis pour elle (la valeur est écrite dans ce chemin, le résultat ne rend que sa taille et son empreinte tronquée)'),
 
   // --- Caller identity (#3591) ---
   as: z.string().optional().describe('#3591 Caller identity assertion for gateway seats (chaîne mcp-remote/myia-mcp-proxy résout l appelant côté serveur comme l hôte proxy). Format "machine" ou "machine:workspace". Honoré uniquement si l env serveur ROOSYNC_TRUSTED_CALLER_IDS le liste — entrée "machine" (toute la machine) ou "machine:workspace" (cette seule voie) — sinon rejet bruyant. S applique à send/reply/amend (expéditeur), message/mark_read/archive (garde d accès), inbox/bulk/cleanup/stats (machine par défaut). Aucun effet (rejeté) sur attachments_*.'),
