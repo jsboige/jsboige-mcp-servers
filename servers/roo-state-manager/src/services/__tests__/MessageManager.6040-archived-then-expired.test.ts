@@ -21,6 +21,12 @@
  * « #6040 B ») : le double de `readWholeChannelFromPg` ci-dessous applique la
  * MÊME sélection que la requête, pour que ces tests décident sur les rangées
  * que PG servirait vraiment.
+ *
+ * Seuls les TRANSPORTS sont doublés — la lecture PG et l'écrivain PG. Les
+ * fonctions de magasin `updateRooSyncMessagePrimary` et
+ * `destroyRooSyncMessageInStore` sont réelles : c'est elles qui purgent la
+ * pièce puis estampillent la rangée, et l'état final lu par ces tests est
+ * celui qu'elles ont écrit, pas celui d'un double.
  */
 
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -47,11 +53,11 @@ const mocks = vi.hoisted(() => ({
   rows: [] as Array<Record<string, unknown>>,
   /** Options of every whole-channel read, in call order. */
   wholeOpts: [] as unknown[],
-  /** PG row updates requested by the mutations. */
-  updates: [] as Array<{ id: string; fields: Record<string, unknown> }>,
-  /** PG row destroys requested by the mutations. */
-  destroys: [] as Array<{ id: string; reason: string; attachmentUuids: string[] }>,
-  /** Attachment blobs the destruction asked the attachment store to delete. */
+  /** Every `UPDATE … WHERE id = $1` the store functions asked the writer for. */
+  writerUpdates: [] as Array<{ id: string; fields: Record<string, unknown> }>,
+  /** PG attachment payloads (`roosync_attachments`) the writer was asked to delete. */
+  attachmentDeletes: [] as string[],
+  /** GDrive attachment blobs the destruction asked the attachment store to delete. */
   deletes: [] as string[],
   sharedPath: '',
 }));
@@ -96,30 +102,26 @@ vi.mock('../unified-store/roosync-channel-read.js', async (importOriginal) => {
   };
 });
 
-// Record the row mutations instead of opening a PG connection. Each double
-// commits into the in-memory row, as the real statement would.
-vi.mock('../unified-store/roosync-channel-write.js', async (importOriginal) => {
+// The PG writer, one level below the store functions: an in-memory table
+// whose `UPDATE … WHERE id = $1` has no condition on `status`, as the real
+// statement — an archived row is found, purged and stamped.
+vi.mock('../unified-store/writer-factory.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
-    updateRooSyncMessagePrimary: async (id: string, fields: Record<string, unknown>) => {
-      mocks.updates.push({ id, fields });
-      const row = mocks.rows.find((r) => r.id === id);
-      if (!row) return false;
-      for (const [key, value] of Object.entries(fields)) {
-        (row as Record<string, unknown>)[key] = value;
-      }
-      return true;
-    },
-    destroyRooSyncMessageInStore: async (id: string, reason: string, attachmentUuids: string[]) => {
-      mocks.destroys.push({ id, reason, attachmentUuids });
-      const row = mocks.rows.find((r) => r.id === id);
-      if (!row) return false;
-      row.body = '[DESTROYED]';
-      row.destroyed_at = new Date().toISOString();
-      row.destroyed_reason = reason;
-      return true;
-    },
+    getUnifiedStoreWriter: () => ({
+      insertRooSyncMessageChecked: async () => ({ ok: true, reason: 'written' }),
+      updateRooSyncMessage: async (id: string, fields: Record<string, unknown>) => {
+        mocks.writerUpdates.push({ id, fields });
+        const row = mocks.rows.find((r) => r.id === id);
+        if (!row) return 0;
+        Object.assign(row, fields);
+        return 1;
+      },
+      deleteRooSyncAttachment: async (uuid: string) => {
+        mocks.attachmentDeletes.push(uuid);
+      },
+    }),
   };
 });
 
@@ -183,8 +185,8 @@ describe('#6040 B — archived before its deadline, destroyed at its deadline', 
     mocks.pgActive = true;
     mocks.rows = [];
     mocks.wholeOpts = [];
-    mocks.updates = [];
-    mocks.destroys = [];
+    mocks.writerUpdates = [];
+    mocks.attachmentDeletes = [];
     mocks.deletes = [];
     mocks.sharedPath = mkdtempSync(join(tmpdir(), 'rsm-6040-'));
     for (const dir of ['inbox', 'sent', 'archive']) {
@@ -251,22 +253,28 @@ describe('#6040 B — archived before its deadline, destroyed at its deadline', 
     // The sweep asked for the archived rows — without `includeArchived`, the
     // archived row is not in what PG serves and this test reads 0.
     expect(mocks.wholeOpts.at(-1)).toEqual({ bodyChars: 0, autoDestructOnly: true, includeArchived: true });
-    // The attachment blob is purged BEFORE the row is stamped.
+    // The piece is purged BEFORE the row is stamped — the GDrive blob, then
+    // the PG payload, then the stamp: that order is the real store function's.
     expect(mocks.deletes).toEqual([KEY_PIECE_UUID]);
-    expect(mocks.destroys).toEqual([
-      { id: 'msg-key-piece', reason: 'ttl_expired', attachmentUuids: [KEY_PIECE_UUID] },
-    ]);
+    expect(mocks.attachmentDeletes).toEqual([KEY_PIECE_UUID]);
+    const stamp = mocks.writerUpdates.at(-1);
+    expect(stamp?.id).toBe('msg-key-piece');
+    expect(Object.keys(stamp?.fields ?? {}).sort()).toEqual(['body', 'destroyed_at', 'destroyed_reason']);
+    expect(stamp?.fields.destroyed_reason).toBe('ttl_expired');
+
+    // The row as the store left it.
     const stored = mocks.rows[0];
     expect(stored.status).toBe('archived'); // the archive itself is not undone
     expect(stored.body).toBe('[DESTROYED]');
-    expect(stored.destroyed_at).not.toBeNull();
+    expect(stored.destroyed_at).toBe(new Date(DEADLINE + 60_000).toISOString());
     expect(stored.destroyed_reason).toBe('ttl_expired');
 
     // A second sweep finds nothing left: the destruction happened once.
     vi.setSystemTime(DEADLINE + 24 * 60 * 60 * 1000);
     expect(await manager.cleanupExpiredMessages()).toBe(0);
-    expect(mocks.destroys).toHaveLength(1);
+    expect(mocks.writerUpdates.filter((u) => u.fields.body === '[DESTROYED]')).toHaveLength(1);
     expect(mocks.deletes).toEqual([KEY_PIECE_UUID]);
+    expect(mocks.attachmentDeletes).toEqual([KEY_PIECE_UUID]);
   });
 
   test('même balayage : le message vivant échu est détruit comme avant', async () => {
@@ -286,7 +294,9 @@ describe('#6040 B — archived before its deadline, destroyed at its deadline', 
     const destroyed = await manager.cleanupExpiredMessages();
 
     expect(destroyed).toBe(2);
-    expect(mocks.destroys.map((d) => d.id).sort()).toEqual(['msg-archived', 'msg-key-piece']);
+    // The rows the store stamped.
+    expect(mocks.rows.filter((r) => r.destroyed_at !== null).map((r) => r.id).sort())
+      .toEqual(['msg-archived', 'msg-key-piece']);
     const untouched = mocks.rows.find((r) => r.id === 'msg-plain-archived');
     expect(untouched?.body).not.toBe('[DESTROYED]');
     expect(untouched?.destroyed_at).toBeNull();
