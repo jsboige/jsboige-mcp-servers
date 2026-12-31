@@ -1191,7 +1191,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * noted before it is awaited, and a read arriving during the next
    * CENSUS_INDEX_PROBE_RETRY_MS does not ask it again — it reads the predicate
    * of before; one that arrives later asks again. A late answer is still
-   * recorded: a real one beats a failure.
+   * recorded: a real one beats a failure. Two questions may then be out at
+   * once, so the older one can settle last: it never takes a `yes` back.
    */
   private async askIndexProbe(
     state: IndexProbeState,
@@ -1209,14 +1210,19 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       return false;
     }
     state.asked += 1;
+    let answer: IndexProbeAnswer;
     try {
-      state.answer = (await question(pool)) ? 'yes' : 'no';
+      answer = (await question(pool)) ? 'yes' : 'no';
     } catch {
-      state.answer = 'failed';
+      answer = 'failed';
     } finally {
       state.asked -= 1;
     }
-    return state.answer === 'yes';
+    // read again: a newer question may have been answered during the await
+    const recorded = state.answer as IndexProbeAnswer | null;
+    if (recorded === 'yes') return true;
+    state.answer = answer;
+    return answer === 'yes';
   }
 
   /**

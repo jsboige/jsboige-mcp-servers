@@ -56,7 +56,8 @@ import {
 
 type Reply = { rows: unknown[] } | Error | 'hang';
 
-type ProbeReply = 'yes' | 'no' | Reply;
+/** A promise is a question the test settles itself, when it wants to. */
+type ProbeReply = 'yes' | 'no' | Reply | Promise<{ rows: unknown[] }>;
 
 /**
  * Le store tel que le lecteur le rencontre, étape par étape. Les réponses se
@@ -74,7 +75,7 @@ const store = {
   statement: { rows: [] } as Reply,
 };
 
-function reply(answer: 'ok' | Reply): Promise<{ rows: unknown[] }> {
+function reply(answer: 'ok' | Reply | Promise<{ rows: unknown[] }>): Promise<{ rows: unknown[] }> {
   if (answer === 'ok' || answer === 'hang') {
     return answer === 'hang' ? new Promise(() => { /* never resolves */ }) : Promise.resolve({ rows: [] });
   }
@@ -239,6 +240,32 @@ describe('#5960 — un échec de la sonde n’est pas un NON', () => {
       // call 2 sent no statement: its question never came back
       expect(onIndex()).toEqual([false, true]);
     });
+
+    test.each([
+      ['échoue', DEAD_CONNECTION],
+      ['répond NON', { rows: [{ indexed: false }] }],
+    ] as Array<[string, Error | { rows: unknown[] }]>)(
+      'une sonde abandonnée qui %s après le OUI de la suivante ne l’efface pas',
+      async (_how, last) => {
+        let settle!: () => void;
+        const abandoned = new Promise<{ rows: unknown[] }>((resolve, reject) => {
+          settle = () => (last instanceof Error ? reject(last) : resolve(last));
+        });
+        store.probes = [abandoned, 'yes'];
+        expect(await run(census, true)).toMatchObject({ gap: 'timeout', step: 'probe', predicate: null } satisfies Trace);
+        at(SHORT);
+        expect(await run(census)).toMatchObject({ gap: null });
+        expect(onIndex()).toEqual([true]);
+
+        settle();
+        await vi.advanceTimersByTimeAsync(0);
+
+        at(SHORT + 1);
+        expect(await run(census)).toMatchObject({ gap: null });
+        expect(probeCalls()).toHaveLength(2);
+        expect(onIndex().slice(-1)).toEqual([true]);
+      },
+    );
   });
 
   test('deux lectures qui arrivent pendant une même sonde ne la posent qu’une fois', async () => {
