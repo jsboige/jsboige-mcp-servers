@@ -147,6 +147,24 @@ function injectMessageRangeMetadata(
     };
 }
 
+/**
+ * #5998 — messages et actions comptes sur la sequence servie ; leur somme est
+ * `messageRange.total`. Sans sequence (en-tete seul), le compte de messages reste
+ * celui de la metadonnee : rien d'autre ne le porte.
+ */
+function withServedCounts(task: StoredConversation): StoredConversation {
+    const sequence = task.sequence ?? [];
+    const served = sequence.filter(item => 'role' in item).length;
+    return {
+        ...task,
+        metadata: {
+            ...task.metadata,
+            messageCount: sequence.length > 0 ? served : task.metadata.messageCount,
+            actionCount: sequence.length - served,
+        },
+    };
+}
+
 // #5998 — ancre par horodatage : la seule identite que la recherche et la vue
 // partagent. Les deux index sont des numerotations distinctes (recherche :
 // lignes JSONL indexees, 1-based ; vue : sequence rendue, messages + actions,
@@ -177,35 +195,43 @@ function clampAnchorWindow(value: unknown): number {
  * messages equidistants de l'ancre (meme milliseconde, ou deux voisins a egale
  * distance) rendraient le choix arbitraire. Un pointeur qui ouvre un autre
  * passage est pire que pas de pointeur — l'ambiguite est rapportee.
+ *
+ * Une exception : a la MEME milliseconde, un message vide cede au message qui
+ * porte un texte. La recherche n'indexe pas les messages vides : le message
+ * cite est forcement l'autre. Mesure du 31/12 sur le store : 0,6 % des messages
+ * user et 3,2 % des messages assistant avaient un jumeau, toujours vide.
  */
 function findMessageAnchor(
     sequence: StoredConversation['sequence'],
     anchorMs: number
 ): { anchor: MessageAnchor | null; ambiguous: { count: number; skewMs: number } | null } {
-    let bestIndex = -1;
     let bestDelta = Number.POSITIVE_INFINITY;
-    let ties = 0;
+    let closest: Array<{ index: number; ts: number; empty: boolean }> = [];
     for (let i = 0; i < sequence.length; i++) {
         const item = sequence[i];
         if (!('role' in item)) continue;
         const ts = item.timestamp ? Date.parse(item.timestamp) : Number.NaN;
         if (!Number.isFinite(ts)) continue;
         const delta = Math.abs(ts - anchorMs);
+        if (delta > bestDelta) continue;
         if (delta < bestDelta) {
             bestDelta = delta;
-            bestIndex = i;
-            ties = 1;
-        } else if (delta === bestDelta) {
-            ties++;
+            closest = [];
         }
+        const text = typeof item.content === 'string' ? item.content.trim() : '';
+        closest.push({ index: i, ts, empty: text === '' });
     }
-    if (bestIndex < 0 || bestDelta > ANCHOR_SKEW_TOLERANCE_MS) {
+    if (closest.length === 0 || bestDelta > ANCHOR_SKEW_TOLERANCE_MS) {
         return { anchor: null, ambiguous: null };
     }
-    if (ties > 1) {
-        return { anchor: null, ambiguous: { count: ties, skewMs: bestDelta } };
+    if (closest.length > 1 && closest.every(c => c.ts === closest[0].ts)) {
+        const withText = closest.filter(c => !c.empty);
+        if (withText.length > 0) closest = withText;
     }
-    return { anchor: { index: bestIndex, exact: bestDelta === 0, skewMs: bestDelta }, ambiguous: null };
+    if (closest.length > 1) {
+        return { anchor: null, ambiguous: { count: closest.length, skewMs: bestDelta } };
+    }
+    return { anchor: { index: closest[0].index, exact: bestDelta === 0, skewMs: bestDelta }, ambiguous: null };
 }
 
 /**
@@ -884,15 +910,13 @@ async function handleViewConversationTreeExecutionAsync(
     skeletons = Array.from(conversationCache.values());
     skeletonMap = new Map(skeletons.map(s => [s.taskId, s]));
 
-    // #5998 — le compte d'actions est pris sur la SEQUENCE servie (les entrees
-    // sans role : tool_use, commandes, lectures) : c'est ce que la vue rend.
-    // Le metadonnee d'ecriture le comptait autrement (entrees de commande ou de
-    // lecture seulement, jamais les tool_use d'une session Claude) — d'ou deux
-    // totaux qui divergeaient sans le dire. Il est pose ici, AVANT la
-    // pagination, pour que la fenetre rendue et la conversation entiere
-    // portent le meme compte.
-    const servedActionCount = (mainTask.sequence ?? []).filter(item => !('role' in item)).length;
-    mainTask = { ...mainTask, metadata: { ...mainTask.metadata, actionCount: servedActionCount } };
+    // #5998 — les deux comptes sont pris sur la SEQUENCE servie : c'est ce que la
+    // vue rend. La metadonnee d'ecriture comptait les actions autrement (jamais
+    // les tool_use d'une session Claude) et peut etre perimee pour les messages
+    // (mesure du 31/12 : 3 615 annonces, 13 570 servis) — d'ou deux totaux qui
+    // divergeaient sans le dire. Pose ici, AVANT la pagination, pour que la
+    // fenetre rendue et la conversation entiere portent le meme compte.
+    mainTask = withServedCounts(mainTask);
     skeletonMap.set(task_id, mainTask);
 
     // #1244 Couche 2.6 — Pagination message-level sur la tache focale
@@ -1141,9 +1165,8 @@ function handleViewConversationTreeExecution(
         throw new GenericError(`Task with ID '${task_id}' not found in cache.`, GenericErrorCode.INVALID_ARGUMENT);
     }
 
-    // #5998 — compte d'actions pris sur la sequence servie (avant pagination).
-    const servedActionCount = (mainTask.sequence ?? []).filter(item => !('role' in item)).length;
-    mainTask = { ...mainTask, metadata: { ...mainTask.metadata, actionCount: servedActionCount } };
+    // #5998 — comptes pris sur la sequence servie (avant pagination).
+    mainTask = withServedCounts(mainTask);
     skeletonMap.set(task_id, mainTask);
 
     // #1244 Couche 2.6 — Pagination message-level (version synchrone)
