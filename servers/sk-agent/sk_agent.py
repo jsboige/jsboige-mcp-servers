@@ -323,25 +323,17 @@ except ImportError:
 try:
     from semantic_kernel.memory import SemanticTextMemory, VolatileMemoryStore
     from semantic_kernel.connectors.ai.open_ai import OpenAITextEmbedding
-    from semantic_kernel.core_plugins import TextMemoryPlugin
+    from sk_agent_memory import (
+        HAS_QDRANT,
+        AgentQdrantStore,
+        agent_memory_plugin,
+        memory_health,
+    )
 
     HAS_MEMORY = True
 except ImportError:
     HAS_MEMORY = False
-
-try:
-    from semantic_kernel.connectors.memory_stores.qdrant.qdrant_memory_store import (
-        QdrantMemoryStore,
-    )
-
-    HAS_QDRANT = True
-except ImportError:
-    try:
-        from semantic_kernel.connectors.memory.qdrant import QdrantMemoryStore
-
-        HAS_QDRANT = True
-    except ImportError:
-        HAS_QDRANT = False
+    HAS_QDRANT = False
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -1679,6 +1671,35 @@ def _parse_turn_options(options: dict[str, Any]) -> TurnCallOptions | dict[str, 
     )
 
 
+def _memory_collection(config: SKAgentConfig, agent_cfg: AgentConfig) -> str:
+    """The one collection an agent saves to and recalls from."""
+    name = agent_cfg.memory.collection or f"{agent_cfg.id}-memory"
+    return f"{config.qdrant.default_collection_prefix}-{name}"
+
+
+def _memory_store(config: SKAgentConfig) -> Any:
+    """The Qdrant store of the agents' memory; diagnostics() probes this one."""
+    return AgentQdrantStore(
+        vector_size=config.embeddings.dimensions,
+        url=config.qdrant.url,
+        port=config.qdrant.port,
+        api_key=config.qdrant.resolve_api_key(),
+    )
+
+
+def _memory_embeddings_client(config: SKAgentConfig) -> AsyncOpenAI:
+    """The embeddings client of the agents' memory; probed the same way."""
+    emb = config.embeddings
+    return AsyncOpenAI(
+        api_key=emb.resolve_api_key(),
+        base_url=emb.base_url,
+        timeout=60.0,
+        # #4849: same optional override as the chat clients —
+        # absent keeps the legacy retry count of 1.
+        max_retries=emb.max_retries if emb.max_retries is not None else 1,
+    )
+
+
 class SKAgentManager:
     """Manages agent-centric resources: shared model/MCP pools and per-agent kernels."""
 
@@ -1717,7 +1738,7 @@ class SKAgentManager:
         self._condensers: dict[str, ContextCondenser] = {}
 
         # Memory
-        self._memory_stores: dict[str, Any] = {}  # agent_id -> SemanticTextMemory
+        self._memory_plugins: dict[str, Any] = {}  # agent_id -> KernelPlugin
 
         # Execution settings (sampling) from config
         self._execution_settings: OpenAIChatPromptExecutionSettings | None = (
@@ -2412,7 +2433,7 @@ class SKAgentManager:
                 )
             else:
                 source_id = memory_source_agent_id or agent_cfg.id
-                mem_plugin = self._memory_stores.get(source_id)
+                mem_plugin = self._memory_plugins.get(source_id)
                 if mem_plugin:
                     plugins.append(mem_plugin)
                     memory_attached = True
@@ -2592,7 +2613,7 @@ class SKAgentManager:
         return self._sk_agents.get(agent_id)
 
     async def _setup_memory(self, agent_cfg: AgentConfig, kernel: Kernel) -> Any | None:
-        """Set up vector memory for an agent. Returns TextMemoryPlugin or None."""
+        """Set up vector memory for an agent. Returns its plugin or None."""
         emb = self.config.embeddings
         if not emb.is_configured:
             log.warning(
@@ -2601,21 +2622,12 @@ class SKAgentManager:
             )
             return None
 
-        collection = agent_cfg.memory.collection or f"{agent_cfg.id}-memory"
-        full_collection = f"{self.config.qdrant.default_collection_prefix}-{collection}"
+        full_collection = _memory_collection(self.config, agent_cfg)
 
         try:
             # Try Qdrant first
             if HAS_QDRANT:
-                qdrant_kwargs: dict[str, Any] = {
-                    "vector_size": emb.dimensions,
-                    "url": self.config.qdrant.url,
-                    "port": self.config.qdrant.port,
-                }
-                qdrant_api_key = self.config.qdrant.resolve_api_key()
-                if qdrant_api_key:
-                    qdrant_kwargs["api_key"] = qdrant_api_key
-                store = QdrantMemoryStore(**qdrant_kwargs)
+                store = _memory_store(self.config)
                 log.info(
                     "Memory: using Qdrant for agent '%s' (collection=%s)",
                     agent_cfg.id,
@@ -2629,30 +2641,17 @@ class SKAgentManager:
                 )
 
             # Create embeddings generator
-            emb_client = AsyncOpenAI(
-                api_key=emb.resolve_api_key(),
-                base_url=emb.base_url,
-                timeout=60.0,
-                # #4849: same optional override as the chat clients —
-                # absent keeps the legacy retry count of 1.
-                max_retries=(
-                    emb.max_retries
-                    if emb.max_retries is not None
-                    else 1
-                ),
-            )
             embeddings_gen = OpenAITextEmbedding(
                 ai_model_id=emb.model_id,
-                async_client=emb_client,
+                async_client=_memory_embeddings_client(self.config),
             )
 
             memory = SemanticTextMemory(
                 storage=store,
                 embeddings_generator=embeddings_gen,
             )
-            self._memory_stores[agent_cfg.id] = memory
-
-            plugin = TextMemoryPlugin(memory)
+            plugin = agent_memory_plugin(memory, full_collection)
+            self._memory_plugins[agent_cfg.id] = plugin
             return plugin
 
         except Exception:
@@ -3795,7 +3794,7 @@ class SKAgentManager:
                     and HAS_MEMORY
                     and "memory" in agent_cfg.capabilities
                 ):
-                    mem_plugin = self._memory_stores.get(resolved_id)
+                    mem_plugin = self._memory_plugins.get(resolved_id)
                     if mem_plugin:
                         temp_plugins.append(mem_plugin)
 
@@ -5060,7 +5059,7 @@ class SKAgentManager:
             self._sk_agents.clear()
             self._openai_clients.clear()
             self._services.clear()
-            self._memory_stores.clear()
+            self._memory_plugins.clear()
             log.info("SK Agent Manager stopped")
 
 
@@ -6945,6 +6944,36 @@ async def list_conversations() -> str:
 
 
 
+async def _memory_state(config: SKAgentConfig | None) -> dict[str, Any]:
+    """Is a memory configured, and does it answer? (roo-extensions#6019)"""
+    agents = [
+        a
+        for a in (config.agents if config else [])
+        if a.memory.enabled and "memory" in a.capabilities
+    ]
+    if not agents:
+        return {"state": "not_configured", "agents": []}
+    state: dict[str, Any] = {"state": "down", "agents": [a.id for a in agents]}
+    if not HAS_MEMORY:
+        return {**state, "reason": "libraries_missing"}
+    emb = config.embeddings
+    if not emb.is_configured:
+        return {**state, "reason": "embeddings_not_configured"}
+    services = await memory_health(
+        (lambda: _memory_store(config)) if HAS_QDRANT else None,
+        lambda: _memory_embeddings_client(config),
+        emb.model_id,
+        emb.dimensions,
+        [_memory_collection(config, a) for a in agents],
+    )
+    if services["embeddings"]["state"] == "ok":
+        if services["qdrant"]["state"] == "ok":
+            state["state"] = "ok"
+        elif services["qdrant"]["state"] == "volatile":
+            state["state"] = "volatile"
+    return {**state, **services}
+
+
 @mcp_server.tool()
 @track_usage
 async def diagnostics() -> str:
@@ -6952,7 +6981,8 @@ async def diagnostics() -> str:
 
     Returns config status, model pool health, agent availability,
     kernel state, dependency versions (and the declared ones this
-    environment does not satisfy), and last init error (if any).
+    environment does not satisfy), whether the agents' vector memory
+    answers, and last init error (if any).
     """
     result: dict[str, Any] = {
         "status": "unknown",
@@ -6964,15 +6994,16 @@ async def diagnostics() -> str:
     result["dependencies"], result["dependencies_unmet"] = _dependency_state()
 
     # Config check
+    disk_config = None
     config_path = Path(CONFIG_PATH)
     if config_path.exists():
         result["config_file"] = "found"
         try:
-            _config = load_config()
-            result["agents_configured"] = len(_config.agents)
-            result["models_configured"] = len(_config.models)
+            disk_config = load_config()
+            result["agents_configured"] = len(disk_config.agents)
+            result["models_configured"] = len(disk_config.models)
             result["models_enabled"] = sum(
-                1 for m in _config.models if m.enabled
+                1 for m in disk_config.models if m.enabled
             )
         except Exception as exc:
             result["config_file"] = f"parse_error: {exc}"
@@ -7071,11 +7102,14 @@ async def diagnostics() -> str:
         if _init_error:
             result["last_init_error"] = _init_error
 
-    # Optional features
+    # Optional features: the libraries are importable, nothing more. Whether
+    # the memory works is the next entry (#6019: these two said true while
+    # both services answered 401).
     result["features"] = {
         "memory": HAS_MEMORY,
         "qdrant": HAS_QDRANT,
     }
+    result["memory"] = await _memory_state(served_config or disk_config)
 
     return json.dumps(result, indent=2, ensure_ascii=False)
 

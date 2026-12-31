@@ -61,7 +61,7 @@ def _manager_with(exit_stack) -> SKAgentManager:
     manager._sk_agents = {"a1": object()}
     manager._openai_clients = {"mo1": object()}
     manager._services = {"s1": object()}
-    manager._memory_stores = {"mem1": object()}
+    manager._memory_plugins = {"mem1": object()}
     return manager
 
 
@@ -77,7 +77,7 @@ def _all_flushed(manager: SKAgentManager) -> bool:
         and not manager._sk_agents
         and not manager._openai_clients
         and not manager._services
-        and not manager._memory_stores
+        and not manager._memory_plugins
     )
 
 
