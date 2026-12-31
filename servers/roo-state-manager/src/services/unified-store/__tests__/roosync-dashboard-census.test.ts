@@ -34,6 +34,9 @@
  *     pour mot — évalué ligne à ligne, le prédicat indexé coûte trois fois
  *     l'ancien. Et jamais un paramètre que la requête ne lit pas : PG ne
  *     saurait pas le typer.
+ *   - #5960 : la mémoire de la sonde (un échec n'est pas un NON) et la trace
+ *     d'une fenêtre perdue (étape, prédicat) ont leur fichier :
+ *     `roosync-dashboard-census-probe.test.ts`.
  */
 
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -237,6 +240,8 @@ describe('fetchTaggedDashboardMessages (#5002 — census du journal)', () => {
     const result = await fetchTaggedDashboardMessages(['degraded'], null, null);
     expect(result.messages).toBeNull();
     expect(result.gap).toBe('timeout');
+    // #5960 — l'étape perdue est dite : la sonde a répondu, c'est l'énoncé qui se tait
+    expect(result).toMatchObject({ step: 'statement', predicate: 'index' });
   }));
 
   test('PG en erreur → gap `error`', withPgUrl(async () => {
@@ -258,10 +263,10 @@ describe('fetchTaggedDashboardMessages (#5002 — census du journal)', () => {
     const pgError = Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
     primeReader(true, pgError);
     expect(await fetchTaggedDashboardMessages(['degraded'], null, 'global'))
-      .toEqual({ messages: null, gap: 'timeout' });
+      .toEqual({ messages: null, gap: 'timeout', step: 'statement', predicate: 'index' });
     primeReader(true, Object.assign(new Error('x'), { code: '57014' }));
     expect(await fetchTaggedDashboardCounts(['degraded'], null, 'global'))
-      .toEqual({ counts: null, gap: 'timeout' });
+      .toEqual({ counts: null, gap: 'timeout', step: 'statement', predicate: 'index' });
   }));
 });
 

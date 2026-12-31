@@ -130,6 +130,8 @@ type Shape = string | Shape[] | { [key: string]: Shape };
  */
 const TOKEN_KEYS = new Set([
   'action', 'type', 'pgCensusWindow', 'pgArchiveWindow', 'pinnedWindow', 'condensationStalled',
+  // #5960 — l'étape perdue d'un census et le prédicat servi : deux jetons, pas des chaînes libres
+  'pgCensusStep', 'pgCensusPredicate',
 ]);
 
 /** Les deux jetons qui nomment l'appel, aussi dans l'écho de requête (profondeur 2). */
@@ -323,6 +325,12 @@ const CASES: ContractCase[] = [
     args: { action: 'census', tags: ['degraded'], aggregate: true } },
   { name: 'census.unserved', expect: 'refused',
     setup: () => { mockFetchCensus.mockResolvedValue({ messages: null, gap: 'timeout' }); },
+    args: { action: 'census', tags: ['degraded'] } },
+  // #5960 — la fenêtre perdue dit l'étape et le prédicat ; ils suivent la fenêtre
+  { name: 'census.unserved.step', expect: 'refused',
+    setup: () => {
+      mockFetchCensus.mockResolvedValue({ messages: null, gap: 'timeout', step: 'statement', predicate: 'before' });
+    },
     args: { action: 'census', tags: ['degraded'] } },
   { name: 'census.badSince', expect: 'refused', args: { action: 'census', tags: ['degraded'], since: 'hier' } },
 

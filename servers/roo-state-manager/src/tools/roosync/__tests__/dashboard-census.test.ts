@@ -63,6 +63,8 @@ describe('roosync_dashboard(action="census") (#5002)', () => {
     expect(res.messages).toHaveLength(1);
     expect(res.messages![0].id).toBe(message.id);
     expect(res.messageCount).toBe(1);
+    // #5960 — servi : aucune étape perdue à dire
+    expect(res).not.toHaveProperty('pgCensusStep');
     // sans `type`, le census couvre TOUS les dashboards (pas de clé)
     expect(mockFetchCensus).toHaveBeenCalledWith(['degraded'], null, null);
   });
@@ -108,6 +110,51 @@ describe('roosync_dashboard(action="census") (#5002)', () => {
   it('sans tags, l\'action est refusée par le schéma', async () => {
     await expect(roosyncDashboard({ action: 'census' } as any)).rejects.toThrow(/Invalid arguments/);
     expect(mockFetchCensus).not.toHaveBeenCalled();
+  });
+
+  // ─── #5960 — une fenêtre perdue dit l'étape et le prédicat ─────────
+
+  it.each([
+    ['la connexion', { step: 'connection', predicate: null }, 'Étape perdue : la connexion.'],
+    ['la sonde', { step: 'probe', predicate: null },
+      "Étape perdue : la sonde des index — l'énoncé n'a pas été envoyé."],
+    ['l’énoncé, sur l’index', { step: 'statement', predicate: 'index' },
+      "Étape perdue : l'énoncé du census, sur les index de la migration 014."],
+    ['l’énoncé, sur le prédicat d’avant', { step: 'statement', predicate: 'before' },
+      "Étape perdue : l'énoncé du census, sur le prédicat d'avant la migration."],
+    ['la connexion, sous l’énoncé', { step: 'connection', predicate: 'index' },
+      "Étape perdue : la connexion, pendant l'énoncé du census, sur les index de la migration 014."],
+  ] as const)('fenêtre perdue — %s → `pgCensusStep`, `pgCensusPredicate`, et la même chose en prose',
+    async (_step, trace, note) => {
+      mockFetchCensus.mockResolvedValue({ messages: null, gap: 'timeout', ...trace });
+      const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+      expect(res.success).toBe(false);
+      expect(res.pgCensusWindow).toBe('timeout');
+      expect(res.pgCensusStep).toBe(trace.step);
+      expect(res.pgCensusPredicate).toBe(trace.predicate);
+      expect(res.message).toContain(note);
+      expect(res.messages).toBeUndefined();
+      // les deux champs suivent la fenêtre, avant tout corps
+      const keys = Object.keys(res);
+      expect(keys.indexOf('pgCensusWindow')).toBeLessThan(keys.indexOf('pgCensusStep'));
+      expect(keys.indexOf('pgCensusStep')).toBeLessThan(keys.indexOf('pgCensusPredicate'));
+    });
+
+  it.each(['error', 'no-url'] as const)('fenêtre `%s` → ni étape ni prédicat, le message d’avant', async (gap) => {
+    mockFetchCensus.mockResolvedValue({ messages: null, gap });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    expect(res.pgCensusWindow).toBe(gap);
+    expect(res).not.toHaveProperty('pgCensusStep');
+    expect(res).not.toHaveProperty('pgCensusPredicate');
+    expect(res.message).not.toContain('Étape perdue');
+  });
+
+  it('un `timeout` dont le store ne dit pas l’étape → le message d’avant, mot pour mot', async () => {
+    mockFetchCensus.mockResolvedValue({ messages: null, gap: 'timeout' });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    expect(res.pgCensusWindow).toBe('timeout');
+    expect(res).not.toHaveProperty('pgCensusStep');
+    expect(res.message).not.toContain('Étape perdue');
   });
 
   it('sans `type`, l\'action est acceptée (le journal entier)', async () => {
@@ -162,6 +209,16 @@ describe('roosync_dashboard(action="census", aggregate:true) (#5042)', () => {
     expect(res.success).toBe(false);
     expect(res.pgCensusWindow).toBe('timeout');
     expect(res.censusCounts).toBeUndefined();
+  });
+
+  it('#5960 — la fenêtre perdue dit l’étape et le prédicat, comme le census complet', async () => {
+    mockFetchCounts.mockResolvedValue({ counts: null, gap: 'timeout', step: 'statement', predicate: 'before' });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'], aggregate: true });
+    expect(res.success).toBe(false);
+    expect(res.pgCensusWindow).toBe('timeout');
+    expect(res.pgCensusStep).toBe('statement');
+    expect(res.pgCensusPredicate).toBe('before');
+    expect(res.message).toContain("Étape perdue : l'énoncé du census, sur le prédicat d'avant la migration.");
   });
 
   it('aggregate:false garde le census complet', async () => {

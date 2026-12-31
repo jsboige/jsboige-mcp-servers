@@ -691,6 +691,43 @@ describe('#5969 pinned tag on the indexed expression (migration 014)', () => {
     }
   });
 
+  // ─── #5960 — a failed probe is not a negative answer ───────────────
+
+  test('une sonde en échec est redemandée après le délai court, pas dix minutes plus tard', async () => {
+    const t0 = Date.UTC(2026, 11, 31, 3, 0, 0);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(t0);
+    try {
+      const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+      const probes = () => mockQuery.mock.calls.filter(c => String(c[0]).includes(PG_INDEX_PROBE));
+      const headsSql = () => String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ '1': 1 }] })
+        .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
+        .mockResolvedValueOnce({ rows: [] });
+      await reader.getRooSyncPinnedHeads('global');
+      expect(probes()).toHaveLength(1);
+      expect(headsSql()).toContain(`AND tags @> '["PINNED"]'::jsonb`);
+
+      // avant le délai court : le prédicat d’avant, aucune nouvelle question
+      now.mockReturnValue(t0 + 29_999);
+      mockQuery.mockResolvedValueOnce({ rows: [] });
+      await reader.getRooSyncPinnedHeads('global');
+      expect(probes()).toHaveLength(1);
+      expect(headsSql()).toContain(`AND tags @> '["PINNED"]'::jsonb`);
+
+      // au délai court : la question revient, et l’index répond
+      now.mockReturnValue(t0 + 30_000);
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ indexed: true }] })
+        .mockResolvedValueOnce({ rows: [] });
+      await reader.getRooSyncPinnedHeads('global');
+      expect(probes()).toHaveLength(2);
+      expect(headsSql()).toContain(`roosync_dashboard_tags_lower(tags) @> '{pinned}'::text[]`);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   // ─── row set: same for the tag as written by the server today ─────
 
   // The two predicate spellings, evaluated the way PostgreSQL evaluates

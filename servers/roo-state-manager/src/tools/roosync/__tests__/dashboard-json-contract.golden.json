@@ -545,6 +545,17 @@
   "pgCensusWindow": "'timeout'",
   "message": "string"
  },
+ "census.unserved.step": {
+  "success": "boolean",
+  "action": "'census'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'census'","section":"null","intercomLimit":"null"},
+  "pgCensusWindow": "'timeout'",
+  "pgCensusStep": "'statement'",
+  "pgCensusPredicate": "'before'",
+  "message": "string"
+ },
  "census.badSince": {
   "success": "boolean",
   "action": "'census'",

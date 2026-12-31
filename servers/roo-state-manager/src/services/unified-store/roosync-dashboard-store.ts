@@ -40,7 +40,12 @@ import type {
 import type { DashboardListFact, IUnifiedStoreReader } from './UnifiedStoreReader.js';
 import type { RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { getUnifiedStoreReader } from './reader-factory.js';
-import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
+import {
+  PgUnifiedStoreReader,
+  type CensusPredicate,
+  type CensusStep,
+  type CensusTrace,
+} from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
 import { makePgReadFailure, pgReadFailureReason, type PgReadFailure } from './pg-read-failure.js';
@@ -625,6 +630,14 @@ export interface TaggedDashboardCensus {
    */
   messages: IntercomMessage[] | null;
   gap: ArchivePgGap;
+  /**
+   * #5960 — present only when `gap` is `timeout`: the step the read was in when
+   * its window closed (`connection`, `probe` or `statement`) and the predicate
+   * the statement was sent on (`index` = the indexes of migration 014, `before`
+   * = the predicate of before; `null` = the statement was never reached).
+   */
+  step?: CensusStep;
+  predicate?: CensusPredicate | null;
 }
 
 /**
@@ -684,13 +697,28 @@ export async function fetchTaggedDashboardMessages(
   sinceIso: string | null,
   key: string | null,
 ): Promise<TaggedDashboardCensus> {
-  const { value, gap } = await raceTaggedCensus(
-    reader => reader.getRooSyncDashboardMessagesByTags(tags, sinceIso, key),
+  const { value, gap, step, predicate } = await raceTaggedCensus(
+    (reader, trace) => reader.getRooSyncDashboardMessagesByTags(tags, sinceIso, key, trace),
     key,
     tags,
   );
-  if (gap !== null) return { messages: null, gap };
+  if (gap !== null) return unservedCensus({ messages: null }, gap, step, predicate);
   return { messages: (value ?? []).map(mapRowToIntercomMessage), gap: null };
+}
+
+/**
+ * #5960 — an unserved census, carrying where the read stopped when it timed
+ * out and that is known. The two fields are absent otherwise: a census PG
+ * refused for another reason keeps the shape it always had.
+ */
+function unservedCensus<T extends object>(
+  body: T,
+  gap: ArchivePgGap,
+  step: CensusStep | undefined,
+  predicate: CensusPredicate | null | undefined,
+): T & { gap: ArchivePgGap; step?: CensusStep; predicate?: CensusPredicate | null } {
+  const where = gap === 'timeout' && step !== undefined ? { step, predicate: predicate ?? null } : {};
+  return { ...body, gap, ...where };
 }
 
 /**
@@ -762,12 +790,17 @@ function isPgStatementTimeout(error: unknown): boolean {
 /**
  * The census race, shared by the full and the aggregate census: the dedicated
  * archive reader, the batch bound, the gap vocabulary. Never throws.
+ *
+ * #5960 — a census that loses its window says WHERE the read was: the
+ * connection, the index probe or the statement, and which predicate the
+ * statement was sent on. The three steps used to write the same `timeout`, so
+ * the three lost windows of 29/12 could be attributed to nothing.
  */
 async function raceTaggedCensus<T>(
-  read: (reader: PgUnifiedStoreReader) => Promise<T>,
+  read: (reader: PgUnifiedStoreReader, trace: CensusTrace) => Promise<T>,
   key: string | null,
   tags: string[],
-): Promise<{ value: T | null; gap: ArchivePgGap }> {
+): Promise<{ value: T | null; gap: ArchivePgGap; step?: CensusStep; predicate?: CensusPredicate | null }> {
   const pgUrl = process.env.UNIFIED_STORE_PG_URL;
   if (!pgUrl) return { value: null, gap: 'no-url' };
   const reader = getArchiveReader(pgUrl);
@@ -776,21 +809,29 @@ async function raceTaggedCensus<T>(
   const timeout = new Promise<null>((resolve) => {
     timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
   });
+  // The reader advances it; the values are read at the moment the window closes.
+  const trace: CensusTrace = { step: 'connection', predicate: null };
   try {
-    const result = await Promise.race([read(reader), timeout]);
+    const result = await Promise.race([read(reader, trace), timeout]);
     if (result === null && timedOut) {
-      logger.warn('[archive-pg] tagged census timed out — not served', { key, tags });
-      return { value: null, gap: 'timeout' };
+      logger.warn('[archive-pg] tagged census timed out — not served', {
+        key, tags, step: trace.step, predicate: trace.predicate,
+      });
+      return { value: null, gap: 'timeout', step: trace.step, predicate: trace.predicate };
     }
     return { value: result, gap: null };
   } catch (error) {
     if (isPgConnectionTimeout(error) || isPgStatementTimeout(error)) {
+      // A connection timeout is the connection's step, wherever the read had got to.
+      const step: CensusStep = isPgConnectionTimeout(error) ? 'connection' : trace.step;
       logger.warn('[archive-pg] tagged census timed out (connection or statement) — not served', {
         key,
         tags,
         error: String(error),
+        step,
+        predicate: trace.predicate,
       });
-      return { value: null, gap: 'timeout' };
+      return { value: null, gap: 'timeout', step, predicate: trace.predicate };
     }
     logger.warn('[archive-pg] tagged census failed — not served', {
       key,
@@ -891,13 +932,13 @@ export async function fetchTaggedDashboardCounts(
   tags: string[],
   sinceIso: string | null,
   key: string | null,
-): Promise<{ counts: DashboardCensusCounts | null; gap: ArchivePgGap }> {
-  const { value, gap } = await raceTaggedCensus(
-    reader => reader.getRooSyncDashboardTagCensusRows(tags, sinceIso, key),
+): Promise<{ counts: DashboardCensusCounts | null; gap: ArchivePgGap; step?: CensusStep; predicate?: CensusPredicate | null }> {
+  const { value, gap, step, predicate } = await raceTaggedCensus(
+    (reader, trace) => reader.getRooSyncDashboardTagCensusRows(tags, sinceIso, key, trace),
     key,
     tags,
   );
-  if (gap !== null) return { counts: null, gap };
+  if (gap !== null) return unservedCensus({ counts: null }, gap, step, predicate);
   return { counts: aggregateCensusRows(value ?? [], tags, key === null), gap: null };
 }
 
