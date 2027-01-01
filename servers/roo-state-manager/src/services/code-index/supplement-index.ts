@@ -35,7 +35,7 @@ import { HostCannotWriteError } from './host-cannot-write-error.js';
 import { responsePoints } from './ws-index-writer.js';
 // #4736 P1: the vectors-config parser is shared with the ws-* probe so the sup-
 // template read and the ws-* probe can never drift on the shape they parse.
-import { parseVectorsConfig } from './collection-naming.js';
+import { parseVectorsConfig, probeWorkspaceCollections } from './collection-naming.js';
 
 /** Collection prefix. `ws-` is Zoo's; `sup-` is ours — never the same namespace. */
 export const SUPPLEMENT_COLLECTION_PREFIX = 'sup-';
@@ -536,27 +536,17 @@ export async function readWriterRecord(
 }
 
 /**
- * Picks the largest existing collection among `candidates` — the same "largest
- * variant wins" rule `codebase_search` applies (#4352): one folder can own up to
- * four `ws-` collections (path spellings), and the template for a `sup-` creation
- * must be the one the searches actually serve, not the first spelling that exists.
+ * The collection a `sup-` creation mirrors: the one the searches serve for this
+ * workspace, by the SAME resolution as the reader and the `ws-` writer (path spellings,
+ * git ancestor, content). The supplement used to apply a rule of its own, "the largest
+ * path spelling": a workspace whose `ws-` was created under another path was searchable
+ * and refreshed, but its supplement could never be created (roo-extensions#6099).
  */
-export async function pickLargestCollection(
+export async function resolveSupplementTemplate(
 	client: QdrantLike,
-	candidates: string[],
+	workspaceRoot: string,
 ): Promise<string | null> {
-	if (!client.getCollection) return null;
-	let best: { name: string; points: number } | null = null;
-	for (const name of candidates) {
-		try {
-			const info: any = await client.getCollection(name);
-			const points = Number(info?.points_count ?? info?.result?.points_count ?? 0);
-			if (!best || points > best.points) best = { name, points };
-		} catch {
-			// absent spelling — not an error, there are up to twelve of them
-		}
-	}
-	return best?.name ?? null;
+	return (await probeWorkspaceCollections(client, workspaceRoot)).resolved;
 }
 
 /** The collection's vector size + distance, copied from the served Zoo collection. */

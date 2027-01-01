@@ -715,13 +715,11 @@ class RooStateManagerServer {
             const supplementMode = parseSupplementRefreshMode(process.env);
             if (supplementMode !== 'off') {
                 const [
-                    { runSupplementIndex, readWriterRecord, supplementCollectionName, pickLargestCollection },
+                    { runSupplementIndex, readWriterRecord, supplementCollectionName, resolveSupplementTemplate },
                     { readOriginUrl },
-                    { getWorkspaceCollectionVariants },
                 ] = await Promise.all([
                     import('./services/code-index/supplement-index.js'),
                     import('./services/code-index/git-visible.js'),
-                    import('./services/code-index/collection-naming.js'),
                 ]);
                 for (const target of targets) {
                     const writer = resolveWsWriterIdentity(target.workspaceRoot, stateMachineId);
@@ -766,10 +764,7 @@ class RooStateManagerServer {
                             kind: 'supplement' as const,
                             statePath: supplementRefreshStatePathFor(target.workspaceRoot, targets.length),
                             runWriter: async () => {
-                                const templateCollection = await pickLargestCollection(
-                                    qdrant,
-                                    getWorkspaceCollectionVariants(target.workspaceRoot)
-                                );
+                                const templateCollection = await resolveSupplementTemplate(qdrant, target.workspaceRoot);
                                 return runSupplementIndex({
                                     client: qdrant,
                                     workspaceRoot: target.workspaceRoot,

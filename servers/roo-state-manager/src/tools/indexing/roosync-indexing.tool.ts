@@ -1753,9 +1753,9 @@ export async function handleRooSyncIndexing(
          *  - DRY RUN IS THE DEFAULT. `dry_run` is omitted far more often than it is
          *    set, and this action writes vectors: the only way to write is an explicit
          *    `dry_run: false`. (Every other action keeps its own convention.)
-         *  - The template collection is resolved through the SAME variant list
-         *    `codebase_search` probes and the LARGEST one wins — the new collection
-         *    must mirror the vectors of the collection searches actually serve.
+         *  - The template collection is the one `codebase_search` serves, whether its
+         *    path names it or only its content does (#6099) — the new collection must
+         *    mirror the vectors of the collection searches actually serve.
          *  - The writer identity is the lane (`machine:workspace`), the same key the
          *    issue-claim registry uses, so the sentinel names a lane a human can find.
          */
@@ -1765,17 +1765,13 @@ export async function handleRooSyncIndexing(
             const { embedCodebaseTexts, getCodebaseEmbeddingModel, getCodebaseEmbeddingEndpoint } = await import('../../services/code-index/embedding-client.js');
             const {
                 runSupplementIndex,
-                pickLargestCollection,
+                resolveSupplementTemplate,
             } = await import('../../services/code-index/supplement-index.js');
-            const { getWorkspaceCollectionVariants } = await import('../search/search-codebase.tool.js');
 
             try {
                 const { workspace: workspaceRoot, source } = await resolveWorkspace(args.workspace);
                 const client: any = getQdrantClient();
-                const templateCollection = await pickLargestCollection(
-                    client,
-                    getWorkspaceCollectionVariants(workspaceRoot),
-                );
+                const templateCollection = await resolveSupplementTemplate(client, workspaceRoot);
                 // Review ms#1782, B1: the writer identity comes from ONE shared
                 // helper (state machineId first, everything lowercased) — the
                 // refresh loop derives it the exact same way, so the sentinel
