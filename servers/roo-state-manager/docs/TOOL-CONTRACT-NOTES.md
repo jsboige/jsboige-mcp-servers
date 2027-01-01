@@ -1036,14 +1036,22 @@ runs instead.
   of that form, or a value this server holds in its environment.
 - When the query names a file (read by the reader of `codebase_search`,
   `src/tools/search/filename-anchors.ts`), the answer carries
-  `named_path: {path, on_disk, note}` ahead of the passages (roo-extensions#6075): the
-  index holds conversations, not files — a passage that mentions a file is not the file,
-  and a `.tmp/` file is in no conversation. `on_disk` is `true` when a file of that name
-  is under the workspace of the call, and `false` only for a SPELLED path that is nowhere
-  there. Anything else is `"not_checked"`: the workspace is not a local folder (a name,
-  `"*"`, a share), the name is bare (looked for at the workspace root alone), or it
-  carries a wildcard. The field is the first key of the JSON payload; the rest of the
-  payload keeps its bytes. Other named files follow in `also`. `diagnose` never carries it.
+  `named_path: {path, on_disk, under, note}` ahead of the passages (roo-extensions#6075):
+  the index holds conversations, not files — a passage that mentions a file is not the
+  file, and a `.tmp/` file is in no conversation. The disk is looked at under the FOLDER
+  of the call, and `under` names it: the `workspace` of the call when it is a local
+  folder; otherwise the client's own root (read as `codebase_search` reads it) when
+  `workspace` is absent, `"*"`, `"all"`, or the name of that root. `on_disk` is `true`
+  when a file is there, and `false` only for a SPELLED path that is nowhere under that
+  folder — the note says "no file at that path under …", never "absent from the disk":
+  the tree is not searched deeper, and a path spelled from a submodule exists behind it.
+  Anything else is `"not_checked"`, and the note says why: the name of another workspace
+  or a client that answers nothing (`under: null`), a bare name (looked for at the root of
+  the folder alone — "if this names a file"), a wildcard. A folder is never guessed: every
+  call through the HTTP daemon leaves `not_checked` unless it passes a local folder (the
+  environment of the daemon holds for no client). The field is the first key of the JSON
+  payload; the rest of the payload keeps its bytes. Other named files follow in `also`.
+  `diagnose` never carries it.
 
 ---
 

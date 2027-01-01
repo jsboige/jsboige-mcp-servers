@@ -15,7 +15,9 @@ import { statSync } from 'fs';
 import type { StoredConversation } from '../../services/unified-store/types.js';
 import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
 import { filenameAnchorOnDisk, filenameAnchorsOf, namedPathOf, type FilenameAnchor } from './filename-anchors.js';
-import { statNamedPath } from '../../services/code-index/git-visible.js';
+import { statNamedPath, type NamedPathStat } from '../../services/code-index/git-visible.js';
+import { getCachedRoots, resolveWorkspace } from '../../utils/workspace-resolver.js';
+import { isHttpCaller } from '../../transport/caller-context.js';
 
 // Import des handlers existants
 import { searchTasksByContentTool, SearchTasksByContentArgs, extractSemanticErrorMode, INFRASTRUCTURE_ERROR_MODES, TEXT_FALLBACK_NOT_ABSENCE } from './search-semantic.tool.js';
@@ -213,21 +215,55 @@ export function maskSearchResult(result: CallToolResult): CallToolResult {
  * The caller read the page as a miss of the search.
  *
  * The names are read with the reader of `codebase_search` (one reader, not two).
- * `on_disk` is tested under the workspace of the call only, and only when that is a
- * local folder; anything else is `"not_checked"`, never `false`.
+ * `on_disk` is tested under the FOLDER of the call, and the field says which (`under`);
+ * when no folder stands behind the call it is `"not_checked"`, never `false`.
+ *
+ * Step 2 (ai-01, 01/01, due 05/01): the folder of the call is also the CLIENT'S OWN
+ * ROOT when `workspace` is absent, `*`, `all`, or the name of that root. Measured by
+ * ai-01 on its 348 real calls of 02/12 to 01/01: none passed a folder of its own disk,
+ * so `on_disk` answered "not_checked" every time and point 2 of the issue was never
+ * said. A `false` now names the folder it was looked under: a path spelled from a
+ * submodule (`src/tools/search/x.ts`) exists deeper in the tree.
  */
 interface NamedPathField {
     /** The path the query names: the relative path it spelled, or the bare name. */
     path: string;
     on_disk: boolean | 'not_checked';
+    /** The folder the disk was looked under; null when it was not looked at. */
+    under: string | null;
     note: string;
     /** The other files the query names. */
     also?: Array<{ path: string; on_disk: boolean | 'not_checked' }>;
 }
 
 const NAMED_PATH_NOTE = 'this index holds conversations, not files: read the file directly; the passages below only mention it';
-const NAMED_PATH_NOT_CHECKED_NOTE = `${NAMED_PATH_NOTE} (the disk was not looked at: on_disk is tested only under a workspace that is a local folder, for a name that spells its path)`;
-const NAMED_PATH_ABSENT_NOTE = 'this index holds conversations, not files, and no file of that path exists on disk under the workspace of the call: the passages below only mention it (a past state, another machine, or a misspelled path)';
+
+/** The note of a SPELLED path that is nowhere under the folder it was looked for — the one case `on_disk` says false. */
+function namedPathAbsentNote(under: string): string {
+    return `no file at that path under "${under}": this index holds conversations, not files, and the passages below only mention it `
+        + '(a past state, another machine, or a misspelled path; the tree was not searched deeper — a path spelled from a submodule or a package folder may exist behind it)';
+}
+
+/**
+ * The note of a name the disk said nothing of — it says why. A bare name may not be a
+ * file at all (`myia.io`, `tar.zst`, `seat.fault.c`: 4 of the 14 real names of ai-01), so
+ * the caller is not sent to "read the file" without a condition.
+ */
+function namedPathNotCheckedNote(anchor: FilenameAnchor, stat: NamedPathStat, looked: FolderOfTheCall): string {
+    const read = anchor.path === null ? 'if this names a file, read it directly' : 'read the file directly';
+    let reason: string;
+    if (looked.folder === null) {
+        reason = looked.why;
+    } else if (stat === 'absent') {
+        // Only a bare name gets here: a spelled path that is absent says false.
+        reason = `a bare name is looked for at the root of "${looked.folder}" alone, and none is there — it may sit one folder down, or not be a file at all`;
+    } else if (namedPathOf(anchor).includes('*')) {
+        reason = 'a name written with a wildcard is not looked for';
+    } else {
+        reason = `the disk did not answer under "${looked.folder}"`;
+    }
+    return `this index holds conversations, not files: ${read}; the passages below only mention it (on_disk is not checked: ${reason})`;
+}
 
 /** The workspace of the call when it is a local folder: a drive path or a POSIX root — not a share, a name, `*`. */
 function localFolderOf(workspace: string | undefined): string | null {
@@ -240,22 +276,98 @@ function localFolderOf(workspace: string | undefined): string | null {
     }
 }
 
-function namedPathFieldOf(query: string | undefined, workspace: string | undefined): NamedPathField | null {
+/** A NAME — one segment, no separator: `roo-extensions`, not `C:/dev/roo-extensions` nor `src/x`. */
+const WORKSPACE_NAME_RE = /^[^\\/:]+$/;
+
+/** The last segment of a root: the name its workspace is known by. */
+function lastSegmentOf(root: string): string {
+    return root.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() ?? '';
+}
+
+/** How long the field waits for the roots of the client: one that does not answer leaves `not_checked`. */
+const CLIENT_ROOTS_TIMEOUT_MS = 2_000;
+
+/**
+ * The roots the client of this call declared, as `codebase_search` knows them (#5875),
+ * then the workspace its launcher injected. The first is its own root. Empty when nothing
+ * answers: the disk is then not looked at.
+ */
+async function clientRoots(): Promise<string[]> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        // Asks the client for its roots; a client that has none throws, which is an answer.
+        await Promise.race([
+            resolveWorkspace().catch(() => null),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), CLIENT_ROOTS_TIMEOUT_MS); }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+    const injected = process.env.WORKSPACE_PATH ? [process.env.WORKSPACE_PATH] : [];
+    return [...new Set([...getCachedRoots(), ...injected])];
+}
+
+/** The folder of the call, or the reason none stands behind it — the note says that reason. */
+type FolderOfTheCall = { folder: string; why: null } | { folder: null; why: string };
+
+/**
+ * #6075, step 2: the folder the disk is looked under — the folder of the call.
+ *  - `workspace` when it is a local folder: that folder;
+ *  - absent, `*`, `all`: the client's own root;
+ *  - the NAME of the client's own root (last segment, any case): that root;
+ *  - anything else (the name of another workspace, a path that is no folder of this disk,
+ *    a client that answers nothing): none — the disk is not looked at.
+ *
+ * The HTTP daemon serves many clients, and its own environment holds for none of them
+ * (#4149): a folder is then looked at only when the call passes one.
+ */
+async function folderOfTheCall(workspace: string | undefined): Promise<FolderOfTheCall> {
+    const given = localFolderOf(workspace);
+    if (given) return { folder: given, why: null };
+    if (isHttpCaller()) {
+        return { folder: null, why: 'through the HTTP daemon no folder of the caller is known, and the call names no folder of this disk' };
+    }
+    // What reaches here is no folder of this disk: absent, `*`, `all`, a name, or a path.
+    const name = workspace && workspace !== '*' && workspace !== 'all' ? workspace.trim() : null;
+    if (name !== null && !WORKSPACE_NAME_RE.test(name)) {
+        return { folder: null, why: `"${workspace}" is not a folder of this disk` };
+    }
+    const roots = await clientRoots();
+    if (name === null) {
+        const own = roots[0] ? localFolderOf(roots[0]) : null;
+        return own
+            ? { folder: own, why: null }
+            : { folder: null, why: 'the call gives no folder, and no root of the client answered on this disk' };
+    }
+    const named = roots.find(root => lastSegmentOf(root).toLowerCase() === name.toLowerCase());
+    const folder = named ? localFolderOf(named) : null;
+    return folder
+        ? { folder, why: null }
+        : { folder: null, why: `"${name}" is not a root of this client: the folder of that workspace is not known here` };
+}
+
+async function namedPathFieldOf(query: string | undefined, workspace: string | undefined): Promise<NamedPathField | null> {
     const anchors = filenameAnchorsOf(query ?? '');
+    // A query that names no file does not ask the client for its roots.
     if (anchors.length === 0) return null;
-    const folder = localFolderOf(workspace);
-    const onDiskOf = (anchor: FilenameAnchor): boolean | 'not_checked' => (
-        folder ? filenameAnchorOnDisk(anchor, statNamedPath([folder], namedPathOf(anchor))) : 'not_checked'
+    const looked = await folderOfTheCall(workspace);
+    const under = looked.folder;
+    const statOf = (anchor: FilenameAnchor): NamedPathStat => (
+        under ? statNamedPath([under], namedPathOf(anchor)) : 'not_checked'
     );
     // The name that spells a path goes first: it is the one the caller can read directly.
     const first = anchors.find((a) => a.path !== null) ?? anchors[0];
-    const on_disk = onDiskOf(first);
+    const stat = statOf(first);
+    const on_disk = filenameAnchorOnDisk(first, stat);
     const others = anchors.filter((a) => a !== first);
     return {
         path: namedPathOf(first),
         on_disk,
-        note: on_disk === false ? NAMED_PATH_ABSENT_NOTE : on_disk === 'not_checked' ? NAMED_PATH_NOT_CHECKED_NOTE : NAMED_PATH_NOTE,
-        ...(others.length > 0 ? { also: others.map((a) => ({ path: namedPathOf(a), on_disk: onDiskOf(a) })) } : {}),
+        under,
+        note: on_disk === true ? NAMED_PATH_NOTE
+            : under !== null && on_disk === false ? namedPathAbsentNote(under)
+                : namedPathNotCheckedNote(first, stat, looked),
+        ...(others.length > 0 ? { also: others.map((a) => ({ path: namedPathOf(a), on_disk: filenameAnchorOnDisk(a, statOf(a)) })) } : {}),
     };
 }
 
@@ -346,8 +458,10 @@ async function dispatchRooSyncSearch(
             const clampedMaxResults = Math.min(Math.max(args.max_results || 10, 1), 100);
             // #936: Pagination cursor for broad queries — clamp to Qdrant's sane bounds
             const clampedOffset = Math.min(Math.max(args.offset || 0, 0), 10000);
-            // #6075: the file the query names, if any (null = the query names none)
-            const namedPath = namedPathFieldOf(args.search_query, args.workspace);
+            // #6075: the file the query names, if any (null = the query names none). The
+            // promise is built here and awaited after the search: the client is asked for
+            // its roots in parallel (#6075 step 2), never ahead of the search.
+            const namedPath = namedPathFieldOf(args.search_query, args.workspace).catch(() => null);
 
             // #249: Try semantic with retry (handled inside search-semantic.tool.ts),
             // then auto-fallback to text search if semantic fails, WITH a warning flag.
@@ -396,7 +510,7 @@ async function dispatchRooSyncSearch(
             );
 
             // #249: If semantic succeeded, return it — carrying the file the query names (#6075)
-            if (!semanticResult.isError) return withNamedPath(semanticResult, namedPath);
+            if (!semanticResult.isError) return withNamedPath(semanticResult, await namedPath);
 
             // #249 keeps the fallback for EVERY semantic failure (an agent must
             // still get an answer), but the classified mode travels with the
@@ -506,7 +620,7 @@ async function dispatchRooSyncSearch(
             return withNamedPath({
                 ...textResult,
                 content: [{ type: 'text', text: degradedWarning }, ...content]
-            }, namedPath);
+            }, await namedPath);
         }
 
         case 'text': {
@@ -516,7 +630,7 @@ async function dispatchRooSyncSearch(
                     content: [{ type: 'text', text: 'Le paramètre "search_query" est requis pour action=text' }]
                 };
             }
-            const namedPath = namedPathFieldOf(args.search_query, args.workspace);
+            const namedPath = namedPathFieldOf(args.search_query, args.workspace).catch(() => null);
             // #1324: Translate workspace "all"/"*" to undefined (same as semantic path)
             let textWorkspace: string | undefined = args.workspace;
             if (textWorkspace === '*' || textWorkspace === 'all') {
@@ -544,7 +658,7 @@ async function dispatchRooSyncSearch(
             };
             return withNamedPath(
                 await handleSearchTasksSemanticFallback(fallbackArgs, conversationCache),
-                namedPath,
+                await namedPath,
             );
         }
 
