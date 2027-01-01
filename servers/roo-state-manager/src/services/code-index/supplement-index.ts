@@ -31,6 +31,7 @@ import { closeSync, openSync, readFileSync, readSync, statSync } from 'fs';
 import { join } from 'path';
 import { classifyZooPath } from './zoo-eligibility.js';
 import { listWsWriterPopulationPaths, readOriginUrl } from './git-visible.js';
+import { HostCannotWriteError } from './host-cannot-write-error.js';
 import { responsePoints } from './ws-index-writer.js';
 // #4736 P1: the vectors-config parser is shared with the ws-* probe so the sup-
 // template read and the ws-* probe can never drift on the shape they parse.
@@ -874,7 +875,7 @@ export async function runSupplementIndex(deps: SupplementIndexDeps): Promise<Sup
 		if (previous.embeddingModelId !== deps.embeddingModelId || !dimensionsMatch || !endpointMatch) {
 			const prevAt = prevEndpoint ? ` at ${prevEndpoint}` : '';
 			const nextAt = nextEndpoint ? ` at ${nextEndpoint}` : '';
-			throw new Error(
+			throw new HostCannotWriteError(
 				`collection ${collection} holds vectors embedded with ${previous.embeddingModelId} (${previous.embeddingModelDimensions ?? '?'}d)${prevAt}, ` +
 				`but this run would embed with ${deps.embeddingModelId ?? 'an unknown model'} (${vectorConfig?.size ?? '?'}d)${nextAt}. ` +
 				`Mixing embedding spaces yields a meaningless ranking with no error, so the run refuses — ` +

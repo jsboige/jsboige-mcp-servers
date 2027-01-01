@@ -99,6 +99,7 @@ import {
 	routeZooFileExtension,
 } from './zoo-code-parser.js';
 import type { QdrantLike } from './supplement-index.js';
+import { HostCannotWriteError } from './host-cannot-write-error.js';
 
 /**
  * The file types this writer manages — exactly the population P2 proved at
@@ -1063,7 +1064,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		const prevEndpoint = previous.embeddingEndpoint ?? null;
 		const nextEndpoint = deps.embeddingEndpoint ?? null;
 		if (previous.embeddingModelId !== deps.embeddingModelId || !dimensionsMatch || prevEndpoint !== nextEndpoint) {
-			throw new Error(
+			throw new HostCannotWriteError(
 				`collection ${collection} was last written with ${previous.embeddingModelId}` +
 				`${previous.embeddingModelDimensions ? ` (${previous.embeddingModelDimensions}d)` : ''}` +
 				`${prevEndpoint ? ` at ${prevEndpoint}` : ''}, but this run would embed with ` +

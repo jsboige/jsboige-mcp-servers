@@ -32,6 +32,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import type { QdrantLike } from '../supplement-index.js';
 import type { WsIndexWriterReport } from '../ws-index-writer.js';
+import { HostCannotWriteError } from '../host-cannot-write-error.js';
 import {
 	checkWsRefreshOnce,
 	readWsRefreshState,
@@ -48,6 +49,7 @@ import {
 	releaseWsRefreshLeaseIfOurs,
 	isWsRefreshLeaseStale,
 	WS_REFRESH_LEASE_STALE_MS,
+	WS_REFRESH_HOST_HOLD_OFF_MS,
 	type WsRefreshCheckDeps,
 	type WsRefreshSignal,
 } from '../ws-refresh-loop.js';
@@ -875,6 +877,55 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(isWsRefreshLoopRunning()).toBe(false);
 		controller.stop();
 		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	// roo-extensions#6086: a host with another embedding endpoint held the loop for
+	// 80 minutes, 9 passes refused, while able hosts kept asking for the lease.
+	test('A HOST THE WRITER REFUSES GIVES THE LOOP UP, and leaves the next one no delay', async () => {
+		const leasePath = tempLeasePath();
+		const statePath = join(dirname(leasePath), 'state.json');
+		const pollSchedule = vi.fn((_fn: () => void, _ms: number) => 1);
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 2);
+		let writes: () => Promise<WsIndexWriterReport> = async () => { throw new HostCannotWriteError('another endpoint'); };
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath, readHead: async () => 'a'.repeat(40),
+			runWriter: () => writes(), schedule: pollSchedule, retrySchedule,
+		});
+		pollSchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
+		expect([existsSync(leasePath), isWsRefreshLoopRunning()]).toEqual([false, false]);
+		expect(retrySchedule.mock.calls[0][1]).toBeGreaterThanOrEqual(WS_REFRESH_HOST_HOLD_OFF_MS);
+		expect(readWsRefreshState(statePath)).toMatchObject({
+			consecutive_failures: 1, retry_not_before_ms: 0, last_error: 'another endpoint',
+		});
+
+		// alone on the machine, it takes the loop back after the hold-off
+		writes = async () => syntheticReport();
+		retrySchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(pollSchedule).toHaveBeenCalledTimes(2));
+		pollSchedule.mock.calls[1][0]();
+		await vi.waitFor(() => expect(readWsRefreshState(statePath)?.indexed_head).toBe('a'.repeat(40)));
+		await vi.waitFor(() => expect(pollSchedule).toHaveBeenCalledTimes(3));
+		controller.stop();
+	});
+
+	test('an outage keeps the loop: another host would meet the same one', async () => {
+		const leasePath = tempLeasePath();
+		const statePath = join(dirname(leasePath), 'state.json');
+		const pollSchedule = vi.fn((_fn: () => void, _ms: number) => 1);
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 2);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath, readHead: async () => 'a'.repeat(40),
+			runWriter: async () => { throw new Error('fetch failed'); }, schedule: pollSchedule, retrySchedule,
+		});
+		pollSchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(pollSchedule).toHaveBeenCalledTimes(2));
+		expect(retrySchedule).not.toHaveBeenCalled();
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
+		expect(readWsRefreshState(statePath)!.retry_not_before_ms).toBeGreaterThan(Date.now());
+		controller.stop();
 	});
 
 	test('stopping during takeover leaves no late loop or lease', async () => {
