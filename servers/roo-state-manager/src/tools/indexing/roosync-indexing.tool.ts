@@ -3418,7 +3418,18 @@ export async function handleRooSyncIndexing(
                 }
 
                 if (!keptExisting) {
-                    await fs.writeFile(snapshotPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+                    // roo-extensions#6053: two processes saving the same day write
+                    // the same file. In place, the shorter document left the tail of
+                    // the longer one behind it: no longer JSON. Written aside, then
+                    // renamed: a reader sees one whole document or the other.
+                    const tmpPath = `${snapshotPath}.${(await import('crypto')).randomUUID()}.tmp`;
+                    try {
+                        await fs.writeFile(tmpPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+                        await fs.rename(tmpPath, snapshotPath);
+                    } catch (writeError) {
+                        await fs.unlink(tmpPath).catch(() => { /* never created, or already renamed */ });
+                        throw writeError;
+                    }
                 }
 
                 // 4. List existing snapshots
@@ -3487,9 +3498,11 @@ export async function handleRooSyncIndexing(
                 // real count into growth. Read before the filename selection:
                 // a machine whose only snapshots are partial has NO comparable
                 // points at all, rather than two points one of which is later
-                // dropped. Read failures are fail-open, as the JSON.parse of
-                // the selected snapshots already was. An absent field is a
-                // snapshot from before #2091: legacy, treated as fresh, as today.
+                // dropped. An absent field is a snapshot from before #2091:
+                // legacy, treated as fresh, as today.
+                // roo-extensions#6053: a file that cannot be read or parsed is no
+                // comparison point either. Selected, it failed the whole report —
+                // one damaged file of one seat hid the eight others.
                 const isComparableSnapshot = async (f: string): Promise<{ filename: string; state: string; fresh: boolean }> => {
                     try {
                         const raw = JSON.parse(await fs.readFile(path.join(snapshotsDir, f), 'utf-8'));
@@ -3497,7 +3510,7 @@ export async function handleRooSyncIndexing(
                         const state = typeof declared === 'string' ? declared : 'fresh';
                         return { filename: f, state, fresh: state === 'fresh' };
                     } catch {
-                        return { filename: f, state: 'unreadable', fresh: true };
+                        return { filename: f, state: 'unreadable', fresh: false };
                     }
                 };
                 const freshness = new Map((await Promise.all(files.map(isComparableSnapshot))).map((r) => [r.filename, r]));
@@ -3744,7 +3757,7 @@ export async function handleRooSyncIndexing(
                     const noComparable: string[] = [
                         '# Tool Usage Trend Report',
                         '',
-                        'No comparable snapshot: every snapshot on the store says it undercounts (its scan was not fresh).',
+                        'No comparable snapshot: every snapshot on the store is unreadable, or says it undercounts (its scan was not fresh).',
                         '',
                         `Available snapshots (${files.length}):`,
                         ...files.map((f) => `- ${f}${freshness.get(f)!.fresh ? '' : ` (state=${freshness.get(f)!.state})`}`),
