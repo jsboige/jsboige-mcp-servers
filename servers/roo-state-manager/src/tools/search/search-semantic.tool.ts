@@ -2041,6 +2041,95 @@ export function dedupGroupedChunksByContent(groups: GroupedTask[]): {
 }
 
 /**
+ * #5853 point 2 (ai-01, 27/12): how many groups the page will REALLY keep.
+ *
+ * The refill loop used to stop on the number of TASKS the window happened to
+ * touch. A window whose groups are emptied by the content dedup (#2766) could
+ * count 40 tasks, the page kept 30 groups, and the loop stopped with rounds
+ * left: the page was short of the budget it had been asked for, and the
+ * reading said it was complete.
+ *
+ * This counts what the page keeps, in the page's own order:
+ *   1. the groups of the ranked window — every task the window touched, in
+ *      best-score order (the page's cut runs AFTER its dedup, so the dedup
+ *      sees the whole list, not a slice of it);
+ *   2. the per-task chunk cap (#3043) applied to each group;
+ *   3. the same content dedup the page applies — a group whose every chunk is
+ *      a duplicate of a better-ranked group is pruned there, and pruned here;
+ *   4. the page's own budget: it keeps at most `pageSize` groups.
+ *
+ * Two limits, stated rather than hidden:
+ *   - the ranking uses the window's own scores; the page ranks on the
+ *     post-malus scores, which can move a group across the slice boundary;
+ *   - the promotions the page makes from its passage pool are NOT counted
+ *     (they can only ADD groups), so this count errs low, never high;
+ *   - the Postgres join's own drop (when the derived store gates the page) is
+ *     NOT counted: the loop cannot know it without a round trip to the
+ *     store. The loop may therefore stop with the page short of the join's
+ *     drop — the residual is measured by the page, not by the loop.
+ *
+ * Exported for the unit suite: the loop's stop is a measurement, it must be
+ * verifiable without a Qdrant.
+ */
+export function countGroupsKeptByPage(
+    points: any[],
+    query: string,
+    pageSize: number,
+    maxChunksPerTask: number = DIVERSIFY_MAX_CHUNKS_PER_TASK,
+): number {
+    if (pageSize <= 0 || !Array.isArray(points) || points.length === 0) return 0;
+    const dedupEnabled = process.env.SEARCH_DEDUP_ENABLED !== '0';
+    const normalize = process.env.SEARCH_DEDUP_NORMALIZE === '1';
+    interface WindowGroup { best: number; chunks: { score: number; content: string }[] }
+    const byTask = new Map<string, WindowGroup>();
+    for (const point of points) {
+        const taskId = String(point?.payload?.task_id ?? 'unknown');
+        const score = typeof point?.score === 'number' ? point.score : 0;
+        const content = String(point?.payload?.content || point?.payload?.content_summary || '');
+        const group = byTask.get(taskId);
+        if (!group) {
+            byTask.set(taskId, { best: score, chunks: [{ score, content }] });
+        } else {
+            group.chunks.push({ score, content });
+            if (score > group.best) group.best = score;
+        }
+    }
+    // The page's cut runs AFTER the dedup (SEARCH_CUT_AFTER_DEDUP), so the
+    // dedup is applied to the WHOLE ranked list here too — not to the first
+    // `pageSize` groups — and the page keeps the first groups that SURVIVED
+    // it. The count is therefore the number of surviving groups, capped at
+    // the page's budget.
+    const ranked = Array.from(byTask.values())
+        .sort((a, b) => b.best - a.best);
+    if (!dedupEnabled) return Math.min(pageSize, ranked.length);
+    const seen = new Set<string>();
+    let kept = 0;
+    for (const group of ranked) {
+        const chunks = [...group.chunks]
+            .sort((a, b) => b.score - a.score)
+            .slice(0, maxChunksPerTask);
+        let alive = false;
+        for (const chunk of chunks) {
+            const snippet = extractSnippet(chunk.content, query);
+            const key = normalize
+                ? snippet.trim().toLowerCase().replace(/\s+/g, ' ')
+                : snippet;
+            // An empty snippet cannot be a duplicate: it is never dropped
+            // (same rule as the page's dedup).
+            if (!key) { alive = true; continue; }
+            if (seen.has(key)) continue;
+            seen.add(key);
+            alive = true;
+        }
+        if (alive) kept++;
+        // The page keeps at most `pageSize` groups: once that many survived,
+        // the count is settled — and the early exit keeps the loop cheap.
+        if (kept >= pageSize) return pageSize;
+    }
+    return kept;
+}
+
+/**
  * #3043 (SDDD #2766) + #956 résiduel (ai-01 c.160 Item 4): cap the chunk array per
  * grouped task so no single task monopolizes the result budget, and report how often
  * the cap binds. Extracted to a unit-testable helper — parallel to
@@ -2124,6 +2213,30 @@ export const PASSAGE_SLOT_MIN = 3;
 /** #2609 q4: rollback / A-B flag — read at call time so tests can toggle it post-import. */
 export function isPassageSlotsEnabled(): boolean {
     return process.env.SEMANTIC_PASSAGE_SLOTS !== '0';
+}
+
+/**
+ * #5853 point 2 (ai-01, 27/12): the page's cut runs AFTER the content dedup.
+ *
+ * The dedup (#2766) empties the groups whose content is an echo of a
+ * better-ranked group. When the cut came first, those empty slots were LOST:
+ * the page kept fewer groups than the budget it was asked for (measured live
+ * 01/01 on a 40-group request: 12 groups pruned by the dedup, 23 of 40
+ * returned), and the refill loop — which counts the groups the page will
+ * really keep — read on to compensate for a page it could not fill anyway.
+ *
+ * ON (the default): the dedup runs on the whole ranked list, and the cut
+ * takes the first groups that SURVIVED it — the freed slots are filled by the
+ * next groups. The Postgres join keeps its input (the cut page): its cost
+ * and its semantics are unchanged.
+ *
+ * OFF (`SEARCH_CUT_AFTER_DEDUP=0`): the legacy cut-then-dedup, byte for byte.
+ * The rollback arm exists because the cut's position is a composition lever
+ * on the fleet's most-read tool; the measurement that justifies the change
+ * is on the issue, and the arm that undoes it must be one env var away.
+ */
+export function isCutAfterDedupEnabled(): boolean {
+    return process.env.SEARCH_CUT_AFTER_DEDUP !== '0';
 }
 
 /**
@@ -3187,7 +3300,6 @@ export const searchTasksByContentTool = {
             let refillCameBackEmpty = false;
             for (let round = 0; round < ANN_REFILL_MAX_ROUNDS; round++) {
                 const surviving = await keepSurvivingCandidates(rawPointsAll);
-                const distinctTasks = new Set(surviving.map(p => String(p.payload?.task_id ?? 'unknown'))).size;
                 // #2609 q4: depth is chosen by PASSAGE availability, not by task count
                 // alone. A page that can only be filled with bare requests is not
                 // saturated — on the live q4 corpus the decision passages sat at ranks
@@ -3200,7 +3312,13 @@ export const searchTasksByContentTool = {
                         })
                         .map(p => String(p.payload?.task_id ?? 'unknown'))
                 ).size;
-                const budgetShort = distinctTasks < effectiveMaxResults
+                // #5853 point 2 (ai-01, 27/12): the stop is counted on the GROUPS the
+                // page will really keep, not on the tasks the window happened to touch.
+                // A window whose groups are emptied by the content dedup (#2766) counted
+                // 40 tasks for a page that kept 30 groups, and the loop stopped with
+                // rounds left — the page was short of the budget it had been asked for.
+                const keptGroups = countGroupsKeptByPage(surviving, search_query, effectiveMaxResults);
+                const budgetShort = keptGroups < effectiveMaxResults
                     || (exclude_tool_results && isRequestMalusEnabled() && distinctPassageTasks < effectiveMaxResults);
                 const windowExhausted = candidatesFetched >= diversifyLimit;
                 const filterConsumed = surviving.length < candidatesFetched;
@@ -3524,6 +3642,19 @@ export const searchTasksByContentTool = {
             // dropped from over-represented tasks) becomes measurable. Quiet for the
             // common non-truncating query (reported only when > 0).
             const diversifyStats = applyDiversifyCap(groupedResults, DIVERSIFY_MAX_CHUNKS_PER_TASK);
+            // #5853 point 2 (ai-01, 27/12): the cut runs AFTER the content
+            // dedup — see isCutAfterDedupEnabled for the measurement and the
+            // rollback arm. ON: the dedup runs here, on the whole ranked list,
+            // and the cut below takes the first groups that SURVIVED it (the
+            // slots the dedup frees are filled by the next groups). OFF: the
+            // legacy order — the dedup runs after the join, on the cut page.
+            const cutAfterDedup = isCutAfterDedupEnabled();
+            let dedupStats: ReturnType<typeof dedupGroupedChunksByContent> = {
+                duplicates_removed: 0, groups_pruned: 0, mode: 'exact', enabled: true,
+            };
+            if (cutAfterDedup) {
+                dedupStats = dedupGroupedChunksByContent(groupedResults);
+            }
             // #2609 q4: keep the groups the cut below is about to drop — the
             // passage-slot reservation promotes from them (the measured
             // registre case buries its passages UNDER the page cut). Captured
@@ -3599,7 +3730,14 @@ export const searchTasksByContentTool = {
             // chunks AFTER grouping + per-task cap + Postgres enrichment, so
             // duplicate_count reflects exactly what is shown. See
             // dedupGroupedChunksByContent for rationale and flags.
-            const dedupStats = dedupGroupedChunksByContent(groupedResults);
+            // #5853 point 2: with the cut after the dedup (the default), the
+            // dedup already ran on the whole ranked list above — running it
+            // again here would only re-report zeros. Its counters then cover
+            // the WINDOW, not the cut page: the pollution the page would have
+            // shown is the pollution that was removed from the window.
+            if (!cutAfterDedup) {
+                dedupStats = dedupGroupedChunksByContent(groupedResults);
+            }
 
             // #2609 q4 (B): fill the slot shortfall with adjacent turns before
             // composing — the measured FAIL wordings carry their passage at

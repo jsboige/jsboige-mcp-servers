@@ -11,7 +11,7 @@
  * @module tools/search/__tests__/search-semantic.tool.test
  */
 
-import { describe, test, expect, vi, beforeEach } from 'vitest';
+import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─────────────────── hoisted mocks ───────────────────
 
@@ -83,7 +83,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, countGroupsKeptByPage, isCutAfterDedupEnabled, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
@@ -6647,5 +6647,193 @@ describe('#5992: a prompt read from stdin is a harness turn on its stored form; 
 		expect(chunk.harness_turn_kind).toBe('scheduled_prompt');
 		expect(chunk.authorship_bin ?? null).toBeNull();
 		expect(parsed.current_machine.authorship_bins ? parsed.current_machine.authorship_bins.human_passages : 0).toBe(0);
+	});
+});
+
+// ============================================================
+// #5853 point 2 (ai-01, 27/12): the page's cut runs AFTER the
+// content dedup, and the refill loop's stop is counted on the
+// groups the page will REALLY keep.
+//
+// Measured live on 01/01 (web1, semantic search, 40 groups asked,
+// tool outputs excluded): the page returned 23 of 40 groups — the
+// dedup had emptied 12 of the groups the cut had kept, and the
+// reading said the budget was spent. Two defects, one fix each:
+//   - the cut ran BEFORE the dedup, so the slots the dedup freed
+//     were lost (the groups behind them could never reach the page);
+//   - the loop's stop counted the TASKS the window had touched, so
+//     it stopped with rounds left while the page was short.
+// ============================================================
+describe('#5853 point 2: the cut after the dedup, and the stop counted on the kept groups', () => {
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true); // bypass the Postgres join
+		delete process.env.SEARCH_CUT_AFTER_DEDUP;
+		delete process.env.SEARCH_DEDUP_ENABLED;
+		delete process.env.SEARCH_DEDUP_NORMALIZE;
+	});
+
+	afterEach(() => {
+		delete process.env.SEARCH_CUT_AFTER_DEDUP;
+		delete process.env.SEARCH_DEDUP_ENABLED;
+		delete process.env.SEARCH_DEDUP_NORMALIZE;
+	});
+
+	describe('countGroupsKeptByPage', () => {
+		const point = (taskId: string, content: string, score: number) => ({
+			score,
+			payload: { task_id: taskId, content },
+		});
+
+		test('an echo group is not counted: the count is the groups that survive the dedup', () => {
+			const points = [
+				point('t-a', 'echo payload', 0.9),
+				point('t-b', 'echo payload', 0.8),
+				point('t-c', 'other payload', 0.7),
+			];
+			// t-b is an echo of t-a → the page keeps t-a and t-c.
+			expect(countGroupsKeptByPage(points, 'payload', 10)).toBe(2);
+		});
+
+		test('the count never exceeds the page budget', () => {
+			const points = [
+				point('t-a', 'alpha', 0.9),
+				point('t-b', 'beta', 0.8),
+				point('t-c', 'gamma', 0.7),
+			];
+			expect(countGroupsKeptByPage(points, 'payload', 2)).toBe(2);
+			expect(countGroupsKeptByPage(points, 'payload', 0)).toBe(0);
+		});
+
+		test('the per-task cap applies: only the two best chunks of a task can keep it alive', () => {
+			// Three chunks in one task; the cap (#3043) keeps two — the second
+			// and third are the SAME content, so the dedup drops one and the
+			// group survives with its best chunk.
+			const points = [
+				point('t-a', 'first chunk', 0.9),
+				point('t-a', 'second chunk', 0.8),
+				point('t-a', 'second chunk', 0.7),
+			];
+			expect(countGroupsKeptByPage(points, 'chunk', 10)).toBe(1);
+		});
+
+		test('SEARCH_DEDUP_ENABLED=0 counts every group (the dedup is off)', () => {
+			process.env.SEARCH_DEDUP_ENABLED = '0';
+			const points = [
+				point('t-a', 'echo payload', 0.9),
+				point('t-b', 'echo payload', 0.8),
+			];
+			expect(countGroupsKeptByPage(points, 'echo', 10)).toBe(2);
+		});
+
+		test('an empty snippet never drops a group (same rule as the page)', () => {
+			const points = [
+				point('t-a', '', 0.9),
+				point('t-b', '', 0.8),
+			];
+			expect(countGroupsKeptByPage(points, 'echo', 10)).toBe(2);
+		});
+
+		test('an empty window counts nothing', () => {
+			expect(countGroupsKeptByPage([], 'echo', 10)).toBe(0);
+		});
+	});
+
+	describe('the page keeps its budget when the dedup empties groups in the cut window', () => {
+		// Five tasks, three of them echoes of the first; max_results = 3.
+		//   legacy (cut then dedup): the cut keeps a, b, c → the dedup prunes
+		//     b and c → the page holds ONE group.
+		//   now (dedup then cut): the dedup runs on the whole ranked list →
+		//     a, d, e survive → the cut keeps them → the page holds THREE.
+		const fiveTasks = () => [
+			{ score: 0.90, payload: { task_id: 'task-a', content: 'echo payload', host_os: 'h1' } },
+			{ score: 0.85, payload: { task_id: 'task-b', content: 'echo payload', host_os: 'h1' } },
+			{ score: 0.80, payload: { task_id: 'task-c', content: 'echo payload', host_os: 'h1' } },
+			{ score: 0.75, payload: { task_id: 'task-d', content: 'distinct payload d', host_os: 'h1' } },
+			{ score: 0.70, payload: { task_id: 'task-e', content: 'distinct payload e', host_os: 'h1' } },
+		];
+
+		test('the freed slots are filled by the groups behind them', async () => {
+			mockQdrantClient.query.mockResolvedValue(fiveTasks());
+
+			const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+				{ search_query: 'payload', max_results: 3 },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback,
+			)));
+
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-a', 'task-d', 'task-e']);
+			expect(parsed.current_machine.unique_tasks).toBe(3);
+			// The counters now cover the WINDOW (the dedup ran on the whole
+			// ranked list): two echoes removed, two groups pruned.
+			expect(parsed.current_machine.dedup.duplicates_removed).toBe(2);
+			expect(parsed.current_machine.dedup.groups_pruned).toBe(2);
+		});
+
+		test('SEARCH_CUT_AFTER_DEDUP=0 restores the legacy cut-then-dedup page (rollback arm)', async () => {
+			process.env.SEARCH_CUT_AFTER_DEDUP = '0';
+			mockQdrantClient.query.mockResolvedValue(fiveTasks());
+
+			const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+				{ search_query: 'payload', max_results: 3 },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback,
+			)));
+
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-a']);
+			expect(isCutAfterDedupEnabled()).toBe(false);
+		});
+	});
+
+	describe('the refill loop reads on while the page is short of the groups it will keep', () => {
+		test('a window whose groups are echoes of one makes the loop read a second window', async () => {
+			// max_results = 3 with exclude_tool_results → the window asks for
+			// 3 × 12 = 36 candidates. The first window: 33 prose chunks that
+			// are all the SAME content (33 tasks, ONE surviving group) + 3
+			// tool-output chunks (filtered out). Legacy: the loop counted the
+			// 33 tasks, saw 33 >= 3, and stopped with rounds left — the page
+			// would hold a single group. Now: the count is the groups the page
+			// will really keep (1 < 3) → the loop reads a second window,
+			// whose distinct groups fill the page.
+			const firstWindow: any[] = [];
+			for (let i = 0; i < 33; i++) {
+				firstWindow.push({
+					score: 0.9 - i * 0.001,
+					payload: { task_id: `echo-${i}`, content: 'the very same echo payload', host_os: 'h1', chunk_type: 'message_exchange' },
+				});
+			}
+			for (let i = 0; i < 3; i++) {
+				firstWindow.push({
+					score: 0.2,
+					payload: { task_id: `tool-${i}`, content: '{"tool":"read","output":"noise"}', host_os: 'h1', chunk_type: 'tool_interaction' },
+				});
+			}
+			const secondWindow: any[] = [];
+			for (let i = 0; i < 37; i++) {
+				secondWindow.push({
+					score: 0.5 - i * 0.001,
+					payload: { task_id: `fresh-${i}`, content: `a distinct passage number ${i}`, host_os: 'h1', chunk_type: 'message_exchange' },
+				});
+			}
+			mockQdrantClient.query
+				.mockResolvedValueOnce(firstWindow)
+				.mockResolvedValueOnce(secondWindow)
+				.mockResolvedValue(secondWindow);
+
+			const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+				{ search_query: 'passage', max_results: 3, exclude_tool_results: true },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback,
+			)));
+
+			// The loop read a second window…
+			expect(parsed.current_machine.recall_budget.refill_windows).toBeGreaterThanOrEqual(1);
+			// …and the page holds the three groups it was asked for.
+			expect(parsed.results).toHaveLength(3);
+			expect(parsed.current_machine.unique_tasks).toBe(3);
+		});
 	});
 });
