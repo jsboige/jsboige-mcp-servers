@@ -789,7 +789,7 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   `archives/` and `archive-configuration/` are not in the class). `score`
   reports the demoted score and `min_score` filters on it, so a demoted hit can fall
   under the threshold.
-- The candidate lot is a fixed size, whatever the page asked (#5820): the vector query
+- The first candidate lot is a fixed size, whatever the page asked (#5820): the vector query
   retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix`
   that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be
   read for (not a git checkout, see the `directory_prefix` bullet below) or one holding
@@ -803,6 +803,15 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged`
   count the hits the walk examined — echoes past a full page are not looked at, so not
   counted.
+- A lot of 150 is read further when it was cut too early (#6091). The lot is enough when its
+  last raw score is at or under the page's floor — the last hit's score on a full page,
+  `min_score` on a page that is short or completed with a third hit of a file — because a
+  malus only lowers a score. Above the floor, one further query reads 1,000 candidates (5 s at
+  most, never retried) and the page is rebuilt from both lots. The response then carries
+  `candidate_lot`: `read`, `first_read`, and `complete`. `complete: false` means that
+  candidates were left unread which could belong on the page: `last_score` and `page_floor`
+  give the gap, `further_lot_not_read` says why the further query brought nothing. No
+  `candidate_lot` field means the first lot was enough.
 - `directory_prefix` goes INTO the Qdrant query (#5824): the workspace's own files under
   the prefix (the checkout's git-visible listing plus its first-hand submodule
   `mcps/internal`; each path spelled with both separators, because the payload stores the

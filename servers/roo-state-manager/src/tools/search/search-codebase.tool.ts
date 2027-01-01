@@ -739,7 +739,7 @@ export function selectRankedHits<T extends { point: any; score: number }>(
 	mergeKeyOf: (filePath: string) => string,
 	capKeyOf: (filePath: string) => string,
 	maxChunksPerFile: number,
-): { ranked: RangedHit[]; examined: number; overlappingMerged: number; identicalMerged: number } {
+): { ranked: RangedHit[]; examined: number; backfilled: number; overlappingMerged: number; identicalMerged: number } {
 	const prefix: RangedHit[] = [];
 	let overlappingMerged = 0;
 	let identicalMerged = 0;
@@ -768,11 +768,36 @@ export function selectRankedHits<T extends { point: any; score: number }>(
 		}
 		if (picked.length >= limit || lot >= sorted.length) break;
 	}
+	const withinCap = picked.length;
 	for (const a of leftovers) {
 		if (picked.length >= limit) break;
 		picked.push(a);
 	}
-	return { ranked: picked.slice(0, limit), examined: prefix.length, overlappingMerged, identicalMerged };
+	return {
+		ranked: picked.slice(0, limit),
+		examined: prefix.length,
+		backfilled: Math.max(0, picked.length - withinCap),
+		overlappingMerged,
+		identicalMerged,
+	};
+}
+
+/**
+ * #6091: the score a candidate must exceed to enter the page. On a full page it is the last
+ * hit's own. A page short of `limit`, or completed with a third hit of a file (the backfill),
+ * takes any candidate that reaches `minScore`: the floor is `minScore`.
+ *
+ * A malus only lowers a score, so a candidate the vector query did not return — its raw score is
+ * at most the lot's last one — cannot enter the page while that last raw score is at or under
+ * the floor. Above it, it can: the lot was cut too early to answer.
+ */
+export function pageFloor(
+	page: { ranked: { score: number }[]; backfilled: number },
+	limit: number,
+	minScore: number,
+): number {
+	if (page.ranked.length < limit || page.backfilled > 0) return minScore;
+	return page.ranked[page.ranked.length - 1].score;
 }
 
 /** Test hook — clears the TTL cache between suites. */
@@ -817,12 +842,12 @@ function startCollectionCoverage(qdrant: any, collectionName: string, workspaceR
 	return started;
 }
 
-/** The count if it settles within `ms`, `undefined` if still running. */
-async function readCoverageWithin(count: Promise<CoverageRead>, ms: number): Promise<CoverageRead | undefined> {
+/** The result of `work` if it settles within `ms`, `undefined` if still running. */
+async function settleWithin<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const stillRunning = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), ms); });
 	try {
-		return await Promise.race([count, stillRunning]);
+		return await Promise.race([work, stillRunning]);
 	} finally {
 		clearTimeout(timer);
 	}
@@ -1177,6 +1202,16 @@ const PREFIX_OVERFETCH_CAP = 500;
 // (the note at the call site), and no page changed by the walk itself.
 const CANDIDATE_LOT = 150;
 const CANDIDATE_LOT_WITH_PREFIX = 300;
+// #6091: 150 is enough for most pages, not for all. Replayed 01/01 on two real calls, the
+// target sat at raw rank 305 and 635, above the score the page ended on, and nothing said the
+// lot had been cut before it. A full lot whose last raw score is still above the page's floor
+// may hide a better hit (see pageFloor): a further lot of this size is then read, once. It is a
+// complement to an answer already in hand, so it gets a short delay of its own, and its
+// failure leaves the first page.
+const CANDIDATE_LOT_FURTHER = 1000;
+const FURTHER_LOT_TIMEOUT_MS = 5000;
+/** Left to the page's own assembly when the further lot runs close to the global deadline. */
+const FURTHER_LOT_RESERVE_MS = 1000;
 
 /** #5493: normalize a directory_prefix into comparable lowercase path segments. */
 export function directoryPrefixSegments(prefix: string): string[] {
@@ -3160,7 +3195,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 
 		// #4352: the coverage count started before the embedding, read within
 		// CODEBASE_COVERAGE_WAIT_MS; still running → reported as pending.
-		const coverageRead = await readCoverageWithin(coverageCount, parseInt(process.env.CODEBASE_COVERAGE_WAIT_MS || '1000', 10));
+		const coverageRead = await settleWithin(coverageCount, parseInt(process.env.CODEBASE_COVERAGE_WAIT_MS || '1000', 10));
 		const coverage: CoverageInfo | null = coverageRead?.info ?? null;
 		const coveragePending = coverageRead === undefined;
 		// #4352: the blind spots ride in the cached coverage value; the response lifts them out.
@@ -3171,41 +3206,46 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// roo-code indexer failed to GC). Filter only AFTER building the full candidate
 		// list so we can detect the degenerate case where every hit is dead (e.g. wrong
 		// workspace root, unmounted drive) and avoid silently returning 0 results.
-		const rawHits: any[] = markAnchored(withNamed(dedupePointsById(searchResults.points || [], anchoredMain), false)
-			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk));
-		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. Keep
-		// the requested root's subtree only, and make its paths relative to the
-		// requested root, so every stage below (dead-path filter, block expansion,
-		// results) reads the checkout the caller named.
+		// #6091: a function of the main lot — run again when a further lot is read.
 		let ancestorOutsideFiltered = 0;
-		const mainHits: any[] = servedPrefixSegments.length === 0 ? rawHits : rawHits.flatMap((p: any) => {
-			const filePath = String(p.payload.filePath);
-			if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) {
-				ancestorOutsideFiltered++;
-				return [];
-			}
-			return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
-		});
+		let directoryPrefixFiltered = 0;
 		// #4352 (a3): supplement hits join the SAME pool — identical dead-path filter,
 		// identical maluses, identical per-file cap and dedup below. `__supplement`
 		// only labels the hit in the response; it never buys it rank.
 		const supplementPoints: any[] = markAnchored(withNamed(dedupePointsById(supplement.points || [], anchoredSupplement), true)
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk))
 			.map((p: any) => ({ ...p, __supplement: true }));
-		const candidateHits: any[] = [...mainHits, ...supplementPoints];
-		// #5493: directory_prefix is enforced HERE, on the normalized filePath of
-		// every candidate (main + supplement) — never as a pathSegments ANN filter,
-		// since ws-* points carry no pathSegments. Counts feed
-		// directory_prefix_filter below so an emptied response says why.
-		let directoryPrefixFiltered = 0;
-		let pooledHits: any[] = candidateHits;
-		if (prefixSegments.length > 0) {
-			pooledHits = candidateHits.filter((p: any) => {
+		const poolOf = (mainLot: any[]): any[] => {
+			ancestorOutsideFiltered = 0;
+			directoryPrefixFiltered = 0;
+			const rawHits: any[] = markAnchored(withNamed(dedupePointsById(mainLot, anchoredMain), false)
+				.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk));
+			// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. Keep
+			// the requested root's subtree only, and make its paths relative to the
+			// requested root, so every stage below (dead-path filter, block expansion,
+			// results) reads the checkout the caller named.
+			const mainHits: any[] = servedPrefixSegments.length === 0 ? rawHits : rawHits.flatMap((p: any) => {
+				const filePath = String(p.payload.filePath);
+				if (!filePathMatchesDirectoryPrefix(filePath, servedPrefixSegments)) {
+					ancestorOutsideFiltered++;
+					return [];
+				}
+				return [{ ...p, payload: { ...p.payload, filePath: stripLeadingPathSegments(filePath, servedPrefixSegments.length) } }];
+			});
+			const candidateHits: any[] = [...mainHits, ...supplementPoints];
+			// #5493: directory_prefix is enforced HERE, on the normalized filePath of
+			// every candidate (main + supplement) — never as a pathSegments ANN filter,
+			// since ws-* points carry no pathSegments. Counts feed
+			// directory_prefix_filter below so an emptied response says why.
+			if (prefixSegments.length === 0) return candidateHits;
+			return candidateHits.filter((p: any) => {
 				if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
 				directoryPrefixFiltered++;
 				return false;
 			});
-		}
+		};
+		const firstLot: any[] = searchResults.points || [];
+		let pooledHits: any[] = poolOf(firstLot);
 
 		// #5824: the prefix post-filter runs on a pool bounded by `queryLimit`
 		// (10 × limit, capped at PREFIX_OVERFETCH_CAP), so a prefix whose
@@ -3293,66 +3333,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			}
 		}
 
-		// #5493 / #5824: the directory_prefix block of the response, computed on the
-		// FINAL pool (after the retry when one ran). A thin match (≤ 10 % of the
-		// pool, fewer than the requested limit) warns too: measured 25/12 18:22Z, a
-		// wrong server directory kept 1 candidate of 100 (`package.json`, 0.55) and
-		// the call read as a success with no warning.
-		// #5824: when the filter went INTO the query, the pool IS the prefix's corpus —
-		// `applied: "query"`, `filter_files` names how many workspace files it carried.
-		// A prefix holding fewer files than the page asks, or a filtered query that
-		// reaches no score floor, warns instead of reading as a quiet zero.
-		const queryFiltered = prefixQueryFilter !== null;
-		const directoryPrefixReport: Record<string, unknown> = {};
-		if (prefixSegments.length > 0) {
-			const poolLimit = prefixRetry ? prefixRetry.queryLimit : queryLimit;
-			const poolTotal = pooledHits.length + directoryPrefixFiltered;
-			const prefixDirExists = isDirectoryPrefixOnDisk(prefixSegments, workspace);
-			const thinMatch = pooledHits.length > 0 && pooledHits.length < effectiveLimit
-				&& pooledHits.length * 10 <= poolTotal;
-			const thinFiltered = queryFiltered && pooledHits.length < effectiveLimit
-				&& prefixFilterFiles < effectiveLimit;
-			directoryPrefixReport.directory_prefix_filter = {
-				prefix: directory_prefix,
-				segments: prefixSegments,
-				applied: queryFiltered ? 'query' : 'filePath',
-				...(queryFiltered ? { filter_files: prefixFilterFiles } : {}),
-				query_limit: poolLimit,
-				...(prefixRetry ? { retried_from_query_limit: queryLimit } : {}),
-				...(prefixRetryFailure ? { retry_failed: prefixRetryFailure } : {}),
-				...(prefixRetrySkipped ? { retry_skipped: prefixRetrySkipped } : {}),
-				candidates_matched: pooledHits.length,
-				candidates_filtered_out: directoryPrefixFiltered,
-			};
-			if (queryFiltered && pooledHits.length === 0) {
-				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' holds ${prefixFilterFiles} workspace file(s); the query was filtered to them and no candidate reached min_score ${effectiveMinScore}. An empty result does not mean absence of match — lower min_score, widen the prefix, or drop directory_prefix.`;
-			} else if (thinFiltered) {
-				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' holds only ${prefixFilterFiles} workspace file(s); the query was filtered to them and kept ${pooledHits.length} candidate(s), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
-			} else if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
-				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}${prefixRetryFailure ? `; the widened retry over ${prefixRetryFailure.limit} candidate(s) failed (${prefixRetryFailure.mode}), result kept from the first pool` : ''}${prefixRetrySkipped ? `; the widened retry over ${prefixRetrySkipped.limit} candidate(s) was not started — ${prefixRetrySkipped.remaining_ms} ms left before the deadline, under its own ${prefixRetrySkipped.own_delay_ms} ms delay — result kept from the first pool` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
-			} else if (thinMatch) {
-				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' kept only ${pooledHits.length} of ${poolTotal} candidate(s) returned by Qdrant (${directoryPrefixFiltered} outside the prefix), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
-			}
-		}
-
-		const liveHits: any[] = [];
-		let deadPathsFiltered = 0;
-		for (const point of pooledHits) {
-			if (isFilePathReachable(point.payload.filePath, workspace)) {
-				liveHits.push(point);
-			} else {
-				deadPathsFiltered++;
-			}
-		}
-
-		// Safety: if filtering killed ALL hits, the workspace root is likely wrong or
-		// the drive is unmounted — return the raw hits with a warning instead of an
-		// empty list, so the caller gets a signal rather than a silent zero.
-		const allDead = pooledHits.length > 0 && liveHits.length === 0;
-		const finalHits = allDead ? pooledHits : liveHits;
-		if (allDead) {
-			deadPathsFiltered = 0; // rawHits returned as-is, nothing actually filtered out
-		}
+		const reachableOf = (pool: any[]): { finalHits: any[]; deadPathsFiltered: number; allDead: boolean } => {
+			const liveHits = pool.filter((point: any) => isFilePathReachable(point.payload.filePath, workspace));
+			// Safety: if filtering killed ALL hits, the workspace root is likely wrong or
+			// the drive is unmounted — return the raw hits with a warning instead of an
+			// empty list, so the caller gets a signal rather than a silent zero.
+			const allDead = pool.length > 0 && liveHits.length === 0;
+			return allDead
+				? { finalHits: pool, deadPathsFiltered: 0, allDead } // returned as-is, nothing filtered out
+				: { finalHits: liveHits, deadPathsFiltered: pool.length - liveHits.length, allDead };
+		};
 
 		// tests-rank-reranking (po-2024 c.194 investigation, GO ai-01 c.197): post-retrieval re-ranking to
 		// counter the test-files-rank-above-source asymmetry. text-embedding-3-small scores
@@ -3543,8 +3533,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// re-filter below, so the measured 0.43 chunk survives min_score 0.5. Marked on
 		// the stored path above (ancestor case); the final path is checked too.
 		// #6080: a chunk a stem or an identifier names is pinned the same way, one step below.
-		const adjusted: { point: any; score: number; anchored: boolean; byFilename?: boolean; named?: string[] }[] = finalHits
-			.map((point: any) => {
+		type AdjustedHit = { point: any; score: number; anchored: boolean; byFilename?: boolean; named?: string[] };
+		const adjustedOf = (hits: any[]): AdjustedHit[] => hits
+			.map((point: any): AdjustedHit => {
 				const fp = String(point.payload.filePath || '');
 				const anchored = filenameAnchorPin
 					&& (point.__anchored === true || filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a)));
@@ -3564,8 +3555,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// threshold, gets malussed to 0.6035, and would otherwise be returned — contradicting
 			// min_score_used. Filtering BEFORE the per-file cap ensures a threshold-eliminated hit
 			// doesn't consume a slot of its file (then get dropped, wasting the slot).
-			.filter(a => a.score >= effectiveMinScore);
-		adjusted.sort((a, b) => b.score - a.score);
+			.filter(a => a.score >= effectiveMinScore)
+			.sort((a, b) => b.score - a.score);
 
 		// Per-file cap (A): greedy walk by adjusted score, then backfill with leftovers so
 		// recall is preserved when the cap drops hits below the requested limit.
@@ -3616,22 +3607,128 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// the stage reads 39 ms at PR 1 and 10 ms here — paired median -26 ms over the 5 pairs
 		// (-27, -25, -27, -26, -23) — for medians of 12 candidates examined, 9
 		// expanded, 6 files read. File reads cached per file.
-		const { ranked: rankedHits, overlappingMerged: overlappingChunksMerged, identicalMerged: identicalChunksMerged }
-			= selectRankedHits(adjusted, effectiveLimit, (a) => {
-				const fp = String(a.point.payload.filePath || '');
-				const { isFixtureFile, isArchiveFile, isDataFile, isLocaleFile } = classifyFilePath(fp);
-				const expandable = !isFixtureFile && !isArchiveFile && !isDataFile && !isLocaleFile
-					&& BLOCK_EXPANSION_SOURCE_RE.test(fp)
-					&& typeof a.point.payload.startLine === 'number';
-				const expanded = expandable
-					? expandHitBlock(fp, a.point.payload.startLine, String(a.point.payload.codeChunk || ''), workspace, fileLinesCache)
-					: null;
-				const s = expanded ? expanded.startLine
-					: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
-				const e = expanded ? expanded.endLine
-					: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
-				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null, anchored: a.anchored, byFilename: a.byFilename, named: a.named };
-			}, mergeKeyOf, capKeyOf, MAX_CHUNKS_PER_FILE);
+		const rangeOf = (a: AdjustedHit): RangedHit => {
+			const fp = String(a.point.payload.filePath || '');
+			const { isFixtureFile, isArchiveFile, isDataFile, isLocaleFile } = classifyFilePath(fp);
+			const expandable = !isFixtureFile && !isArchiveFile && !isDataFile && !isLocaleFile
+				&& BLOCK_EXPANSION_SOURCE_RE.test(fp)
+				&& typeof a.point.payload.startLine === 'number';
+			const expanded = expandable
+				? expandHitBlock(fp, a.point.payload.startLine, String(a.point.payload.codeChunk || ''), workspace, fileLinesCache)
+				: null;
+			const s = expanded ? expanded.startLine
+				: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
+			const e = expanded ? expanded.endLine
+				: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
+			return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null, anchored: a.anchored, byFilename: a.byFilename, named: a.named };
+		};
+		const pageOf = (pool: any[]) => {
+			const reachable = reachableOf(pool);
+			const adjusted = adjustedOf(reachable.finalHits);
+			return { ...reachable, adjusted, ...selectRankedHits(adjusted, effectiveLimit, rangeOf, mergeKeyOf, capKeyOf, MAX_CHUNKS_PER_FILE) };
+		};
+		let page = pageOf(pooledHits);
+
+		// #6091: was the lot deep enough for this page? Read once more when it was not; the
+		// page is then rebuilt from both lots, and the response says what was read. Not after
+		// a prefix retry (#5824), which already read a second lot for its own reason.
+		let lotRead = queryLimit;
+		let candidateLot: Record<string, unknown> | null = null;
+		const round4 = (n: number) => Math.round(n * 10000) / 10000;
+		/** The lot's last raw score when it is above the page's floor, `null` when the lot is enough. */
+		const hiddenBelow = (lot: any[], limit: number): { last: number; floor: number } | null => {
+			if (lot.length < limit) return null; // the query returned all it holds over min_score
+			const last = lot.reduce((min: number, p: any) => Math.min(min, p.score), Infinity);
+			const floor = pageFloor(page, effectiveLimit, effectiveMinScore);
+			return last > floor ? { last, floor } : null;
+		};
+		let hidden = prefixRetry || prefixRetryFailure || prefixRetrySkipped ? null : hiddenBelow(firstLot, queryLimit);
+		if (hidden) {
+			const budgetMs = Math.min(FURTHER_LOT_TIMEOUT_MS,
+				phase.deadlineAt !== undefined ? phase.deadlineAt - Date.now() - FURTHER_LOT_RESERVE_MS : Infinity);
+			let notRead: string | undefined;
+			if (budgetMs <= 0) {
+				notRead = 'no time left before the deadline';
+			} else {
+				phase.current = 'qdrant_query';
+				const furtherLot = await settleWithin(searchQdrant.query(collectionName, {
+					query: queryVector,
+					filter: filter,
+					score_threshold: effectiveMinScore,
+					limit: CANDIDATE_LOT_FURTHER,
+					params: { hnsw_ef: 256, exact: false },
+					timeout: Math.ceil(budgetMs / 1000),
+					with_payload: { include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments'] },
+				}).then((res: any) => (res?.points ?? []) as any[], () => null), budgetMs);
+				phase.current = 'post_processing';
+				if (furtherLot) {
+					lotRead = CANDIDATE_LOT_FURTHER;
+					pooledHits = poolOf(dedupePointsById(firstLot, furtherLot));
+					page = pageOf(pooledHits);
+					hidden = hiddenBelow(furtherLot, CANDIDATE_LOT_FURTHER);
+				} else {
+					notRead = furtherLot === null ? 'the query failed' : `no answer within ${budgetMs} ms`;
+				}
+			}
+			candidateLot = {
+				read: lotRead,
+				first_read: queryLimit,
+				complete: hidden === null,
+				...(notRead ? { further_lot_not_read: notRead } : {}),
+				...(hidden ? {
+					last_score: round4(hidden.last),
+					page_floor: round4(hidden.floor),
+					note: 'candidates scoring under last_score were not read, and some may belong on this page: narrow the search with directory_prefix, or ask for a smaller limit',
+				} : {}),
+			};
+		}
+		const {
+			finalHits, deadPathsFiltered, allDead, adjusted,
+			ranked: rankedHits, overlappingMerged: overlappingChunksMerged, identicalMerged: identicalChunksMerged,
+		} = page;
+
+		// #5493 / #5824: the directory_prefix block of the response, computed on the
+		// FINAL pool (after the retry, or the further lot, when one ran). A thin match (≤ 10 % of the
+		// pool, fewer than the requested limit) warns too: measured 25/12 18:22Z, a
+		// wrong server directory kept 1 candidate of 100 (`package.json`, 0.55) and
+		// the call read as a success with no warning.
+		// #5824: when the filter went INTO the query, the pool IS the prefix's corpus —
+		// `applied: "query"`, `filter_files` names how many workspace files it carried.
+		// A prefix holding fewer files than the page asks, or a filtered query that
+		// reaches no score floor, warns instead of reading as a quiet zero.
+		const queryFiltered = prefixQueryFilter !== null;
+		const directoryPrefixReport: Record<string, unknown> = {};
+		if (prefixSegments.length > 0) {
+			const poolLimit = prefixRetry ? prefixRetry.queryLimit : lotRead;
+			const poolTotal = pooledHits.length + directoryPrefixFiltered;
+			const prefixDirExists = isDirectoryPrefixOnDisk(prefixSegments, workspace);
+			const thinMatch = pooledHits.length > 0 && pooledHits.length < effectiveLimit
+				&& pooledHits.length * 10 <= poolTotal;
+			const thinFiltered = queryFiltered && pooledHits.length < effectiveLimit
+				&& prefixFilterFiles < effectiveLimit;
+			directoryPrefixReport.directory_prefix_filter = {
+				prefix: directory_prefix,
+				segments: prefixSegments,
+				applied: queryFiltered ? 'query' : 'filePath',
+				...(queryFiltered ? { filter_files: prefixFilterFiles } : {}),
+				query_limit: poolLimit,
+				...(prefixRetry ? { retried_from_query_limit: queryLimit } : {}),
+				...(prefixRetryFailure ? { retry_failed: prefixRetryFailure } : {}),
+				...(prefixRetrySkipped ? { retry_skipped: prefixRetrySkipped } : {}),
+				candidates_matched: pooledHits.length,
+				candidates_filtered_out: directoryPrefixFiltered,
+			};
+			if (queryFiltered && pooledHits.length === 0) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' holds ${prefixFilterFiles} workspace file(s); the query was filtered to them and no candidate reached min_score ${effectiveMinScore}. An empty result does not mean absence of match — lower min_score, widen the prefix, or drop directory_prefix.`;
+			} else if (thinFiltered) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' holds only ${prefixFilterFiles} workspace file(s); the query was filtered to them and kept ${pooledHits.length} candidate(s), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
+			} else if (directoryPrefixFiltered > 0 && pooledHits.length === 0) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${poolLimit} candidate(s)${prefixRetry ? `, retried from ${queryLimit} after the first pool held none` : ''}${prefixRetryFailure ? `; the widened retry over ${prefixRetryFailure.limit} candidate(s) failed (${prefixRetryFailure.mode}), result kept from the first pool` : ''}${prefixRetrySkipped ? `; the widened retry over ${prefixRetrySkipped.limit} candidate(s) was not started — ${prefixRetrySkipped.remaining_ms} ms left before the deadline, under its own ${prefixRetrySkipped.own_delay_ms} ms delay — result kept from the first pool` : ''}). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`;
+			} else if (thinMatch) {
+				directoryPrefixReport.directory_prefix_warning = `directory_prefix '${directory_prefix}' kept only ${pooledHits.length} of ${poolTotal} candidate(s) returned by Qdrant (${directoryPrefixFiltered} outside the prefix), fewer than the requested limit ${effectiveLimit}${prefixDirExists === false ? `; no directory '${prefixSegments.join('/')}' exists under ${workspace}` : ''}. The prefix may hold little relevant content — check the path spelling or widen the prefix.`;
+			}
+		}
+
 		let testFileMalusApplied = 0;
 		let fixtureMalusApplied = 0;
 		let dataFileMalusApplied = 0;
@@ -3957,6 +4054,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// warning when it emptied the pool, kept a thin share, or holds no file at
 			// all (search_skipped, closest_directories — see buildDirectoryPrefixNoFilesResponse).
 			...(prefixSegments.length > 0 ? directoryPrefixReport : {}),
+			// #6091: present when the first lot ended above the page's floor — what was read in
+			// the end, and whether a candidate left unread could still belong on the page.
+			...(candidateLot ? { candidate_lot: candidateLot } : {}),
 			// #2609/#2554: dead-path filtering observability
 			// #5825: candidates the ancestor's collection returned from OUTSIDE the
 			// requested checkout's subtree — set aside before ranking, independently
