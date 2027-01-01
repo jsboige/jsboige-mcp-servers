@@ -1038,10 +1038,18 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         const section = unwrapped(notesOf('codebase-search'));
         expect(section).toContain('a real `file:line` pointing at the source, not a data/config copy.');
         expect(section).toContain('data/config files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under `tests/fixtures/` (since #3172; ×0.8) and test files (×0.85 since #5820 — was ×0.95; the pattern also covers the Python test names `test_*.py` and `*_test.py`).');
-        expect(section).toContain("The candidate lot is a fixed size, whatever the page asked (#5820): the vector query retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix` that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be read for (not a git checkout, see the `directory_prefix` bullet below) or one holding more than 5,000 files, still `limit × 10` up to the 500 cap when that is larger (the #5825 prefix on an ancestor's collection is that same post-filter).");
+        expect(section).toContain("The first candidate lot is a fixed size, whatever the page asked (#5820): the vector query retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix` that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be read for (not a git checkout, see the `directory_prefix` bullet below) or one holding more than 5,000 files, still `limit × 10` up to the 500 cap when that is larger (the #5825 prefix on an ancestor's collection is that same post-filter).");
         expect(section).toContain('Before, the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a target whose raw rank sat below the quoting tests, docs or copies never reached the re-ranking at all.');
         expect(section).toContain('`score` reports the demoted score and `min_score` filters on it, so a demoted hit can fall under the threshold.');
         expect(section).toContain('A fixture hit carries no line fields: its stored lines point at the JSON container, not at the embedded code, so the tool omits them rather than render numbers that lead nowhere (#3172).');
+    });
+
+    it('codebase_search notes say when the lot is read further and what `candidate_lot` tells (#6091)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('The lot is enough when its last raw score is at or under the page\'s floor');
+        expect(section).toContain('Above the floor, one further query reads 1,000 candidates (5 s at most, never retried) and the page is rebuilt from both lots.');
+        expect(section).toContain('`complete: false` means that candidates were left unread which could belong on the page');
+        expect(section).toContain('No `candidate_lot` field means the first lot was enough.');
     });
 
     it('codebase_search notes keep the archive segment rule and the scope of the merge counters (#5820 PR 2)', () => {
