@@ -60,12 +60,26 @@ import {
 	zooPointId,
 } from '../zoo-parity.js';
 import { getWorkspaceCollectionName, type WorkspaceCollectionProbe } from '../collection-naming.js';
+import { CODE_CHUNKER } from '../cover-chunker.js';
 import type { QdrantLike } from '../supplement-index.js';
 import { HostCannotWriteError } from '../host-cannot-write-error.js';
 
 const PREFIX = 'd:\\test\\ws';
 const COLLECTION = 'ws-aaaaaaaaaaaaaaaa';
 const MODEL = 'test-embedding-model';
+
+// A parse that throws, on the files a test names.
+const parseFailsOn = vi.hoisted(() => new Set<string>());
+vi.mock('../zoo-code-parser.js', async (original) => {
+	const actual = await original<typeof import('../zoo-code-parser.js')>();
+	return {
+		...actual,
+		parseZooCodeContent: async (...args: Parameters<typeof actual.parseZooCodeContent>) => {
+			if ([...parseFailsOn].some((rel) => args[0].endsWith(rel))) throw new Error('grammar lost');
+			return actual.parseZooCodeContent(...args);
+		},
+	};
+});
 
 // ── A minimal in-memory Qdrant with payload filtering ────────────────────────
 
@@ -1246,6 +1260,118 @@ describe('runWsIndexWriter (roo-extensions#5671) — identical stored blocks are
 		expect(after.files_skipped_unchanged).toBe(1);
 		expect(after.files_indexed).toBe(0);
 		expect(after.status).toBe('failed');
+	});
+});
+
+describe('runWsIndexWriter (roo-extensions#6082) — a code file cut by another chunker is cut again', () => {
+	const code = (name: string): string => Array.from({ length: 3 }, (_, k) =>
+		`export function ${name}${k}(input: string): string {\n${`\tinput = input.trim() + '${name}${k}';\n`.repeat(20)}\treturn input;\n}\n`).join('\n');
+	const INDEXED = { [COLLECTION]: { size: 4, payloadSchema: { filePath: 'keyword', type: 'keyword' } } };
+
+	test('CHANGED FILES FIRST, THEN THE ONES ONLY CUT AGAIN; the old blocks go, markdown is left alone', async () => {
+		const ws = makeWorkspace({ 'a.ts': code('alpha'), 'b.ts': code('beta'), 'docs/c.md': DOC_V1, 'z.ts': code('zeta') });
+		const fake = new FakeWsQdrant(INDEXED);
+		const pass = async (over: Partial<WsIndexWriterDeps> = {}) => {
+			const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+			const report = await runWsIndexWriter({ ...deps, dryRun: false, ...over });
+			return { report, embedded: (deps as any).embedLog.flat() as string[] };
+		};
+		await pass();
+		const points = fake.collections.get(COLLECTION)!.points;
+		const cacheOf = (rel: string) => points.get(wsWriterCachePointId(rel))!.payload;
+		expect(cacheOf('a.ts').chunker).toBe(CODE_CHUNKER);
+		expect('chunker' in cacheOf('docs/c.md')).toBe(false);
+
+		// what an older build left: no chunker in the cache, and blocks of its own cut
+		for (const rel of ['a.ts', 'b.ts']) {
+			delete cacheOf(rel).chunker;
+			points.set(`old-${rel}`, { vector: [1, 0, 0, 0], payload: { filePath: rel, codeChunk: 'return input;', startLine: 22, endLine: 22 } });
+		}
+		writeFileSync(join(ws.root, 'z.ts'), code('omega'));
+
+		const forecast = (await pass({ dryRun: true })).report;
+		expect([forecast.files_to_index, forecast.files_to_recut, forecast.files_skipped_unchanged]).toEqual([3, 2, 1]);
+
+		// room for one file: the one somebody changed, though its name comes last
+		const first = await pass({ maxFiles: 1 });
+		expect([first.report.truncated, first.report.files_recut_left]).toEqual([false, 2]);
+		expect(first.embedded.length).toBeGreaterThan(0);
+		expect(first.embedded.every((text) => text.includes('omega'))).toBe(true);
+		expect(points.has('old-a.ts')).toBe(true);
+
+		const second = await pass();
+		expect([second.report.files_to_index, second.report.files_to_recut, second.report.files_recut_left]).toEqual([2, 2, 0]);
+		expect(points.has('old-a.ts') || points.has('old-b.ts')).toBe(false);
+		expect(cacheOf('b.ts').chunker).toBe(CODE_CHUNKER);
+
+		const third = await pass();
+		expect([third.report.files_to_index, third.report.files_to_recut, third.report.files_skipped_unchanged]).toEqual([0, 0, 4]);
+	});
+
+	/** A workspace indexed by an older build: blocks of its own cut, no chunker in the cache points. */
+	async function olderCorpus(files: Record<string, string>) {
+		// the markdown file keeps its points: they are what the prefix check samples
+		const ws = makeWorkspace({ ...files, 'docs/keep.md': DOC_V1 });
+		const fake = new FakeWsQdrant(INDEXED);
+		const run = (over: Partial<WsIndexWriterDeps> = {}) =>
+			runWsIndexWriter({ ...baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles }), dryRun: false, ...over });
+		await run();
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (const rel of Object.keys(files)) {
+			delete points.get(wsWriterCachePointId(rel))!.payload.chunker;
+			for (const point of points.values()) {
+				if (point.payload.filePath === rel && typeof point.payload.codeChunk === 'string') point.payload.codeChunk = 'older cut';
+			}
+		}
+		return { ws, run, chunkerOf: (rel: string) => points.get(wsWriterCachePointId(rel))!.payload.chunker };
+	}
+
+	test('ONE PASS CUTS A BOUNDED NUMBER OF BLOCKS AGAIN, and says how many files are left', async () => {
+		const { run, chunkerOf } = await olderCorpus({ 'a.ts': code('alpha'), 'b.ts': code('beta'), 'c.ts': code('gamma') });
+		// each file holds more blocks than the budget: one goes through per pass, never none
+		const left: number[] = [];
+		for (let pass = 0; pass < 3; pass++) {
+			const report = await run({ maxRecutChunks: 1 });
+			expect([report.status, report.truncated, report.files_indexed]).toEqual(['success', false, 1]);
+			left.push(report.files_recut_left);
+		}
+		expect(left).toEqual([2, 1, 0]);
+		expect(['a.ts', 'b.ts', 'c.ts'].map(chunkerOf)).toEqual([CODE_CHUNKER, CODE_CHUNKER, CODE_CHUNKER]);
+	});
+
+	test('A FILE THAT NEVER PARSES is not counted as left, nor takes the turn of a large one — the passes would never end', async () => {
+		const { run, chunkerOf } = await olderCorpus({ 'a.ts': code('alpha'), 'b.ts': code('beta') });
+		parseFailsOn.add('a.ts');
+		try {
+			const report = await run({ maxRecutChunks: 1 });
+			expect(report.warnings.some((w) => w.startsWith('a.ts: parse failed'))).toBe(true);
+			expect([report.files_recut_left, chunkerOf('a.ts'), chunkerOf('b.ts')]).toEqual([0, undefined, CODE_CHUNKER]);
+		} finally {
+			parseFailsOn.clear();
+		}
+	});
+
+	test('THE SERVICE IS LEFT FREE three quarters of the time by these batches, and by these only', async () => {
+		const { ws, run } = await olderCorpus({ 'a.ts': code('alpha'), 'b.ts': code('beta') });
+		writeFileSync(join(ws.root, 'b.ts'), code('omega'));
+		const batches: { changed: boolean; ms: number; pause?: number }[] = [];
+		await run({
+			batchSize: 1,
+			throttleMs: 5,
+			embed: async (texts) => {
+				const start = Date.now();
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				batches.push({ changed: texts.every((t) => t.includes('omega')), ms: Date.now() - start });
+				return texts.map(() => [0.1, 0.2, 0.3, 0.4]);
+			},
+			sleep: async (ms) => { batches[batches.length - 1].pause = ms; },
+		});
+		const paused = batches.filter((b) => b.pause !== undefined);
+		expect(paused.filter((b) => b.changed).every((b) => b.pause === 5)).toBe(true);
+		const recut = paused.filter((b) => !b.changed);
+		expect(recut.length).toBeGreaterThan(0);
+		expect(recut.every((b) => b.pause! >= 3 * (b.ms - 1))).toBe(true);
+		expect(batches.findIndex((b) => !b.changed)).toBe(batches.filter((b) => b.changed).length);
 	});
 });
 

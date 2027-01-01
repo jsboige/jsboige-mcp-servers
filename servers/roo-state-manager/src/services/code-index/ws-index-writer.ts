@@ -60,17 +60,19 @@
  * Scope is markdown (.md/.markdown, the population P2 proved byte-exact) PLUS,
  * since #4819 (5b), Zoo's code population: every extension Zoo's scanner
  * indexed — tree-sitter grammars for the languages with a case in its language
- * switch, size-based fallback for .vb/.scala/.swift — parsed by
- * zoo-code-parser.ts at AST parity (same queries, same thresholds, same
- * segmentHash formulas). `WS_WRITER_CODE_INDEXING=0` returns the population to
- * markdown-only; the switch is active by default (fleet rule).
+ * switch, whole lines for .vb/.scala/.swift — cut by zoo-code-parser.ts so that
+ * every non-blank line is in one block (roo-extensions#6082).
+ * `WS_WRITER_CODE_INDEXING=0` returns the population to markdown-only; the switch
+ * is active by default (fleet rule).
  * Files Zoo never indexed (hidden-dir markdown, .txt…) are still skipped, not
  * adopted — writing them would add content Zoo never indexed to a served
  * collection. Incrementality rides on per-file RSM cache points (type
  * 'metadata', excluded from every search path): `fileHash` → skip. Zoo's own
  * payload carries no fileHash, so the first run replans every file; a block
  * already stored under the same id with the same content is kept as it is,
- * neither embedded nor written again (#5671, `chunks_reused`).
+ * neither embedded nor written again (#5671, `chunks_reused`). The cache point
+ * also names the chunker that cut the file: a file cut by another one is cut
+ * again, after the files whose content changed (roo-extensions#6082).
  */
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
@@ -98,6 +100,7 @@ import {
 	parseZooCodeContent,
 	routeZooFileExtension,
 } from './zoo-code-parser.js';
+import { CODE_CHUNKER } from './cover-chunker.js';
 import type { QdrantLike } from './supplement-index.js';
 import { HostCannotWriteError } from './host-cannot-write-error.js';
 
@@ -302,6 +305,11 @@ export function joinZooWriterPath(prefix: string, relativeNativePath: string): s
 /** git-style forward-slash relative path → the native-separator form Zoo payloads carry. */
 export function toNativeRel(relativePath: string): string {
 	return relativePath.replace(/\//g, '\\');
+}
+
+/** What the cache point of a file says cut it: the code chunker, or null for markdown. */
+function chunkerOf(relPath: string): string | null {
+	return routeZooFileExtension(extname(relPath).toLowerCase()) === 'markdown' ? null : CODE_CHUNKER;
 }
 
 /** sha256 of the raw file content — Zoo's own `fileHash` convention. */
@@ -553,6 +561,8 @@ export interface WsIndexWriterDeps {
 	throttleMs?: number;
 	maxFiles?: number;
 	maxChunks?: number;
+	/** Blocks of files only cut again that one pass may take (default WS_WRITER_RECUT_CHUNKS_PER_PASS). */
+	maxRecutChunks?: number;
 	/** Test seam: the production probe is read-only and shared with the reader. */
 	probeCollections?: (client: QdrantLike, workspaceRoot: string) => Promise<import('./collection-naming.js').WorkspaceCollectionProbe>;
 	/** Test seam: override the workspace file listing (forward-slash relative paths). */
@@ -592,6 +602,10 @@ export interface WsIndexWriterReport {
 	 */
 	cache_check_indexed: boolean | null;
 	files_to_index: number;
+	/** roo-extensions#6082 — of those, the files only cut again: same content, another chunker. */
+	files_to_recut: number;
+	/** Files still to be cut again after this run. Not `truncated`: every changed file is served. */
+	files_recut_left: number;
 	files_indexed: number;
 	/** Whether Zoo's code population was part of this run (#4819 switch, default on). */
 	code_indexing_enabled: boolean;	files_failed: { path: string; error: string }[];
@@ -639,6 +653,22 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  * covered by the single fetch-failed retry of the read.
  */
 const yieldToEventLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** The parse phase gives the event loop a turn when it has held it this long: the host also serves searches. */
+const PARSE_TURN_MS = 50;
+
+/**
+ * roo-extensions#6082 — cutting a stored corpus again is a one-time job of hours
+ * that nobody waits for, on the embedding service every search of the fleet uses
+ * (a search gives up after 6 s). Measured 01/01: one writer at full pace brings
+ * the embedding of a query from under 0.6 s to 0.7-1.7 s; three at once bring it past 6 s,
+ * and the service embeds no more per second than with one. So these batches
+ * leave it free three quarters of the time, whatever a batch costs at that
+ * moment, and a pass takes few of them: a commit waits behind it.
+ */
+const RECUT_PAUSE_PER_BATCH_TIME = 3;
+const RECUT_PAUSE_MAX_MS = 60_000;
+export const WS_WRITER_RECUT_CHUNKS_PER_PASS = 1_000;
 
 /**
  * #5694 — how many embedding batches the write loop runs before it collects and
@@ -875,6 +905,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	const throttleMs = Math.max(0, deps.throttleMs ?? 200);
 	const maxFiles = deps.maxFiles && deps.maxFiles > 0 ? deps.maxFiles : Number.POSITIVE_INFINITY;
 	const maxChunks = deps.maxChunks && deps.maxChunks > 0 ? deps.maxChunks : 20_000;
+	const maxRecutChunks = deps.maxRecutChunks && deps.maxRecutChunks > 0 ? deps.maxRecutChunks : WS_WRITER_RECUT_CHUNKS_PER_PASS;
 	const sleep = deps.sleep ?? defaultSleep;
 	const now = deps.now ?? (() => new Date().toISOString());
 	const warnings: string[] = [];
@@ -1112,7 +1143,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// carries what the point WAS worth: `contentPoints` is how many blocks the
 	// run that wrote it landed (absent on entries from before #4938 → null,
 	// verified by count like any other).
-	const cacheHits = new Map<string, { fileHash: string; contentPoints: number | null }>();
+	const cacheHits = new Map<string, { fileHash: string; contentPoints: number | null; chunker: string | null }>();
 	if (!needsCreate && typeof deps.client.retrieve === 'function') {
 		for (let i = 0; i < candidates.length; i += 500) {
 			const batch = candidates.slice(i, i + 500);
@@ -1126,6 +1157,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 					cacheHits.set(String(pt.payload.filePath), {
 						fileHash: String(pt.payload.fileHash ?? ''),
 						contentPoints: typeof pt.payload.contentPoints === 'number' ? pt.payload.contentPoints : null,
+						chunker: typeof pt.payload.chunker === 'string' ? pt.payload.chunker : null,
 					});
 				}
 			}
@@ -1146,6 +1178,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		content: string;
 		fileHash: string;
 		hit: { fileHash: string; contentPoints: number | null } | null;
+		/** Same content, cut by another chunker. */
+		recut: boolean;
 	}[] = [];
 	for (const relPath of candidates) {
 		let content: string;
@@ -1157,12 +1191,15 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		}
 		const fileHash = fileHashOf(content);
 		const entry = cacheHits.get(relPath);
+		const sameContent = entry?.fileHash === fileHash;
+		const sameCut = entry?.chunker === chunkerOf(relPath);
 		read.push({
 			relPath,
 			relNative: toNativeRel(relPath),
 			content,
 			fileHash,
-			hit: entry && entry.fileHash === fileHash ? entry : null,
+			hit: entry && sameContent && sameCut ? entry : null,
+			recut: sameContent && !sameCut,
 		});
 	}
 
@@ -1205,12 +1242,16 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let cacheHitWithoutContent = 0;
 
 	// 6c. Budget in candidate order: a verified hit costs no budget, an orphaned
-	// hit does (it is replanned).
-	const toIndex: { relPath: string; relNative: string; content: string; fileHash: string }[] = [];
+	// hit does (it is replanned). The files only cut again come last: cutting a
+	// large workspace again takes several passes, and a file somebody just changed
+	// must not wait for them (roo-extensions#6082).
+	const toIndex: { relPath: string; relNative: string; content: string; fileHash: string; recut: boolean }[] = [];
 	let skippedUnchanged = 0;
+	const recutTotal = read.filter((f) => f.recut).length;
+	let recuts = 0;
 	let truncated = false;
-	for (const r of read) {
-		if (toIndex.length >= maxFiles) { truncated = true; break; }
+	for (const r of [...read.filter((f) => !f.recut), ...read.filter((f) => f.recut)]) {
+		if (toIndex.length >= maxFiles) { truncated = !r.recut; break; }
 		if (r.hit !== null) {
 			if (!cacheCheckEnabled || r.hit.contentPoints === 0) {
 				// check off (blind skip restored), or legitimately empty at write time
@@ -1226,7 +1267,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				cacheHitWithoutContent++;
 			}
 		}
-		toIndex.push({ relPath: r.relPath, relNative: r.relNative, content: r.content, fileHash: r.fileHash });
+		if (r.recut) recuts++;
+		toIndex.push({ relPath: r.relPath, relNative: r.relNative, content: r.content, fileHash: r.fileHash, recut: r.recut });
 	}
 
 	if (cacheHitWithoutContent > 0) {
@@ -1298,6 +1340,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		cache_hit_without_content: cacheHitWithoutContent,
 		cache_check_indexed: cacheCheckIndexed,
 		files_to_index: toIndex.length,
+		files_to_recut: recuts,
+		files_recut_left: recutTotal,
 		files_indexed: 0,
 		code_indexing_enabled: codeEnabled,
 		files_failed: filesFailed,
@@ -1356,7 +1400,14 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// through zoo-code-parser (#4819), whose grammar loads are async.
 	const planned: { item: (typeof toIndex)[number]; blocks: ZooCodeBlock[] }[] = [];
 	let chunkBudget = maxChunks;
+	let recutBudget = maxRecutChunks;
+	let recutsSeen = 0;
+	let turnStartedAt = Date.now();
 	for (const item of toIndex) {
+		if (Date.now() - turnStartedAt > PARSE_TURN_MS) {
+			await yieldToEventLoop();
+			turnStartedAt = Date.now();
+		}
 		const route = routeZooFileExtension(extname(item.relPath).toLowerCase());
 		const absWriterPath = joinZooWriterPath(deps.hashPathPrefix, item.relNative);
 		// A parse that THROWS (grammar/wasm load failure) must skip the file
@@ -1373,18 +1424,27 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				: await parseZooCodeContent(absWriterPath, extname(item.relPath).toLowerCase(), item.content);
 		} catch (error) {
 			warnings.push(`${item.relPath}: parse failed (${error instanceof Error ? error.message : String(error)}) — file skipped, stored points preserved`);
+			// Seen, not left: a file that never parses must not keep the passes going.
+			if (item.recut) recutsSeen++;
 			continue;
 		}
-		if (blocks.length > chunkBudget) {
-			report.truncated = true;
+		// A file to cut again always goes through an untouched budget: one holding more
+		// blocks than the whole of it would otherwise hold back all the others.
+		if (blocks.length > chunkBudget || (item.recut && recutBudget < maxRecutChunks && blocks.length > recutBudget)) {
+			if (!item.recut) report.truncated = true;
 			break;
 		}
 		chunkBudget -= blocks.length;
+		if (item.recut) {
+			recutBudget -= blocks.length;
+			recutsSeen++;
+		}
 		if (blocks.length === 0) {
 			warnings.push(`${item.relPath}: no block above the minimum — nothing to embed`);
 		}
 		planned.push({ item, blocks });
 	}
+	report.files_recut_left = recutTotal - recutsSeen;
 
 	// 9. READ the old generation of every file this run fully rewrites — the
 	// deletion itself waits for the write (#4938). Purging first is what left a
@@ -1394,7 +1454,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// an empty id list would leave the old generation beside the new one.
 	await yieldToEventLoop();
 	const oldIdsByFile = new Map<string, string[]>();
-	const pending: { id: string; relPath: string; block: ZooCodeBlock; fileHash: string }[] = [];
+	const pending: { id: string; relPath: string; block: ZooCodeBlock; recut: boolean }[] = [];
 	const plannedByFile = new Map<string, number>();
 	/** Blocks in place at the end of the run, per file: upserted by it, or reused (#5671). */
 	const inPlaceByFile = new Map<string, number>();
@@ -1422,7 +1482,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				report.chunks_reused++;
 				continue;
 			}
-			pending.push({ id, relPath: item.relPath, block, fileHash: item.fileHash });
+			pending.push({ id, relPath: item.relPath, block, recut: item.recut });
 		}
 	}
 	const oldIdsByRemoved = new Map<string, string[]>();
@@ -1480,6 +1540,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 							// the next run trust a legitimately empty file (0) without a
 							// count, and verify everyone else against the collection.
 							contentPoints: entry.blocks.length,
+							...(chunkerOf(relPath) === null ? {} : { chunker: chunkerOf(relPath) }),
 							writer: deps.writer,
 							since: now(),
 						},
@@ -1499,6 +1560,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	for (let i = 0; i < pending.length; i += batchSize) {
 		const batch = pending.slice(i, i + batchSize);
 		const batchNo = Math.floor(i / batchSize) + 1;
+		const batchStartedAt = Date.now();
 		try {
 			const vectors = await deps.embed(batch.map((b) => b.block.content));
 			if (vectors.length !== batch.length) {
@@ -1546,7 +1608,10 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				lastFlushError = describeErrorWithCause(error);
 			}
 		}
-		if (throttleMs > 0 && i + batchSize < pending.length) await sleep(throttleMs);
+		const pauseMs = batch.every((b) => b.recut)
+			? Math.max(throttleMs, Math.min(RECUT_PAUSE_MAX_MS, RECUT_PAUSE_PER_BATCH_TIME * (Date.now() - batchStartedAt)))
+			: throttleMs;
+		if (pauseMs > 0 && i + batchSize < pending.length) await sleep(pauseMs);
 	}
 	if (flushesFailed > 0) {
 		warnings.push(

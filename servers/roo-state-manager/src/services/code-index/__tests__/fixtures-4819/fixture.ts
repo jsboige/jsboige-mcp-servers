@@ -1,4 +1,4 @@
-// #4819 parity fixture — deterministic, never edit: goldens freeze this behavior.
+// #4819 fixture — read by cover-chunker.test.ts.
 export interface Widget {
 	id: string
 	name: string
