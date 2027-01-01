@@ -797,7 +797,7 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix`
   that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be
   read for (not a git checkout, see the `directory_prefix` bullet below) or one holding
-  more than 5,000 files, still `limit × 10` up to the 500 cap when that is larger (the
+  more than 10,000 files it can hold, still `limit × 10` up to the 500 cap when that is larger (the
   #5825 prefix on an ancestor's collection is that same post-filter). Before,
   the lot was `min(3 × limit, MAX_LIMIT)`: 9 to 45 candidates for a page of 3 to 15, so a
   target whose raw rank sat below the quoting tests, docs or copies never reached the
@@ -832,8 +832,10 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   `search_skipped: "directory_prefix_no_files"`, `applied: "none"`, `closest_directories`
   naming the closest existing folders (children of the deepest existing ancestor of the
   prefix, nearest name first) and a `directory_prefix_warning` repeating them. When the
-  listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 5,000
-  files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).
+  listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 10,000
+  files, the #5493 post-filtered pool stays the path (`applied: "filePath"`). Above that
+  bound, only the files this index can hold are counted and sent (#6099): a folder of
+  15,836 files, 12,000 of them registry `.yaml`, is filtered on its 3,633 others.
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).

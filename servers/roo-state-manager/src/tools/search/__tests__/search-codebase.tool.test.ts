@@ -5525,6 +5525,33 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		expect(parsed.directory_prefix_warning).toBeUndefined();
 	});
 
+	// #6099: CoursIA keeps 12,080 registry `.yaml` under `scripts/`, which this index never
+	// holds. Counted, they took the folder over the bound and its searches lost the filter.
+	test('over the bound, only the files the index can hold are counted and sent', async () => {
+		const ws = '/ws/6099-registry';
+		const registry = Array.from({ length: 10001 }, (_, i) => `scripts/twin_pairs.d/p${i}.yaml`);
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [...registry, 'scripts/ci/gh_identity.py', 'scripts/README.md', 'src/a.ts'] } }));
+		mockQdrant.query.mockResolvedValue({ points: [wsPoint('scripts/ci/gh_identity.py', 0.8)] });
+
+		const parsed = JSON.parse((await handleCodebaseSearch({ query: 'x', workspace: ws, directory_prefix: 'scripts', limit: 1 })).content[0].text);
+		const [, opts] = mockQdrant.query.mock.calls[0];
+		expect([...opts.filter.must[0].match.any].sort()).toEqual([
+			'scripts/README.md', 'scripts/ci/gh_identity.py', 'scripts\\README.md', 'scripts\\ci\\gh_identity.py',
+		].sort());
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'query', filter_files: 2, query_limit: 150 });
+	});
+
+	test('over the bound with no indexable file, the search stays on the post-filtered pool', async () => {
+		const ws = '/ws/6099-registry-only';
+		const registry = Array.from({ length: 10001 }, (_, i) => `scripts/twin_pairs.d/p${i}.yaml`);
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [...registry, 'src/a.ts'] } }));
+		mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.8)] });
+
+		const parsed = JSON.parse((await handleCodebaseSearch({ query: 'x', workspace: ws, directory_prefix: 'scripts', limit: 1 })).content[0].text);
+		expect(mockQdrant.query.mock.calls[0][1].filter.must).toBeUndefined();
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'filePath' });
+	});
+
 	test('p30 shape: a prefix holding 6 files keeps a warning when it returns fewer hits than the limit', async () => {
 		const ws = '/ws/5824-p30';
 		const sub = join(ws, 'mcps/internal');
@@ -5718,9 +5745,9 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		expect(parsed.directory_prefix_warning).toMatch(/holds 8 workspace file\(s\); the query was filtered to them and no candidate reached min_score/);
 	});
 
-	test('above 5,000 files under the prefix the filter is not sent and the #5493 post-filtered pool stays the path', async () => {
+	test('above 10,000 files under the prefix the filter is not sent and the #5493 post-filtered pool stays the path', async () => {
 		const ws = '/ws/5824-big';
-		const big = Array.from({ length: 5001 }, (_, i) => `docs/f${i}.md`);
+		const big = Array.from({ length: 10001 }, (_, i) => `docs/f${i}.md`);
 		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: [...big, 'src/a.ts'] } }));
 		mockQdrant.query.mockResolvedValue({
 			points: [wsPoint('docs/f0.md', 0.9), wsPoint('src/a.ts', 0.89)]
