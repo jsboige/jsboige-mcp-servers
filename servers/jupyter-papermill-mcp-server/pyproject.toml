@@ -115,11 +115,9 @@ Documentation = "https://jupyter-papermill-mcp-server.readthedocs.io"
 Repository = "https://github.com/coursia/jupyter-papermill-mcp-server"
 "Bug Tracker" = "https://github.com/coursia/jupyter-papermill-mcp-server/issues"
 
-[tool.setuptools]
-packages = ["papermill_mcp"]
-
-[tool.setuptools.package-dir]
-papermill_mcp = "papermill_mcp"
+# Every subpackage: a list naming "papermill_mcp" alone shipped 3 modules out of 22.
+[tool.setuptools.packages.find]
+include = ["papermill_mcp", "papermill_mcp.*"]
 
 # Black code formatting
 [tool.black]
