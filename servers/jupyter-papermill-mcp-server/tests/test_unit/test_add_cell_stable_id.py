@@ -67,3 +67,20 @@ async def test_an_id_outside_the_nbformat_rules_is_refused(crud_service, temp_di
         await crud_service.add_cell("refused.ipynb", cell_type="code", source="x = 1",
                                      cell_id=bad)
     assert _cells(temp_dir / "refused.ipynb") == []      # nothing half-added stays
+
+
+@pytest.mark.asyncio
+async def test_an_id_the_notebook_already_carries_is_refused(crud_service, temp_dir):
+    """The same id twice is REFUSED, never repaired: nbformat rewrites the duplicate
+    when it writes the file, and the caller would then address a cell that is not the
+    one it created (review of ms#2608, 01/01 -- two `add_cell` with `cell-000` left
+    `['cell-000', '72f96fad']` on disk)."""
+    await crud_service.create_notebook("twice.ipynb", kernel="python3")
+    await crud_service.add_cell("twice.ipynb", cell_type="code", source="x = 1",
+                                 index=0, cell_id="cell-000")
+    with pytest.raises(ValueError):
+        await crud_service.add_cell("twice.ipynb", cell_type="code", source="y = 2",
+                                     index=1, cell_id="cell-000")
+    cells = _cells(temp_dir / "twice.ipynb")
+    assert [c["id"] for c in cells] == ["cell-000"]        # nothing added, nothing repaired
+    assert "".join(cells[0]["source"]) == "x = 1"

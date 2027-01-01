@@ -104,7 +104,7 @@ qualité anti-faux-positifs, pilote 09-22).
 | `max_stage` | — (int 0-5) | 0 claim+issue · 1 plan · 2 build/exec (défaut) · 3 gates · 4 verify · 5 PR |
 | `agent` | — | preset constructeur (défaut `notebook-auditor` ; variants `-luna/-minimax/-haiku`) |
 | `verifier_agent` | — | preset vérificateur (défaut `critic` — modèle DIFFÉRENT du constructeur) |
-| `write_mode` | — | `json` (défaut, 1 écriture harnais) · `mcp` (outils papermill, aléa) |
+| `write_mode` | — | `json` (défaut, 1 écriture harnais) · `mcp` (outils papermill ; en création, un seul écrivain, un appel après l'autre ; la révision garde son aléa) |
 | `exec_mode` | — | `auto` (défaut) · `all` · `plan` |
 | `gate_mode` | — | `warn` (défaut) · `block` · `off` (capacité gérée côté serveur) |
 | `grain_tier` | — | `SM` · `LARGE` |

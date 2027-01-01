@@ -338,7 +338,8 @@ class NotebookCRUDService:
             source: Cell content
             metadata: Optional cell metadata
             index: Optional position to insert cell
-            cell_id: Optional stable id for the cell (nbformat 4.5+ rules)
+            cell_id: Optional stable id for the cell (nbformat 4.5+ rules). An id outside
+                the rules, or an id the notebook already carries, is REFUSED.
 
         Returns:
             Dictionary with operation result

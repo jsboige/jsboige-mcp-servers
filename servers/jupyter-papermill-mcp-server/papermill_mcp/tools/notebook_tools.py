@@ -245,7 +245,10 @@ def register_notebook_tools(app: FastMCP) -> None:
                 4.5+ : 1 a 64 caracteres, lettres, chiffres, '-' et '_'). Quand il est
                 donne, la cellule porte CET identifiant au lieu d'un identifiant
                 tire au hasard : une ecriture ulterieure adresse la cellule par son
-                id et non par sa position. Un identifiant hors regles est REFUSE.
+                id et non par sa position. Un identifiant hors regles est REFUSE, et
+                un identifiant que le carnet porte deja est REFUSE aussi : nbformat
+                reecrirait le doublon a l'ecriture, et l'appelant n'adresserait plus
+                la cellule qu'il a creee.
 
         Returns:
             Resultat de l'ajout de cellule

@@ -11,14 +11,17 @@ one cell per call, each with a stable id), and the model's content goes into
 those cells, addressed by id. ONE writer, one awaited call at a time -- the
 race is gone by construction.
 
-These tests pin the two directions of that path:
-  * the harness side -- the call sequence, the ids, the refusal when the server
-    does not answer, and the PARITY with the json path (the same source, the
-    same cells, the same ids, the same metadata);
-  * the server side (its own tree) -- `add_cell` carries the id it is given.
+These tests pin the harness side of that path -- the call sequence, the ids, the
+refusals (a server that does not answer, an answer that is not the positive one):
+  * the call sequence, the ids, the refusals when the server does not answer;
+  * the trace that keeps the tool and the cell, not the whole source;
+  * the PARITY with the json path -- in the papermill job, where the service can
+    be imported (servers/jupyter-papermill-mcp-server/tests/test_unit/
+    test_nb_coder_mcp_parity.py);
+  * the server side (its own tree) -- `add_cell` carries the id it is given, and
+    refuses one the notebook already carries.
 
-No engine, no model, no GitHub: the papermill service is the real one when the
-tree is next to this file, and the harness is exercised through its own
+No engine, no model, no GitHub: the harness is exercised through its own
 functions.
 """
 
@@ -29,23 +32,16 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location(
     "nb_coder_driver", HERE / "nb_coder_driver.py")
 D = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(D)
 
-# The papermill server lives next to the harness in this tree (the driver spawns
-# it from there): the parity test uses the REAL service, not a mock of it.
-PM_TREE = (HERE / "../../../jupyter-papermill-mcp-server").resolve()
-if str(PM_TREE) not in sys.path:
-    sys.path.insert(0, str(PM_TREE))
-try:                                    # the parity test needs it; the rest does not
-    from papermill_mcp.services.notebook_crud_service import NotebookCRUDService
-except Exception:                       # pragma: no cover - the tree without the server
-    NotebookCRUDService = None
+# The PARITY tests live in the papermill job now
+# (servers/jupyter-papermill-mcp-server/tests/test_unit/test_nb_coder_mcp_parity.py):
+# in the job of the harness the papermill service cannot be imported, and the two
+# tests that prove the two paths build the SAME notebook were SKIPPED there.
 
 
 META = {
@@ -67,17 +63,27 @@ def _answer(payload: dict):
     return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
 
+def _answer_raw(text: str):
+    """What the MCP client hands back when the answer is NOT JSON: the framework's own
+    rendering of an error (`Unknown tool: ...`). `pm_call` wraps it as {"raw": text}."""
+    return SimpleNamespace(content=[SimpleNamespace(text=text)])
+
+
 class FakePm:
     """A papermill MCP session. With a `service`, the calls are carried out for
     real by the papermill service; without one, they only answer success."""
 
-    def __init__(self, service=None, fail_on: str | None = None):
+    def __init__(self, service=None, fail_on: str | None = None,
+                 fail_raw_on: str | None = None):
         self.calls: list[dict] = []
         self.service = service
         self.fail_on = fail_on
+        self.fail_raw_on = fail_raw_on
 
     async def call_tool(self, tool, payload, read_timeout_seconds=None):
         self.calls.append({"tool": tool, "payload": dict(payload)})
+        if self.fail_raw_on == tool:
+            return _answer_raw(f"Unknown tool: {tool}")
         if self.fail_on == tool:
             return _answer({"error": "the server did not answer", "success": False})
         if self.service is None:
@@ -187,6 +193,33 @@ def test_a_server_that_does_not_answer_the_creation_leaves_nothing_behind(tmp_pa
     assert not nb.exists()
 
 
+def test_an_answer_that_is_not_json_is_not_a_success(tmp_path):
+    """The framework's own error rendering is NOT a success: it answers a missing tool
+    with a text that is not JSON, and `pm_call` wraps it as {"raw": ...} -- no "error"
+    key, no "success" key. Read as a success, the creation went on and left two EMPTY
+    cells on disk (measured on the real server, review of ms#2608, 01/01)."""
+    plan, _ = D.create_cells_plan(PAYLOAD, SRC_TYPES)
+    nb = tmp_path / "nb.ipynb"
+    pm = FakePm(fail_raw_on="update_cell")
+    out = asyncio.run(D.create_via_mcp(pm, nb, META, plan))
+    assert out["error"].startswith("update_cell:")
+    assert out["cells_written"] == 0
+    assert not nb.exists()
+
+
+def test_the_trace_keeps_the_tool_and_the_cell_not_the_whole_source(tmp_path):
+    """The creation report goes into the run record: the payload of each call would
+    carry every source a second time (the model wrote it once). The tool and the cell
+    it addressed are enough."""
+    plan, _ = D.create_cells_plan(PAYLOAD, SRC_TYPES)
+    pm = FakePm()
+    out = asyncio.run(D.create_via_mcp(pm, tmp_path / "nb.ipynb", META, plan))
+    assert out["calls"][0] == {"tool": "create_notebook", "cell_id": None}
+    ups = [c for c in out["calls"] if c["tool"] == "update_cell"]
+    assert [c["cell_id"] for c in ups] == ["cell-000", "cell-001", "cell-002", "cell-003"]
+    assert all("payload" not in c for c in out["calls"])
+
+
 def test_a_spec_grain_may_ask_for_the_mcp_write_mode(monkeypatch, tmp_path):
     """--from-spec + --write-mode mcp is accepted too (the same path: the MCP server
     creates the notebook)."""
@@ -208,65 +241,10 @@ def test_a_spec_grain_may_ask_for_the_mcp_write_mode(monkeypatch, tmp_path):
 
 
 # ------------------------------------------------------------------ the parity
-@pytest.mark.skipif(NotebookCRUDService is None,
-                    reason="the papermill server tree is not next to the harness")
-def test_the_two_paths_build_the_same_notebook(tmp_path):
-    """THE two-way test: the same payload, the same source types, the same metadata
-    -- the json path (one read-modify-write) and the MCP path (the server creates the
-    notebook cell by cell) end on the same notebook: the same cells, the same ids,
-    the same sources, the same metadata."""
-    json_nb = tmp_path / "json.ipynb"
-    json_nb.write_text(json.dumps({"cells": [], "metadata": META, "nbformat": 4,
-                                   "nbformat_minor": 5}, ensure_ascii=False),
-                       encoding="utf-8")
-    D.apply_create(json_nb, PAYLOAD, SRC_TYPES)
+# The two parity tests live in the papermill job now
+# (servers/jupyter-papermill-mcp-server/tests/test_unit/test_nb_coder_mcp_parity.py):
+# the papermill service cannot be imported in the job of the harness, so they were
+# SKIPPED there -- the one test that proves the two paths build the SAME notebook
+# never ran. They would be skipped again here: the harness job must not depend on the
+# papermill tree.
 
-    plan, _ = D.create_cells_plan(PAYLOAD, SRC_TYPES)
-    mcp_nb = tmp_path / "mcp.ipynb"
-    service = NotebookCRUDService(workspace_dir=str(tmp_path))
-    pm = FakePm(service=service)
-    out = asyncio.run(D.create_via_mcp(pm, mcp_nb, META, plan))
-    assert out.get("error") is None, out.get("error")
-
-    a = json.loads(json_nb.read_text(encoding="utf-8"))
-    b = json.loads(mcp_nb.read_text(encoding="utf-8"))
-
-    def shape(nb):
-        return [(c["cell_type"], c["id"], "".join(c["source"])) for c in nb["cells"]]
-
-    assert shape(a) == shape(b)
-    assert shape(b) == [("markdown", "cell-000", "# Titre"),
-                        ("code", "cell-001", "print('hello')"),
-                        ("markdown", "cell-002", "## Suite"),
-                        ("code", "cell-003", "assert 1 + 1 == 2")]
-    assert a["metadata"] == b["metadata"]
-    for cell_a, cell_b in zip(a["cells"], b["cells"]):
-        if cell_a["cell_type"] == "code":
-            assert cell_b["execution_count"] is None and cell_b["outputs"] == []
-
-
-@pytest.mark.skipif(NotebookCRUDService is None,
-                    reason="the papermill server tree is not next to the harness")
-def test_the_two_paths_agree_on_a_twin_without_language_info(tmp_path):
-    """The Rust case: the twin carries a kernelspec and NO language_info, while the
-    MCP server writes a language_info of its own for a python kernel. The member the
-    twin does not carry is REMOVED, so the two paths end on the same metadata."""
-    meta = {"kernelspec": {"display_name": ".NET (C#)", "language": "C#",
-                           "name": ".net-csharp"}}
-    json_nb = tmp_path / "json.ipynb"
-    json_nb.write_text(json.dumps({"cells": [], "metadata": meta, "nbformat": 4,
-                                   "nbformat_minor": 5}, ensure_ascii=False),
-                       encoding="utf-8")
-    D.apply_create(json_nb, PAYLOAD, SRC_TYPES)
-
-    plan, _ = D.create_cells_plan(PAYLOAD, SRC_TYPES)
-    mcp_nb = tmp_path / "mcp.ipynb"
-    service = NotebookCRUDService(workspace_dir=str(tmp_path))
-    out = asyncio.run(D.create_via_mcp(FakePm(service=service), mcp_nb, meta, plan))
-    assert out.get("error") is None, out.get("error")
-
-    a = json.loads(json_nb.read_text(encoding="utf-8"))
-    b = json.loads(mcp_nb.read_text(encoding="utf-8"))
-    assert a["metadata"] == b["metadata"]
-    assert "language_info" not in b["metadata"]
-    assert b["metadata"]["kernelspec"]["name"] == ".net-csharp"

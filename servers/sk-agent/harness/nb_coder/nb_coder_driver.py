@@ -4588,6 +4588,16 @@ def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) ->
     return rep
 
 
+def _mcp_answer_error(res) -> str:
+    """What the MCP server did not answer: its own error, its raw answer, or the answer
+    itself. The call is judged on the POSITIVE answer (`success is True`), so an answer
+    without that key is an error even when it carries no `error` (the framework's own
+    rendering of a non-JSON answer is `{"raw": ...}`)."""
+    if isinstance(res, dict):
+        return str(res.get("error") or res.get("raw") or res)
+    return str(res)
+
+
 async def create_via_mcp(pm, nb_path: Path, meta: dict, plan: list[dict]) -> dict:
     """The notebook is CREATED through the MCP server, one cell at a time (ms#2261).
 
@@ -4604,16 +4614,23 @@ async def create_via_mcp(pm, nb_path: Path, meta: dict, plan: list[dict]) -> dic
     hazard the `mcp` write mode was refused for in creation -- the model would
     have raced on an empty skeleton).
 
-    A tool that does not answer stops the creation there and leaves NOTHING on
-    disk: a half-built notebook would be read as a built one."""
+    A tool that does not answer -- or answers anything but the POSITIVE one
+    (`success: true`) -- stops the creation there and leaves NOTHING on disk: a
+    half-built notebook would be read as a built one."""
     rep: dict = {"path": str(nb_path), "calls": [], "cells_written": 0, "types": [],
                  "error": None}
 
     async def call(tool: str, payload: dict) -> bool:
         res = await pm_call(pm, tool, payload)
-        rep["calls"].append({"tool": tool, "payload": payload})
-        if not isinstance(res, dict) or res.get("error") or res.get("success") is False:
-            rep["error"] = f"{tool}: {(res or {}).get('error') or res}"
+        # The trace keeps the tool and the cell it addressed: the whole payload would
+        # carry every source a second time (the model wrote it once).
+        rep["calls"].append({"tool": tool, "cell_id": payload.get("cell_id")})
+        # The POSITIVE answer is required (review of ms#2608, 01/01): the MCP framework
+        # answers a non-JSON error as {"raw": ...} -- no "error" key, no "success" key --
+        # and that answer was read as a success. Measured on the real server with
+        # `update_cell` missing: the creation went on and left two EMPTY cells on disk.
+        if not isinstance(res, dict) or res.get("success") is not True:
+            rep["error"] = f"{tool}: {_mcp_answer_error(res)}"
             return False
         return True
 

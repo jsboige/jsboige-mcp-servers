@@ -1740,10 +1740,15 @@ class FileUtils:
             cell_id: Optional stable id for the cell (nbformat 4.5+ rules). When it is
                 given, the cell carries THAT id instead of a random one, so a later
                 write can address the cell by id and not by position. When it is
-                omitted, nbformat draws one as before.
+                omitted, nbformat draws one as before. An id outside the rules, or an
+                id the notebook already carries, is REFUSED (never repaired).
 
         Returns:
             Modified notebook object
+
+        Raises:
+            ValueError: The id is outside the nbformat rules, or the notebook already
+                carries it
         """
         if cell_type == "code":
             cell = new_code_cell(source=source, metadata=metadata or {})
@@ -1756,6 +1761,11 @@ class FileUtils:
 
         if cell_id is not None:
             FileUtils.validate_cell_id(cell_id)
+            # An id the notebook ALREADY carries is REFUSED, never repaired: nbformat
+            # rewrites the duplicate when it writes the file, and the caller would then
+            # address a cell that is not the one it created (review of ms#2608, 01/01).
+            if any(isinstance(c, dict) and c.get("id") == cell_id for c in notebook.cells):
+                raise ValueError(f"cell id already present in the notebook: {cell_id!r}")
             cell["id"] = cell_id
 
         if index is None:
