@@ -286,7 +286,28 @@ export async function parseZooCodeContent(
 	}
 
 	const tree = language.parser.parse(normalized);
-	const captures = tree ? language.query.captures(tree.rootNode) : [];
+	try {
+		return zooBlocksOfTree(tree, language.query, ext, normalized, absWriterPath, hash, seenSegmentHashes);
+	} finally {
+		// A tree lives in the wasm heap, out of reach of the garbage collector.
+		// Kept, they fill it: measured 01/01 on CoursIA, abort after 4,212 files
+		// (61 M characters), then every later parse of the process failed
+		// (roo-extensions#6082).
+		tree?.delete();
+	}
+}
+
+/** The block walk over one parsed file. Returns plain data: no node outlives the tree. */
+function zooBlocksOfTree(
+	tree: Tree | null,
+	query: Query,
+	ext: string,
+	normalized: string,
+	absWriterPath: string,
+	hash: string,
+	seenSegmentHashes: Set<string>,
+): ZooCodeBlock[] {
+	const captures = tree ? query.captures(tree.rootNode) : [];
 
 	if (captures.length === 0) {
 		if (normalized.length >= MIN_BLOCK_CHARS) {
