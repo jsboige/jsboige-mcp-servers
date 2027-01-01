@@ -14,7 +14,7 @@
  * The selection test runs against a real temporary git repository — the whole point
  * of that function is to agree with `git ls-files`, so mocking git would test the mock.
  */
-import { describe, test, expect, beforeEach, afterAll } from 'vitest';
+import { describe, test, expect, beforeEach, afterAll, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, unlinkSync } from 'fs';
 import { tmpdir } from 'os';
@@ -30,7 +30,7 @@ import {
 	readWriterRecord,
 	claimSupplementWriter,
 	readTemplateVectorConfig,
-	pickLargestCollection,
+	resolveSupplementTemplate,
 	searchSupplement,
 	runSupplementIndex,
 	resolveSupplementCollection,
@@ -42,6 +42,7 @@ import {
 	MAX_BLOCK_CHARS,
 	type QdrantLike,
 } from '../supplement-index.js';
+import { getWorkspaceCollectionName, getWorkspaceCollectionVariants } from '../collection-naming.js';
 
 // ── Lone-surrogate detector (#4352 g1) ──────────────────────────────────────
 // Returns a description of the first unpaired surrogate, or null. A high half is legal
@@ -446,10 +447,55 @@ describe('vector template (#4352 a3)', () => {
 		expect(await readTemplateVectorConfig(client, null)).toBeNull();
 	});
 
-	test('pickLargestCollection takes the biggest existing spelling, not the first', async () => {
-		const client = new FakeQdrant({ 'ws-small': { points: 5 }, 'ws-big': { points: 900 } });
-		expect(await pickLargestCollection(client, ['ws-absent', 'ws-small', 'ws-big'])).toBe('ws-big');
-		expect(await pickLargestCollection(client, ['ws-absent'])).toBeNull();
+	// roo-extensions#6099 — measured on `D:\claudish`: its `ws-` was created under another
+	// path, so only its content names it. The searches and the ws- writer found it, the
+	// supplement did not: `template_collection: null`, then "cannot create".
+	describe('resolveSupplementTemplate', () => {
+		const elsewhere = getWorkspaceCollectionName(String.raw`q:\moved\elsewhere`);
+
+		function repoServedFromElsewhere() {
+			const dir = makeRepo();
+			for (const d of ['alpha', 'beta']) {
+				mkdirSync(join(dir, d));
+				writeFileSync(join(dir, d, 'run.ps1'), `# ${d}\n${'Write-Host "some script line"\n'.repeat(6)}`);
+			}
+			execFileSync('git', ['-C', dir, 'add', '-A'], { stdio: 'ignore' });
+			const client = new FakeQdrant({ [elsewhere]: { points: 10, size: 7, distance: 'Dot' } });
+			client.collections.get(elsewhere)!.points
+				.set('1', { vector: [], payload: { pathSegments: { 0: 'alpha' }, filePath: 'alpha/x.ts' } })
+				.set('2', { vector: [], payload: { pathSegments: { 0: 'beta' }, filePath: 'beta/y.ts' } });
+			const getCollections = vi.fn(async () => ({ collections: [...client.collections.keys()].map((name) => ({ name })) }));
+			return { dir, client: Object.assign(client, { getCollections }), getCollections };
+		}
+
+		test('a collection created under another path is found by its content, and the supplement mirrors it', async () => {
+			const { dir, client } = repoServedFromElsewhere();
+			const templateCollection = await resolveSupplementTemplate(client, dir);
+			expect(templateCollection).toBe(elsewhere);
+
+			const report = await runSupplementIndex({
+				client, workspaceRoot: dir, writer: 'ai-01:fixture', templateCollection, dryRun: false,
+				embed: async (texts) => texts.map(() => new Array(7).fill(0.1)), sleep: async () => {},
+			});
+			expect(report.status).toBe('success');
+			expect(report.files_indexed).toBe(2);
+			expect(client.createCalls).toEqual([{ collection: report.collection, body: { vectors: { size: 7, distance: 'Dot' } } }]);
+		});
+
+		test('the biggest collection the path names wins, without any sweep of the others', async () => {
+			const { dir, client, getCollections } = repoServedFromElsewhere();
+			const [small, big] = getWorkspaceCollectionVariants(dir);
+			client.collections.set(small, { size: 4, distance: 'Cosine', declaredPoints: 5, points: new Map() });
+			client.collections.set(big, { size: 4, distance: 'Cosine', declaredPoints: 900, points: new Map() });
+			expect(await resolveSupplementTemplate(client, dir)).toBe(big);
+			expect(getCollections).not.toHaveBeenCalled();
+		});
+
+		test('no served collection at all stays null (never a guess)', async () => {
+			const { dir, client } = repoServedFromElsewhere();
+			client.collections.delete(elsewhere);
+			expect(await resolveSupplementTemplate(client, dir)).toBeNull();
+		});
 	});
 });
 
