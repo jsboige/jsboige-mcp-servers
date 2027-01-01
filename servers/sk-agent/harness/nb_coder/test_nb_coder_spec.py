@@ -458,7 +458,6 @@ def test_kernelspec_gate_is_not_routed_to_a_model_repair():
 @pytest.mark.parametrize("extra, needle", [
     (["--from-spec", "--source-nb", "S/T.ipynb", "--meta-from", "S/M.ipynb"], "exclusive"),
     (["--from-spec"], "requires --meta-from"),
-    (["--from-spec", "--meta-from", "S/M.ipynb", "--write-mode", "mcp"], "--write-mode json"),
     (["--meta-from", "S/M.ipynb"], "only read in creation mode"),
 ])
 def test_cli_guards(monkeypatch, capsys, extra, needle):

@@ -197,6 +197,7 @@ BORN_HERE = [
     "nb_coder/test_nb_coder_front_matter.py",
     "nb_coder/test_nb_coder_handshake.py",
     "nb_coder/test_nb_coder_hygiene_regressions.py",
+    "nb_coder/test_nb_coder_mcp_create.py",
     "nb_coder/test_nb_coder_mcp_plugin.py",
     "nb_coder/test_nb_coder_notebook_size.py",
     "nb_coder/test_nb_coder_post_delivery.py",

@@ -4517,15 +4517,22 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     return {"cells": all_cells, "notes": f"assembled from {len(seg_reports)} segments"}
 
 
-def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) -> dict:
-    """Creation-mode applier: fill the harness-made skeleton with every model cell, ONE
-    read-modify-write. Ids follow nbformat 4.5+ (required by the papermill server)."""
-    raw = nb_path.read_text(encoding="utf-8")
-    nb = json.loads(raw)
+def create_cells_plan(payload: dict, src_types: list | None = None) -> tuple[list[dict], dict]:
+    """The cells a creation writes, and what it refused (ms#2261).
+
+    The plan is the SINGLE description of a creation's cells: the json path
+    (`apply_create`) writes it in one read-modify-write, the MCP path
+    (`create_via_mcp`) has the MCP server create the notebook cell by cell and
+    fill it cell by cell. Both read the SAME plan, so both build the same
+    notebook -- the parity test pins it.
+
+    The id of a cell is its index in the MODEL's answer (`cell-000`,
+    `cell-001`, ...): a cell refused here leaves a GAP in the numbering, and the
+    gap is the trace of the refusal."""
     cells_in = payload.get("cells") or []
     rep = {"cells_written": 0, "types": [], "empty_sources": [], "errors": [],
            "type_coerced": []}
-    new_cells = []
+    plan: list[dict] = []
     for k, c in enumerate(cells_in):
         ctype = c.get("cell_type")
         src = c.get("source") or ""
@@ -4554,17 +4561,113 @@ def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) ->
         if not src.strip():
             rep["empty_sources"].append(k)
             continue
-        cell = {"cell_type": ctype, "id": f"cell-{k:03d}", "metadata": {},
-                "source": _lines(src)}
-        if ctype == "code":
-            cell["execution_count"] = None
-            cell["outputs"] = []
-        new_cells.append(cell)
+        plan.append({"cell_type": ctype, "id": f"cell-{k:03d}", "source": _lines(src),
+                     "model_index": k})
+    rep["cells_written"] = len(plan)
+    rep["types"] = [c["cell_type"] for c in plan]
+    return plan, rep
+
+
+def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) -> dict:
+    """Creation-mode applier: fill the harness-made skeleton with every model cell, ONE
+    read-modify-write. Ids follow nbformat 4.5+ (required by the papermill server)."""
+    raw = nb_path.read_text(encoding="utf-8")
+    nb = json.loads(raw)
+    plan, rep = create_cells_plan(payload, src_types)
+    new_cells = []
+    for cell in plan:
+        c = {"cell_type": cell["cell_type"], "id": cell["id"], "metadata": {},
+             "source": cell["source"]}
+        if cell["cell_type"] == "code":
+            c["execution_count"] = None
+            c["outputs"] = []
+        new_cells.append(c)
     nb["cells"] = new_cells
     nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
                        encoding="utf-8")
-    rep["cells_written"] = len(new_cells)
-    rep["types"] = [c["cell_type"] for c in new_cells]
+    return rep
+
+
+async def create_via_mcp(pm, nb_path: Path, meta: dict, plan: list[dict]) -> dict:
+    """The notebook is CREATED through the MCP server, one cell at a time (ms#2261).
+
+    The json path writes the file itself. A seat whose rule allows notebook edition
+    only through the jupyter-papermill MCP cannot use that path AT ALL -- the
+    creation modes were refused with `--write-mode mcp` (measured 18/12, the
+    production tree `harness-cd7a9498`). Here the SERVER creates the notebook
+    (`create_notebook`), takes its metadata (the kernelspec has its own tool,
+    `coursia.id` its own, the rest member by member) and receives ONE cell per
+    call: the skeleton first (empty source, the id the harness chose), then the
+    model's content, cell by cell, addressed by that id.
+
+    The calls are awaited one after another: ONE writer, so no lost update (the
+    hazard the `mcp` write mode was refused for in creation -- the model would
+    have raced on an empty skeleton).
+
+    A tool that does not answer stops the creation there and leaves NOTHING on
+    disk: a half-built notebook would be read as a built one."""
+    rep: dict = {"path": str(nb_path), "calls": [], "cells_written": 0, "types": [],
+                 "error": None}
+
+    async def call(tool: str, payload: dict) -> bool:
+        res = await pm_call(pm, tool, payload)
+        rep["calls"].append({"tool": tool, "payload": payload})
+        if not isinstance(res, dict) or res.get("error") or res.get("success") is False:
+            rep["error"] = f"{tool}: {(res or {}).get('error') or res}"
+            return False
+        return True
+
+    meta = meta or {}
+    ks = meta.get("kernelspec") or {}
+    path = str(nb_path)
+    if not await call("create_notebook", {"path": path,
+                                          "kernel": ks.get("name") or "python3"}):
+        return _mcp_create_failed(rep, nb_path)
+    if ks.get("name"):
+        if not await call("set_notebook_kernelspec",
+                          {"path": path, "name": ks["name"],
+                           "display_name": ks.get("display_name"),
+                           "language": ks.get("language")}):
+            return _mcp_create_failed(rep, nb_path)
+    # The server writes a kernelspec and (for a python kernel) a language_info of its
+    # own: both are put to the twin's, and what the twin does not carry is REMOVED,
+    # so the two paths end on the same metadata.
+    if not await call("set_notebook_metadata",
+                      {"path": path, "set": {"language_info": meta.get("language_info")}}):
+        return _mcp_create_failed(rep, nb_path)
+    for key, value in meta.items():
+        if key in ("kernelspec", "language_info"):
+            continue
+        if key == "coursia" and isinstance(value, dict) and value.get("id"):
+            if not await call("set_notebook_coursia_id", {"path": path, "id": value["id"]}):
+                return _mcp_create_failed(rep, nb_path)
+            continue
+        if not await call("set_notebook_metadata", {"path": path, "set": {key: value}}):
+            return _mcp_create_failed(rep, nb_path)
+    for k, cell in enumerate(plan):
+        if not await call("add_cell", {"path": path, "cell_type": cell["cell_type"],
+                                       "source": "", "index": k,
+                                       "cell_id": cell["id"]}):
+            return _mcp_create_failed(rep, nb_path)
+    for cell in plan:
+        if not await call("update_cell", {"path": path, "cell_id": cell["id"],
+                                          "source": "".join(cell["source"])}):
+            return _mcp_create_failed(rep, nb_path)
+    rep["cells_written"] = len(plan)
+    rep["types"] = [c["cell_type"] for c in plan]
+    return rep
+
+
+def _mcp_create_failed(rep: dict, nb_path: Path) -> dict:
+    """A creation the MCP server did not carry through leaves NOTHING behind: the
+    half-built notebook is removed and the error is named."""
+    try:
+        if nb_path.exists():
+            nb_path.unlink()
+    except OSError:
+        pass
+    rep["cells_written"] = 0
+    rep["types"] = []
     return rep
 
 
@@ -15459,13 +15562,18 @@ async def run(args, rec: dict) -> dict:
                 shutil.copy2(op_nb, scratch)
             elif create_mode:
                 meta = twin_meta
-                skeleton = {"cells": [], "metadata": meta,
-                            "nbformat": 4, "nbformat_minor": 5}
-                scratch.write_text(json.dumps(skeleton, ensure_ascii=False, indent=1) + "\n",
-                                   encoding="utf-8")
+                if args.write_mode != "mcp":
+                    skeleton = {"cells": [], "metadata": meta,
+                                "nbformat": 4, "nbformat_minor": 5}
+                    scratch.write_text(json.dumps(skeleton, ensure_ascii=False, indent=1) + "\n",
+                                       encoding="utf-8")
+                # mcp: the notebook is CREATED by the MCP server (ms#2261) -- the harness
+                # writes no file here, not even the skeleton: the seat that may only
+                # write through the MCP server gets a notebook built through it.
             else:
                 shutil.copy2(src_nb, scratch)     # outputs preserved: nothing to re-create
-            sha_before = None if op_nb is not None else _sha(scratch)
+            sha_before = (None if op_nb is not None
+                          else (_sha(scratch) if scratch.exists() else None))
             src_cells = _cells(src_nb)
             cs_cells = _cells(cs_nb) if cs_nb else None
             rec["write_mode"] = "operator" if op_nb is not None else args.write_mode
@@ -15485,7 +15593,18 @@ async def run(args, rec: dict) -> dict:
                     if not rec.get("verdict"):
                         rec["verdict"] = "build-no-cells"
                 elif built:
-                    rec["apply"] = apply_create(scratch, built, [c.get("cell_type") for c in src_cells])
+                    src_types = [c.get("cell_type") for c in src_cells]
+                    if args.write_mode == "mcp":
+                        # The notebook is created by the MCP server, cell by cell
+                        # (ms#2261). A tool that does not answer stops it there and
+                        # leaves nothing on disk.
+                        cells, filtered = create_cells_plan(built, src_types)
+                        applied = await create_via_mcp(pm, scratch, meta, cells)
+                        rec["apply"] = {**filtered, **applied}
+                        if applied.get("error"):
+                            rec["verdict"] = "mcp-create-unavailable"
+                    else:
+                        rec["apply"] = apply_create(scratch, built, src_types)
                 if rec.get("verdict"):     # a failed segment returns NOW (tail persisted)
                     rec["stage2_s"] = round(time.time() - t2, 1)
                     return rec
@@ -16407,8 +16526,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "Lowercase is accepted and normalised.")
     ap.add_argument("--write-mode", choices=["json", "mcp"], default="json",
                     help="json = harness applies the model's cell sources in one write; "
-                         "mcp = the model calls the papermill write tools (lost-update hazard "
-                         "when it parallelises its calls, measured 14/11)")
+                         "mcp = the papermill write tools do the writing -- in a correction "
+                         "the model calls them (lost-update hazard when it parallelises its "
+                         "calls, measured 14/11), in a CREATION the MCP server creates the "
+                         "notebook cell by cell, one awaited call at a time (ms#2261)")
     ap.add_argument("--kernel-override", default=None)
     ap.add_argument("--exec-mode", choices=["auto", "all", "plan"], default="auto",
                     help="auto: run ALL built code cells in order when the plan touches code "
@@ -16568,10 +16689,12 @@ def main() -> int:
                  "spend model turns under no reservation and never take one")
     if args.hold_pr and args.max_stage < 5:
         ap.error("--hold-pr is a stage-5 mode: a run stopping earlier pushes no branch")
-    if args.source_nb and args.write_mode == "mcp":
-        ap.error("creation mode (--source-nb) requires --write-mode json: the harness "
-                 "assembles the whole notebook in one write, MCP cell tools would race "
-                 "on an empty skeleton")
+    # ms#2261: creation with --write-mode mcp is LEGAL: the harness has the MCP server
+    # create the notebook (skeleton, then one cell per call, each with a stable id) and
+    # the refusal that stood here ("MCP cell tools would race on an empty skeleton") is
+    # answered by the fact that there is only ONE writer -- the harness, one awaited
+    # call at a time. A server that does not answer stops the creation with the verdict
+    # `mcp-create-unavailable` and leaves no notebook behind.
     if args.revise_from and (args.from_spec or args.source_nb or args.meta_from):
         ap.error("--revise-from reads the creation mode from the trace: do not pass "
                  "--from-spec / --source-nb / --meta-from with it")
@@ -16624,8 +16747,9 @@ def main() -> int:
                                or args.verify_from):
         ap.error("--meta-from is only read in creation mode (--from-spec or --source-nb): "
                  "a correction keeps the existing notebook's metadata")
-    if args.from_spec and args.write_mode == "mcp":
-        ap.error("--from-spec requires --write-mode json (one harness write, like --source-nb)")
+    # ms#2261: --from-spec + --write-mode mcp is legal for the same reason as
+    # --source-nb + --write-mode mcp (the MCP server creates the notebook, cell by
+    # cell, one writer).
     if args.spec_mode == "run" and not args.spec_model:
         ap.error("--spec-mode run requires --spec-model (or NBCODER_SPEC_MODEL): the spec turn "
                  "is the one step that pre-chews a rough issue -- running it on the seat "

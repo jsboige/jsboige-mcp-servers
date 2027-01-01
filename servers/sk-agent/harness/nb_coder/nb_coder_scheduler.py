@@ -1013,8 +1013,11 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
                 raise QueueError(f"queue line {lineno}: from_spec and source_nb are exclusive")
             if "meta_from" not in item:
                 raise QueueError(f"queue line {lineno}: from_spec requires meta_from")
-            if item.get("write_mode") == "mcp":
-                raise QueueError(f"queue line {lineno}: from_spec requires write_mode json")
+            # ms#2261: a spec grain may ask for the MCP write mode: the MCP server
+            # creates the notebook (skeleton, then one cell per call). The refusal that
+            # stood here ("from_spec requires write_mode json") described a path that did
+            # not exist; it exists now, and the driver refuses by itself when the server
+            # does not answer.
         elif "meta_from" in item and "source_nb" not in item:
             raise QueueError(f"queue line {lineno}: meta_from is only read in creation mode "
                              "(from_spec or source_nb)")

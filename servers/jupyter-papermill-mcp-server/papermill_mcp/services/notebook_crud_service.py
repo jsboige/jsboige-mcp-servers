@@ -327,6 +327,7 @@ class NotebookCRUDService:
         source: str,
         metadata: Optional[Dict[str, Any]] = None,
         index: Optional[int] = None,
+        cell_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Add a cell to an existing notebook.
@@ -337,6 +338,7 @@ class NotebookCRUDService:
             source: Cell content
             metadata: Optional cell metadata
             index: Optional position to insert cell
+            cell_id: Optional stable id for the cell (nbformat 4.5+ rules)
 
         Returns:
             Dictionary with operation result
@@ -351,7 +353,8 @@ class NotebookCRUDService:
                 notebook = FileUtils.read_notebook(path)
 
                 # Add cell using FileUtils
-                notebook = FileUtils.add_cell(notebook, cell_type, source, metadata, index)
+                notebook = FileUtils.add_cell(notebook, cell_type, source, metadata, index,
+                                             cell_id)
 
                 # Write back, reusing the raw JSON of the cells not touched (#5194)
                 FileUtils.write_notebook(notebook, path, keep_cells_from=path)
