@@ -207,8 +207,12 @@ DRAFT_REFERENCE = {
     # Re-measured 2026-12-28 from myia-po-2027 (Python 3.13.15): the composer moved in
     # #2154 (page 1e5649ac...) then #2457 (this page) while the pin stayed at #2128.
     # Again from myia-ai-01 after #2511, then after #2533: same page, the composer alone moved.
+    # 2027-01-01 (ms#2132): the composer grew the data-read rules; the PAGE did not move — the
+    # reference source reads no data file, so its body is the one measured above (the control
+    # re-run on a CoursIA checkout holding the pinned commit still writes 9d3fd319...). Only the
+    # composer fingerprint moved, and it moves with the composer (ms#2587, ms#2506).
     'page_sha256': '9d3fd319ff0c383ac5ca3169f98d066444c034bf84cfe015d6aa8d8ad3c3bb43',
-    'composer_sha256': '8b0a05fe4eb5fbfec4c6cd3e1ae60c7f715d31613f8dc6aa75883f2d573207bc',
+    'composer_sha256': 'd1f98ba6f18e7d06aec82aa48c3e5ca8e2ae92aedf48fdf4ce697a8fa566c676',
 }
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.

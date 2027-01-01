@@ -178,6 +178,16 @@ def test_a_write_is_not_a_read():
     assert bs.detect_data_reads(nb) == []
 
 
+def test_an_asset_is_named_and_never_refused():
+    """An asset is not a file of data: the page names it, but its absence never refuses the spec
+    (a missing logo does not block a port)."""
+    nb = notebook(code("img = Image.open('assets/logo.png')"))
+    tree = FakeTree(paths=["Nb/Search/Part1/Search-07-Demo-CSharp.ipynb"])
+    assert [r["kind"] for r in bs.detect_data_reads(nb)] == ["asset"]
+    body = bs.render_body(SPEC, measure(nb, tree), ctx())
+    assert "`assets/logo.png`" in body
+
+
 def test_a_source_without_data_reads_keeps_a_byte_identical_body():
     """The control of ms#1927: a source that reads no file keeps the page it had.
 

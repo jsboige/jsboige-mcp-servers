@@ -560,8 +560,9 @@ READER_CALL = re.compile(
     r"(?:\bopen\s*\(|\b(?:np|numpy|pd|pandas)\.(?:load|loadtxt|genfromtxt|read_csv|read_json|read_parquet|"
     r"read_excel|read_table|read_html)\s*\(|\bjson\.load\s*\(|\btorch\.load\s*\(|\bImage\.open\s*\()")
 # A write of the same name in the same cell: the file is produced there, not read.
+# `open` is the bare call only: `Image.open(...)` READS an image, it does not write one.
 WRITE_CALL = re.compile(
-    r"(?:\bopen\s*\(|\b(?:write_text|write_bytes|to_csv|to_json|to_parquet|to_excel|savefig|save|savez|"
+    r"(?:(?<![.\w])open\s*\(|\b(?:write_text|write_bytes|to_csv|to_json|to_parquet|to_excel|savefig|save|savez|"
     r"dump|to_pickle)\s*\()")
 # A file of DATA: its absence from the ref refuses the spec (ms#2132).
 DATA_EXT = frozenset({

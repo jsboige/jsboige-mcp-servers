@@ -8,7 +8,7 @@
 usage: python -X utf8 -I mutation_nb_coder_spec_draft.py <nb_coder dir> <scratch dir>
 
 Each recipe changes ONE deliberate point of the draft door (or of the shared
-composer it reads) in a COPY of three files, runs the test named for it against
+composer it reads) in a COPY of the files, runs the test named for it against
 that copy, and restores the copy. The recipe is KILLED when that test fails.
 A recipe is a misuse when its target is not found exactly once: the code moved
 and the recipe must follow. Survival is proven by a PASSED line for the selected
@@ -39,7 +39,13 @@ from xml.etree import ElementTree
 SPEC = 'nb_coder_spec.py'
 COMPOSER = 'nb_coder_blank_spec.py'
 TEST = 'test_nb_coder_spec_draft.py'
-FILES = (SPEC, COMPOSER, TEST)
+# The composer loads the front-matter reader BY PATH, from its own folder: a copy that does not
+# carry it cannot render a page, and the baseline would fail before any recipe runs.
+FRONT_MATTER = 'nb_coder_front_matter.py'
+# ms#2132: the data-read rules of the composer live in their own test file; a recipe that names
+# one of its tests carries the file in front of it ("<file>::<test>").
+DATA_READS_TEST = 'test_nb_coder_blank_spec_data_reads.py'
+FILES = (SPEC, COMPOSER, TEST, FRONT_MATTER, DATA_READS_TEST)
 BOUND = 240                                      # seconds per run; one test function takes seconds
 BASELINE_BOUND = 600
 
@@ -185,6 +191,39 @@ RECIPES = [
      "    if entry['target'] != twin:\n        raise bs.SpecError('target must match the conventional twin')\n"
      "    source_kind = object_type(source)\n",
      'test_target_may_differ_from_conventional_twin'),
+    # M71..M82 — ms#2132: the data-read rules of the composer, one recipe per new branch.
+    # Each one names the test that dies without the branch it removes.
+    ('M71', COMPOSER, 'for m in READER_CALL.finditer(src):', 'for m in ():',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_data_read_is_named_with_its_cell_and_its_resolution'),
+    ('M72', COMPOSER, 'if name in found or any(name in w for w in writes):', 'if name in found:',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_write_is_not_a_read'),
+    ('M73', COMPOSER, 'for name, base in _path_chains(src):', 'for name, base in ():',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_path_built_on_its_own_is_read_too'),
+    ('M74', COMPOSER, 'for literal, var in _var_chains(src):', 'for literal, var in ():',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_folder_of_data_built_on_a_variable_is_named_and_never_refused'),
+    # M75 removes the refusal of ms#2132; M76 extends it to the folders of data, that the series
+    # builds at run time and that must never refuse the spec.
+    ('M75', COMPOSER,
+     'if not hits and r["resolution"] != "chemin absolu" and r["kind"] == "data":',
+     'if not hits and r["resolution"] != "chemin absolu" and r["kind"] == "data" and False:',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_read_whose_file_is_not_on_the_ref_is_refused_at_the_door'),
+    ('M76', COMPOSER,
+     'if not hits and r["resolution"] != "chemin absolu" and r["kind"] == "data":',
+     'if not hits and r["resolution"] != "chemin absolu":',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_folder_of_data_built_on_a_variable_is_named_and_never_refused'),
+    ('M77', COMPOSER, 'where = ", ".join(f"`{f}/`" for f in r["folders"])', 'where = ""',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_read_whose_file_is_on_the_ref_names_the_folder_that_holds_it'),
+    ('M78', COMPOSER, 'HORS du dossier de la cible ', 'dans le dossier de la cible ',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_file_outside_the_target_folder_says_so_and_names_the_twin_that_resolves_it'),
+    ('M79', COMPOSER, 'if r["resolution"] == "chemin absolu":', 'if False:',
+     'test_nb_coder_blank_spec_data_reads.py::test_an_absolute_read_is_named_absolute_and_is_not_refused'),
+    ('M80', COMPOSER, 'if suffix in ASSET_EXT:', 'if False:',
+     'test_nb_coder_blank_spec_data_reads.py::test_an_asset_is_named_and_never_refused'),
+    ('M81', COMPOSER, 'if basename in text:', 'if False:',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_folder_of_data_built_on_a_variable_is_named_and_never_refused'),
+    ('M82', COMPOSER, 'if "__file__" in text:\n        return "relatif au dossier du carnet"',
+     'if "__file__" in text:\n        return "relatif au répertoire courant"',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_path_relative_to_the_notebook_folder_says_so'),
 ]
 
 
@@ -356,7 +395,8 @@ def main(argv):
               '-c', str(tree / 'pytest.ini'), '--rootdir', str(tree)]
 
     baseline_xml = work / 'BASELINE.xml'
-    code, log = run_bounded([*pytest, str(tree / TEST), '--junit-xml', str(baseline_xml)],
+    code, log = run_bounded([*pytest, str(tree / TEST), str(tree / DATA_READS_TEST),
+                              '--junit-xml', str(baseline_xml)],
                             work, env, BASELINE_BOUND)
     if code != 0:
         (traces / 'BASELINE.txt').write_text(log, encoding='utf-8', newline='\n')
@@ -383,9 +423,14 @@ def main(argv):
             print(f'{key:<4} MISUSE   {test}  (mutant does not compile)')
             continue
         path.write_text(changed, encoding='utf-8', newline='\n')
+        # A recipe names its test, and the file that holds it when it is not the door's own file.
+        test_file, separator, test_name = test.partition('::')
+        if not separator:
+            test_file, test_name = TEST, test
         try:
             report_xml = traces / (key + '.xml')
-            code, log = run_bounded([*pytest, f'{tree / TEST}::{test}', '--basetemp', str(temporary / key),
+            code, log = run_bounded([*pytest, f'{tree / test_file}::{test_name}',
+                                     '--basetemp', str(temporary / key),
                                      '--junit-xml', str(report_xml)], work, env, BOUND)
         finally:
             path.write_text(original, encoding='utf-8', newline='\n')
@@ -394,7 +439,7 @@ def main(argv):
             report_xml_text = report_xml.read_text(encoding='utf-8')
         except OSError:
             report_xml_text = ''
-        state, detail = verdict(code, log, test, report_xml_text)
+        state, detail = verdict(code, log, test_name, report_xml_text)
         report[key] = {'test': test, 'verdict': state, **detail}
         print(f"{key:<4} {state.upper():<8} {test}" + (f"  ({detail['by']})" if state == 'killed' else ''))
     (work / 'mutation.json').write_text(json.dumps(report, indent=2), encoding='utf-8', newline='\n')
