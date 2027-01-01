@@ -235,14 +235,14 @@ describe('codebase_search merges the supplement corpus (#4352 a3)', () => {
 	});
 
 	test('a supplement hit obeys the same per-file cap and the same data-file malus', async () => {
-		// three chunks of the same .yml file, plus a plain source hit
+		// three chunks of the same registry entry, plus a plain source hit
 		mockQdrant.query.mockImplementation(async (collection: string) => {
 			if (collection === MAIN) return { points: [point('src/a.ts', 0.70)] };
 			return {
 				points: [
-					point('.github/workflows/ci.yml', 0.95, 'chunk one', 1),
-					point('.github/workflows/ci.yml', 0.94, 'chunk two', 20),
-					point('.github/workflows/ci.yml', 0.93, 'chunk three', 40),
+					point('scripts/twin_pairs.d/p0001.yaml', 0.95, 'chunk one', 1),
+					point('scripts/twin_pairs.d/p0001.yaml', 0.94, 'chunk two', 20),
+					point('scripts/twin_pairs.d/p0001.yaml', 0.93, 'chunk three', 40),
 				],
 			};
 		});
@@ -252,9 +252,24 @@ describe('codebase_search merges the supplement corpus (#4352 a3)', () => {
 		const supplementHits = body.results.filter((r: any) => r.index === 'supplement');
 		// MAX_CHUNKS_PER_FILE = 2 — the cap applies to supplement hits exactly as to Zoo ones
 		expect(supplementHits.length).toBe(2);
-		// and the .yml data-file malus (×0.75) is visible in the exposed score
+		// and the data-file malus (×0.75) is visible in the exposed score
 		expect(body.data_file_malus_applied).toBe(2);
 		expect(supplementHits[0].score).toBeCloseTo(0.95 * 0.75, 5);
+	});
+
+	// #6099 — with the malus, no workflow question of Epita, Argumentum or claudish found
+	// its file (0 of 36): the .yml was indexed, its score fell under every other hit.
+	test('hand-written YAML keeps its score; a registry entry and a lock file are data', async () => {
+		const kept = ['.github/workflows/ci.yml', 'docker/docker-compose.yml', 'environment.yml', 'config/app.d.yaml'];
+		const data = ['scripts/twin_pairs.d/p0001.yaml', 'conda-lock.yml', 'web/pnpm-lock.yaml', 'roo-config/baselines/a.json'];
+		mockQdrant.query.mockImplementation(async (collection: string) => ({
+			points: collection === MAIN ? [] : [...kept, ...data].map((path, i) => point(path, 0.9 - i / 100)),
+		}));
+		const body = parse(await handleCodebaseSearch({ query: 'x', workspace: WORKSPACE, limit: 10 } as any, [] as any, undefined));
+		const score = (path: string) => body.results.find((r: any) => r.file_path === path)?.score;
+		kept.forEach((path, i) => expect(score(path), path).toBeCloseTo(0.9 - i / 100, 5));
+		data.forEach((path, i) => expect(score(path), path).toBeCloseTo((0.9 - (i + kept.length) / 100) * 0.75, 5));
+		expect(body.data_file_malus_applied).toBe(data.length);
 	});
 
 	// ── review ms#1514, fix 1: an absent collection stays silent ───────────────

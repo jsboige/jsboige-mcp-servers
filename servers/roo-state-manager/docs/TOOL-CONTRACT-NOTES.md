@@ -789,6 +789,10 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   `archives/` and `archive-configuration/` are not in the class). `score`
   reports the demoted score and `min_score` filters on it, so a demoted hit can fall
   under the threshold.
+- YAML is source, not data (#6099): a workflow, a compose file or an environment file is
+  written by hand and has no other source, so it keeps its score. Two kinds still take the
+  data malus: an entry of a `*.d/` registry and a lock file (`conda-lock.yml`,
+  `pnpm-lock.yaml`).
 - The first candidate lot is a fixed size, whatever the page asked (#5820): the vector query
   retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix`
   that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be

@@ -3389,7 +3389,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		//     captured blob the #3172 contract keeps VISIBLE at ×0.8. Compounding a second
 		//     malus (0.8 × 0.75 = 0.6) would push a 0.70 fixture to 0.42, under min_score
 		//     0.5 — i.e. silently remove it from recall. Those two classes are untouched.
-		const DATA_FILE_RE = /\.(json|jsonc|json5|ya?ml|csv|tsv|ini|toml|lock)$/i;
+		// #6099: YAML left this class. A workflow, a compose file, an environment file are
+		//     written by hand and have no source elsewhere: they ARE the answer. Measured
+		//     01/01/2027 on 60 known-answer questions, four repositories: 5 answers in the
+		//     first ten with the malus, 43 without; the other questions lost none. Two
+		//     kinds of YAML stay data: an entry of a `*.d/` registry (CoursIA holds 12,800,
+		//     one per pair) and a lock file (`conda-lock.yml`, `pnpm-lock.yaml`).
+		const DATA_FILE_RE = /\.(json|jsonc|json5|csv|tsv|ini|toml|lock)$|(^|[\\/])[^\\/]+\.d[\\/].*\.ya?ml$|(^|[\\/-])lock\.ya?ml$/i;
 		const DATA_FILE_MALUS = 0.75;
 		// #3174 (defect 3) — archive-file malus (×0.7): docs/archive/** carries
 		// stale-by-design reports that quote current vocabulary verbatim, so they match

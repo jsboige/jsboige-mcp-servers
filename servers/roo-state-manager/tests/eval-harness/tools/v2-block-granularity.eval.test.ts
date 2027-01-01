@@ -100,7 +100,7 @@ const TEST_FILE_RE = /[\\/]__tests__[\\/]|\.test\.|\.spec\.|(^|[\\/])tests[\\/]m
 const FIXTURE_FILE_RE = /(^|[\\/])tests[\\/]fixtures[\\/]/;
 const ARCHIVE_FILE_RE = /(^|[\\/])_?archive[\\/]/;
 const BUILD_DIR_RE = /(^|[\\/])build(-[a-z0-9]+)?[\\/]/i;
-const DATA_FILE_RE = /\.(json|jsonc|json5|ya?ml|csv|tsv|ini|toml|lock)$/i;
+const DATA_FILE_RE = /\.(json|jsonc|json5|csv|tsv|ini|toml|lock)$|(^|[\\/])[^\\/]+\.d[\\/].*\.ya?ml$|(^|[\\/-])lock\.ya?ml$/i;
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|psm1|ps1|go|rs|java|cs|cpp|cc|c|h|hpp)$/i;
 
 // Environment-only failure modes: INCONCLUSIVE at grading time. Any other
