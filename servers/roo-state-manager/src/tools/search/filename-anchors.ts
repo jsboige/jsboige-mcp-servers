@@ -61,9 +61,14 @@ export function namedPathOf(anchor: FilenameAnchor): string {
 	return anchor.path ?? anchor.name;
 }
 
-/** The regex of a name written with a wildcard: `*` is any run of characters but `/`, the rest is literal. */
+/**
+ * The regex of a name written with a wildcard: `*` is any run of characters but `/`, the rest
+ * is literal. A run of stars is ONE star: five adjacent `[^/]*` backtrack on every name that
+ * does not match — measured on the 29,405 paths of CoursIA, `*****q.ipynb` held the event
+ * loop of the server for 70 s, against 10 ms for one star.
+ */
 function wildcardPattern(pattern: string): RegExp {
-	const literal = pattern.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+	const literal = pattern.split(/\*+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
 	return new RegExp(`^${literal.join('[^/]*')}$`);
 }
 

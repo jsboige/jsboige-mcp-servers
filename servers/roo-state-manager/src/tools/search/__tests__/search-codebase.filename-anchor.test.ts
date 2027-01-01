@@ -207,6 +207,16 @@ describe('filePathMatchesFilenameAnchor / filesNamedByAnchors / dedupePointsById
 		expect(filePathMatchesFilenameAnchor('coursia/sub/DL-08-Contrastives.ipynb', path)).toBe(false);
 	});
 
+	test('#6075: a run of stars is one star — it does not freeze the server on the names that do not match', () => {
+		const long = `docs/${'notebook-with-a-long-name-'.repeat(8)}fr.ipynb`;
+		const stars = filenameAnchorsOf('*****q.ipynb')[0];
+		const started = Date.now();
+		// five adjacent runs over this one name are billions of steps; one run is a microsecond
+		expect(filesNamedByAnchors([long], [stars])).toEqual([]);
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(filePathMatchesFilenameAnchor('docs/fa-q.ipynb', stars)).toBe(true);
+	});
+
 	test('dedupePointsById keeps a chunk once, by point id; id-less points are kept', () => {
 		const base = [point('a.ts', 0.9, 'c', 1, 'id-1')];
 		expect(dedupePointsById(base, [point('a.ts', 0.9, 'c', 1, 'id-1'), point('b.ts', 0.5, 'd', 2, 'id-2')]))
