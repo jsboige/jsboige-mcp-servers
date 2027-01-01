@@ -86,7 +86,9 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, countGroupsKeptByPage, isCutAfterDedupEnabled, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, countGroupsKeptByPage, isCutAfterDedupEnabled, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS, buildDroppedLeadRerun, buildDroppedLeadAdvisory, isDroppedLeadAdvisoryEnabled } from '../search-semantic.tool.js';
+// roo-extensions#6076: the public tool an agent calls (the call to run again is a roosync_search).
+import { handleRooSyncSearch, roosyncSearchTool, RooSyncSearchArgs } from '../roosync-search.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { indexIdsOf } from '../../../utils/conversation-part-id.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
@@ -6983,5 +6985,327 @@ describe('#5853 point 2: the cut after the dedup, and the stop counted on the ke
 			expect(parsed.results).toHaveLength(3);
 			expect(parsed.current_machine.unique_tasks).toBe(3);
 		});
+	});
+});
+
+// ============================================================
+// roo-extensions#6076 — a dropped lead that outscores the page is named
+// ============================================================
+//
+// Measured 01/01 on the call of the issue (CoursIA, max_results 6, the default
+// exclusion), replayed on the build of 9dc57481: six groups served, best
+// 0.7541. The strongest candidate dropped as machine output scored 0.8400 (a
+// tool result of `…b374cf72…#unit-3`, message 22978) and sat in
+// `human_passage_advisory.dropped_leads` with nothing that said it beat the
+// page. The rerun the generic hint already suggests (`exclude_tool_results:
+// false`) held the answer at rank 4 — in ANOTHER task than the lead. So the
+// sentence leads to the right second call; it never claims to lead to the
+// answer.
+describe('roo-extensions#6076: a dropped lead above the best group served is named', () => {
+	const LEAD_TASK = 'claude-D--Dev-CoursIA-10462-gt10--b374cf72-b87d-480c-b8a5-8d4d01c23e83#unit-3';
+	const OTHER_TASK = 'claude-d--dev-CoursIA-fc97c949';
+	const ISSUE_QUERY = 'collision #35369 ML/PythonDonnees cinq fichiers remontée notebooks lot 1 de #34916';
+	/** The call of the issue, as its author made it: the exclusion is the default. */
+	const ISSUE_CALL = { action: 'semantic', search_query: ISSUE_QUERY, workspace: 'CoursIA', max_results: 6 };
+	const SENTENCE_HEAD = 'A candidate dropped as machine output scores above every group on this page';
+	const ENVELOPE = '<task-notification>\n<task-id>bd92f3e</task-id>\n<output-file>C:\\Users\\x\\tasks\\bd92f3e.output</output-file>\n<status>completed</status>\n<summary>Background command "install jupyter-papermill" completed (exit code 0)</summary>\n</task-notification>';
+	const AGENT_PROSE = 'Le lot 1 de la remontée notebooks est prêt : cinq fichiers alignés sur la structure du module ML/PythonDonnees, chacun relu avant la livraison.';
+	const HUMAN_ANSWER = 'OK pour reco : installer jupyter-papermill pour cette lane, décision prise après lecture du registre et de la charge des des exécuteurs.';
+
+	/** A tool result stored as a message_exchange: dropped by exclude_tool_results, kept as a lead. */
+	const toolPoint = (score: number, messageIndex: number, taskId = LEAD_TASK) => ({
+		score,
+		payload: {
+			task_id: taskId,
+			chunk_type: 'message_exchange',
+			role: 'user',
+			source: 'claude-code',
+			content: `[tool_result] Result: {"files":5,"notebook":"lot-1-${messageIndex}.ipynb","ok":true}`,
+			host_os: 'h1',
+			message_index: messageIndex,
+			workspace: 'CoursIA',
+		},
+	});
+
+	/** Prose of the page: agent prose (assistant) or, role user, an envelope / a certified human passage. */
+	const prosePoint = (taskId: string, score: number, content: string, role: 'user' | 'assistant' = 'assistant') => ({
+		score,
+		payload: { task_id: taskId, chunk_type: 'message_exchange', role, source: 'claude-code', content, host_os: 'h1' },
+	});
+
+	/** The call as an agent makes it: the public tool, not the handler. */
+	const call = (args: Record<string, unknown>) => handleRooSyncSearch(
+		args as RooSyncSearchArgs,
+		makeCache(),
+		mockEnsureCache,
+		mockFallbackHandler as any
+	);
+
+	const taskIds = (parsed: any): string[] => parsed.results.map((group: any) => group.taskId);
+	/** The best group of the page, as it is served. */
+	const bestServed = (parsed: any): number => Math.max(...parsed.results.map((group: any) => group.best_score));
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		mockQdrantClient.retrieve.mockResolvedValue([]);
+		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		delete process.env.SEMANTIC_FRAGMENT_MALUS;
+		delete process.env.SEMANTIC_REQUEST_MALUS;
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+		delete process.env.SEMANTIC_DROPPED_LEAD_ADVISORY;
+	});
+
+	test('ENTRY: the call of the issue names the lead and gives the call that reads it', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.84, 22978),
+			toolPoint(0.8321, 21790),
+			toolPoint(0.8217, 21141),
+			prosePoint('claude-d--dev-CoursIA--0dcec1d7', 0.7541, ENVELOPE, 'user'),
+			prosePoint(OTHER_TASK, 0.7478, AGENT_PROSE),
+		]);
+
+		// 1. The call of the issue, with its original parameters.
+		const first = getJsonPayload(await call({ ...ISSUE_CALL }));
+		expect(taskIds(first)).not.toContain(LEAD_TASK);
+		const advisory = first.current_machine.dropped_lead_advisory;
+		expect(advisory).toBeTruthy();
+		// The lead: the task, the message, its score — the strongest of three dropped.
+		expect(advisory).toMatchObject({
+			reason: 'dropped_lead_outscores_page',
+			task_id: LEAD_TASK,
+			message_index: 22978,
+			workspace: 'CoursIA',
+			kind: 'tool_result',
+		});
+		expect(advisory.score).toBeCloseTo(0.84, 8);
+		// The page: its best group, as served.
+		expect(advisory.best_served_score).toBe(bestServed(first));
+		// One sentence: the lead, the two scores, the call to run again.
+		const expectedCall = `roosync_search({ action: "semantic", search_query: ${JSON.stringify(ISSUE_QUERY)}, workspace: "CoursIA", max_results: 6, exclude_tool_results: false })`;
+		expect(advisory.message).toBe(
+			`${SENTENCE_HEAD}: ${LEAD_TASK}, message 22978 (tool_result, 0.8400) `
+			+ `against the best group served (${bestServed(first).toFixed(4)}); to read it, run again: ${expectedCall}.`
+		);
+		expect(advisory.rerun.call).toBe(expectedCall);
+		expect(advisory.rerun.args).toEqual({ search_query: ISSUE_QUERY, workspace: 'CoursIA', max_results: 6, exclude_tool_results: false });
+
+		// 2. The page holds no certified human passage: the #5822 advisory says it too.
+		const human = first.current_machine.human_passage_advisory;
+		expect(human).toBeTruthy();
+		expect(human.message.split(SENTENCE_HEAD).length - 1).toBe(1);
+		expect(human.message).toContain(advisory.message);
+		expect(human.dropped_leads.map((lead: any) => lead.message_index)).toEqual([22978, 21790, 21141]);
+
+		// 3. The call to run again is one roosync_search accepts…
+		for (const key of Object.keys({ action: 'semantic', ...advisory.rerun.args })) {
+			expect(roosyncSearchTool.inputSchema.properties).toHaveProperty(key);
+		}
+		// …and it reads the lead.
+		const second = getJsonPayload(await call({ action: 'semantic', ...advisory.rerun.args }));
+		expect(taskIds(second)).toContain(LEAD_TASK);
+		expect(second.current_machine.dropped_lead_advisory).toBeUndefined();
+	});
+
+	test('the sentence stands in its own field on a page that holds a certified human passage', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.84, 22978),
+			prosePoint(OTHER_TASK, 0.76, HUMAN_ANSWER, 'user'),
+		]);
+		const parsed = getJsonPayload(await call({ ...ISSUE_CALL }));
+		// A certified human passage on the page: the #5822 advisory is silent…
+		expect(taskIds(parsed)).toEqual([OTHER_TASK]);
+		expect(parsed.results[0].chunks[0].authorship_bin).toBe('human_passages');
+		expect(parsed.current_machine.human_passage_advisory).toBeUndefined();
+		// …the sentence is not.
+		const advisory = parsed.current_machine.dropped_lead_advisory;
+		expect(advisory.task_id).toBe(LEAD_TASK);
+		expect(advisory.best_served_score).toBe(bestServed(parsed));
+		expect(advisory.message).toContain('(tool_result, 0.8400)');
+		expect(advisory.message).toContain('to read it, run again: roosync_search({ action: "semantic"');
+	});
+
+	test('a page whose best group beats every dropped lead is left as it is', async () => {
+		// No certified human passage: the #5822 advisory speaks, the sentence does not.
+		// 0.95 × 0.85 (harness-turn de-rank) = 0.8075 on the page, above the lead.
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.78, 42, 'task-tool'),
+			prosePoint(OTHER_TASK, 0.95, ENVELOPE, 'user'),
+		]);
+		const noHuman = getJsonPayload(await call({ ...ISSUE_CALL }));
+		expect(bestServed(noHuman)).toBeGreaterThan(0.78);
+		expect(Object.keys(noHuman.current_machine)).not.toContain('dropped_lead_advisory');
+		const human = noHuman.current_machine.human_passage_advisory;
+		expect(human.message).not.toContain(SENTENCE_HEAD);
+		expect(human.dropped_leads).toEqual([
+			{ task_id: 'task-tool', message_index: 42, workspace: 'CoursIA', kind: 'tool_result', score: 0.78 },
+		]);
+
+		// A certified human passage above the lead: neither advisory.
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.78, 42, 'task-tool'),
+			prosePoint(OTHER_TASK, 0.95, HUMAN_ANSWER, 'user'),
+		]);
+		const withHuman = getJsonPayload(await call({ ...ISSUE_CALL }));
+		expect(Object.keys(withHuman.current_machine)).not.toContain('dropped_lead_advisory');
+		expect(withHuman.current_machine.human_passage_advisory).toBeUndefined();
+	});
+
+	test('an empty page names its strongest lead: no group was served to beat it', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.84, 22978),
+			toolPoint(0.82, 21790, 'claude-d--Dev-CoursIA-e252a762-8c5a-460d-bc77-d27e86ef527e#unit-3'),
+		]);
+		const parsed = getJsonPayload(await call({ ...ISSUE_CALL }));
+		expect(parsed.results).toHaveLength(0);
+		const advisory = parsed.current_machine.dropped_lead_advisory;
+		expect(advisory.task_id).toBe(LEAD_TASK);
+		expect(advisory.best_served_score).toBeNull();
+		expect(advisory.message).toContain('(tool_result, 0.8400) against no group served (the page is empty)');
+	});
+
+	test('without the exclusion nothing is dropped, so nothing is named', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.84, 22978),
+			prosePoint(OTHER_TASK, 0.7478, AGENT_PROSE),
+		]);
+		const parsed = getJsonPayload(await call({ ...ISSUE_CALL, exclude_tool_results: false }));
+		// The tool result is on the page (de-ranked, not dropped).
+		expect(taskIds(parsed)).toContain(LEAD_TASK);
+		expect(Object.keys(parsed.current_machine)).not.toContain('dropped_lead_advisory');
+		expect(JSON.stringify(parsed)).not.toContain(SENTENCE_HEAD);
+	});
+
+	test('the rule is strict — equal is not above — and names the strongest lead', () => {
+		const args: SearchTasksByContentArgs = { search_query: 'q' };
+		const leads = [
+			{ task_id: 'task-low', kind: 'tool_result' as const, score: 0.70 },
+			{ task_id: 'task-high', kind: 'tool_result' as const, score: 0.90, message_index: 7, workspace: 'w' },
+		];
+		expect(buildDroppedLeadAdvisory(leads, 0.90, args)).toBeNull();
+		expect(buildDroppedLeadAdvisory(leads, 0.91, args)).toBeNull();
+		expect(buildDroppedLeadAdvisory([], 0.2, args)).toBeNull();
+		expect(buildDroppedLeadAdvisory(leads, 0.75, args)).toMatchObject({
+			task_id: 'task-high', message_index: 7, workspace: 'w', score: 0.90, best_served_score: 0.75,
+		});
+		// An empty page: nothing was served to beat the lead.
+		const empty = buildDroppedLeadAdvisory(leads, null, args)!;
+		expect(empty.best_served_score).toBeNull();
+		expect(empty.message).toContain('against no group served (the page is empty)');
+	});
+
+	test('the call to run again echoes the parameters the call reached the handler with, and only those', () => {
+		const bare = buildDroppedLeadRerun({ search_query: 'cadence "Paris" des exécuteurs' });
+		// JSON-escaped: a quoted query survives the copy.
+		expect(bare.call).toBe('roosync_search({ action: "semantic", search_query: "cadence \\"Paris\\" des exécuteurs", exclude_tool_results: false })');
+		expect(bare.args).toEqual({ search_query: 'cadence "Paris" des exécuteurs', exclude_tool_results: false });
+
+		const full = buildDroppedLeadRerun({
+			search_query: 'x', workspace: 'roo-extensions', max_results: 40, conversation_id: 'c-1', offset: 12,
+			source: 'claude-code', chunk_type: 'message_exchange', role: 'user', tool_name: 'Read', has_errors: true,
+			model: 'm', start_date: '2026-12-01', end_date: '2026-12-31', exclude_tool_results: true,
+			// What roosync_search does not expose never reaches a caller's call.
+			diagnose_index: true, strict_mode: true,
+		} as SearchTasksByContentArgs);
+		expect(full.args).toEqual({
+			search_query: 'x', workspace: 'roo-extensions', max_results: 40, conversation_id: 'c-1', offset: 12,
+			source: 'claude-code', chunk_type: 'message_exchange', role: 'user', tool_name: 'Read', has_errors: true,
+			model: 'm', start_date: '2026-12-01', end_date: '2026-12-31', exclude_tool_results: false,
+		});
+		// The exclusion is the ONE parameter the second call changes.
+		expect(full.call).toContain('exclude_tool_results: false');
+		expect(full.call).not.toContain('exclude_tool_results: true');
+		// Every parameter is one the public tool accepts.
+		for (const key of Object.keys(full.args)) {
+			expect(roosyncSearchTool.inputSchema.properties).toHaveProperty(key);
+		}
+	});
+
+	test('the count and the leads are the same drops — by the opening, and by the provenance of a split tool output', async () => {
+		// One tool result recognised by its own opening, one continuation whose
+		// part 1 is a tool result (the fragment alone shows no marker).
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.84, 22978),
+			{
+				score: 0.80,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-3', original_chunk_id: 'split-original',
+					chunk_index: 3, total_chunks: 5, chunk_type: 'message_exchange', role: 'user',
+					content: 'The rest of the tool output goes on here with its lines, and nothing in this fragment alone says that a tool printed it.',
+					host_os: 'h1',
+				},
+			},
+			prosePoint(OTHER_TASK, 0.70, AGENT_PROSE),
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: '[tool_result] Result: {"ok":true}' } },
+		]);
+		const parsed = getJsonPayload(await call({ ...ISSUE_CALL }));
+		// One drop on each path.
+		expect(parsed.current_machine.recall_budget).toMatchObject({
+			candidates_fetched: 3, excluded_by_machine_output: 1, excluded_by_provenance: 1,
+		});
+		const human = parsed.current_machine.human_passage_advisory;
+		// The message counts every drop, on both paths…
+		expect(human.candidates_read).toBe(3);
+		expect(human.excluded_as_machine_output).toBe(2);
+		expect(human.message).toContain('3 candidate(s) read; 2 excluded as machine output.');
+		// …and the leads are those same drops.
+		expect(human.dropped_leads.map((lead: any) => lead.task_id).sort()).toEqual([LEAD_TASK, 'task-split'].sort());
+	});
+
+	test('past three drops the message counts them all and the list keeps the strongest three', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			toolPoint(0.84, 22978),
+			toolPoint(0.83, 21790),
+			toolPoint(0.82, 21141),
+			toolPoint(0.81, 20000),
+			prosePoint(OTHER_TASK, 0.70, AGENT_PROSE),
+		]);
+		const parsed = getJsonPayload(await call({ ...ISSUE_CALL }));
+		const human = parsed.current_machine.human_passage_advisory;
+		expect(human.message).toContain('5 candidate(s) read; 4 excluded as machine output.');
+		expect(human.dropped_leads.map((lead: any) => lead.message_index)).toEqual([22978, 21790, 21141]);
+		expect(parsed.current_machine.recall_budget).toMatchObject({
+			candidates_fetched: 5, excluded_by_machine_output: 4, excluded_by_provenance: 0,
+		});
+	});
+
+	test('the sentence does not depend on the authorship bins: SEMANTIC_AUTHORSHIP_BINS=0 keeps it', async () => {
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+		try {
+			mockQdrantClient.query.mockResolvedValue([
+				toolPoint(0.84, 22978),
+				prosePoint(OTHER_TASK, 0.7478, AGENT_PROSE),
+			]);
+			const parsed = getJsonPayload(await call({ ...ISSUE_CALL }));
+			// The #5822 advisory is gone with its switch…
+			expect(parsed.current_machine.human_passage_advisory).toBeUndefined();
+			// …the lead is still named: the exclusion dropped it, not a bin.
+			expect(parsed.current_machine.dropped_lead_advisory.task_id).toBe(LEAD_TASK);
+		} finally {
+			delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+		}
+	});
+
+	test('rollback: SEMANTIC_DROPPED_LEAD_ADVISORY=0 restores the page of before #6076', async () => {
+		process.env.SEMANTIC_DROPPED_LEAD_ADVISORY = '0';
+		try {
+			mockQdrantClient.query.mockResolvedValue([
+				toolPoint(0.84, 22978),
+				prosePoint(OTHER_TASK, 0.7478, AGENT_PROSE),
+			]);
+			const parsed = getJsonPayload(await call({ ...ISSUE_CALL }));
+			expect(isDroppedLeadAdvisoryEnabled()).toBe(false);
+			expect(Object.keys(parsed.current_machine)).not.toContain('dropped_lead_advisory');
+			// The #5822 advisory is what it was: its lead and its generic hint, without the sentence.
+			const human = parsed.current_machine.human_passage_advisory;
+			expect(human.dropped_leads).toHaveLength(1);
+			expect(human.message).toContain('exclude_tool_results=false');
+			expect(human.message).not.toContain(SENTENCE_HEAD);
+		} finally {
+			delete process.env.SEMANTIC_DROPPED_LEAD_ADVISORY;
+		}
 	});
 });
