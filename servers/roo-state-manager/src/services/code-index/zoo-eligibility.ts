@@ -14,12 +14,16 @@ import { extname } from 'path';
  * held `.ps1`, `.sh`, `.yml`/`.yaml`, `.mjs`/`.cjs`, `.sql` and `.svelte`, which Zoo never
  * indexes, so roo-extensions read 0.593 « PARTIAL » on ai-01 (25/10) while its git-tracked
  * code counted with Zoo's own rules reads 0.891 (#4352 c.6395339763).
+ *
+ * The last line is ours: Zoo never read `.ipynb` nor `.lean`, the ws-writer does since
+ * roo-extensions#6085.
  */
 export const ZOO_ELIGIBLE_EXTENSIONS: ReadonlySet<string> = new Set([
 	'tla', 'js', 'jsx', 'ts', 'vue', 'tsx', 'py', 'rs', 'go', 'c', 'h', 'cpp', 'hpp', 'cs',
 	'rb', 'java', 'php', 'swift', 'sol', 'kt', 'kts', 'ex', 'exs', 'el', 'html', 'htm', 'md',
 	'markdown', 'txt', 'json', 'css', 'rdl', 'ml', 'mli', 'lua', 'scala', 'toml', 'zig', 'elm',
-	'ejs', 'erb', 'vb', 'dart'
+	'ejs', 'erb', 'vb', 'dart',
+	'ipynb', 'lean'
 ].map(e => `.${e}`));
 
 /**
@@ -71,7 +75,8 @@ export function classifyZooPath(relPath: string): 'eligible' | string | null {
 	}
 	const ext = extname(relPath).toLowerCase();
 	const readable = ZOO_ELIGIBLE_EXTENSIONS.has(ext) || BLIND_SPOT_TEXT_EXTENSIONS.has(ext);
-	if (hidden) return readable ? HIDDEN_DIR_KIND : null;
+	// a notebook is only read by its cells, which the supplement does not do
+	if (hidden) return readable && ext !== '.ipynb' ? HIDDEN_DIR_KIND : null;
 	if (ZOO_ELIGIBLE_EXTENSIONS.has(ext)) return 'eligible';
 	return BLIND_SPOT_TEXT_EXTENSIONS.has(ext) ? ext : null;
 }

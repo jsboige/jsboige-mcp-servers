@@ -16,6 +16,7 @@ import { listWsWriterPopulationPaths } from '../../services/code-index/git-visib
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { ZOO_ELIGIBLE_EXTENSIONS, classifyZooPath, isZooSkippedDir } from '../../services/code-index/zoo-eligibility.js';
+import { notebookCells } from '../../services/code-index/cover-chunker.js';
 import {
 	getCodebaseEmbeddingQueryClient,
 	getCodebaseEmbeddingModel,
@@ -431,6 +432,7 @@ const COVERAGE_CACHE_TTL_MS = parseInt(process.env.CODEBASE_COVERAGE_CACHE_TTL_M
  * shared with the blind-spot report (`not_indexed_by_design`).
  */
 const COVERAGE_ELIGIBLE_EXTENSIONS = ZOO_ELIGIBLE_EXTENSIONS;
+const NOTEBOOK_RE = /\.ipynb$/i;
 /**
  * #2609 V2(c)(b) follow-up (ai-01, 2026-09-30): the denominator must mirror what the
  * Roo/Zoo indexer can actually parse. Its DIRS_TO_IGNORE (roo-code/src/services/glob/
@@ -1058,7 +1060,9 @@ async function tryTextFallback(
 			matched_tokens: matchedTokens,
 			snippet: extractSnippet(point.payload?.codeChunk || '', query),
 			...(point.payload?.startLine && point.payload?.endLine
-				? { start_line: point.payload.startLine, end_line: point.payload.endLine }
+				? NOTEBOOK_RE.test(String(point.payload.filePath))
+					? { cells: notebookCells(point.payload.startLine, point.payload.endLine) }
+					: { start_line: point.payload.startLine, end_line: point.payload.endLine }
 				: {})
 		}));
 
@@ -1461,7 +1465,7 @@ export function buildWorkspaceRedirect(requested: string, collection: string, an
  */
 export const codebaseSearchTool: Tool = {
 	name: 'codebase_search',
-	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search). Une requête qui NOMME un fichier (`counter-evidence.ps1`, `scripts/scheduling/x.ps1`, `.env`) épingle ce fichier en tête de page : le hit porte `filename_match: true` et le score `1` n\'est pas un cosinus ; la réponse expose `filename_anchor: {names, files, fetched, pinned, pin_applied}`. Un nom partagé par plus de 3 fichiers n\'épingle rien. Un nom de fichier sans extension (`merge_ready`) ou un identifiant rare (`strip_quote_tail`, tenu par 1 à 5 fichiers suivis par git) épingle un extrait, sa déclaration d\'abord : le hit porte `name_match`, et `name_anchor` dit ce que chaque nom a donné, y compris quand aucun fichier ne le porte.',
+	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search). Une requête qui NOMME un fichier (`counter-evidence.ps1`, `scripts/scheduling/x.ps1`, `.env`) épingle ce fichier en tête de page : le hit porte `filename_match: true` et le score `1` n\'est pas un cosinus ; la réponse expose `filename_anchor: {names, files, fetched, pinned, pin_applied}`. Un nom partagé par plus de 3 fichiers n\'épingle rien. Un nom de fichier sans extension (`merge_ready`) ou un identifiant rare (`strip_quote_tail`, tenu par 1 à 5 fichiers suivis par git) épingle un extrait, sa déclaration d\'abord : le hit porte `name_match`, et `name_anchor` dit ce que chaque nom a donné, y compris quand aucun fichier ne le porte. Un hit sur un notebook (`.ipynb`) porte `cells` (`12` ou `12-14`, à partir de 0, comme `read_cells`) à la place des lignes ; ses sorties ne sont pas indexées.',
 	inputSchema: {
 		type: 'object',
 		properties: {
@@ -3680,7 +3684,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// startLine/endLine point at the single-line JSON container, not at the embedded
 			// code shown in the snippet ("1-1" navigates to nothing). Omit the line fields
 			// rather than render numbers that lead nowhere; the snippet keeps the real line.
-			const lineFields = isFixtureFile ? {} : expanded ? {
+			// roo-extensions#6085: a notebook hit says its cells, the handle `read_cells` takes;
+			// its stored line numbers carry them and lead nowhere in the JSON.
+			const lineFields = isFixtureFile ? {} : NOTEBOOK_RE.test(fp) && point.payload.startLine && point.payload.endLine ? {
+				cells: notebookCells(point.payload.startLine, point.payload.endLine),
+			} : expanded ? {
 				start_line: expanded.startLine,
 				end_line: expanded.endLine,
 				lines: `${expanded.startLine}-${expanded.endLine}`,

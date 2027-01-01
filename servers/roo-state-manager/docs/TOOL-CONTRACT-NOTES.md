@@ -824,6 +824,9 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).
+- A notebook hit (`.ipynb`) carries `cells` instead of line fields: `12`, or `12-14`,
+  0-based, the index `read_cells` of the jupyter MCP takes. Only the sources of the cells
+  are indexed, never their outputs (#6085).
 - Anchor and line fields of a RETURNED hit (#2609, #5875 pt 3): a source hit is rendered
   as its enclosing block read from the CURRENT file — `start_line`/`end_line`/`lines`
   are the block range, `match_lines` is where the matched chunk sits NOW. When the

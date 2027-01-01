@@ -61,7 +61,8 @@
  * since #4819 (5b), Zoo's code population: every extension Zoo's scanner
  * indexed — tree-sitter grammars for the languages with a case in its language
  * switch, whole lines for .vb/.scala/.swift — cut by zoo-code-parser.ts so that
- * every non-blank line is in one block (roo-extensions#6082).
+ * every non-blank line is in one block (roo-extensions#6082), and since #6085 the
+ * cells of Jupyter notebooks, without their outputs (notebook-cells.ts).
  * `WS_WRITER_CODE_INDEXING=0` returns the population to markdown-only; the switch
  * is active by default (fleet rule).
  * Files Zoo never indexed (hidden-dir markdown, .txt…) are still skipped, not
@@ -100,7 +101,8 @@ import {
 	parseZooCodeContent,
 	routeZooFileExtension,
 } from './zoo-code-parser.js';
-import { CODE_CHUNKER } from './cover-chunker.js';
+import { CODE_CHUNKER, NOTEBOOK_CHUNKER } from './cover-chunker.js';
+import { parseNotebookContent } from './notebook-cells.js';
 import type { QdrantLike } from './supplement-index.js';
 import { HostCannotWriteError } from './host-cannot-write-error.js';
 
@@ -113,6 +115,12 @@ export const WS_WRITER_MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set(['.md'
 
 /** Zoo's own scanner cap; the writer keeps it so the corpus stays comparable. */
 export const MAX_WS_WRITER_FILE_BYTES = 1024 * 1024;
+
+/**
+ * A notebook weighs by its outputs, which are not indexed: 117 of the 3,333 of CoursIA
+ * are over Zoo's cap, the largest 33 MB (01/01).
+ */
+export const MAX_WS_WRITER_NOTEBOOK_BYTES = 64 * 1024 * 1024;
 
 /**
  * The ws-writer sentinel's fixed point id. Since #4863 the definition lives in
@@ -307,9 +315,10 @@ export function toNativeRel(relativePath: string): string {
 	return relativePath.replace(/\//g, '\\');
 }
 
-/** What the cache point of a file says cut it: the code chunker, or null for markdown. */
+/** What the cache point of a file says cut it, or null for markdown. */
 function chunkerOf(relPath: string): string | null {
-	return routeZooFileExtension(extname(relPath).toLowerCase()) === 'markdown' ? null : CODE_CHUNKER;
+	const route = routeZooFileExtension(extname(relPath).toLowerCase());
+	return route === 'markdown' ? null : route === 'notebook' ? NOTEBOOK_CHUNKER : CODE_CHUNKER;
 }
 
 /** sha256 of the raw file content — Zoo's own `fileHash` convention. */
@@ -602,7 +611,7 @@ export interface WsIndexWriterReport {
 	 */
 	cache_check_indexed: boolean | null;
 	files_to_index: number;
-	/** roo-extensions#6082 — of those, the files only cut again: same content, another chunker. */
+	/** Of those, the files nobody waits for: cut by another chunker (roo-extensions#6082), or a notebook never indexed (#6085). */
 	files_to_recut: number;
 	/** Files still to be cut again after this run. Not `truncated`: every changed file is served. */
 	files_recut_left: number;
@@ -1117,6 +1126,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		throw new Error(`not a git workspace (or git unavailable): ${deps.workspaceRoot}`);
 	}
 	const candidates: string[] = [];
+	/** Size and date of each notebook: unchanged, it is not read again (a pass over CoursIA would read 1 GB). */
+	const notebookStamps = new Map<string, string>();
 	let droppedOversize = 0;
 	const filesFailed: { path: string; error: string }[] = [];
 	for (const relPath of listed) {
@@ -1129,7 +1140,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		try {
 			const st = statSync(abs);
 			if (!st.isFile()) continue;
-			if (st.size > MAX_WS_WRITER_FILE_BYTES) { droppedOversize++; continue; }
+			if (st.size > (route === 'notebook' ? MAX_WS_WRITER_NOTEBOOK_BYTES : MAX_WS_WRITER_FILE_BYTES)) { droppedOversize++; continue; }
+			if (route === 'notebook') notebookStamps.set(relPath, `${st.size}-${st.mtimeMs}`);
 		} catch (error) {
 			filesFailed.push({ path: relPath, error: error instanceof Error ? error.message : String(error) });
 			continue;
@@ -1137,13 +1149,13 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		candidates.push(relPath);
 	}
 	candidates.sort();
-	if (droppedOversize > 0) warnings.push(`${droppedOversize} file(s) over ${MAX_WS_WRITER_FILE_BYTES} bytes skipped (Zoo's scanner cap)`);
+	if (droppedOversize > 0) warnings.push(`${droppedOversize} file(s) over ${MAX_WS_WRITER_FILE_BYTES} bytes skipped (a notebook: ${MAX_WS_WRITER_NOTEBOOK_BYTES})`);
 
 	// 5. Cache lookup — batched retrieve by deterministic cache ids. The record
 	// carries what the point WAS worth: `contentPoints` is how many blocks the
 	// run that wrote it landed (absent on entries from before #4938 → null,
 	// verified by count like any other).
-	const cacheHits = new Map<string, { fileHash: string; contentPoints: number | null; chunker: string | null }>();
+	const cacheHits = new Map<string, { fileHash: string; contentPoints: number | null; chunker: string | null; stamp: string | null }>();
 	if (!needsCreate && typeof deps.client.retrieve === 'function') {
 		for (let i = 0; i < candidates.length; i += 500) {
 			const batch = candidates.slice(i, i + 500);
@@ -1158,6 +1170,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 						fileHash: String(pt.payload.fileHash ?? ''),
 						contentPoints: typeof pt.payload.contentPoints === 'number' ? pt.payload.contentPoints : null,
 						chunker: typeof pt.payload.chunker === 'string' ? pt.payload.chunker : null,
+						stamp: typeof pt.payload.fileStamp === 'string' ? pt.payload.fileStamp : null,
 					});
 				}
 			}
@@ -1175,13 +1188,33 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	const read: {
 		relPath: string;
 		relNative: string;
-		content: string;
+		/** null for a notebook: read again when it is cut, all of them would be 1 GB in memory. */
+		content: string | null;
 		fileHash: string;
 		hit: { fileHash: string; contentPoints: number | null } | null;
-		/** Same content, cut by another chunker. */
+		/** Nobody waits for it: same content cut by another chunker, or a notebook never indexed. */
 		recut: boolean;
 	}[] = [];
+	let turnStartedAt = Date.now();
 	for (const relPath of candidates) {
+		if (Date.now() - turnStartedAt > PARSE_TURN_MS) {
+			await yieldToEventLoop();
+			turnStartedAt = Date.now();
+		}
+		const entry = cacheHits.get(relPath);
+		const sameCut = entry?.chunker === chunkerOf(relPath);
+		const stamp = notebookStamps.get(relPath);
+		if (stamp !== undefined && (entry === undefined || entry.stamp === stamp)) {
+			read.push({
+				relPath,
+				relNative: toNativeRel(relPath),
+				content: null,
+				fileHash: entry?.fileHash ?? '',
+				hit: entry && sameCut ? entry : null,
+				recut: !sameCut,
+			});
+			continue;
+		}
 		let content: string;
 		try {
 			content = readFileSync(join(deps.workspaceRoot, relPath), 'utf8');
@@ -1190,13 +1223,11 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			continue;
 		}
 		const fileHash = fileHashOf(content);
-		const entry = cacheHits.get(relPath);
 		const sameContent = entry?.fileHash === fileHash;
-		const sameCut = entry?.chunker === chunkerOf(relPath);
 		read.push({
 			relPath,
 			relNative: toNativeRel(relPath),
-			content,
+			content: stamp === undefined ? content : null,
 			fileHash,
 			hit: entry && sameContent && sameCut ? entry : null,
 			recut: sameContent && !sameCut,
@@ -1245,7 +1276,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// hit does (it is replanned). The files only cut again come last: cutting a
 	// large workspace again takes several passes, and a file somebody just changed
 	// must not wait for them (roo-extensions#6082).
-	const toIndex: { relPath: string; relNative: string; content: string; fileHash: string; recut: boolean }[] = [];
+	const toIndex: { relPath: string; relNative: string; content: string | null; fileHash: string; recut: boolean }[] = [];
 	let skippedUnchanged = 0;
 	const recutTotal = read.filter((f) => f.recut).length;
 	let recuts = 0;
@@ -1402,7 +1433,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let chunkBudget = maxChunks;
 	let recutBudget = maxRecutChunks;
 	let recutsSeen = 0;
-	let turnStartedAt = Date.now();
+	turnStartedAt = Date.now();
 	for (const item of toIndex) {
 		if (Date.now() - turnStartedAt > PARSE_TURN_MS) {
 			await yieldToEventLoop();
@@ -1416,12 +1447,18 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		// exact corpus-destruction path #4819's corpus validation caught.
 		let blocks: ZooCodeBlock[];
 		try {
-			blocks = route === 'markdown'
-				? parseZooMarkdownContent(absWriterPath, item.content, item.fileHash)
-				// fileHash deliberately NOT passed: the parser hashes the
-				// CRLF-normalized content, matching the stored corpus's fileHash
-				// on every seat (#4819 corpus validation, 17/11).
-				: await parseZooCodeContent(absWriterPath, extname(item.relPath).toLowerCase(), item.content);
+			if (item.content === null) {
+				const notebook = readFileSync(join(deps.workspaceRoot, item.relPath), 'utf8');
+				item.fileHash = fileHashOf(notebook);
+				blocks = await parseNotebookContent(absWriterPath, notebook, item.fileHash);
+			} else {
+				blocks = route === 'markdown'
+					? parseZooMarkdownContent(absWriterPath, item.content, item.fileHash)
+					// fileHash deliberately NOT passed: the parser hashes the
+					// CRLF-normalized content, matching the stored corpus's fileHash
+					// on every seat (#4819 corpus validation, 17/11).
+					: await parseZooCodeContent(absWriterPath, extname(item.relPath).toLowerCase(), item.content);
+			}
 		} catch (error) {
 			warnings.push(`${item.relPath}: parse failed (${error instanceof Error ? error.message : String(error)}) — file skipped, stored points preserved`);
 			// Seen, not left: a file that never parses must not keep the passes going.
@@ -1541,6 +1578,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 							// count, and verify everyone else against the collection.
 							contentPoints: entry.blocks.length,
 							...(chunkerOf(relPath) === null ? {} : { chunker: chunkerOf(relPath) }),
+							...(notebookStamps.has(relPath) ? { fileStamp: notebookStamps.get(relPath) } : {}),
 							writer: deps.writer,
 							since: now(),
 						},

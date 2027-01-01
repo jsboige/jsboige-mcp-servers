@@ -25,6 +25,12 @@ describe('classifyZooPath (#4352)', () => {
 		expect(classifyZooPath('zoo-code/.roo/rules/x.md')).toBe(HIDDEN_DIR_KIND);
 	});
 
+	test('a notebook is eligible, and under a hidden directory it is nothing: the supplement reads whole files (#6085)', () => {
+		expect(classifyZooPath('ML/Probas/Infer-3.ipynb')).toBe('eligible');
+		expect(classifyZooPath('SymbolicAI/Lean/Proof.lean')).toBe('eligible');
+		expect(classifyZooPath('.claude/scratch/a.ipynb')).toBeNull();
+	});
+
 	test('binaries, .git, and dirs Zoo skips by name are neither eligible nor blind spots', () => {
 		expect(classifyZooPath('docs/img/diagram.png')).toBeNull();
 		expect(classifyZooPath('.claude/assets/logo.png')).toBeNull();
