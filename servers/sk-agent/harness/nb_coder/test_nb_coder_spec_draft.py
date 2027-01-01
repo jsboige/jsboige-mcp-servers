@@ -444,20 +444,23 @@ def commit_index_entry(repo, mode, path, text=None, oid=None, allow_unwritable=F
         repo[4]('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'index entry')
 
 
-@pytest.mark.parametrize('kind', ['directory', 'symlink', 'binary'])
+@pytest.mark.parametrize('kind', ['directory', 'symlink', 'gitlink', 'binary'])
 def test_registry_non_fiche_entry_is_ignored(repo, capsys, tmp_path, kind):
     """Only a non-symlink blob named *.yaml/*.yml directly in the registry directory is a fiche, as in enumerate.
 
-    The two entries named like a fiche would name the source if they were fiches. A directory would fail the
+    The entries named like a fiche would name the source if they were fiches. A directory would fail the
     batch (a `tree` frame) and block a valid grain; a symlink would be read as a fiche although no door treats
-    a link as a registry entry. The file that is not YAML at all is not UTF-8: read as a fiche, it would be
-    an unreadable fiche.
+    a link as a registry entry; a gitlink (a submodule named like a fiche) is listed by the recursive listing
+    as a `commit`, never as a blob (ms#2132, recipe M25: the `blob` test was not told apart before this case).
+    The file that is not YAML at all is not UTF-8: read as a fiche, it would be an unreadable fiche.
     """
     text = '- python: ' + ENTRY['source'] + '\n'
     if kind == 'directory':
         commit_file(repo, spec.REGISTRY + 'folder.yaml/marker', text)
     elif kind == 'symlink':
         commit_index_entry(repo, '120000', spec.REGISTRY + 'link.yaml', text)
+    elif kind == 'gitlink':
+        commit_index_entry(repo, '160000', spec.REGISTRY + 'sub.yaml', oid=repo[4]('rev-parse', 'HEAD'))
     else:
         commit_bytes(repo, spec.REGISTRY + 'logo.png', b'\xff\xfe\x00')
     out = tmp_path / 'out'
