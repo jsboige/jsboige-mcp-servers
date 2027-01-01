@@ -64,6 +64,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync, unlinkS
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { isProcessAlive } from '../pid-liveness.js';
+import { HostCannotWriteError } from './host-cannot-write-error.js';
 import { withWsRefreshMutex } from './ws-refresh-mutex.js';
 // Node links a JSON module only with its import attribute: without it the
 // compiled loop dies at load (tests/unit/ws-refresh-loop-compiled.test.ts).
@@ -418,10 +419,16 @@ export interface WsRefreshSignal {
 
 export interface WsRefreshCheckResult {
 	ran: boolean;
-	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'truncated' | 'run-failed';
+	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'truncated' | 'run-failed' | 'host-cannot-write';
 	head: string | null;
 	state: WsRefreshState;
 }
+
+/**
+ * How long a host that gave the loop up stays away from it. The others ask for
+ * the lease every 15-30 s; alone on the machine, it tries again after this.
+ */
+export const WS_REFRESH_HOST_HOLD_OFF_MS = 30 * 60_000;
 
 function refreshLogLabel(kind: RefreshCheckKind | undefined): string {
 	return kind === 'supplement' ? 'SupRefresh' : 'WsRefresh';
@@ -617,14 +624,20 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		state.run_started_at = null;
 		const finished = now();
 		const message = error instanceof Error ? error.message : String(error);
+		const hostCannotWrite = error instanceof HostCannotWriteError;
 		state.consecutive_failures += 1;
-		state.retry_not_before_ms = finished.ms + wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds) * 1000;
+		// The next host must not wait for a refusal that was not about it.
+		const backoffS = hostCannotWrite ? 0 : wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds);
+		state.retry_not_before_ms = hostCannotWrite ? 0 : finished.ms + backoffS * 1000;
 		state.last_error = message;
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
-		log(`[${label}] run refused/failed on ${head.slice(0, 10)}: ${message} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		log(
+			`[${label}] run refused/failed on ${head.slice(0, 10)}: ${message} — ` +
+			(hostCannotWrite ? 'left to another host of this machine' : `retry in ${backoffS} s`)
+		);
 		await settleDegradedEscalation(deps, statePath, state, now, log);
-		return { ran: true, reason: 'run-failed', head, state };
+		return { ran: true, reason: hostCannotWrite ? 'host-cannot-write' : 'run-failed', head, state };
 	}
 }
 
@@ -687,7 +700,10 @@ export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
  * shared endpoint. The next poll is armed only after the previous check — run
  * included — has settled.
  */
-export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: () => void): { stop: () => void } {
+export function startWsRefreshLoop(
+	config: WsRefreshLoopConfig,
+	onLeaseLost?: (holdOffMs?: number) => void,
+): { stop: () => void } {
 	if (activeLoop !== null || (retryingLoop !== null && !startingRetryLoop)) {
 		throw new Error('a ws refresh loop is already active in this host — one loop per host (#4736 P4)');
 	}
@@ -781,6 +797,7 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 			return;
 		}
 		leaseLostMidRun = false;
+		let hostCannotWrite = false;
 		try {
 			passInFlight = true;
 			armRenewal();
@@ -794,7 +811,8 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 					}
 				}
 				try {
-					await checkWsRefreshOnce(deps);
+					const result = await checkWsRefreshOnce(deps);
+					if (result.reason === 'host-cannot-write') hostCannotWrite = true;
 				} catch (error) {
 					// checkWsRefreshOnce already catches its own writer errors; this
 					// belt is for the seams themselves (state file unwritable…), and
@@ -814,6 +832,16 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 				releaseWsRefreshLeaseIfOurs(leaseOptions);
 				if (activeLoop === loop) activeLoop = null;
 			}
+		}
+		// Keeping the loop would freeze every index of the machine for as long as
+		// this session stays open, with able hosts waiting for the lease.
+		if (!stopped && !leaseLostMidRun && hostCannotWrite) {
+			config.log?.('[WsRefresh] this host is configured for another embedding space — the loop is left to another host');
+			stopped = true;
+			releaseWsRefreshLeaseIfOurs(leaseOptions);
+			if (activeLoop === loop) activeLoop = null;
+			onLeaseLost?.(WS_REFRESH_HOST_HOLD_OFF_MS);
+			return;
 		}
 		// The lease was stolen WHILE the pass ran: the pass result stands (the
 		// writer's own guards bounded it), but this loop disarms instead of
@@ -848,10 +876,10 @@ export function startWsRefreshLoopWithRetry(config: WsRefreshLoopConfig): { stop
 	const cancelRetry = config.retryCancel ?? ((handle: any) => clearTimeout(handle));
 	let running: { stop: () => void } | null = null;
 	const leaseOptions = { leasePath: config.leasePath, log: config.log };
-	const retry = () => {
+	const retry = (holdOffMs = 0) => {
 		if (stopped) return;
 		// Bounded 15–30 s per round; no unbounded retry rate or synchronized herd.
-		timer = scheduleRetry(() => { timer = null; void attempt(); }, 15_000 + Math.floor(Math.random() * 15_001));
+		timer = scheduleRetry(() => { timer = null; void attempt(); }, holdOffMs + 15_000 + Math.floor(Math.random() * 15_001));
 	};
 	const attempt = async () => {
 		if (stopped) return;
@@ -872,7 +900,7 @@ export function startWsRefreshLoopWithRetry(config: WsRefreshLoopConfig): { stop
 		}
 		try {
 			startingRetryLoop = true;
-			running = startWsRefreshLoop(config, () => { running = null; retry(); });
+			running = startWsRefreshLoop(config, (holdOffMs) => { running = null; retry(holdOffMs); });
 		} catch (error) {
 			releaseWsRefreshLeaseIfOurs(leaseOptions);
 			config.log?.(`[WsRefresh] start failed: ${error instanceof Error ? error.message : String(error)}`);

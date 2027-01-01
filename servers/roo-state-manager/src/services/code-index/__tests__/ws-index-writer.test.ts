@@ -61,6 +61,7 @@ import {
 } from '../zoo-parity.js';
 import { getWorkspaceCollectionName, type WorkspaceCollectionProbe } from '../collection-naming.js';
 import type { QdrantLike } from '../supplement-index.js';
+import { HostCannotWriteError } from '../host-cannot-write-error.js';
 
 const PREFIX = 'd:\\test\\ws';
 const COLLECTION = 'ws-aaaaaaaaaaaaaaaa';
@@ -730,6 +731,9 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 		const switched = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, embeddingModelId: 'another-model' });
 		await expect(runWsIndexWriter({ ...switched, dryRun: false })).rejects.toThrow(/refuses/);
 		await expect(runWsIndexWriter({ ...switched, dryRun: false, takeover: true })).rejects.toThrow(/refuses/);
+		// said as such: the refresh loop then leaves its seat to another host (roo-extensions#6086)
+		const elsewhere = { ...deps, embeddingEndpoint: 'other.internal', dryRun: false };
+		await expect(runWsIndexWriter(elsewhere)).rejects.toBeInstanceOf(HostCannotWriteError);
 	});
 
 	test('wrong-dimension vectors are refused per batch (no foreign space in a served collection)', async () => {
