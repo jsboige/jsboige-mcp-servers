@@ -23,6 +23,14 @@
  * were refused together) is healed when the transcript runs past it. The floor
  * stays on the whole-seat scan, where it saves reading thousands of files.
  *
+ * rx#6061 — the same measure pass reads each session's announced count
+ * (`conversations.msg_count`) against the rows the store holds (`max(seq)+1`,
+ * an index lookup — never a `count(*)`): a skeleton read through a window wrote
+ * its own count there (2 162 announced for 46 099 rows, ai-01, 01/01). The
+ * under-announced headers are listed in both modes and raised only with
+ * --apply, whatever the frozen state of the session; a session whose end was
+ * healed gets its header raised with it.
+ *
  * DRY-RUN BY DEFAULT: it plans and prints counts, it writes nothing.
  *
  * --fill-gaps (#5303) is a second mode, for ONE session: the store holds the
@@ -619,6 +627,19 @@ if (totals.notHealed > 0) {
 }
 console.log(`  rows planned:       ${totals.rowsPlanned}`);
 if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
+// rx#6061 — the headers announcing fewer messages than the store holds (the
+// count of a skeleton read through a window, #4352 g9): measured in both
+// modes, raised only LIVE, whatever the frozen state of the session.
+const headersUnderAnnounced = totals.headersUnderAnnounced ?? [];
+if (headersUnderAnnounced.length > 0) {
+  console.log(`  headers under-announced: ${headersUnderAnnounced.length} (msg_count below the rows the store holds)`);
+  if (APPLY) console.log(`  headers raised:     ${totals.headersRaised ?? 0}`);
+  console.log('');
+  console.log('  per header (task id, announced → stored):');
+  for (const header of headersUnderAnnounced) {
+    console.log(`    ${header.taskId}  ${header.announced ?? 'null'} → ${header.stored}`);
+  }
+}
 if (reports.length) {
   console.log('');
   console.log('  per session (task id, status, rows before → after, displaced rows):');

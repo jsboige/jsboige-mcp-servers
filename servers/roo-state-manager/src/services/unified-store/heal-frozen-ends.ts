@@ -231,6 +231,15 @@ export interface HealTotals {
    * stops, is still an overrun, and must not read as a finished run.
    */
   stoppedByDeadline: boolean;
+  /**
+   * rx#6061 — sessions whose header announces fewer messages than the store
+   * holds (the count of a skeleton read through a window was written as
+   * `msg_count`, #4352 g9): `announced` → `stored` for each, in BOTH modes.
+   * Raised only with `apply`, whatever the frozen state of the session.
+   */
+  headersUnderAnnounced: Array<{ taskId: string; announced: number | null; stored: number }>;
+  /** rx#6061 — of those, the headers `apply` raised (the store answered each). */
+  headersRaised: number;
 }
 
 /**
@@ -751,6 +760,9 @@ export async function healFrozenSession(
       return report;
     }
     report.status = incomplete || !stream.complete ? 'partial' : 'healed';
+    // rx#6061 — the rows landed; the header must announce them. Unconditional:
+    // the range read before the write predates the rows just added.
+    await writer.raiseHeaderMessageCount(taskId);
     return report;
   } catch (err) {
     report.error = err instanceof Error ? err.message : String(err);
@@ -777,6 +789,8 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     notReached: 0,
     notHealed: 0,
     stoppedByDeadline: false,
+    headersUnderAnnounced: [],
+    headersRaised: 0,
   };
 
   // #5320 — the outer bound, read when a slice is entered — a top-level one or
@@ -882,6 +896,20 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     for (const range of ranges) {
       totals.scanned++;
       answered.add(range.task_id);
+      // rx#6061 — the header announces fewer messages than the store holds: a
+      // skeleton read through a window wrote its own count (#4352 g9). Whatever
+      // the frozen state: the range is in hand, so the measure costs nothing;
+      // the raise is a write, it waits for `apply`.
+      const storedCount = range.rows > 0 ? range.max_seq + 1 : 0;
+      // A header without a count announces nothing; it is under-announced when
+      // the store holds rows it could announce.
+      const underAnnounced = range.header_msg_count === null
+        ? range.rows > 0
+        : storedCount > range.header_msg_count;
+      if (underAnnounced) {
+        totals.headersUnderAnnounced.push({ taskId: range.task_id, announced: range.header_msg_count, stored: storedCount });
+        if (apply && (await options.writer.raiseHeaderMessageCount(range.task_id)) !== null) totals.headersRaised++;
+      }
       const lag = range.header_last_ts && range.last_msg_ts
         ? (Date.parse(range.header_last_ts) - Date.parse(range.last_msg_ts)) / 3_600_000
         : NaN;

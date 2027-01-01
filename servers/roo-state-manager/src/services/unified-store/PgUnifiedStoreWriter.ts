@@ -729,6 +729,49 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   /**
+   * rx#6061 — raise the header's announced count to what the store holds for
+   * the conversation, when it announces less. A header written through
+   * `upsertConversationOnly` applies the same rule as it is written
+   * (`upsertConversationRow`); this is for the writers that add rows WITHOUT a
+   * header — the heal of a frozen end (#5266), whose sessions would otherwise
+   * keep the count of their last skeleton refresh (2 162 for 46 099 rows).
+   *
+   * Resolves with the count the header announces once raised; null when the
+   * header already announced at least the stored rows, or when the store did
+   * not answer. Never rejects.
+   */
+  async raiseHeaderMessageCount(taskId: string): Promise<number | null> {
+    return this.withRetryGeneric<number | null>(
+      'raiseHeaderMessageCount',
+      async () => {
+        if (!this.pool) await this.init(); // #2816: no path calls init() explicitly — self-init on first use
+        if (!this.pool) throw new Error('Pool not initialized');
+        const client = await this.pool.connect();
+        try {
+          const { rows } = await client.query(
+            `${PgUnifiedStoreWriter.HEADER_TOP_CTE}
+             UPDATE conversations c
+                SET msg_count = top.n,
+                    metadata = CASE WHEN c.metadata ? 'messageCount'
+                                     THEN jsonb_set(c.metadata, '{messageCount}', to_jsonb(top.n)) - 'partialRead'
+                                     ELSE c.metadata END
+               FROM top
+              WHERE c.task_id = $1 AND top.n > c.msg_count
+             RETURNING c.msg_count`,
+            [taskId]
+          );
+          const raised = rows?.[0]?.msg_count;
+          return typeof raised === 'number' ? raised : null;
+        } finally {
+          client.release();
+        }
+      },
+      () => null,
+      () => null,
+    );
+  }
+
+  /**
    * #5266 — the store's message range for these tasks, with the header's
    * last_ts (the frozen-end signature).
    *
@@ -2086,10 +2129,31 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     return PgUnifiedStoreWriter.isDeterministicDataError(err);
   }
 
+  /**
+   * rx#6061 — the header never announces fewer messages than the store holds.
+   *
+   * A skeleton read through a window (#4352 g9: the head and the last 32 MiB of
+   * a long Claude transcript) counts the entries it READ, and that count was
+   * written as `msg_count` on every refresh: 2 162 announced for 46 099 stored
+   * rows (ai-01, 01/01). The store is the only place that holds the session's
+   * size, so the announced count is the greater of the skeleton's and the
+   * stored top (`max(seq) + 1`, one index lookup — never a `count(*)`, which
+   * timed out on 400 conversations). `EXCLUDED` carries the proposed row, so
+   * the DO UPDATE branch needs no second computation. A skeleton count that is
+   * not a floor is left as it is: a short conversation keeps its number.
+   */
+  private static readonly HEADER_TOP_CTE = 'WITH top AS (SELECT COALESCE(MAX(seq), -1) + 1 AS n FROM messages WHERE task_id = $1)';
+
   private async upsertConversationRow(client: pg.PoolClient, row: ConversationRow): Promise<number> {
     const sql = `
+      ${PgUnifiedStoreWriter.HEADER_TOP_CTE}
       INSERT INTO conversations (task_id, machine_id, harness, workspace, parent_task_id, title, first_ts, last_ts, msg_count, metadata)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      SELECT $1, $2, $3, $4, $5, $6, $7, $8,
+             GREATEST($9::int, top.n),
+             CASE WHEN top.n > $9::int
+                  THEN jsonb_set($10::jsonb, '{messageCount}', to_jsonb(top.n)) - 'partialRead'
+                  ELSE $10::jsonb END
+        FROM top
       ON CONFLICT (task_id) DO UPDATE SET
         machine_id = EXCLUDED.machine_id,
         harness = EXCLUDED.harness,

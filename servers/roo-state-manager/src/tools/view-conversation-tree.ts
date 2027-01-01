@@ -11,7 +11,7 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import { GenericError, GenericErrorCode } from '@vibesync/core/types/errors';
 import { RooStorageDetector } from '../utils/roo-storage-detector.js';
-import { loadPgConversationBody } from '../services/unified-store/conversation-list-store.js';
+import { announceStoredMessageCount, loadPgConversationBody } from '../services/unified-store/conversation-list-store.js';
 import { sanitizeInt } from '@vibesync/core/utils/int-validator';
 
 /**
@@ -151,18 +151,37 @@ function injectMessageRangeMetadata(
  * #5998 — messages et actions comptes sur la sequence servie ; leur somme est
  * `messageRange.total`. Sans sequence (en-tete seul), le compte de messages reste
  * celui de la metadonnee : rien d'autre ne le porte.
+ *
+ * rx#6061 — une lecture partielle (`partialRead` : tete + queue d'un long
+ * fichier, #4352 g9) sert une fenetre, pas la session : son compte servi n'est
+ * pas la taille de la conversation. Le compte de la metadonnee est alors le
+ * meilleur annonce — le squelette local l'a pris sur le store quand le store
+ * en tient plus que la fenetre.
  */
 function withServedCounts(task: StoredConversation): StoredConversation {
     const sequence = task.sequence ?? [];
     const served = sequence.filter(item => 'role' in item).length;
+    const partial = task.metadata.partialRead === true;
     return {
         ...task,
         metadata: {
             ...task.metadata,
-            messageCount: sequence.length > 0 ? served : task.metadata.messageCount,
+            messageCount: sequence.length > 0 && !partial ? served : task.metadata.messageCount,
             actionCount: sequence.length - served,
         },
     };
+}
+
+/**
+ * rx#6061 — the note of a windowed sequence: what it holds, and where its
+ * count comes from. The store's count when it replaced the floor
+ * (`messageCountFromStore`); otherwise the count is the read's own — a floor.
+ */
+function partialSequenceNote(skeleton: StoredConversation): string {
+    if (skeleton.metadata.partialRead !== true) return '';
+    return skeleton.metadata.messageCountFromStore === true
+        ? ' ; séquence partielle : tête et queue d\'un long fichier, le total vient du store unifié'
+        : ' ; séquence partielle : tête et queue d\'un long fichier, au moins ces messages';
 }
 
 // #5998 — ancre par horodatage : la seule identite que la recherche et la vue
@@ -608,7 +627,7 @@ async function handleViewConversationTreeExecutionAsync(
         output += `${indent}  Parent: ${skeleton.parentTaskId || 'None'}\n`;
         // #5998 — deux totaux cohabitaient sans le dire : ici les MESSAGES, dans
         // l'en-tete `messageRange` les ENTREES rendues (messages + actions).
-        output += `${indent}  Messages: ${skeleton.metadata.messageCount} (+${skeleton.metadata.actionCount ?? 0} actions d'outil dans la séquence)\n`;
+        output += `${indent}  Messages: ${skeleton.metadata.messageCount} (+${skeleton.metadata.actionCount ?? 0} actions d'outil dans la séquence${partialSequenceNote(skeleton)})\n`;
         
         // #2609 V4 — squelette essentiel : un message au contenu vide ne porte
         // aucun signal. Rendre un marqueur `[role]:` vide noie le squelette
@@ -842,8 +861,11 @@ async function handleViewConversationTreeExecutionAsync(
                 if (!fullSkeleton.metadata) fullSkeleton.metadata = {} as any;
                 (fullSkeleton.metadata as any).source = 'claude-code';
                 (fullSkeleton.metadata as any).dataSource = 'claude';
-                conversationCache.set(task_id, fullSkeleton);
-                mainTask = fullSkeleton;
+                // rx#6061 — a windowed read (head + tail of a long transcript)
+                // counts the entries it read; the store holds the whole session
+                // and its count stands when it is larger.
+                mainTask = await announceStoredMessageCount(fullSkeleton);
+                conversationCache.set(task_id, mainTask);
                 console.log(`[view] Successfully loaded Claude session ${task_id} (${(fullSkeleton.sequence ?? []).length} sequence items)`);
             } else {
                 throw new GenericError(
@@ -1628,7 +1650,7 @@ function createFormatTaskFunction(detail_level: string, truncate: number, curren
         output += `${indent}  Parent: ${skeleton.parentTaskId || 'None'}\n`;
         // #5998 — deux totaux cohabitaient sans le dire : ici les MESSAGES, dans
         // l'en-tete `messageRange` les ENTREES rendues (messages + actions).
-        output += `${indent}  Messages: ${skeleton.metadata.messageCount} (+${skeleton.metadata.actionCount ?? 0} actions d'outil dans la séquence)\n`;
+        output += `${indent}  Messages: ${skeleton.metadata.messageCount} (+${skeleton.metadata.actionCount ?? 0} actions d'outil dans la séquence${partialSequenceNote(skeleton)})\n`;
         
         // #2609 V4 — squelette essentiel : un message au contenu vide ne porte
         // aucun signal. Rendre un marqueur `[role]:` vide noie le squelette

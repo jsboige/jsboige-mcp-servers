@@ -264,14 +264,16 @@ export class ClaudeStorageDetector {
             // Parser tous les fichiers JSONL
             const allEntries: ClaudeJsonlEntry[] = [];
             let totalSize = 0;
+            let complete = true;
 
             for (const file of jsonlFiles) {
                 const filePath = path.join(projectPath, file);
                 const fileStats = await fs.stat(filePath);
                 totalSize += fileStats.size;
 
-                const entries = await this.parseJsonlFile(filePath, fileStats.size);
-                allEntries.push(...entries);
+                const parsed = await this.parseJsonlFile(filePath, fileStats.size);
+                allEntries.push(...parsed.entries);
+                complete = complete && parsed.complete;
             }
 
             if (allEntries.length === 0) {
@@ -286,7 +288,7 @@ export class ClaudeStorageDetector {
             });
 
             // Extraire les métadonnées
-            const metadata = this.extractMetadata(allEntries, taskId, projectPath, totalSize);
+            const metadata = this.extractMetadata(allEntries, taskId, projectPath, totalSize, complete);
 
             // Détecter le workspace
             const workspace = await this.detectWorkspace(allEntries, projectPath);
@@ -342,8 +344,13 @@ export class ClaudeStorageDetector {
      * session's real last entry. A file larger than the tail window is read as its
      * head plus its last window only: the I/O stays bounded however large the session
      * grows. Entries in between are omitted — the skeleton is metadata, not content.
+     *
+     * rx#6061 — `complete` says whether EVERY entry of the file was read. When it
+     * is false the counts the skeleton derives from `entries` are a floor: the
+     * callers that announce a size (the store header, the view) take the
+     * session's real one from the store, never from this extract.
      */
-    private static async parseJsonlFile(filePath: string, fileSize: number): Promise<ClaudeJsonlEntry[]> {
+    private static async parseJsonlFile(filePath: string, fileSize: number): Promise<{ entries: ClaudeJsonlEntry[]; complete: boolean }> {
         const headCap = this.SKELETON_HEAD_ENTRIES;
         const tailCap = this.MAX_SKELETON_LINES - headCap;
         const head: ClaudeJsonlEntry[] = [];
@@ -366,6 +373,7 @@ export class ClaudeStorageDetector {
         const windowBytes = this.getTailWindowBytes();
         const windowed = fileSize > windowBytes;
         let skippedEntries = 0;
+        let failed = false;
         if (windowed) {
             // The head pass covers [0, tailOffset). The tail pass starts one byte
             // early and always drops its first line: that line is either the one cut
@@ -379,8 +387,11 @@ export class ClaudeStorageDetector {
             });
             const tailPass = await this.streamJsonlEntries(filePath, tailOffset - 1, undefined, true, keep);
             skippedEntries = headPass.skipped + tailPass.skipped;
+            failed = headPass.failed || tailPass.failed;
         } else {
-            skippedEntries = (await this.streamJsonlEntries(filePath, 0, undefined, false, keep)).skipped;
+            const whole = await this.streamJsonlEntries(filePath, 0, undefined, false, keep);
+            skippedEntries = whole.skipped;
+            failed = whole.failed;
         }
 
         if (skippedEntries > 0) {
@@ -393,7 +404,7 @@ export class ClaudeStorageDetector {
             console.warn(`[ClaudeStorageDetector] ⚠️ ${path.basename(filePath)}: skeleton keeps the first ${head.length} and the last ${tail.length} entries (${detail}; skeleton metadata only)`);
         }
 
-        return [...head, ...tail.slice(tailOldest), ...tail.slice(0, tailOldest)];
+        return { entries: [...head, ...tail.slice(tailOldest), ...tail.slice(0, tailOldest)], complete: !windowed && omitted === 0 && !failed };
     }
 
     /** #4352 g9: tail window size, env CLAUDE_SKELETON_TAIL_WINDOW_BYTES (positive integer) or the default. */
@@ -689,12 +700,17 @@ export class ClaudeStorageDetector {
 
     /**
      * Extrait les métadonnées des entrées
+     *
+     * rx#6061 — `complete` false (head + tail extract): `messageCount` and
+     * `actionCount` are what was READ. `partialRead` says so; the store's
+     * header replaces the number by the session's size.
      */
     private static extractMetadata(
         entries: ClaudeJsonlEntry[],
         taskId: string,
         projectPath: string,
-        totalSize: number
+        totalSize: number,
+        complete: boolean
     ): StoredConversation['metadata'] {
         const messageCount = entries.filter(e => e.type === 'user' || e.type === 'assistant').length;
         const actionCount = entries.filter(e =>
@@ -722,6 +738,7 @@ export class ClaudeStorageDetector {
             createdAt,
             lastActivity,
             messageCount,
+            ...(complete ? {} : { partialRead: true }),
             actionCount,
             totalSize,
             dataSource: projectPath,

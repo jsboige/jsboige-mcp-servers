@@ -47,7 +47,10 @@ const { mockGetHostIdentifier } = vi.hoisted(() => ({
 const { mockUnifiedStoreReader } = vi.hoisted(() => ({
 	mockUnifiedStoreReader: {
 		isNull: vi.fn().mockReturnValue(true),
-		joinFromQdrant: vi.fn(async () => [] as Array<{ task_id: string; score: number }>)
+		joinFromQdrant: vi.fn(async () => [] as Array<{ task_id: string; score: number }>),
+		// rx#6061: the header read of `announceStoredMessageCount` (never reached while isNull()).
+		init: vi.fn(async () => undefined),
+		getConversation: vi.fn()
 	}
 }));
 
@@ -1856,6 +1859,116 @@ describe('helper functions (indirect via handler)', () => {
 
 			const parsed = JSON.parse(getTextContent(result));
 			expect(parsed.results[0].conversation_stats).toBeUndefined();
+		});
+
+		// rx#6061 — a skeleton read through a window (#4352 g9) counts the entries
+		// it read: 2 162 announced for a session of 46 099 (ai-01, 01/01). The
+		// store holds the whole session; on a partial read its count is the one
+		// announced, read by primary key — never a count of the rows.
+		describe('rx#6061 — the stats of a windowed skeleton come from the store', () => {
+			const ORIGINAL_ENV = { ...process.env };
+
+			afterEach(() => {
+				process.env.UNIFIED_STORE_PG_URL = ORIGINAL_ENV.UNIFIED_STORE_PG_URL;
+				if (ORIGINAL_ENV.UNIFIED_STORE_CONVERSATION_READ_PG === undefined) {
+					delete process.env.UNIFIED_STORE_CONVERSATION_READ_PG;
+				} else {
+					process.env.UNIFIED_STORE_CONVERSATION_READ_PG = ORIGINAL_ENV.UNIFIED_STORE_CONVERSATION_READ_PG;
+				}
+			});
+
+			function armStoreGate() {
+				// Default-ON regime (#4131): a postgres:// URL arms the gate.
+				process.env.UNIFIED_STORE_PG_URL = 'postgres://test:test@localhost:5432/test';
+				delete process.env.UNIFIED_STORE_CONVERSATION_READ_PG;
+				mockUnifiedStoreReader.isNull.mockReturnValue(false);
+			}
+
+			test('a windowed skeleton announces the count the store holds', async () => {
+				mockOpenAIClient.embeddings.create.mockResolvedValue({
+					data: [{ embedding: [0.1, 0.2, 0.3] }]
+				});
+				mockQdrantClient.query.mockResolvedValue([
+					{ score: 0.9, payload: { task_id: 'task-windowed', content: 'test content', host_os: 'h1' } },
+				]);
+				armStoreGate();
+				mockUnifiedStoreReader.getConversation.mockResolvedValue({
+					task_id: 'task-windowed',
+					machine_id: 'myia-po-2023',
+					harness: 'claude',
+					workspace: 'd:\\dev\\roo-extensions',
+					parent_task_id: null,
+					title: 'A long session',
+					first_ts: '2026-11-01T00:00:00.000Z',
+					last_ts: '2026-12-05T01:25:30.136Z',
+					msg_count: 46_099,
+					metadata: { messageCount: 2_162, partialRead: true },
+				});
+
+				const cache = makeCache();
+				cache.set('task-windowed', {
+					taskId: 'task-windowed',
+					metadata: {
+						messageCount: 2_162,
+						actionCount: 0,
+						totalSize: 574_000_000,
+						lastActivity: '2026-12-05T01:25:30Z',
+						createdAt: '2026-11-01T00:00:00Z',
+						workspace: 'd:\\dev\\roo-extensions',
+						partialRead: true,
+					},
+					sequence: [],
+				} as any);
+
+				const result = await searchTasksByContentTool.handler(
+					{ search_query: 'test' },
+					cache,
+					mockEnsureCache,
+					defaultFallback
+				);
+
+				const parsed = JSON.parse(getTextContent(result));
+				expect(parsed.results[0].conversation_stats.total_messages).toBe(46_099);
+				// One header read, by key.
+				expect(mockUnifiedStoreReader.getConversation).toHaveBeenCalledTimes(1);
+				expect(mockUnifiedStoreReader.getConversation).toHaveBeenCalledWith('task-windowed');
+			});
+
+			test('a complete skeleton keeps its own count and reads nothing', async () => {
+				mockOpenAIClient.embeddings.create.mockResolvedValue({
+					data: [{ embedding: [0.1, 0.2, 0.3] }]
+				});
+				mockQdrantClient.query.mockResolvedValue([
+					{ score: 0.9, payload: { task_id: 'task-complete', content: 'test content', host_os: 'h1' } },
+				]);
+				armStoreGate();
+				mockUnifiedStoreReader.getConversation.mockResolvedValue(null);
+
+				const cache = makeCache();
+				cache.set('task-complete', {
+					taskId: 'task-complete',
+					metadata: {
+						messageCount: 42,
+						actionCount: 10,
+						totalSize: 5000,
+						lastActivity: '2026-03-10T15:00:00Z',
+						createdAt: '2026-03-10T10:00:00Z',
+						workspace: 'd:\\dev\\roo-extensions',
+					},
+					sequence: [],
+				} as any);
+
+				const result = await searchTasksByContentTool.handler(
+					{ search_query: 'test' },
+					cache,
+					mockEnsureCache,
+					defaultFallback
+				);
+
+				const parsed = JSON.parse(getTextContent(result));
+				expect(parsed.results[0].conversation_stats.total_messages).toBe(42);
+				expect(mockUnifiedStoreReader.getConversation).not.toHaveBeenCalled();
+			});
 		});
 	});
 

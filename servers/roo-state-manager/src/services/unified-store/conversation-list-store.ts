@@ -231,6 +231,12 @@ export function mapRowToSkeleton(row: ConversationListRow): StoredConversation {
   };
 }
 
+/** rx#6061 — the count the store announces for a task (`conversations.msg_count`). */
+export interface PgConversationHeaderCount {
+  taskId: string;
+  msgCount: number;
+}
+
 /** Outcome of a PG tier read, reported to the caller verbatim. */
 export interface PgConversationTierResult {
   status: 'ready' | 'failed';
@@ -244,6 +250,55 @@ export interface PgConversationTierResult {
   epoch1970_filtered: number;
   /** Present only when status === 'failed'. */
   error?: string;
+  /**
+   * rx#6061 — present when rows were dropped as already produced: the store's
+   * announced count for each, for a winner that only announces a floor.
+   */
+  headerCounts?: PgConversationHeaderCount[];
+}
+
+/**
+ * rx#6061 — the count the store announces for a task (`conversations.msg_count`),
+ * or null when the gate is off, the row is absent or PG fails. One
+ * primary-key read; never throws.
+ */
+export async function loadPgConversationMessageCount(taskId: string): Promise<number | null> {
+  const reader = getConversationListPgReader();
+  if (!reader) return null;
+  try {
+    // getConversation answers null on a cold pool instead of self-initialising (#2816).
+    await reader.init();
+    const row = await reader.getConversation(taskId);
+    return row ? numberOr(row.msg_count, 0) : null;
+  } catch (error) {
+    getLogger().warn('[conversation-pg] header read failed — the skeleton count stands', {
+      taskId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * rx#6061 — a skeleton whose read was partial (`partialRead`: the head and the
+ * last window of a long Claude transcript, #4352 g9) counts the entries it
+ * read. The store holds the whole session; its count replaces the floor when
+ * it is larger. The same object comes back when there is nothing to correct:
+ * a complete read keeps its exact count, and a floor with no store row keeps
+ * the floor — nothing better is known.
+ */
+export function withStoredMessageCount(task: StoredConversation, stored: number | null): StoredConversation {
+  if (task.metadata?.partialRead !== true) return task;
+  if (stored === null || stored <= task.metadata.messageCount) return task;
+  // The count now comes from the store: the flag says so, so the view can say
+  // where the total comes from instead of guessing.
+  return { ...task, metadata: { ...task.metadata, messageCount: stored, messageCountFromStore: true } };
+}
+
+/** rx#6061 — `withStoredMessageCount` for one task, reading the store here. */
+export async function announceStoredMessageCount(task: StoredConversation): Promise<StoredConversation> {
+  if (task.metadata?.partialRead !== true) return task;
+  return withStoredMessageCount(task, await loadPgConversationMessageCount(task.taskId));
 }
 
 /**
@@ -271,10 +326,17 @@ export async function loadPgConversationTier(
   try {
     const rows = await reader.listConversations({ ...filters, limit });
     const skeletons: StoredConversation[] = [];
+    // rx#6061 — what the store announces for the rows an earlier tier won:
+    // a local skeleton read through a window announces a floor, the store the
+    // session's size. Handed back so the winner can take the number.
+    const headerCounts: PgConversationHeaderCount[] = [];
     let epoch1970Filtered = 0;
     for (const row of rows) {
       if (isEpochJunkTimestamp(row.first_ts) || isEpochJunkTimestamp(row.last_ts)) epoch1970Filtered++;
-      if (alreadyPresent.has(row.task_id)) continue;
+      if (alreadyPresent.has(row.task_id)) {
+        headerCounts.push({ taskId: row.task_id, msgCount: numberOr(row.msg_count, 0) });
+        continue;
+      }
       skeletons.push(mapRowToSkeleton(row));
     }
     return {
@@ -283,6 +345,7 @@ export async function loadPgConversationTier(
       truncated: rows.length >= limit,
       skeletons,
       epoch1970_filtered: epoch1970Filtered,
+      ...(headerCounts.length > 0 ? { headerCounts } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

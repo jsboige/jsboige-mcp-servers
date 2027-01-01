@@ -8,6 +8,7 @@ import { SkeletonCacheService } from '../../services/skeleton-cache.service.js';
 import {
     getConversationListPgReader,
     loadPgConversationTier,
+    withStoredMessageCount,
 } from '../../services/unified-store/conversation-list-store.js';
 import { scanDiskForNewTasks, evictGoneLocalTasks } from '../task/disk-scanner.js';
 import { ClaudeStorageDetector } from '../../utils/claude-storage-detector.js';
@@ -894,6 +895,17 @@ export const listConversationsTool = {
                 alreadyPresent,
             );
             const pgDuration = Date.now() - pgStart;
+            // rx#6061 — a local skeleton read through a window announces a floor
+            // (2 162 for 46 099 stored rows); the PG row it won against carries
+            // the session's size. Only a partial read takes it: a complete one
+            // keeps its own count.
+            if (pgResult.headerCounts && pgResult.headerCounts.length > 0) {
+                const storedCounts = new Map(pgResult.headerCounts.map(count => [count.taskId, count.msgCount]));
+                allSkeletons = allSkeletons.map(skeleton => {
+                    const stored = storedCounts.get(skeleton.taskId);
+                    return stored === undefined ? skeleton : withStoredMessageCount(skeleton, stored);
+                });
+            }
             for (const s of pgResult.skeletons) pgTaskIds.add(s.taskId);
             if (pgResult.skeletons.length > 0) {
                 allSkeletons = allSkeletons.concat(pgResult.skeletons);
