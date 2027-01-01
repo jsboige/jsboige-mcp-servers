@@ -268,6 +268,18 @@ describe('codebase_search pins what a query names without an extension', () => {
 		expect(namedCalls()).toEqual([]);
 	});
 
+	test('the file listing came back empty: a stem is not measured, an identifier git finds still pins', async () => {
+		state.gitFiles = '';
+		state.held = { strip_quote_tail: [TAIL] };
+		corpus[MAIN] = [point(TAIL, 0.3, 'def strip_quote_tail(text):')];
+		const body = await search({ query: 'merge-ready unknown_name strip_quote_tail' });
+		expect(body.name_anchor).toMatchObject({
+			names: [{ name: 'strip_quote_tail', pinned: true }],
+			not_measured: ['merge-ready', 'unknown_name'],
+		});
+		expect(body.name_anchor.in_no_tracked_file).toBeUndefined();
+	});
+
 	test('a corpus without the file, and a failed fetch: not pinned, each with its own reason', async () => {
 		state.held = { strip_quote_tail: [TAIL] };
 		let body = await search({ query: 'strip_quote_tail' });

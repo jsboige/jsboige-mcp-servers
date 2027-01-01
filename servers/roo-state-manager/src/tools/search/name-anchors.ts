@@ -148,15 +148,18 @@ export async function resolveNameAnchors(query: string, input: {
 		if (scoped.length > 0) resolution.anchors.push({ name, kind, files: scoped, outside: [] });
 		else if (files.length > 0 && files.length <= most) resolution.anchors.push({ name, kind, files: [], outside: files });
 	};
-	if (population !== null && population.length > 0) {
+	// No listing, or an empty one: whether a file carries the name was not measured.
+	const unlisted = population === null || population.length === 0 ? stems : [];
+	if (population !== null) {
 		for (const stem of stems) keep(stem, 'file', filesWithStem(population, stem), NAME_ANCHOR_STEM_MAX_FILES);
 	}
+	resolution.unmeasured.push(...unlisted.filter((stem) => !words.includes(stem)));
 	const named = new Set(resolution.anchors.filter((a) => a.files.length > 0).map((a) => a.name));
 	words.forEach((word, i) => {
 		if (named.has(word)) return; // the file of that name is already the answer
 		const held = holders[i];
 		if (held === null) resolution.unmeasured.push(word);
-		else if (held.length === 0) resolution.absent.push(word);
+		else if (held.length === 0) (unlisted.includes(word) ? resolution.unmeasured : resolution.absent).push(word);
 		else keep(word, 'identifier', held.filter((path) => !DATA_FILE_RE.test(path)), NAME_ANCHOR_WORD_MAX_FILES);
 	});
 	return resolution;
