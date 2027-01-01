@@ -51,6 +51,20 @@ export interface SkeletonMetadata {
     createdAt: string;
     mode?: string;
     messageCount: number;
+    /**
+     * rx#6061 — true when the skeleton read only part of its source (a Claude
+     * transcript's head and last window, #4352 g9): its sequence is a window,
+     * and the `messageCount`/`actionCount` derived from it are a floor. The
+     * store holds the session's real size and may replace `messageCount`; the
+     * sequence stays a window.
+     */
+    partialRead?: boolean;
+    /**
+     * rx#6061 — true when a partial read's `messageCount` was replaced by the
+     * count the unified store holds (it is larger than the read's floor). The
+     * sequence stays a window; the count is the session's.
+     */
+    messageCountFromStore?: boolean;
     actionCount: number;
     totalSize: number;
     oversizedFiles?: string[];

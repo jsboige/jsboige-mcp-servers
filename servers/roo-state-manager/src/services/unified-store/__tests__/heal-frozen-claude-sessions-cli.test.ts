@@ -102,11 +102,15 @@ const STUBS: Record<string, string> = {
       if (process.env.HEAL_CLI_OPTIONS_FILE) writeFileSync(process.env.HEAL_CLI_OPTIONS_FILE, JSON.stringify(rest));
       const byStatus = { ...ZERO, ...JSON.parse(process.env.HEAL_CLI_BY_STATUS ?? '{}') };
       const processed = Object.values(byStatus).reduce((sum, count) => sum + count, 0);
+      // rx#6061 — the headers announcing fewer messages than the store holds.
+      const headersUnderAnnounced = JSON.parse(process.env.HEAL_CLI_HEADERS ?? '[]');
       return { reports: JSON.parse(process.env.HEAL_CLI_REPORTS ?? '[]'),
                totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0,
                          slicesSplit: Number(process.env.HEAL_CLI_SLICES_SPLIT ?? 0),
                          notReached: Number(process.env.HEAL_CLI_NOT_REACHED ?? 0),
                          notHealed: Number(process.env.HEAL_CLI_NOT_HEALED ?? 0),
+                         headersUnderAnnounced,
+                         headersRaised: headersUnderAnnounced.length,
                          stoppedByDeadline: process.env.HEAL_CLI_CROSSED === '1' } };
     }
     export async function fillSeqGaps(taskId) {
@@ -213,6 +217,35 @@ describe('heal-frozen-claude-sessions.mjs — exit code of the run (#5266)', () 
 
   test('a LIVE run that healed what it was asked exits 0', () => {
     const run = runCli(['--apply'], { healed: 4 });
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  // ─── rx#6061 — the headers announcing fewer messages than the store holds ───
+
+  const HEADERS = [
+    { taskId: 'claude-proj--long', announced: 2162, stored: 46099 },
+    { taskId: 'claude-proj--uncounted', announced: null, stored: 12 },
+  ];
+
+  test('a dry run lists the under-announced headers (announced → stored), writes nothing, exits 0', () => {
+    const run = runCli([], { 'not-frozen': 2 }, 0, { HEAL_CLI_HEADERS: JSON.stringify(HEADERS) });
+    expect(run.stdout).toContain('headers under-announced: 2');
+    expect(run.stdout).not.toContain('headers raised');
+    expect(run.stdout).toContain('claude-proj--long  2162 → 46099');
+    expect(run.stdout).toContain('claude-proj--uncounted  null → 12');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a LIVE run says how many headers it raised', () => {
+    const run = runCli(['--apply'], { 'not-frozen': 2 }, 0, { HEAL_CLI_HEADERS: JSON.stringify(HEADERS) });
+    expect(run.stdout).toContain('headers under-announced: 2');
+    expect(run.stdout).toContain('headers raised:     2');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a run without under-announced headers prints none of the header lines', () => {
+    const run = runCli([], { 'not-frozen': 2 });
+    expect(run.stdout).not.toContain('headers under-announced');
     expect(run.status, run.stderr).toBe(0);
   });
 

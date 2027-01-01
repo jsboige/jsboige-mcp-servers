@@ -109,6 +109,16 @@ export interface IUnifiedStoreWriter {
    */
   upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<UnifiedStoreWriteOutcome>;
   /**
+   * rx#6061 — raise the header's announced message count to what the store
+   * holds for the conversation, when it announces less. For the writers that
+   * add rows after or without a header (the dual-write of a windowed skeleton,
+   * the heal); `upsertConversationOnly` applies the rule to the rows stored
+   * BEFORE it. Resolves with the count
+   * once raised, null when there was nothing to raise or the store did not
+   * answer. Never rejects.
+   */
+  raiseHeaderMessageCount(taskId: string): Promise<number | null>;
+  /**
    * #5266 — what the store holds of these tasks: the message range (rows, max
    * seq, first/last ts) and the header's last_ts.
    *
@@ -524,6 +534,7 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async upsertMessages(_rows: MessageRow[]): Promise<UnifiedStoreWriteOutcome> {
     return { ok: false, reason: 'disabled' };
   }
+  async raiseHeaderMessageCount(_taskId: string): Promise<number | null> { return null; }
   async readMessageRanges(_taskIds: string[]): Promise<UnifiedStoreMessageRange[]> { return []; }
   async readMessageTail(_taskId: string, _limit: number): Promise<MessageRow[]> { return []; }
   async readMessagesAt(_taskId: string, _stamps: string[], _maxSeq: number): Promise<MessageRow[]> { return []; }

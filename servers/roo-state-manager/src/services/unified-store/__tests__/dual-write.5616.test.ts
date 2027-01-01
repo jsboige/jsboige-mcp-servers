@@ -122,6 +122,47 @@ describe('#5616 — dual-write carries the writer outcome', () => {
     });
   });
 
+  describe('rx#6061 — a windowed skeleton has its header raised once its rows are in', () => {
+    const windowed = (withMessages = true): StoredConversation => {
+      const skeleton = makeSkeleton(withMessages);
+      skeleton.metadata.partialRead = true;
+      return skeleton;
+    };
+    let raiseSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      raiseSpy = vi.spyOn(NullUnifiedStoreWriter.prototype, 'raiseHeaderMessageCount').mockResolvedValue(5000);
+      headerSpy.mockResolvedValue({ ok: true, reason: 'written', taskId: 'claude-proj--s1', changed: true });
+      messagesSpy.mockResolvedValue({ ok: true, reason: 'written' });
+    });
+
+    test('raised once, after the messages: the header upsert ran before them', async () => {
+      await expect(dualWriteConversationToStore('claude-proj--s1', windowed())).resolves.toEqual({ ok: true });
+      expect(raiseSpy).toHaveBeenCalledTimes(1);
+      expect(raiseSpy).toHaveBeenCalledWith('claude-proj--s1');
+      expect(raiseSpy.mock.invocationCallOrder[0]).toBeGreaterThan(messagesSpy.mock.invocationCallOrder[0]);
+    });
+
+    test('raised too when some rows were held: the others are stored', async () => {
+      messagesSpy.mockResolvedValue({ ok: true, reason: 'written', held: 3 });
+      await expect(dualWriteConversationToStore('claude-proj--s1', windowed())).resolves.toEqual({ ok: true, held: 3 });
+      expect(raiseSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test('a raise the store did not answer does not turn the write into a failure', async () => {
+      raiseSpy.mockResolvedValue(null);
+      await expect(dualWriteConversationToStore('claude-proj--s1', windowed())).resolves.toEqual({ ok: true });
+    });
+
+    test('no extra call for a whole read, for a header alone, nor after refused messages', async () => {
+      await dualWriteConversationToStore('claude-proj--s1', makeSkeleton());
+      await dualWriteConversationToStore('claude-proj--s1', windowed(false));
+      messagesSpy.mockResolvedValue({ ok: false, reason: 'exhausted', detail: 'statement timeout' });
+      await dualWriteConversationToStore('claude-proj--s1', windowed());
+      expect(raiseSpy).not.toHaveBeenCalled();
+    });
+  });
+
   test('d: failure on the header alone → ok:false with the writer reason', async () => {
     headerSpy.mockResolvedValue({ ok: false, reason: 'deterministic', detail: 'invalid byte sequence for encoding "UTF8": 0x00' });
 

@@ -14,6 +14,7 @@ import { parseFilterDate, isWithinDateRange } from '../../utils/date-filters.js'
 import { classifySearchError, formatClassifiedError, qdrantServerReason } from './search-error-classifier.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { announceStoredMessageCount } from '../../services/unified-store/conversation-list-store.js';
 import { conversationIdOf, indexIdsOf } from '../../utils/conversation-part-id.js';
 
 // #1232: Circuit breaker for embedding API failures
@@ -3675,10 +3676,13 @@ export const searchTasksByContentTool = {
 
             // #636 Phase 2: Enrich grouped results with conversation stats from cache
             // #1394 : champs header-level lus via la projection UnifiedTask.
+            // rx#6061 : un squelette lu par fenetre annonce un plancher ; le store
+            // tient la taille de la session (lecture d'une cle primaire, seulement
+            // pour une lecture partielle).
             for (const group of groupedResults) {
                 const cached = conversationCache.get(conversationIdOf(group.taskId));
                 if (cached) {
-                    group.conversation_stats = buildConversationStats(cached);
+                    group.conversation_stats = buildConversationStats(await announceStoredMessageCount(cached));
                 }
             }
 
@@ -3771,7 +3775,7 @@ export const searchTasksByContentTool = {
                 for (const group of groupedResults) {
                     const cached = group.conversation_stats ? undefined : conversationCache.get(conversationIdOf(group.taskId));
                     if (cached) {
-                        group.conversation_stats = buildConversationStats(cached);
+                        group.conversation_stats = buildConversationStats(await announceStoredMessageCount(cached));
                     }
                 }
                 const secondDedupPass = dedupGroupedChunksByContent(groupedResults);

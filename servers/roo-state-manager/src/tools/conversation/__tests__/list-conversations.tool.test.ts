@@ -132,7 +132,10 @@ const { mockGetConversationListPgReader, mockLoadPgConversationTier } = vi.hoist
 	})),
 }));
 
-vi.mock('../../../services/unified-store/conversation-list-store.js', () => ({
+// rx#6061 — the pure helpers of the module (`withStoredMessageCount`) stay
+// real: only the two PG seams are doubled.
+vi.mock('../../../services/unified-store/conversation-list-store.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../../../services/unified-store/conversation-list-store.js')>()),
 	getConversationListPgReader: mockGetConversationListPgReader,
 	loadPgConversationTier: mockLoadPgConversationTier,
 }));
@@ -1380,6 +1383,92 @@ describe('list-conversations', () => {
       const _response = JSON.parse(result.content[0].text as string);
       const conversations = _response.conversations ?? _response;
       expect(conversations.map((c: any) => c.source).sort()).toEqual(['claude', 'roo', 'zoo']);
+    });
+  });
+
+  // rx#6061 — a local skeleton read through a window (#4352 g9) counts the
+  // entries it read: 2 162 announced for a session of 46 099 (ai-01, 01/01), so
+  // the longest conversations ranked as medium ones. The PG tier drops the rows
+  // the local tiers already produced; it hands back the store's header count for
+  // exactly those rows, and only a partial read takes it.
+  describe('handler — a windowed local skeleton announces the store\'s count (rx#6061)', () => {
+    const LONG_ID = 'claude-c--project--6061-long';
+    const SHORT_ID = 'claude-c--project--6061-short';
+
+    const cacheEntry = (taskId: string, messageCount: number, extra: Record<string, unknown> = {}) => ({
+      taskId,
+      metadata: {
+        title: taskId,
+        lastActivity: '2026-12-31T23:00:00.000Z',
+        createdAt: '2026-12-31T21:00:00.000Z',
+        messageCount,
+        actionCount: 0,
+        totalSize: 100,
+        workspace: '/dev/roo-extensions',
+        source: 'claude-code',
+        dataSource: 'claude',
+        ...extra,
+      },
+    });
+
+    const sharedCache = () => new Map<string, any>([
+      // The window's count, flagged as a floor.
+      [LONG_ID, cacheEntry(LONG_ID, 2_162, { partialRead: true })],
+      // A complete read: its count is exact.
+      [SHORT_ID, cacheEntry(SHORT_ID, 3_000)],
+    ]);
+
+    beforeEach(() => {
+      mockGetConversationListPgReader.mockReturnValue({ isNull: () => false } as any);
+      mockLoadPgConversationTier.mockReset();
+      // Both rows are local: the PG tier drops them and reports their headers.
+      mockLoadPgConversationTier.mockResolvedValue({
+        status: 'ready',
+        rows_read: 2,
+        truncated: false,
+        skeletons: [],
+        epoch1970_filtered: 0,
+        headerCounts: [
+          { taskId: LONG_ID, msgCount: 46_099 },
+          { taskId: SHORT_ID, msgCount: 46_099 },
+        ],
+      });
+    });
+
+    afterEach(() => {
+      mockGetConversationListPgReader.mockReturnValue(null);
+      mockLoadPgConversationTier.mockReset();
+      mockLoadPgConversationTier.mockResolvedValue({
+        status: 'ready', rows_read: 0, truncated: false, skeletons: [], epoch1970_filtered: 0,
+      });
+    });
+
+    it('the long session announces 46 099 and ranks first by messageCount', async () => {
+      const result = await listConversationsTool.handler(
+        { source: 'all', sortBy: 'messageCount', sortOrder: 'desc' },
+        sharedCache()
+      );
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+
+      expect(conversations.map((c: any) => c.taskId)).toEqual([LONG_ID, SHORT_ID]);
+      expect(conversations[0].metadata.messageCount).toBe(46_099);
+      // A complete read keeps its own number, whatever the store announces.
+      expect(conversations[1].metadata.messageCount).toBe(3_000);
+    });
+
+    it('without header counts (an older tier, or none dropped) nothing changes', async () => {
+      mockLoadPgConversationTier.mockResolvedValue({
+        status: 'ready', rows_read: 0, truncated: false, skeletons: [], epoch1970_filtered: 0,
+      });
+      const result = await listConversationsTool.handler(
+        { source: 'all', sortBy: 'messageCount', sortOrder: 'desc' },
+        sharedCache()
+      );
+      const _response = JSON.parse(result.content[0].text as string);
+      const conversations = _response.conversations ?? _response;
+
+      expect(conversations.map((c: any) => c.metadata.messageCount)).toEqual([3_000, 2_162]);
     });
   });
 
