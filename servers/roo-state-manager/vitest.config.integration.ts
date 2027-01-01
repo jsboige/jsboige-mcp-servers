@@ -43,7 +43,7 @@ export default defineConfig({
       'tests/integration/hierarchy-real-data.test.ts',
       'tests/integration/integration.test.ts'
     ],
-    setupFiles: ['./tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
+    setupFiles: ['./tests/setup/mocks-apply-guard.ts', './tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
     globalSetup: './tests/config/globalSetup.ts',
     testTimeout: 60000,
     hookTimeout: 120000,
