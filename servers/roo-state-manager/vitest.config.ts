@@ -62,7 +62,7 @@ export default defineConfig({
       'tests/integration/integration.test.ts'
     ],
     // Setup files (équivalent à setupFilesAfterEnv)
-    setupFiles: ['./tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
+    setupFiles: ['./tests/setup/mocks-apply-guard.ts', './tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
     // Global setup (création du stockage temporaire)
     globalSetup: './tests/config/globalSetup.ts',
     // Timeout pour environnement de développement (30 secondes comme Jest)
@@ -147,7 +147,7 @@ export default defineConfig({
     hookTimeout: 120000, // 120 seconds
 
     // Setup files (nécessaire pour CI)
-    setupFiles: ['./tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
+    setupFiles: ['./tests/setup/mocks-apply-guard.ts', './tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
 
     // Global setup (nécessaire pour CI)
     globalSetup: './tests/config/globalSetup.ts',

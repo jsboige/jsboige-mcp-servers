@@ -45,7 +45,7 @@ export default defineConfig({
       // skeleton-cache-reconstruction et workspace-filtering-diagnosis ne sont plus
       // exclus — verdict mesuré sous vitest.config.ci.ts (voir census 13e passe).
     ],
-    setupFiles: ['./tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
+    setupFiles: ['./tests/setup/mocks-apply-guard.ts', './tests/setup-env.ts', './tests/setup/jest.setup.js', './tests/setup/filelock.setup.js'],
     globalSetup: './tests/config/globalSetup.ts',
     testTimeout: 15000,
     hookTimeout: 30000,

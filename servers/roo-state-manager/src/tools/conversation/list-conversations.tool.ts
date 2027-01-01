@@ -38,6 +38,7 @@ interface SkeletonNode {
         createdAt: string;
         mode?: string;
         messageCount: number;
+        messageCountEstimated?: boolean;
         actionCount: number;
         totalSize: number;
         workspace?: string;
@@ -297,6 +298,8 @@ function toConversationSummary(node: SkeletonNode, _depth = 0): Record<string, u
     const ago = formatRelativeTime(node.metadata.lastActivity);
     if (ago) meta.ago = ago;
     meta.messageCount = node.metadata.messageCount;
+    // rx#6061 — no store row to correct it: say that the number is a guess.
+    if (node.metadata.messageCountEstimated === true) meta.messageCountEstimated = true;
     // Per-role breakdown when available (extracted from Roo sequence or Claude JSONL scan).
     if (node.userMessageCount !== undefined && node.userMessageCount >= 0) {
         meta.userMessageCount = node.userMessageCount;
@@ -1288,6 +1291,12 @@ export const listConversationsTool = {
             // #666 + #1245 round 2: Fallback for Claude sessions — use pre-extracted JSONL metadata.
             // These dynamic fields are set by scanClaudeSessions on the skeleton.
             const claudeAny = s as any;
+            // rx#6061 — the scan's sequence holds one to three previews: counting them
+            // announced "2 user messages" for a session of thousands.
+            if (claudeAny._claudePreviewSequence) {
+                userMessageCount = undefined;
+                assistantMessageCount = undefined;
+            }
             if (!firstUserMessage && claudeAny._claudeFirstUserMessage) {
                 firstUserMessage = claudeAny._claudeFirstUserMessage;
             }
@@ -2267,8 +2276,17 @@ async function scanClaudeSessions(
                     const mergedLastRole = sessionMeta.lastMessageRole || jsonlMeta.lastMessageRole;
 
                     // Per-role counts: prefer sessionMeta sampled counts, fall back to jsonlMeta
-                    const userCount = sessionMeta.sampledUserCount ?? jsonlMeta.userCount;
-                    const assistantCount = sessionMeta.sampledAssistantCount ?? jsonlMeta.assistantCount;
+                    // rx#6061 — only when the whole file was read: on a longer one they
+                    // count the sampled head and tail, and are left out of the answer.
+                    const countsAreExact = sessionMeta.messageCount
+                        ? sessionMeta.sampledCountsAreExact === true
+                        : jsonlMeta.countsAreExact === true;
+                    const userCount = countsAreExact
+                        ? sessionMeta.sampledUserCount ?? jsonlMeta.userCount
+                        : undefined;
+                    const assistantCount = countsAreExact
+                        ? sessionMeta.sampledAssistantCount ?? jsonlMeta.assistantCount
+                        : undefined;
 
                     const skeleton: StoredConversation = {
                         taskId,
@@ -2278,6 +2296,9 @@ async function scanClaudeSessions(
                             createdAt: fileStat.birthtime.toISOString(),
                             lastActivity: fileStat.mtime.toISOString(),
                             messageCount: sessionMeta.messageCount || jsonlMeta.approxMessageCount,
+                            // rx#6061 — extrapolated from file LINES: 80 128 announced for a
+                            // session of 11 570 messages. The flag lets the store's count win.
+                            ...(countsAreExact ? {} : { messageCountEstimated: true }),
                             actionCount: 0,
                             totalSize: fileStat.size,
                             workspace: fileWorkspace,
@@ -2318,6 +2339,8 @@ async function scanClaudeSessions(
                             seq.push({ role: mergedLastRole || 'assistant', content: mergedLastAny });
                         }
                         (skeleton as any).sequence = seq;
+                        // rx#6061 — previews, not the session: nothing to count in there.
+                        (skeleton as any)._claudePreviewSequence = true;
                     }
 
                     skeletons.push(skeleton);

@@ -65,6 +65,12 @@ export interface SkeletonMetadata {
      * sequence stays a window; the count is the session's.
      */
     messageCountFromStore?: boolean;
+    /**
+     * rx#6061 — true when `messageCount` was extrapolated from a sampled file (the
+     * list's scan of the local transcripts): a guess in both directions, which the
+     * store's count replaces. Absent once replaced, and on a file read whole.
+     */
+    messageCountEstimated?: boolean;
     actionCount: number;
     totalSize: number;
     oversizedFiles?: string[];
