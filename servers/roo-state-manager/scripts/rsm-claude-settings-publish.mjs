@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * jsboige/claudish#1136 — publish this seat's masked `claude-settings` snapshot
  * without a model, through the tool's own path
