@@ -315,4 +315,58 @@ describe('save_snapshot and trend_report — the scan state of a snapshot (#2091
 		expect(report).not.toContain('| Total calls |');
 		expect(report).toContain('seat-2026-05-20.json (state=partial)');
 	});
+
+	// roo-extensions#6053: the tail two overlapping writes left behind one seat's
+	// file (complete JSON, then the end of a longer document) failed the report
+	// of the whole fleet.
+	const damage = async (filename: string): Promise<void> => {
+		const fp = path.join(snapshotsDir, filename);
+		await fs.writeFile(fp, `${await fs.readFile(fp, 'utf-8')}me": "Grep" } ] }`, 'utf-8');
+	};
+
+	test('trend_report (fleet) compares around a damaged file and names it', async () => {
+		await writeSnapshot('alpha-2026-05-13.json', 100);
+		await writeSnapshot('alpha-2026-05-20.json', 999);
+		await damage('alpha-2026-05-20.json');
+		await writeSnapshot('alpha-2026-05-27.json', 110);
+		await writeSnapshot('beta-2026-05-20.json', 200);
+		await writeSnapshot('beta-2026-05-27.json', 210);
+
+		const result = await call({ action: 'trend_report', fleet: true });
+		expect(result.isError, result.content?.[0]?.text).toBe(false);
+		const report = result.content[0].text;
+		expect(report).toContain('alpha-2026-05-13.json → alpha-2026-05-27.json | 100 | 110 | ↑+10');
+		expect(report).toContain('| Total calls | 300 | 320 | ↑+20 |');
+		expect(report).toContain('alpha-2026-05-20.json (state=unreadable)');
+	});
+
+	test('trend_report (one machine) compares around a damaged file and names it', async () => {
+		await writeSnapshot('seat-2026-05-13.json', 100);
+		await writeSnapshot('seat-2026-05-20.json', 120);
+		await writeSnapshot('seat-2026-05-27.json', 999);
+		await damage('seat-2026-05-27.json');
+
+		const result = await call({ action: 'trend_report' });
+		expect(result.isError, result.content?.[0]?.text).toBe(false);
+		expect(result.content[0].text).toContain('comparing seat-2026-05-13.json → seat-2026-05-20.json');
+		expect(result.content[0].text).toContain('seat-2026-05-27.json (state=unreadable)');
+	});
+
+	test('save_snapshot never writes into the file of the day: it replaces it whole, and leaves nothing beside it', async () => {
+		const today = todaysSnapshot();
+		// A second name on the same file: a write in place would show through it.
+		const witness = path.join(baseDir, 'witness.json');
+		await writeSnapshot(today, 50, 'partial');
+		const before = await fs.readFile(path.join(snapshotsDir, today), 'utf-8');
+		await fs.link(path.join(snapshotsDir, today), witness);
+		await writeSession(projDir, 'good.jsonl', [
+			assistantToolUse('2026-05-20T10:00:00Z', [{ id: 'a1', name: 'Bash' }]),
+			userResult('a1'),
+		]);
+
+		expect(JSON.parse((await save()).content[0].text).status).toBe('saved');
+		expect(JSON.parse(await fs.readFile(path.join(snapshotsDir, today), 'utf-8')).total_tool_calls).toBe(1);
+		expect(await fs.readFile(witness, 'utf-8')).toBe(before);
+		expect(await fs.readdir(snapshotsDir)).toEqual([today]);
+	});
 });
