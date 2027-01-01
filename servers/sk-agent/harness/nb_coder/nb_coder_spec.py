@@ -210,9 +210,11 @@ DRAFT_REFERENCE = {
     # 2027-01-01 (ms#2132): the composer grew the data-read rules; the PAGE did not move — the
     # reference source reads no data file, so its body is the one measured above (the control
     # re-run on a CoursIA checkout holding the pinned commit still writes 9d3fd319...). Only the
-    # composer fingerprint moved, and it moves with the composer (ms#2587, ms#2506).
+    # composer fingerprint moved, and it moves with the composer (ms#2587, ms#2506). Measured
+    # again from myia-po-2025 on 01/01 after the review of the PR: the reading is on `ast` now,
+    # and a `./` or `../` name shows first the file at the place it says (mutation campaign).
     'page_sha256': '9d3fd319ff0c383ac5ca3169f98d066444c034bf84cfe015d6aa8d8ad3c3bb43',
-    'composer_sha256': 'd1f98ba6f18e7d06aec82aa48c3e5ca8e2ae92aedf48fdf4ce697a8fa566c676',
+    'composer_sha256': '7c1ab87f77e7a573122c3972a36edd6bb3d20507b28827aa912e400f4cc60b2d',
 }
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.

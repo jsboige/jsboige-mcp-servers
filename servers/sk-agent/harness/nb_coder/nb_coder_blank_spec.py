@@ -71,6 +71,7 @@ import argparse
 import ast
 import io
 import json
+import posixpath
 import re
 import subprocess
 import sys
@@ -554,16 +555,29 @@ def detect_no_equivalent(nb: dict) -> list[tuple[str, list[int]]]:
 
 
 # ---- data reads (ms#2132) ----------------------------------------------------------------------
-# The calls that READ a data file. A writer is not a reader: `open(..., "w")` writes, and
-# `df.to_csv(...)` writes the name it holds.
-READER_CALL = re.compile(
-    r"(?:\bopen\s*\(|\b(?:np|numpy|pd|pandas)\.(?:load|loadtxt|genfromtxt|read_csv|read_json|read_parquet|"
-    r"read_excel|read_table|read_html)\s*\(|\bjson\.load\s*\(|\btorch\.load\s*\(|\bImage\.open\s*\()")
-# A write of the same name in the same cell: the file is produced there, not read.
-# `open` is the bare call only: `Image.open(...)` READS an image, it does not write one.
-WRITE_CALL = re.compile(
-    r"(?:(?<![.\w])open\s*\(|\b(?:write_text|write_bytes|to_csv|to_json|to_parquet|to_excel|savefig|save|savez|"
-    r"dump|to_pickle)\s*\()")
+# How a call uses the path it is given, read on the `ast` of each code cell: a comment is not a
+# node, and the mode of `open` is an argument. Measured on the 1 666 `-Python` notebooks of the
+# CoursIA ref (01/01, 21 727 code cells), by the name of the callee: 388 `open(…)`, 7 `path.open(…)`,
+# 338 `read_text`, 111 `write_text`, 977 `exists`, 205 `mkdir`, 72 `pd.read_csv`, 101 `np.load`,
+# 12 `torch.load`, 17 `torch.save`.
+# A write is known by its mode (`w`, `a`, `x`, `+`), by `write_text`/`write_bytes`, or by a path
+# passed to a writer (`to_csv`, `save…`, `mkdir`, the file a download writes). Everything else of
+# `open` is a read.
+ABS = "chemin absolu"
+FILE = "relatif au dossier du carnet"
+CWD = "relatif au répertoire courant"
+URL = "adresse URL, hors du dépôt"
+OUT = "dossier temporaire ou téléchargé, hors du dépôt"
+# The calls that hand back a folder the run builds outside the repo.
+OUTSIDE = frozenset({"gettempdir", "mkdtemp", "snapshot_download"})
+WRITE_MODE = re.compile(r"[wax+]")
+OPENER = frozenset({"open", "File", "HDFStore"})
+READ_METHOD = frozenset({"read_text", "read_bytes"})
+WRITE_METHOD = frozenset({"write_text", "write_bytes", "mkdir", "makedirs", "to_csv", "to_json", "to_parquet",
+                          "to_excel", "to_pickle", "to_hdf", "to_stata", "to_feather", "to_xml", "to_orc"})
+LIST_NAME = frozenset({"glob", "rglob", "iterdir", "listdir", "scandir", "walk"})
+SAME_PATH = frozenset({"resolve", "absolute", "expanduser", "as_posix", "abspath"})
+UP = frozenset({"parent", "dirname"})
 # A file of DATA: its absence from the ref refuses the spec (ms#2132).
 DATA_EXT = frozenset({
     ".csv", ".tsv", ".json", ".parquet", ".xlsx", ".xls", ".npy", ".npz", ".pkl", ".pickle", ".h5",
@@ -573,38 +587,16 @@ ASSET_EXT = frozenset({".txt", ".xml", ".yaml", ".yml", ".png", ".jpg", ".jpeg",
                        ".mp3", ".gz", ".zip"})
 # A folder of data has no extension: these are the words that say « data » in a path.
 DATA_FOLDER_HINTS = ("data", "trace", "corpus", "fixture", "resource", "asset", "sample", "bench", "cache")
-PATH_CALL = re.compile(r"\bPath\s*\(")
-# `ICT_ROOT / "traces"`: a path built on a variable (an attribute is not a variable:
-# `dir.parent / "traces"` is the chain of a `Path` call, read there).
-VAR_CHAIN = re.compile(r"""(?<![.\w])([A-Za-z_]\w*)\s*/\s*["']([^"'\n]*)["']""")
-
-
-def _call_span(src: str, open_at: int) -> tuple[str, int]:
-    """The text between the parentheses of the call whose `(` is at `open_at`, and the index past it."""
-    depth, i = 0, open_at
-    while i < len(src):
-        if src[i] == "(":
-            depth += 1
-        elif src[i] == ")":
-            depth -= 1
-            if depth == 0:
-                return src[open_at + 1:i], i + 1
-        i += 1
-    return src[open_at + 1:], len(src)
-
-
-def _call_arg(src: str, open_at: int) -> str:
-    """The text between the parentheses of the call whose `(` is at `open_at`."""
-    return _call_span(src, open_at)[0]
-
-
-def _literals(text: str) -> list[str]:
-    """The string literals of an expression; an f-string is not a value (its braces are not a name)."""
-    return [l for l in re.findall(r"""["']([^"'\n]*)["']""", text) if "{" not in l and "}" not in l]
 
 
 def _kind_of(name: str) -> str | None:
-    """`data` (a file of data), `asset` (a file that is not data) or `dossier` (a folder of data)."""
+    """`data` (a file of data), `asset` (a file that is not data) or `dossier` (a folder of data).
+
+    A text no file system takes as a name (longer than 4 096 signs, or holding a control sign) is
+    not a path: a prose or a JSON embedded in the cell names nothing.
+    """
+    if len(name) > 4096 or re.search(r"[\x00-\x1f]", name):
+        return None
     suffix = PurePosixPath(name).suffix.lower()
     if suffix in DATA_EXT:
         return "data"
@@ -615,129 +607,218 @@ def _kind_of(name: str) -> str | None:
     return None
 
 
-def _resolution(name: str, text: str) -> str:
-    """How the name resolves: absolute, relative to the notebook's folder, relative to the cwd."""
-    if name.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", name):
-        return "chemin absolu"
-    if "__file__" in text:
-        return "relatif au dossier du carnet"
-    return "relatif au répertoire courant"
+def _how(name: str) -> str:
+    """How a literal name resolves: from the folder the notebook runs in, from its own folder
+    (`./`, `../`), from the root of the machine, or nowhere (an address)."""
+    if name.startswith(("http://", "https://")):
+        return URL
+    if name.startswith(("/", "~")) or re.match(r"^[A-Za-z]:/", name):
+        return ABS
+    if name.startswith(("./", "../")):
+        return FILE
+    return CWD
 
 
-def _path_chains(src: str) -> list[tuple[str, str | None]]:
-    """The (name, base) of every path the cell builds: `Path("data") / "x.csv"`.
+def _say(base: str) -> str:
+    """The rule the page writes for a base: one of the four known ones, or the text it is built on."""
+    if base.startswith("var:"):
+        return f"relatif à `{base[4:]}` (construit à l'exécution)"
+    return base
 
-    `base` is None when the chain starts at `__file__`: the name then resolves against the
-    notebook's own folder, and the pieces under it are the whole name.
+
+def _callee(fn: ast.AST) -> tuple[str, list[ast.AST]]:
+    """The name a call goes through (`Path`, `join`, `open`), and the object it is made on."""
+    if isinstance(fn, ast.Attribute):
+        return fn.attr, [fn.value]
+    return getattr(fn, "id", ""), []
+
+
+def _use(call: ast.Call, env: dict[str, ast.AST] = frozenset()) -> tuple[str, list[ast.AST]]:
+    """What a call does with the paths it is given (`read`, `write`, `list`, or nothing the reading
+    knows), and the expressions that carry them.
+
+    A reader takes its path in its first argument (`read_text`: the object it is called on); a
+    writer in its first argument or its object (`to_csv`), in both (`mkdir`), or in any of its
+    arguments (`save…`; the file a download writes is the one after its address). `open` reads,
+    unless its mode says that it writes: `open(file, mode)` takes its path first, `path.open(mode)`
+    opens the object it is called on. `json.loads` reads a text, never a file.
     """
-    chains: list[tuple[str, str | None]] = []
-    for m in PATH_CALL.finditer(src):
-        arg, end = _call_span(src, m.end() - 1)
-        if "__file__" in arg:
-            base: str | None = None
-            parts: list[str] = []
-        else:
-            lits = _literals(arg)
-            if not lits:
-                continue
-            base, parts = "/".join(lits), []
-        rest = src[end:]
-        while True:
-            rest = re.sub(r"(?:\s*\.\w+)*", "", rest, count=1)      # `.parent`, `.name`
-            m2 = re.match(r"""\s*/\s*["']([^"'\n]*)["']""", rest)
-            if not m2:
-                break
-            parts.append(m2.group(1))
-            rest = rest[m2.end():]
-        if not parts:
+    name, on = _callee(call.func)
+    args = [a for a in call.args if not isinstance(a, ast.Starred)]
+    if name in OPENER:
+        modes = [getattr(k.value, "value", None) for k in call.keywords if k.arg == "mode"]
+        method = bool(on) and _path(on[0], env) is not None
+        modes += [getattr(a, "value", None) for a in (args if method else args[1:])]
+        writing = any(isinstance(m, str) and WRITE_MODE.search(m) for m in modes)
+        return ("write" if writing else "read"), (on if method else args[:1])
+    if name in READ_METHOD:
+        return "read", on
+    if name in WRITE_METHOD:
+        if name in ("mkdir", "makedirs"):
+            return "write", on + args[:1]
+        return "write", args[:1] if name.startswith("to_") else on
+    if name in LIST_NAME:
+        return "list", on + args[:1]
+    if name.startswith("save") or (name == "urlretrieve" and len(args) > 1):
+        return "write", args[1:] if name == "urlretrieve" else args
+    if (name.startswith(("read_", "load")) and name != "loads") or name in ("genfromtxt", "open_workbook"):
+        return "read", args[:1]
+    return "", []
+
+
+def _chain(parts: list[ast.AST], env: dict[str, ast.AST], seen: frozenset[str],
+           sep: str) -> tuple[str, str] | None:
+    """`a / b / c` (or `a + b + c`): the names joined, on the base of the part that carries one.
+
+    The parts the reading cannot know come first: they are the base, and the name is what hangs
+    under them. A part no read can resolve AFTER a known one makes the whole name unknowable.
+    """
+    name: str | None = None
+    base = ""
+    unknown: list[str] = []
+    for part in parts:
+        got = _path(part, env, seen)
+        if got is None:
+            if name is not None:
+                return None                         # a piece of the name is not a value
+            unknown.append(ast.unparse(part))
             continue
-        chains.append(("/".join(([base] if base else []) + parts), base))
-    return chains
+        if name is None:
+            name, base = got[0], ("var:" + sep.join(unknown) if unknown else got[1])
+        elif name:
+            name += sep + got[0]
+        else:
+            name = got[0]
+    if name is None:
+        return None
+    if name.startswith(("./", "../")):
+        base = FILE                               # the name says itself where it starts
+    return name, base
 
 
-def _base_kinds(nb: dict) -> dict[str, str]:
-    """What each path variable is built on: the cwd, the notebook's folder, or an unknown base."""
-    kinds: dict[str, str] = {}
-    for _i, c in code_cells(nb):
-        for m in re.finditer(r"""\b([A-Za-z_]\w*)\s*=\s*Path\s*\(\s*([^)]*)\s*\)""", cell_source(c)):
-            arg = m.group(2)
-            if "cwd()" in arg:
-                kinds[m.group(1)] = "cwd"
-            elif "__file__" in arg:
-                kinds[m.group(1)] = "file"
-            else:
-                kinds.setdefault(m.group(1), "variable")
-    return kinds
+def _up(node: ast.AST, env: dict[str, ast.AST], seen: frozenset[str]) -> tuple[str, str] | None:
+    """The folder that holds the path (`…parent`, `os.path.dirname`)."""
+    got = _path(node, env, seen)
+    return (got[0].rsplit("/", 1)[0], got[1]) if got else None
 
 
-def _write_args(nb: dict) -> list[str]:
-    """The arguments of every write of the notebook: a name written there is not read there."""
-    args = []
-    for _i, c in code_cells(nb):
-        src = cell_source(c)
-        for w in WRITE_CALL.finditer(src):
-            args.append(_call_arg(src, w.end() - 1))
-    return args
+def _path(node: ast.AST | None, env: dict[str, ast.AST],
+          seen: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+    """The (name, base) of a path expression, or None when the expression is not a path.
+
+    The base says how the name resolves (`ABS`, `FILE`, `CWD`, `URL`), or starts with `var:` when
+    the chain hangs on something only the run knows.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        name = node.value.replace("\\", "/")
+        return name, _how(name)
+    if isinstance(node, ast.Name):
+        if node.id == "__file__":
+            return "", FILE
+        if node.id in env and node.id not in seen:
+            return _path(env[node.id], env, seen | {node.id})
+        return None
+    if isinstance(node, ast.Attribute):              # `….parent`: the chain is read upward
+        return _up(node.value, env, seen) if node.attr in ("parent", "parents") else None
+    if isinstance(node, ast.Subscript):              # `…parents[2]`: the chain it is taken from
+        return _path(node.value, env, seen)
+    if isinstance(node, ast.Call):
+        name, on = _callee(node.func)
+        if name == "Path":
+            return _chain(list(node.args), env, seen, "/") if node.args else ("", CWD)
+        if name in SAME_PATH or name in UP:          # the path is the object or the first argument
+            for part in on + list(node.args):
+                if (got := _path(part, env, seen)):
+                    return _up(part, env, seen) if name in UP else got
+            return None
+        if name in OUTSIDE:
+            return "", OUT
+        if name in ("cwd", "getcwd"):
+            return "", CWD
+        if name == "home":
+            return "", ABS
+        if name == "join":
+            return _chain(list(node.args), env, seen, "/")
+        if name == "joinpath":
+            return _chain(on + list(node.args), env, seen, "/")
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        return _chain([node.left, node.right], env, seen, "/" if isinstance(node.op, ast.Div) else "")
+    return None
 
 
-def _var_chains(src: str) -> list[tuple[str, str]]:
-    """The (literal, variable) of every path built on a variable: `ICT_ROOT / "traces"`."""
-    return [(m.group(2), m.group(1)) for m in VAR_CHAIN.finditer(src)]
+def _assigned(node: ast.AST) -> str | None:
+    """The first variable an assignment binds (`a = b = …` binds one expression to two names)."""
+    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        return node.target.id
+    return None
 
 
-def _var_resolution(var: str, kinds: dict[str, str]) -> str:
-    """How a name built on a variable resolves: the cwd, the notebook's folder, or the variable."""
-    kind = kinds.get(var, "variable")
-    if kind == "cwd":
-        return "relatif au répertoire courant"
-    if kind == "file":
-        return "relatif au dossier du carnet"
-    return f"relatif à `{var}` (construit à l'exécution)"
+def _cell_tree(src: str) -> ast.AST | None:
+    """The cell as `ast` reads it, or None when no form reads it as a module.
+
+    Such a cell names nothing and refuses nothing: on the 1 666 `-Python` notebooks of the CoursIA
+    ref (01/01), 0 of 21 727 code cells.
+    """
+    for text in _parse_candidates(src):
+        try:
+            return _parse(text)
+        except (SyntaxError, ValueError):
+            continue
+    return None
 
 
 def detect_data_reads(nb: dict) -> list[dict]:
-    """The data files the source reads: the cell, the literal name, the rule that resolves it.
+    """The data files the source reads: the cell, the name, the rule that resolves it, and how the
+    name was met (`lecture`: passed to a reader, directly or by its variable; `construction`: only
+    built, listed or handed to a call the reading does not know).
 
     ms#2132: a page that ports a notebook reading a data file must name the file and say how the
     name resolves. A name the notebook writes is not read (a write is not a read), and a name that
-    is neither a file of data nor a folder that says « data » is not a data read.
+    is neither a file of data nor a folder that says « data » is not a data read. A comment is not
+    code: the cell is read as code, never as text.
     """
-    kinds = _base_kinds(nb)
-    writes = _write_args(nb)
-    reads: list[dict] = []
-    for i, c in code_cells(nb):
-        src = cell_source(c)
-        found: dict[str, dict] = {}
-
-        def add(name: str, resolution: str, kind: str) -> None:
-            if name in found or any(name in w for w in writes):
-                return                                    # the notebook writes that name
-            found[name] = {"cell": i, "name": name, "resolution": resolution, "kind": kind}
-
-        for m in READER_CALL.finditer(src):
-            head, _, tail = _call_arg(src, m.end() - 1).partition(",")
-            if m.group(0).startswith("open") and re.search(r"""["'](?:[rwbax]\+?|[rw]b)["']""", tail):
-                continue                                    # a write, not a read
-            lits = _literals(head)
-            if not lits:
+    cells = [(i, tree) for i, c in code_cells(nb) if (tree := _cell_tree(cell_source(c))) is not None]
+    env: dict[str, ast.AST] = {}                      # the expression each variable was last given
+    events: list[tuple[int, str, str, str]] = []      # cell, name, base, how the name was met
+    for i, tree in cells:
+        for node in ast.walk(tree):
+            if (var := _assigned(node)):
+                env[var] = node.value
+        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+            use, nodes = _use(call, env)
+            for node in nodes:
+                if (got := _path(node, env)):
+                    events.append((i, got[0], got[1], {"read": "lecture", "list": "construction"}.get(use, use)))
+        # What is left: the paths the source only builds (`OUT / "x.json"`, `Path("traces")`), the
+        # outermost expression of each. They are named, and never refuse.
+        stack = [tree]
+        while stack:
+            node = stack.pop()
+            var = _assigned(node)
+            value = node.value if var else node
+            if isinstance(value, ast.Call) and _use(value)[0]:
+                continue                             # met through its reader, its lister or its writer
+            if not isinstance(value, (ast.Constant, ast.Name)) and (got := _path(value, env)):
+                events.append((i, got[0], got[1], "construction"))
                 continue
-            name = "/".join(lits)
-            kind = _kind_of(name)
-            if kind is None:
-                continue
-            add(name, _resolution(name, head), kind)
-        for name, base in _path_chains(src):
-            kind = _kind_of(name)
-            if kind is None:
-                continue
-            add(name, ("relatif au dossier du carnet" if base is None else _resolution(name, src)), kind)
-        for literal, var in _var_chains(src):
-            kind = _kind_of(literal)
-            if kind is None:
-                continue
-            add(literal, _var_resolution(var, kinds), kind)
-        reads.extend(found.values())
-    return sorted(reads, key=lambda r: (r["cell"], r["name"]))
+            stack.extend(ast.iter_child_nodes(value))
+    written = {name for _i, name, _base, how in events if how == "write"}
+    met: dict[tuple[int, str], dict] = {}
+    for i, name, base, how in events:
+        kind = _kind_of(name)
+        if kind is not None and name not in written:
+            met.setdefault((i, name), {"cell": i, "name": name, "resolution": _say(base), "kind": kind,
+                                       "via": how})
+    # A path the source only builds is hidden by the read of the same name, and by a longer name
+    # built or read under it (`data` under `data/x.csv`).
+    read = {r["name"] for r in met.values() if r["via"] == "lecture"}
+    names = [r["name"] for r in met.values()]
+    return sorted((r for r in met.values() if r["via"] == "lecture" or not (
+        r["name"] in read or any(n.startswith(r["name"] + "/") for n in names))),
+                  key=lambda r: (r["cell"], r["name"]))
 
 
 def _ref_paths(tree) -> list[str]:
@@ -778,45 +859,100 @@ def _resolving_twin(tree, spec: dict, folder: str, names: list[str], name: str) 
     return None
 
 
+def _near(target: str) -> Callable:
+    """Order of the ref paths of one name: those that share the longest start with the folder of
+    the target come first (the page shows three folders at most)."""
+    def key(path: str) -> tuple[int, str]:
+        same = 0
+        for a, b in zip(path, target):
+            if a != b:
+                break
+            same += 1
+        return -same, path
+    return key
+
+
 def resolve_data_reads(reads: list[dict], tree, spec: dict, folder: str,
                        names: list[str]) -> list[dict]:
-    """Where each read lands on the ref: the folder that holds it, and the twin that resolves it.
+    """Where each read lands on the ref: the folders that hold it, and the twin that resolves it.
 
-    ms#2132: a relative read of a FILE of data whose file is on no path of the ref is a REFUSAL at
-    the door of the spec — the page would send the coder to a file that does not exist. A FOLDER of
-    data is never refused: the series builds it at run time, and the page says which jumeau already
-    reads it.
+    ms#2132: a relative FILE of data, PASSED TO A READER, whose file is on no path of the ref is a
+    REFUSAL at the door of the spec — the page would send the coder to a file that does not exist.
+    The door refuses what the source says in full: a name written in the cell, from the folder of
+    the notebook or from the folder it runs in. Never refused: a name the source only builds, a
+    FOLDER of data (a series often builds it at run time), an address, an absolute path, a file of
+    a folder the run builds outside the repo, and a name that hangs on a variable built at run
+    time — the reading cannot know the folder it lands in. `./` and `..` are read from the
+    notebook's own folder, and a file under a submodule of the ref is on the ref.
     """
     paths = _ref_paths(tree)
+    known = set(paths)
+    dirs = sorted({str(PurePosixPath(p).parent) for p in paths})
+    target = folder.rstrip("/") + "/"
     resolved = []
     for r in reads:
         name = r["name"]
-        hits = [p for p in paths if p == name or p.endswith("/" + name)]
-        if not hits and r["resolution"] != "chemin absolu" and r["kind"] == "data":
+        plain = re.sub(r"^(\.{1,2}/)+", "", name)     # `./` and `..` say where the name starts
+        exact = None
+        if r["kind"] == "dossier":                   # a folder is on the ref when a path sits under it
+            hits = [d for d in dirs if d == plain or d.endswith("/" + plain)]
+        else:
+            # an absolute name is its own tail
+            hits = [p for p in paths if p == name or p.endswith("/" + plain.lstrip("/"))]
+            if r["resolution"] == FILE:               # `./` or `../`: the name says where the file sits
+                exact = posixpath.normpath(posixpath.join(folder, name))
+        # A folder of the name that is itself a path of the ref is a submodule: a blob holds no path.
+        at = posixpath.normpath(posixpath.join(folder, plain)) if r["resolution"] in (CWD, FILE) else plain
+        steps = at.split("/")
+        depth = len(steps) + (r["kind"] == "dossier")     # a folder may be the submodule itself
+        through = next(("/".join(steps[:k]) for k in range(depth) if "/".join(steps[:k]) in known), None)
+        hits += [at] if through else []
+        relative = r["resolution"] not in (ABS, URL, OUT)
+        written = r["resolution"] in (CWD, FILE)
+        if not hits and written and r["kind"] == "data" and r["via"] == "lecture":
             raise SpecError(
                 f"{spec['file']}: à qualifier d'abord — la source lit `{name}` ({r['resolution']}, "
                 f"cellule {r['cell']}) et ce fichier n'est sur aucun chemin du ref : le jumeau ne "
                 "pourrait pas le lire (le fichier est sur le ref, ou la source le produit d'abord)")
-        under = [p for p in hits if p.startswith(folder.rstrip("/") + "/")]
-        outside = r["resolution"] != "chemin absolu" and not under
-        resolved.append({**r, "hits": hits,
-                         "folders": sorted({str(PurePosixPath(p).parent) for p in hits}),
-                         "outside": outside, "target_folder": folder,
-                         "resolver": _resolving_twin(tree, spec, folder, names, name) if outside else None})
+        hits.sort(key=_near(target))                  # the folders nearest to the target come first
+        if exact in hits:                             # the file at the place the name says is shown first
+            hits = [exact] + [h for h in hits if h != exact]
+        under = [h for h in hits if h.startswith(target)]
+        # No folder is named twice: every hit ends with the same name, and the path added for a
+        # submodule has no path of the ref under it.
+        folders = [str(PurePosixPath(h).parent) for h in hits]
+        resolved.append({**r, "hits": hits, "folders": folders, "through": through,
+                         "outside": relative and not under, "target_folder": folder,
+                         "resolver": _resolving_twin(tree, spec, folder, names, name)
+                         if relative and not under else None})
     return resolved
 
 
 def data_reads_bullet(resolved: list[dict], lang: Lang) -> str:
     """The « Données lues » bullet: the cells, the names, the rule that resolves each name."""
-    head = " ; ".join(f"`{r['name']}` (cellule {r['cell']}, {r['resolution']})" for r in resolved)
+    built = ", chemin construit"
+    head = " ; ".join(f"`{r['name']}` (cellule {r['cell']}, {r['resolution']}"
+                      f"{built if r['via'] == 'construction' else ''})" for r in resolved)
     parts = []
     for r in resolved:
-        if r["resolution"] == "chemin absolu":
+        if r["resolution"] == ABS:
             parts.append(f"`{r['name']}` : chemin ABSOLU, hors du dépôt — le jumeau le lit tel quel, "
                          "au même emplacement, et ne le recrée pas")
             continue
+        if r["resolution"] == URL:
+            parts.append(f"`{r['name']}` : adresse URL, hors du dépôt — le jumeau la lit au même "
+                         "emplacement, et ne la recrée pas")
+            continue
+        if r["resolution"] == OUT:
+            parts.append(f"`{r['name']}` : {OUT} — le jumeau le produit de la même façon, et ne le "
+                         "recrée pas depuis la sortie de la source")
+            continue
         if r["hits"]:
-            where = ", ".join(f"`{f}/`" for f in r["folders"])
+            where = ", ".join(f"`{f}/`" for f in r["folders"][:3])
+            if len(r["folders"]) > 3:
+                where += f" et {len(r['folders']) - 3} autres dossiers du ref"
+            if r["through"]:
+                where += f" (par le sous-module `{PurePosixPath(r['through']).name}/` du ref)"
             place = (f"sur le ref dans {where}, sous le dossier de la cible `{r['target_folder']}/`"
                      if not r["outside"] else
                      f"sur le ref dans {where}, HORS du dossier de la cible `{r['target_folder']}/`")
