@@ -330,6 +330,22 @@ describe('searchTasksByContentTool', () => {
 			});
 		});
 
+		test('#6058: applies the tool_name filter in the index, its only filter', async () => {
+			mockQdrantClient.query.mockResolvedValue([]);
+
+			await searchTasksByContentTool.handler(
+				{ search_query: 'test', tool_name: 'Bash' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const searchCall = mockQdrantClient.query.mock.calls[0][1];
+			expect(searchCall.filter).toEqual({
+				must: [{ key: 'tool_name', match: { value: 'Bash' } }]
+			});
+		});
+
 		test('combines conversation_id and workspace filters', async () => {
 			mockQdrantClient.query.mockResolvedValue([]);
 
