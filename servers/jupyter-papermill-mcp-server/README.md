@@ -238,6 +238,67 @@ retenue + 90 s au-delà.
 
 Allonger l'attente ne sert à rien si le noyau ne peut pas joindre son client : un noyau lancé dans
 une VM WSL en mode réseau `nat` n'atteint pas les ports de bouclage de l'hôte et ne répond jamais.
+La sortie est de lancer le serveur dans la distribution :
+[Noyau WSL : lancer le serveur MCP DANS la distribution](#noyau-wsl--lancer-le-serveur-mcp-dans-la-distribution).
+
+### Noyau WSL : lancer le serveur MCP DANS la distribution
+
+Un serveur lancé sous Windows ne joint pas un noyau qui tourne dans une distribution WSL quand la
+redirection des ports de bouclage est coupée (`localhostForwarding=false` dans `.wslconfig`, ou VM en
+réseau `nat`) : le noyau démarre dans la VM, doit rappeler les ports de l'hôte, n'y arrive jamais, et
+l'appel finit par un délai dépassé qui ressemble à une panne du noyau. Allonger le délai n'y change
+rien (paragraphe ci-dessus).
+
+La voie qui marche ne touche ni à `.wslconfig` ni à la redirection : **le serveur MCP lui-même
+tourne dans la distribution**. Windows ne parle qu'au serveur, en stdio ; le serveur, lui, voit les
+kernelspecs de la distribution et atteint les ports de bouclage du noyau, puisqu'ils sont les siens.
+
+Une **seconde entrée MCP**, à côté de celle de Windows (on ne remplace pas l'entrée existante : elle
+garde les noyaux Windows) :
+
+```jsonc
+// une SECONDE entrée MCP, à côté de celle de Windows
+"jupyter-papermill-wsl": {
+  "command": "wsl",
+  "args": ["-d", "<distribution>", "--", "<venv de la distribution>/bin/python", "-m", "papermill_mcp.main"]
+}
+```
+
+Installation dans un venv de la distribution (le dépôt vu depuis la distribution) :
+
+```bash
+wsl -d <distribution> -- bash -lc 'python3 -m venv ~/venvs/papermill-mcp && ~/venvs/papermill-mcp/bin/python -m pip install -e /mnt/<lecteur>/<dépôt>/mcps/internal/servers/jupyter-papermill-mcp-server'
+```
+
+`mcp<2` est déjà épinglé dans `pyproject.toml` : sans ce plafond, une installation fraîche résout
+`mcp` 2.x et le serveur meurt à l'import.
+
+Cinq pièges, tous mesurés le 01/01/2027 sur `myia-ai-01` (Ubuntu, WSL2) :
+
+- **Le serveur ne comprend que les chemins Linux.** `D:\x\y.ipynb` n'est pas un fichier pour lui :
+  on passe `/mnt/d/x/y.ipynb`. Le chemin de sortie s'écrit en chemin Linux aussi, et **son dossier
+  doit exister** (papermill ne le crée pas : « output folder … doesn't exist »).
+- **Un chemin `/mnt/…` tapé dans un shell MSYS (Git Bash) arrive mutilé** : `/mnt/d/x` devient
+  `C:/Program Files/Git/mnt/d/x`, et le serveur le résout sous son répertoire courant (« Input
+  notebook not found »). Passer par PowerShell, ou poser `MSYS_NO_PATHCONV=1`.
+- **Le serveur ne voit que les kernelspecs de la distribution** (`~/.local/share/jupyter/kernels`),
+  pas ceux de Windows. Un notebook du dépôt CoursIA déclare `kernelspec.name = "lean4-wsl"` ; une
+  distribution qui ne connaît que `lean4` doit recevoir `kernel_name="lean4"` à l'appel.
+- **Sans `kernel_name`, un kernelspec absent ne provoque pas d'erreur sur le noyau :** l'appel
+  répond `kernel_name: "auto"` et le source Lean est exécuté par le noyau Python par défaut —
+  `SyntaxError` à la première cellule (1,3 s). Un Lean qui plante en SyntaxError par cette entrée
+  se lit d'abord comme un kernelspec manquant.
+- **La limite de mémoire de la distribution s'applique à tous les noyaux lancés ainsi** : ils
+  descendent du serveur, donc de la VM.
+
+Mesure de bout en bout par cette entrée, même siège : `initialize` + `tools/list` en 1,75 s (30
+outils), `list_kernels` rend les 3 kernelspecs de la distribution (`lean4`, `python3`,
+`leandojo-v2`), et `GameTheory-08b-Lean-CombinatorialGames-Lean.ipynb` (dépôt CoursIA, 23 cellules
+dont 7 de code) s'exécute avec `kernel_name="lean4"` : 7 cellules exécutées, 7 réussies, 0 échec,
+5,93 s, `exception: null` dans les métadonnées papermill. Sur le même siège, l'entrée Windows avec
+`lean4-wsl` meurt en 1,3 s (« Kernel died before replying to kernel_info ») : le wrapper du kernelspec
+Windows refuse de démarrer hors d'un arbre qui épingle un `lean-toolchain`. Deux causes distinctes,
+un même symptôme — d'où l'intérêt de l'entrée dans la distribution, qui ne passe pas par ce wrapper.
 
 Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
 `PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
