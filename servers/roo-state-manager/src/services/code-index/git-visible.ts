@@ -10,7 +10,7 @@
  * so the two git calls live here and nowhere else.
  */
 import { execFile } from 'child_process';
-import { existsSync } from 'fs';
+import { existsSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 
 /**
@@ -106,6 +106,112 @@ export async function listFilesHoldingWord(workspaceRoot: string, word: string, 
 		...subs.map(async (sub) => (await grep(join(workspaceRoot, sub)))?.map((path) => `${sub}/${path}`) ?? null),
 	]);
 	return lists.some((list) => list === null) ? null : (lists as string[][]).flat();
+}
+
+/**
+ * #6075: what a stat says about a path a query named, under the roots given in order.
+ *
+ * The git-visible listing (#4352) does not hold the files git ignores, so a name that
+ * resolves to nothing there may still be a file: `.tmp/`, build output, an ignored
+ * folder. The ignored files are NOT listed to find it — measured on web2, 01/01: one
+ * `ls-files --others --ignored --exclude-standard` of roo-extensions takes 24 s and
+ * returns 176,130 files — the path is stat'ed where the query spells it.
+ *
+ * `'not_checked'`: nothing was looked at — the path cannot be stat'ed (a wildcard, a `..`
+ * segment), no root was given, or the disk did not let the stat through. It is NOT
+ * "absent".
+ */
+export type NamedPathStat = 'file' | 'absent' | 'not_checked';
+
+/**
+ * A path to stat under a root as spelled: relative, plain segments, no wildcard. A segment
+ * made of dots alone (`.`, `..`, `...`) is refused: the root is a boundary.
+ */
+const STATABLE_RELATIVE_PATH_RE = /^(?!\.+(?:\/|$))[\w.@-]+(?:\/(?!\.+(?:\/|$))[\w.@-]+)*$/;
+
+/** A folder that is absent says so; any other failure of the read is not an absence. */
+function isAbsentPathError(err: unknown): boolean {
+	const code = (err as { code?: unknown }).code;
+	return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * A spelled path under `root`: `true` = a file is there, `false` = none is, `null` = the
+ * disk did not answer. The query lowercases a name, so once the stat of the spelled path
+ * has said absent, each segment is looked for in its folder under the other spellings of
+ * its case — a disk may distinguish them (Linux, WSL), and one folder is read by segment,
+ * never the ignored files of the workspace.
+ */
+function fileUnderRoot(root: string, relativePath: string): boolean | null {
+	try {
+		return statSync(join(root, relativePath)).isFile();
+	} catch (err) {
+		if (!isAbsentPathError(err)) return null;
+	}
+	let candidate = root;
+	for (const segment of relativePath.split('/')) {
+		let entries: string[];
+		try {
+			entries = readdirSync(candidate);
+		} catch (err) {
+			return isAbsentPathError(err) ? false : null;
+		}
+		const other = entries.find((entry) => entry.toLowerCase() === segment.toLowerCase());
+		if (other === undefined) return false;
+		candidate = join(candidate, other);
+	}
+	try {
+		return statSync(candidate).isFile();
+	} catch (err) {
+		return isAbsentPathError(err) ? false : null;
+	}
+}
+
+function locateNamedPath(roots: readonly string[], relativePath: string): { stat: NamedPathStat; root: string | null } {
+	if (roots.length === 0 || !STATABLE_RELATIVE_PATH_RE.test(relativePath)) return { stat: 'not_checked', root: null };
+	let unreadable = false;
+	for (const root of roots) {
+		const seen = fileUnderRoot(root, relativePath);
+		if (seen === true) return { stat: 'file', root };
+		if (seen === null) unreadable = true;
+	}
+	return unreadable ? { stat: 'not_checked', root: null } : { stat: 'absent', root: null };
+}
+
+/** #6075: is a file at `relativePath` under one of `roots` — read `NamedPathStat` first. */
+export function statNamedPath(roots: readonly string[], relativePath: string): NamedPathStat {
+	return locateNamedPath(roots, relativePath).stat;
+}
+
+/**
+ * Does git ignore `relativePath` under `root`? `null` = git did not answer (not a
+ * repository, a path inside a nested one): "not ignored" is then not established either.
+ */
+export function gitIgnoresPath(root: string, relativePath: string): Promise<boolean | null> {
+	return new Promise((resolveOut) => {
+		execFile(
+			'git',
+			['-C', root, 'check-ignore', '-q', '--', relativePath],
+			{ timeout: 5_000, windowsHide: true },
+			// git check-ignore exits 1 when nothing is ignored: an answer, not a failure.
+			(err) => resolveOut(err ? ((err as { code?: unknown }).code === 1 ? false : null) : true),
+		);
+	});
+}
+
+/** #6075: the disk and git on a path a query named. `git_ignored` is read only under the root that holds the file. */
+export interface NamedPathProbe {
+	stat: NamedPathStat;
+	/** The root the file was found under; null when none holds it or nothing was looked at. */
+	root: string | null;
+	/** `true` = git ignores the path there, `false` = it does not, `null` = not read or not answered. */
+	git_ignored: boolean | null;
+}
+
+export async function probeNamedPathOnDisk(roots: readonly string[], relativePath: string): Promise<NamedPathProbe> {
+	const { stat, root } = locateNamedPath(roots, relativePath);
+	const git_ignored = root === null ? null : await gitIgnoresPath(root, relativePath);
+	return { stat, root, git_ignored };
 }
 
 /**
