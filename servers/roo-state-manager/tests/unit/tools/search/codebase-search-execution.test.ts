@@ -160,7 +160,9 @@ describe('codebase_search - handleCodebaseSearch - Collection not found', () => 
 	it('devrait inclure un hint pour indexer le workspace', async () => {
 		const result = await handleCodebaseSearch({ query: 'test', workspace: 'd:\\test' });
 		const response = JSON.parse(result.content[0].text);
-		expect(response.hint).toContain('Roo Code');
+		expect(response.hint).toContain('index_code_ws');
+		// The extension is off on the whole fleet: no remedy of this answer may send there.
+		expect(`${response.hint} ${JSON.stringify(response.troubleshooting)}`).not.toMatch(/Roo Code|Zoo/);
 	});
 
 	it('devrait inclure le workspace testé', async () => {

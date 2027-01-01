@@ -206,6 +206,21 @@ function writerRemedy(workspace: string): string {
 	return `roosync_indexing(action:"index_code_ws", workspace:"${workspace}", hash_path_prefix:"<path as it was hashed>") — a dry run by default: read its report, then call it again with dry_run:false to write. hash_path_prefix is the absolute writer path prefix Zoo hashed under (on the reference corpus: d:\\dev\\roo-extensions); a wrong prefix is refused by evidence.`;
 }
 
+/**
+ * What to do about a corpus that holds a part of the workspace. `activeWriter` = the seat
+ * whose loop still passes: it adds what is missing by itself, a part at each pass (the
+ * notebooks of roo-extensions#6085 take days), so the reader has nothing to start.
+ */
+export function partialCorpusWarning(
+	collection: string,
+	coverage: { indexed_files: number; eligible_files: number; coverage_ratio: number; warn_threshold: number },
+	activeWriter: string | null,
+): string {
+	return `collection ${collection} is PARTIAL: ${coverage.indexed_files}/${coverage.eligible_files} eligible workspace files indexed (ratio ${coverage.coverage_ratio} < ${coverage.warn_threshold}). Files absent from the corpus cannot be retrieved by any ranking: use Grep for them. ` + (activeWriter
+		? `Nothing to repair here: the seat that writes this collection, ${activeWriter}, adds what is missing in the background, a part at each pass, and a new kind of file can take days. Report it to that seat only when the count has not moved for a day.`
+		: 'Only the seat that writes this collection can complete it; a second index on the same path writes into the same collection.');
+}
+
 // ─── #4880: the content-match resolution cache ────────────────────────────────
 // Measured ai-01, 23/11 13:20Z (read-only): for the workspace `d:/roo-extensions` NO
 // `ws-*` collection matches any of the 4 hash spellings (each answers 404 in <30 ms),
@@ -2763,7 +2778,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 							message: `No Qdrant collection matching workspace "${workspace}" (primary hash: ${primaryCollectionName}). ${collectionVariants.length} hash variants tried + content-based fallback over ${scannedCandidates} of ${candidates.length} ws-* collections, no strict match. Acceptance is: ≥1 shared discriminant dir AND (Jaccard ≥ ${CONTENT_MATCH_MIN_JACCARD} OR (overlap ≥ ${CONTENT_MATCH_MIN_OVERLAP} AND ≥2 shared discriminant dirs)).${gitAncestryNote}`,
 							hint: gitAncestors.length > 0
 								? 'This checkout has no collection of its own and none of its git ancestors resolves one either. Index the ancestor checkout at the path listed in git_ancestors_tried (a search on that path then resolves by hash), or give this checkout its own collection: roosync_indexing(action:"index_code_ws", workspace:"<this path>", hash_path_prefix:"<absolute path as indexed>", bootstrap:true) — a dry run by default, read its report, then dry_run:false.'
-								: 'The workspace hash differs from what the indexer used AND no collection\'s indexed top-level dirs match yours strictly. Inspect the collection signatures below to identify yours, then re-index the workspace from Roo Code / Zoo Code on this machine, or report the path-format mismatch.',
+								: 'The workspace hash differs from what the indexer used AND no collection\'s indexed top-level dirs match yours strictly. Inspect the collection signatures below to identify yours and search under the path it was indexed from, or give this workspace its own collection: roosync_indexing(action:"index_code_ws", workspace:"<this path>", hash_path_prefix:"<absolute path as indexed>", bootstrap:true) — a dry run by default, read its report, then dry_run:false.',
 							tried_variants: collectionVariants,
 							primary_hash: primaryCollectionName,
 							hash_matched_empty: hashMatchedEmpty,
@@ -2792,9 +2807,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 							existing_collections: collectionDiagnostics,
 							fallback_list_tried: true,
 							troubleshooting: {
-								ripgrep_vscode_1122: 'VS Code 1.122+ renamed ripgrep package to @vscode/ripgrep-universal. Roo Code 3.54 cannot find rg.exe → indexing never starts → collection stays empty. Workaround: copy rg.exe from new path to old path.',
-								hash_mismatch: 'Path format differs between indexing (Roo Code fsPath) and search (Claude Code). Common on Windows: backslash vs forward slash, case differences, UNC prefixes.',
-								action: 'Re-index the workspace from this machine via Roo Code, or verify the ripgrep binary is accessible.'
+								hash_mismatch: 'Path format differs between indexing and search. Common on Windows: backslash vs forward slash, case differences, UNC prefixes.',
+								action: 'Search under the path the collection was indexed from, or index this workspace with roosync_indexing(action:"index_code_ws") — the full call is in hint.'
 							}
 						}, null, 2)
 					}]
@@ -3869,8 +3883,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					files: blindSpots.files,
 					kinds: Object.fromEntries(Object.entries(blindSpots.kinds).sort((a, b) => b[1] - a[1]).slice(0, 6)),
 					hint: supplement.collection
-						? `Zoo never indexes these files (.ps1, .mjs/.cjs, .sh, .yml, and every hidden directory such as .claude/ or .roo/). They are searched separately in ${supplement.collection}: a hit from there carries index: "supplement". A file absent from BOTH corpora (not yet indexed, or not committed) still needs Grep.`
-						: 'Zoo never indexes these files (.ps1, .mjs/.cjs, .sh, .yml, and every hidden directory such as .claude/ or .roo/). No result here does not mean they lack a match: use Grep for them.',
+						? `The main index never holds these files (.ps1, .mjs/.cjs, .sh, .yml, and every hidden directory such as .claude/ or .roo/). They are searched separately in ${supplement.collection}: a hit from there carries index: "supplement". A file absent from BOTH corpora (not yet indexed, or not committed) still needs Grep.`
+						: 'The index never holds these files (.ps1, .mjs/.cjs, .sh, .yml, and every hidden directory such as .claude/ or .roo/). No result here does not mean they lack a match: use Grep for them.',
 				},
 			} : {}),
 			// #4352 (a3): the second corpus. `points` = candidates it contributed to the
@@ -3920,7 +3934,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			...(nameAnchorReport ? { name_anchor: nameAnchorReport } : {}),
 			...(coverage?.below_threshold ? {
-				coverage_warning: `collection ${collectionName} is PARTIAL: ${coverage.indexed_files}/${coverage.eligible_files} eligible workspace files indexed (ratio ${coverage.coverage_ratio} < ${coverage.warn_threshold}). Files absent from the corpus cannot be retrieved by any ranking. The repair is a re-index by the seat that writes this collection (its Zoo index on this path); enabling a second index on the same path writes into the same collection.`
+				coverage_warning: partialCorpusWarning(collectionName, coverage, servedWriter && !writerAgeStale ? servedWriter.writer : null),
 			} : {}),
 			// #4352: the count is still running in the background; the next search reports it.
 			...(coveragePending ? { coverage_pending: true } : {}),
@@ -3931,7 +3945,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			// dead paths no ranking can revive; only a re-index repairs.
 			...(contentMatchDetails?.liveness_ratio !== undefined
 				&& contentMatchDetails.liveness_ratio < CONTENT_MATCH_LIVENESS_WARN_RATIO ? {
-				liveness_warning: `collection ${collectionName} is DECAYING: only ${contentMatchDetails.liveness_ratio} of its sampled indexed paths still exist under this workspace (stale twin collection). Re-index this workspace (Roo/Zoo Code codebase index) to repair.`
+				liveness_warning: `collection ${collectionName} is DECAYING: only ${contentMatchDetails.liveness_ratio} of its sampled indexed paths still exist under this workspace (stale twin collection). To refresh it: ${writerRemedy(servedRoot)}`
 			} : {}),
 			results_count: results.length,
 			min_score_used: effectiveMinScore,
