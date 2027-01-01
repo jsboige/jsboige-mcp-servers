@@ -1665,6 +1665,101 @@ interface DroppedLead {
 const DROPPED_LEAD_LIMIT = 3;
 
 /**
+ * roo-extensions#6076: the call that reads a dropped lead again — the SAME call
+ * with `exclude_tool_results: false`. Every search parameter the call reached
+ * the handler with is echoed as received, none is re-derived, so the second call
+ * reads what the first one read (an absent `max_results` is the default on
+ * both; through `roosync_search` a value arrives already clamped, and is
+ * repeated as such). What `roosync_search` does not expose is not echoed.
+ * Returns the text a caller copies and the object a program passes.
+ */
+export function buildDroppedLeadRerun(
+    args: SearchTasksByContentArgs,
+): { call: string; args: Record<string, unknown> } {
+    const passed: Record<string, unknown> = { search_query: args.search_query };
+    if (args.workspace !== undefined) passed.workspace = args.workspace;
+    if (args.max_results !== undefined) passed.max_results = args.max_results;
+    if (args.conversation_id) passed.conversation_id = args.conversation_id;
+    if (args.offset) passed.offset = args.offset;
+    if (args.source) passed.source = args.source;
+    if (args.chunk_type) passed.chunk_type = args.chunk_type;
+    if (args.role) passed.role = args.role;
+    if (args.tool_name) passed.tool_name = args.tool_name;
+    if (args.has_errors !== undefined) passed.has_errors = args.has_errors;
+    if (args.model) passed.model = args.model;
+    if (args.start_date) passed.start_date = args.start_date;
+    if (args.end_date) passed.end_date = args.end_date;
+    const rerun = { ...passed, exclude_tool_results: false };
+    const call = `roosync_search({ ${Object.entries({ action: 'semantic', ...rerun })
+        .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+        .join(', ')} })`;
+    return { call, args: rerun };
+}
+
+/** roo-extensions#6076: a dropped lead that scores above the best group served. */
+export interface DroppedLeadAdvisory {
+    reason: 'dropped_lead_outscores_page';
+    /** One sentence of its own: the lead, the message, the two scores, the call to run again. */
+    message: string;
+    task_id: string;
+    message_index?: number;
+    workspace?: string;
+    kind: MachineOutputKind;
+    /** The score the no-human-passage advisory already reports for this lead. */
+    score: number;
+    /** `null` when the page serves no group: every candidate read was dropped. */
+    best_served_score: number | null;
+    /** The same call with `exclude_tool_results: false`. */
+    rerun: { call: string; args: Record<string, unknown> };
+}
+
+/**
+ * roo-extensions#6076: a candidate the machine-output filter dropped that scores
+ * ABOVE the best group served. Measured 01/01 on the call of the issue (replay on
+ * the build of `9dc57481`): the page served 6 groups, best 0.7541, and named its
+ * strongest dropped lead only inside `human_passage_advisory.dropped_leads`
+ * (0.8400, a tool result of `…b374cf72…#unit-3`, message 22978) — with nothing
+ * that said it beat the page. The second call it points at (`exclude_tool_results:
+ * false`) held the answer at rank 4, in ANOTHER task than the lead: the sentence
+ * leads to the right second call, not straight to the answer.
+ *
+ * The two scores are the ones the report already carries: the lead's, as
+ * `dropped_leads` records it, and the page's best `best_score`. The rule does not
+ * depend on the authorship bins and speaks on a page that holds a certified human
+ * passage too (the #5822 advisory is silent there). A page whose best group beats
+ * every dropped lead gets nothing. On an empty page there is no group to beat:
+ * the strongest lead is named.
+ */
+export function buildDroppedLeadAdvisory(
+    droppedLeads: readonly DroppedLead[],
+    bestServedScore: number | null,
+    args: SearchTasksByContentArgs,
+): DroppedLeadAdvisory | null {
+    if (droppedLeads.length === 0) return null;
+    const lead = droppedLeads.reduce((top, item) => (item.score > top.score ? item : top));
+    if (bestServedScore !== null && !(lead.score > bestServedScore)) return null;
+    const rerun = buildDroppedLeadRerun(args);
+    const against = bestServedScore === null
+        ? 'against no group served (the page is empty)'
+        : `against the best group served (${bestServedScore.toFixed(4)})`;
+    const message = `A candidate dropped as machine output scores above every group on this page: `
+        + `${lead.task_id}${lead.message_index !== undefined ? `, message ${lead.message_index}` : ''} `
+        + `(${lead.kind}, ${lead.score.toFixed(4)}) ${against}; `
+        + `to read it, run again: ${rerun.call}.`;
+    return {
+        reason: 'dropped_lead_outscores_page',
+        message,
+        task_id: lead.task_id,
+        ...(lead.message_index !== undefined ? { message_index: lead.message_index } : {}),
+        ...(lead.workspace !== undefined ? { workspace: lead.workspace } : {}),
+        kind: lead.kind,
+        score: lead.score,
+        best_served_score: bestServedScore,
+        rerun,
+    };
+}
+
+/**
  * Part 1 of each split message read so far, by point id; `null` = looked up and
  * not readable. Shared by the refill pre-pass and `classifyToolContinuations`,
  * so a parent is read from Qdrant once per search (#5791).
@@ -2235,6 +2330,19 @@ export function isPassageSlotsEnabled(): boolean {
  */
 export function isCutAfterDedupEnabled(): boolean {
     return process.env.SEARCH_CUT_AFTER_DEDUP !== '0';
+}
+
+/**
+ * roo-extensions#6076: rollback / A-B flag of the dropped-lead sentence —
+ * read at call time so tests can toggle it post-import.
+ *
+ * OFF (`SEMANTIC_DROPPED_LEAD_ADVISORY=0`): no `dropped_lead_advisory`, and
+ * the #5822 advisory without the sentence — the page of before #6076. The
+ * sentence changes what the fleet's most-read tool says; the arm that undoes
+ * it must be one env var away.
+ */
+export function isDroppedLeadAdvisoryEnabled(): boolean {
+    return process.env.SEMANTIC_DROPPED_LEAD_ADVISORY !== '0';
 }
 
 /**
@@ -3792,6 +3900,20 @@ export const searchTasksByContentTool = {
             // SEARCH_CONTEXT_EXPANSION=0.
             const contextAttached = await attachConversationContext(groupedResults, qdrant, collectionName, adjacentTurnMemo);
 
+            // roo-extensions#6076: a dropped lead that outscores the page is named in a
+            // sentence of its own, on a page that holds a certified human passage too
+            // (the #5822 advisory below speaks only when the page holds none). Counted on
+            // the page as it is returned: every group-removing stage has run.
+            const droppedLeadAdvisory = filtersMachineOutput && isDroppedLeadAdvisoryEnabled()
+                ? buildDroppedLeadAdvisory(
+                    droppedLeads,
+                    groupedResults.length > 0
+                        ? groupedResults.reduce((best, group) => Math.max(best, group.best_score), 0)
+                        : null,
+                    args,
+                )
+                : null;
+
             // Cross-machine analysis
             const allHosts = filteredResults.map(r => r.metadata.host_os);
             const machinesFound = [...new Set(allHosts)];
@@ -3862,6 +3984,10 @@ export const searchTasksByContentTool = {
                         ...(exclude_tool_results && excludedTotal > 0
                             ? ['A human answer that exists only inside a tool result (an inbox read, a relayed quote) is dropped by exclude_tool_results=true: rerun with exclude_tool_results=false to see it.']
                             : []),
+                        // roo-extensions#6076: the lead that outscores the page, named. The
+                        // same sentence stands in its own field when this advisory is
+                        // silent (a certified human passage is on the page).
+                        ...(droppedLeadAdvisory ? [droppedLeadAdvisory.message] : []),
                         'What was read certifies no human passage for this query; a fact that is a notion of code is read by codebase_search, not by the conversation index.',
                     ];
                     const topDropped = [...droppedLeads]
@@ -4056,6 +4182,9 @@ export const searchTasksByContentTool = {
                     // #5822: the page carries no certified human passage — say so
                     // instead of returning a silent page of harness turns.
                     ...(humanPassageAdvisory ? { human_passage_advisory: humanPassageAdvisory } : {}),
+                    // roo-extensions#6076: a dropped lead scores above the best group served —
+                    // say so, whatever the page holds.
+                    ...(droppedLeadAdvisory ? { dropped_lead_advisory: droppedLeadAdvisory } : {}),
                     // #2609 review (MAJOR 2): the residual between the requested budget and what
                     // the filter left is measured, not assumed. Emitted only when the filter
                     // consumed candidates or a refill window was spent - quiet for the common
