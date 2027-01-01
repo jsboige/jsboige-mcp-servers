@@ -195,6 +195,7 @@ class NotebookService:
         source: str,
         metadata: Optional[Dict[str, Any]] = None,
         index: Optional[int] = None,
+        cell_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Add a cell to an existing notebook.
@@ -205,12 +206,13 @@ class NotebookService:
             source: Cell content
             metadata: Optional cell metadata
             index: Optional position to insert cell
+            cell_id: Optional stable id for the cell (nbformat 4.5+ rules)
 
         Returns:
             Dictionary with operation result
         """
         return await self.crud_service.add_cell(
-            path, cell_type, source, metadata, index
+            path, cell_type, source, metadata, index, cell_id
         )
 
     async def remove_cell(self, path: Union[str, Path], index: int) -> Dict[str, Any]:

@@ -1694,12 +1694,39 @@ class FileUtils:
         return notebook
 
     @staticmethod
+    def validate_cell_id(cell_id: str) -> str:
+        """The nbformat 4.5+ rules for a cell id: 1 to 64 characters, letters, digits,
+        '-' and '_' only. An id outside them is REFUSED, not repaired: a rewritten id
+        would break the addressing the caller already published.
+
+        Args:
+            cell_id: The id to check
+
+        Returns:
+            The id, unchanged
+
+        Raises:
+            ValueError: The id does not satisfy the nbformat rules
+        """
+        if not isinstance(cell_id, str) or not cell_id:
+            raise ValueError("cell id must be a non-empty string")
+        if len(cell_id) > 64:
+            raise ValueError(f"cell id too long ({len(cell_id)} characters, max 64)")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", cell_id):
+            raise ValueError(
+                "cell id must match [a-zA-Z0-9_-]+ (nbformat 4.5+): "
+                f"{cell_id!r}"
+            )
+        return cell_id
+
+    @staticmethod
     def add_cell(
         notebook: NotebookNode,
         cell_type: str,
         source: str,
         metadata: Optional[Dict[str, Any]] = None,
         index: Optional[int] = None,
+        cell_id: Optional[str] = None,
     ) -> NotebookNode:
         """
         Add a cell to a notebook.
@@ -1710,9 +1737,18 @@ class FileUtils:
             source: Cell content
             metadata: Optional cell metadata
             index: Optional position to insert cell (appends if None)
+            cell_id: Optional stable id for the cell (nbformat 4.5+ rules). When it is
+                given, the cell carries THAT id instead of a random one, so a later
+                write can address the cell by id and not by position. When it is
+                omitted, nbformat draws one as before. An id outside the rules, or an
+                id the notebook already carries, is REFUSED (never repaired).
 
         Returns:
             Modified notebook object
+
+        Raises:
+            ValueError: The id is outside the nbformat rules, or the notebook already
+                carries it
         """
         if cell_type == "code":
             cell = new_code_cell(source=source, metadata=metadata or {})
@@ -1722,6 +1758,15 @@ class FileUtils:
             cell = new_raw_cell(source=source, metadata=metadata or {})
         else:
             raise ValueError(f"Invalid cell type: {cell_type}")
+
+        if cell_id is not None:
+            FileUtils.validate_cell_id(cell_id)
+            # An id the notebook ALREADY carries is REFUSED, never repaired: nbformat
+            # rewrites the duplicate when it writes the file, and the caller would then
+            # address a cell that is not the one it created (review of ms#2608, 01/01).
+            if any(isinstance(c, dict) and c.get("id") == cell_id for c in notebook.cells):
+                raise ValueError(f"cell id already present in the notebook: {cell_id!r}")
+            cell["id"] = cell_id
 
         if index is None:
             notebook.cells.append(cell)

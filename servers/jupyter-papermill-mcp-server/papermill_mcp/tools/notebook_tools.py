@@ -230,6 +230,7 @@ def register_notebook_tools(app: FastMCP) -> None:
         source: str,
         metadata: Optional[Dict[str, Any]] = None,
         index: Optional[int] = None,
+        cell_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Ajoute une cellule a un notebook
@@ -240,6 +241,14 @@ def register_notebook_tools(app: FastMCP) -> None:
             source: Contenu de la cellule
             metadata: Metadonnees de la cellule (optionnel)
             index: Position d'insertion, 0-based (optionnel, defaut: fin du notebook)
+            cell_id: Identifiant stable de la cellule (optionnel, regles nbformat
+                4.5+ : 1 a 64 caracteres, lettres, chiffres, '-' et '_'). Quand il est
+                donne, la cellule porte CET identifiant au lieu d'un identifiant
+                tire au hasard : une ecriture ulterieure adresse la cellule par son
+                id et non par sa position. Un identifiant hors regles est REFUSE, et
+                un identifiant que le carnet porte deja est REFUSE aussi : nbformat
+                reecrirait le doublon a l'ecriture, et l'appelant n'adresserait plus
+                la cellule qu'il a creee.
 
         Returns:
             Resultat de l'ajout de cellule
@@ -248,7 +257,8 @@ def register_notebook_tools(app: FastMCP) -> None:
             logger.info(f"Adding {cell_type} cell to notebook: {path}")
             service = get_notebook_service()
             result = await _bounded_file_op(
-                lambda: service.add_cell(path, cell_type, source, metadata, index), "add_cell"
+                lambda: service.add_cell(path, cell_type, source, metadata, index, cell_id),
+                "add_cell"
             )
             logger.info(f"Successfully added cell to notebook: {path}")
             return result

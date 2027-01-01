@@ -914,20 +914,30 @@ def test_md_repair_prompt_contract():
     assert '"cell_type":"markdown"' in p and "index inchangés" in p and "conv" in p
 
 
-def test_mcp_write_mode_refused_in_creation():
-    """The driver's own post-parse guard: --source-nb + --write-mode mcp exits 2
-    BEFORE any stage runs (max-stage 0, unreachable repo, claim off)."""
-    old = sys.argv
-    try:
-        sys.argv = ["nb_coder_driver.py",
-                    "--issue", "1", "--notebook", "A/B-CSharp.ipynb",
-                    "--source-nb", "A/B-Python.ipynb", "--repo", "D:/nope",
-                    "--write-mode", "mcp", "--max-stage", "0"]
-        with pytest.raises(SystemExit) as ei:
-            D.main()
-        assert ei.value.code == 2
-    finally:
-        sys.argv = old
+def test_mcp_write_mode_is_accepted_in_creation(monkeypatch, tmp_path):
+    """ms#2261: --source-nb + --write-mode mcp is ACCEPTED: the MCP server creates the
+    notebook (skeleton, then one cell per call). The refusal that stood here ("the
+    harness assembles the whole notebook in one write, MCP cell tools would race on an
+    empty skeleton") described a path that did not exist; the path exists now, with ONE
+    writer -- the harness, one awaited call at a time.
+
+    The driver is run with its `run` stubbed: what is proved here is that the
+    ARGUMENTS are accepted, not that a grain would run here."""
+    seen = {}
+
+    async def fake_run(args, rec):
+        seen["write_mode"] = args.write_mode
+        seen["source_nb"] = args.source_nb
+        return rec
+
+    monkeypatch.setattr(D, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py",
+                                      "--issue", "1", "--notebook", "A/B-CSharp.ipynb",
+                                      "--source-nb", "A/B-Python.ipynb", "--repo", "D:/nope",
+                                      "--out-dir", str(tmp_path),
+                                      "--write-mode", "mcp", "--max-stage", "0"])
+    D.main()
+    assert seen["write_mode"] == "mcp" and seen["source_nb"] == "A/B-Python.ipynb"
 
 
 def test_initialize_handshake_has_a_timeout():

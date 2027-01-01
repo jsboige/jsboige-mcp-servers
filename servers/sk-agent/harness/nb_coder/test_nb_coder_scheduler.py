@@ -465,7 +465,6 @@ def test_driver_command_passes_spec_fields(tmp_path):
 @pytest.mark.parametrize("patch,match", [
     ({"source_nb": "A/Twin.ipynb"}, "exclusive"),
     ({"meta_from": None}, "requires meta_from"),
-    ({"write_mode": "mcp"}, "write_mode json"),
     ({"from_spec": False}, "only read in creation mode"),
     ({"meta_from": "../out.ipynb"}, "meta_from must be repo-relative"),
     ({"meta_from": "C:/abs.ipynb"}, "meta_from must be repo-relative"),
@@ -483,6 +482,18 @@ def test_queue_rejects_bad_spec_grain(tmp_path, patch, match):
     q.write_text(json.dumps(it) + "\n")
     with pytest.raises(S.QueueError, match=match):
         S.load_queue(q)
+
+
+def test_a_spec_grain_may_ask_for_the_mcp_write_mode(tmp_path):
+    """ms#2261: the MCP write mode is legal in a creation grain: the MCP server creates
+    the notebook (skeleton, then one cell per call, one writer). The refusal that stood
+    here described a path that did not exist."""
+    it = dict(SPEC_ITEM)
+    it["write_mode"] = "mcp"
+    q = tmp_path / "q.jsonl"
+    q.write_text(json.dumps(it) + "\n")
+    loaded, _ = S.load_queue(q)
+    assert loaded[0]["write_mode"] == "mcp"
 
 
 def test_port_grain_forwards_meta_from(tmp_path):
