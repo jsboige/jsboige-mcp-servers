@@ -174,8 +174,16 @@ def test_an_absolute_read_is_named_absolute_and_is_not_refused():
 
 
 def test_a_write_is_not_a_read():
-    nb = notebook(code("df.to_csv('out.csv')"), code("open('out.txt', 'w').write('x')"))
+    """A name the notebook writes is not read: the write of another cell cancels the read."""
+    nb = notebook(code("df = pd.read_csv('out.csv')"), code("df.to_csv('out.csv')"))
     assert bs.detect_data_reads(nb) == []
+
+
+def test_a_read_whose_argument_carries_the_notebook_folder_says_so():
+    nb = notebook(code("df = pd.read_csv(Path(__file__).parent / 'x.csv')"))
+    reads = bs.detect_data_reads(nb)
+    assert reads[0]["name"] == "x.csv"
+    assert reads[0]["resolution"] == "relatif au dossier du carnet"
 
 
 def test_an_asset_is_named_and_never_refused():

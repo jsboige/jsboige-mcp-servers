@@ -89,13 +89,15 @@ RECIPES = [
     ('M23', SPEC, 'if len(parts) != 3:', 'if False:', 'test_registry_batch_failure_after_listing'),
     ('M24', SPEC, BATCH, BATCH.replace(', stderr=subprocess.PIPE)', ')'),
      'test_registry_corrupt_object_leaks_no_git_line'),
-    ('M25', SPEC, "if kind == b'blob' and mode != b'120000' and path.endswith(('.yaml', '.yml')):",
-     "if mode != b'120000' and path.endswith(('.yaml', '.yml')):", 'test_registry_non_fiche_entry_is_ignored'),
-    ('M26', SPEC, "if kind == b'blob' and mode != b'120000' and path.endswith(('.yaml', '.yml')):",
-     "if kind == b'blob' and path.endswith(('.yaml', '.yml')):", 'test_registry_non_fiche_entry_is_ignored'),
+    ('M25', SPEC, "if kind == b'blob' and mode != b'120000' and is_fiche(path):",
+     "if mode != b'120000' and is_fiche(path):", 'test_registry_non_fiche_entry_is_ignored'),
+    ('M26', SPEC, "if kind == b'blob' and mode != b'120000' and is_fiche(path):",
+     "if kind == b'blob' and is_fiche(path):", 'test_registry_non_fiche_entry_is_ignored'),
     ('M27', SPEC, "if not tree.exists(REGISTRY.rstrip('/')):", 'if False:', 'test_registry_absent_directory'),
     ('M28', SPEC, "[1].decode('utf-8') == path", "[1].decode('utf-8') != path", 'test_registry_alias'),
-    ('M29', SPEC, "and path.endswith(('.yaml', '.yml')):", 'and True:',
+    # M29 follows the code that moved: the fiche test is now a helper (is_fiche).
+    ('M29', SPEC, 'path.startswith(REGISTRY) and path.endswith((".yaml", ".yml"))',
+     'path.startswith(REGISTRY) and True',
      'test_registry_non_fiche_entry_is_ignored'),
     ('M30', SPEC, 'raise subprocess.CalledProcessError(result.returncode, operation)', 'pass',
      'test_git_failure_filtered'),
@@ -193,8 +195,10 @@ RECIPES = [
      'test_target_may_differ_from_conventional_twin'),
     # M71..M82 — ms#2132: the data-read rules of the composer, one recipe per new branch.
     # Each one names the test that dies without the branch it removes.
+    # M71 names the test whose ONLY detection is the reader call: a path built on Path() is
+    # detected by another branch (M73), so the recipe would survive there.
     ('M71', COMPOSER, 'for m in READER_CALL.finditer(src):', 'for m in ():',
-     'test_nb_coder_blank_spec_data_reads.py::test_a_data_read_is_named_with_its_cell_and_its_resolution'),
+     'test_nb_coder_blank_spec_data_reads.py::test_the_bullet_names_the_cell_the_name_and_the_resolution'),
     ('M72', COMPOSER, 'if name in found or any(name in w for w in writes):', 'if name in found:',
      'test_nb_coder_blank_spec_data_reads.py::test_a_write_is_not_a_read'),
     ('M73', COMPOSER, 'for name, base in _path_chains(src):', 'for name, base in ():',
@@ -221,9 +225,12 @@ RECIPES = [
      'test_nb_coder_blank_spec_data_reads.py::test_an_asset_is_named_and_never_refused'),
     ('M81', COMPOSER, 'if basename in text:', 'if False:',
      'test_nb_coder_blank_spec_data_reads.py::test_a_folder_of_data_built_on_a_variable_is_named_and_never_refused'),
-    ('M82', COMPOSER, 'if "__file__" in text:\n        return "relatif au dossier du carnet"',
-     'if "__file__" in text:\n        return "relatif au répertoire courant"',
+    ('M82', COMPOSER, '("relatif au dossier du carnet" if base is None else _resolution(name, src))',
+     '("relatif au répertoire courant" if base is None else _resolution(name, src))',
      'test_nb_coder_blank_spec_data_reads.py::test_a_path_relative_to_the_notebook_folder_says_so'),
+    ('M83', COMPOSER, 'if "__file__" in text:\n        return "relatif au dossier du carnet"',
+     'if "__file__" in text:\n        return "relatif au répertoire courant"',
+     'test_nb_coder_blank_spec_data_reads.py::test_a_read_whose_argument_carries_the_notebook_folder_says_so'),
 ]
 
 
