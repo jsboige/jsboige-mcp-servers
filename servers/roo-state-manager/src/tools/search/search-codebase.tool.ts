@@ -12,7 +12,7 @@ import { classifySearchError, formatClassifiedError, isNetworkErrorLike, isTimeo
 import { getQdrantClient } from '../../services/qdrant.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
 import { getCachedRoots, resolveWorkspace } from '../../utils/workspace-resolver.js';
-import { listWsWriterPopulationPaths } from '../../services/code-index/git-visible.js';
+import { listWsWriterPopulationPaths, probeNamedPathOnDisk } from '../../services/code-index/git-visible.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { ZOO_ELIGIBLE_EXTENSIONS, classifyZooPath, isZooSkippedDir } from '../../services/code-index/zoo-eligibility.js';
@@ -54,6 +54,7 @@ import {
 import { listGitAncestors, type GitAncestor } from '../../services/code-index/git-ancestry.js';
 import { findLiveTwin, type LiveTwinMatch } from '../../services/code-index/live-twin.js';
 import { buildNameAnchorReport, fetchNamedChunks, NAME_ANCHOR_SCORE, resolveNameAnchors, type NamedChunk } from './name-anchors.js';
+import { filenameAnchorOnDisk, filenameAnchorsOf, filePathMatchesFilenameAnchor, filesNamedByAnchors, namedPathOf, type FilenameAnchor } from './filename-anchors.js';
 
 export {
 	getWorkspaceCollectionName,
@@ -1249,11 +1250,17 @@ export function filePathFilterVariants(paths: string[]): string[] {
 // and the semantic order stands. Everything else (ancestor strip, prefix, dead-path
 // filter, per-file cap, merges) treats a fetched chunk exactly as a queried one.
 
-/** A file name the query carries: `name` is the basename, `path` the relative path when the query spelled one. */
-export interface FilenameAnchor {
-	name: string;
-	path: string | null;
-}
+// #6075: the name reader (FilenameAnchor, filenameAnchorsOf, the matcher) lives in
+// `filename-anchors.ts` — `roosync_search` reads names with the same one — and is
+// re-exported here so every existing consumer keeps resolving.
+export {
+	filenameAnchorsOf,
+	filePathMatchesFilenameAnchor,
+	filesNamedByAnchors,
+	namedPathOf,
+	filenameAnchorOnDisk,
+};
+export type { FilenameAnchor };
 
 /** The most files a query's names may resolve to before the pin stops applying. */
 export const FILENAME_ANCHOR_MAX_FILES = 3;
@@ -1263,55 +1270,6 @@ export const FILENAME_ANCHOR_LOT = 50;
 export const FILENAME_ANCHOR_FILES_SHOWN = 5;
 /** The score of a pinned hit: an exact name outranks every cosine. */
 export const FILENAME_ANCHOR_SCORE = 1;
-
-const FILENAME_NAME_RE = /^[\w.@-]+\.[A-Za-z][A-Za-z0-9]{1,7}$/;
-/** The five one-letter extensions that really are extensions (C, header, Objective-C, R, yacc). */
-const FILENAME_SHORT_EXT_RE = /^[\w.@-]+\.[chmry]$/;
-const DOTFILE_NAME_RE = /^\.[A-Za-z][A-Za-z0-9_-]{0,15}$/;
-const RELATIVE_PATH_RE = /^(?:[\w.@-]+\/)+[\w.@-]+$/;
-
-/**
- * The file names a query carries, in order, deduplicated: every whitespace-delimited
- * token that, unwrapped of quotes and trailing punctuation, reads as `name.ext` (a
- * letter-led extension of 2–8 characters — not `0.5`, not `3.92`, not `e.g.` or `i.e.`,
- * which only ever read as names through a one-letter extension, kept for the five real
- * ones: `.c` `.h` `.m` `.r` `.y`) or as a dotfile (`.env`), optionally behind a relative
- * path (`scripts/scheduling/x.ps1`). A URL never qualifies: its scheme and host are not
- * path characters. Lowercased. A false name costs nothing: it resolves to no file and
- * the response says so.
- */
-export function filenameAnchorsOf(query: string): FilenameAnchor[] {
-	const anchors: FilenameAnchor[] = [];
-	const seen = new Set<string>();
-	for (const raw of String(query ?? '').split(/\s+/)) {
-		const token = raw.replace(/^[`'"(\[{<]+/, '').replace(/[`'".,;:!?)\]}>]+$/, '');
-		if (!token) continue;
-		const norm = token.toLowerCase().replace(/\\/g, '/');
-		if (norm.includes('://')) continue; // a URL names a resource, not a workspace file
-		const slash = norm.lastIndexOf('/');
-		const name = norm.slice(slash + 1);
-		if (!FILENAME_NAME_RE.test(name) && !FILENAME_SHORT_EXT_RE.test(name) && !DOTFILE_NAME_RE.test(name)) continue;
-		const path = slash >= 0 && RELATIVE_PATH_RE.test(norm) ? norm : null;
-		const key = `${name}\u0000${path ?? ''}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		anchors.push({ name, path });
-	}
-	return anchors;
-}
-
-/** True when `filePath` (either separator, any case) is the file an anchor names. */
-export function filePathMatchesFilenameAnchor(filePath: string, anchor: FilenameAnchor): boolean {
-	const norm = String(filePath).replace(/\\/g, '/').toLowerCase();
-	if (norm.slice(norm.lastIndexOf('/') + 1) !== anchor.name) return false;
-	if (anchor.path === null) return true;
-	return norm === anchor.path || norm.endsWith(`/${anchor.path}`);
-}
-
-/** The files of `population` the anchors name, in the population's order. */
-export function filesNamedByAnchors(population: string[], anchors: FilenameAnchor[]): string[] {
-	return population.filter((p) => anchors.some((a) => filePathMatchesFilenameAnchor(p, a)));
-}
 
 /**
  * `base` then the points of `extra` that `base` does not already hold, compared on the
@@ -1323,6 +1281,31 @@ export function dedupePointsById(base: any[], extra: any[]): any[] {
 	if (extra.length === 0) return base;
 	const seen = new Set(base.map((p: any) => p?.id).filter((id: any) => id !== undefined && id !== null));
 	return [...base, ...extra.filter((p: any) => p?.id === undefined || p?.id === null || !seen.has(p.id))];
+}
+
+/** #6075: a name the listing does not hold, and what the disk says of it. */
+interface FilenameAnchorDisk {
+	/** The name as `filename_anchor.names` spells it. */
+	path: string;
+	on_disk: boolean | 'not_checked';
+	/** `null` = not read (nothing on disk to ask of) or git did not answer. */
+	git_ignored: boolean | null;
+}
+
+/** #5990: the name resolves to no file git lists, and the disk was not asked (or cannot say). */
+const NO_GIT_VISIBLE_FILE_REASON = 'no workspace file carries that name — no corpus can hold it; use Grep';
+
+/**
+ * #6075: why a name the listing does not hold pins nothing — said from what the DISK
+ * answered. "No workspace file carries that name" read as "the file does not exist"
+ * while it sat in a `.tmp/` folder git ignores (po-2024, the misses of #5564).
+ */
+function filenameAnchorUnresolvedReason(disk: FilenameAnchorDisk): string {
+	if (disk.on_disk === 'not_checked') return NO_GIT_VISIBLE_FILE_REASON;
+	if (disk.on_disk === false) return 'no file of that path exists on disk, and no workspace file carries that name — no corpus can hold it; check the spelling';
+	if (disk.git_ignored === true) return 'the file exists on disk but git ignores it (a .gitignore rule): no corpus can hold it — read the file directly';
+	if (disk.git_ignored === false) return 'the file exists on disk and git does not ignore it, but the listing the corpora are built from does not hold it (not listed yet, or inside a nested repository) — read the file directly';
+	return 'the file exists on disk, git did not say whether it ignores it, and the listing the corpora are built from does not hold it — read the file directly';
 }
 
 /**
@@ -3054,10 +3037,12 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		let filenameAnchorFiles: string[] = [];
 		let filenameAnchorPopulationRead = false;
 		let filenameAnchorFetchFailures = 0;
-		// The named files as the corpora may spell them (see supplementAnchorFiles below).
-		const filenameAnchorPaths = new Set<string>();
+		// #6075: the names the listing does not hold, and what the disk says of them.
+		let filenameAnchorDisk: FilenameAnchorDisk[] = [];
 		let anchoredMain: any[] = [];
 		let anchoredSupplement: any[] = [];
+		// The named files as the corpora may spell them (see supplementAnchorFiles below).
+		const filenameAnchorPaths = new Set<string>();
 		// The listing spells its paths relative to the SERVED root. The supplement is keyed
 		// on the remote of the REQUESTED workspace: served from an ancestor (a submodule
 		// answered by its superproject, #5825), its paths are relative to the submodule.
@@ -3072,6 +3057,19 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			if (population !== null && population.length > 0) {
 				filenameAnchorPopulationRead = true;
 				filenameAnchorFiles = filesNamedByAnchors(population, filenameAnchors);
+			}
+			// #6075: a name the listing does not hold may still be a file — `.tmp/`, build
+			// output, an ignored folder are not in it. The disk is asked then, and only
+			// then: where the query spells the name, under the requested root first, then
+			// under the root that serves the collection (see probeNamedPathOnDisk). The
+			// ignored files are not listed to find it: one listing costs 24 s on web2.
+			if (filenameAnchorPopulationRead && filenameAnchorFiles.length === 0) {
+				const roots = servedRoot === workspace ? [workspace] : [workspace, servedRoot];
+				filenameAnchorDisk = await Promise.all(filenameAnchors.map(async (anchor) => {
+					const path = namedPathOf(anchor);
+					const probe = await probeNamedPathOnDisk(roots, path);
+					return { path, on_disk: filenameAnchorOnDisk(anchor, probe.stat), git_ignored: probe.git_ignored };
+				}));
 			}
 			if (filenameAnchorFiles.length > 0 && filenameAnchorFiles.length <= FILENAME_ANCHOR_MAX_FILES) {
 				const supplementAnchorFiles = filenameAnchorFiles.flatMap(supplementSpelling);
@@ -3896,6 +3894,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					names: filenameAnchors.map((a) => a.path ?? a.name),
 					files: filenameAnchorFiles.slice(0, FILENAME_ANCHOR_FILES_SHOWN),
 					...(filenameAnchorFiles.length > FILENAME_ANCHOR_FILES_SHOWN ? { files_total: filenameAnchorFiles.length } : {}),
+					// #6075: present only when the listing holds none of the names — then the
+					// disk was asked, and a file git ignores is told apart from an absent one.
+					...(filenameAnchorDisk.length > 0 ? {
+						disk: filenameAnchorDisk.map((d) => ({ path: d.path, on_disk: d.on_disk, ...(d.git_ignored !== null ? { git_ignored: d.git_ignored } : {}) })),
+					} : {}),
 					fetched: anchoredMain.length + anchoredSupplement.length,
 					...(filenameAnchorFetchFailures > 0 ? { fetch_failures: filenameAnchorFetchFailures } : {}),
 					pinned: filenamePinnedHits,
@@ -3904,7 +3907,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 						reason: !filenameAnchorPopulationRead
 							? 'the workspace listing could not be read (not a git checkout) or is empty: the name has nothing to resolve against'
 							: filenameAnchorFiles.length === 0
-								? 'no workspace file carries that name — no corpus can hold it; use Grep'
+								? filenameAnchorDisk.map(filenameAnchorUnresolvedReason).join(' ; ') || NO_GIT_VISIBLE_FILE_REASON
 								: filenameAnchorFiles.length > FILENAME_ANCHOR_MAX_FILES
 									? `${filenameAnchorFiles.length} files carry that name (more than ${FILENAME_ANCHOR_MAX_FILES}): it is a word, not an anchor — the semantic order stands`
 									: anchoredMain.length + anchoredSupplement.length > 0
