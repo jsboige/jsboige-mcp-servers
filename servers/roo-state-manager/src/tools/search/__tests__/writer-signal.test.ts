@@ -68,6 +68,7 @@ import {
 	handleCodebaseSearch,
 	getWorkspaceCollectionVariants,
 	getWorkspaceCollectionName,
+	partialCorpusWarning,
 } from '../search-codebase.tool.js';
 
 const CANONICAL = 'ws-d2ffdbaa832aed16';
@@ -227,6 +228,27 @@ describe('probeWorkspaceCollections — #4863 resolution wiring', () => {
 		expect(probe.writer_signals).toBeUndefined();
 		expect(probe.resolved_writer).toBeUndefined();
 		expect(client.retrieve).not.toHaveBeenCalled();
+	});
+});
+
+describe('partialCorpusWarning — who completes a partial corpus', () => {
+	const coverage = { indexed_files: 8756, eligible_files: 13472, coverage_ratio: 0.65, warn_threshold: 0.8 };
+
+	it('a writer that still passes: nothing to start, and the seat is named', () => {
+		const text = partialCorpusWarning(CANONICAL, coverage, WEB1.writer);
+		expect(text).toContain('PARTIAL: 8756/13472');
+		expect(text).toContain('Nothing to repair here');
+		expect(text).toContain(WEB1.writer);
+	});
+
+	it('no writer known, or one that stopped: no promise that the corpus completes itself', () => {
+		const text = partialCorpusWarning(CANONICAL, coverage, null);
+		expect(text).toContain('the seat that writes this collection');
+		expect(text).not.toContain('Nothing to repair here');
+	});
+
+	it('neither sends the reader to an indexer that is off on the whole fleet', () => {
+		for (const writer of [WEB1.writer, null]) expect(partialCorpusWarning(CANONICAL, coverage, writer)).not.toMatch(/zoo|roo code/i);
 	});
 });
 
