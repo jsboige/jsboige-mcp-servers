@@ -671,13 +671,18 @@ const PARSE_TURN_MS = 50;
  * that nobody waits for, on the embedding service every search of the fleet uses
  * (a search gives up after 6 s). Measured 01/01: one writer at full pace brings
  * the embedding of a query from under 0.6 s to 0.7-1.7 s; three at once bring it past 6 s,
- * and the service embeds no more per second than with one. So these batches
- * leave it free three quarters of the time, whatever a batch costs at that
- * moment, and a pass takes few of them: a commit waits behind it.
+ * and the service embeds no more per second than with one.
+ *
+ * What a search waits for is the batch in front of it, and the service spends
+ * about 50 ms per block whatever the batch holds (measured 01/01: 32 blocks
+ * 1.6-2.0 s, 8 blocks 0.4 s). So these batches are short, they leave the service
+ * free half of the time, whatever a batch costs at that moment, and a pass takes
+ * few of them: a commit waits behind it.
  */
-const RECUT_PAUSE_PER_BATCH_TIME = 3;
+export const WS_WRITER_RECUT_BATCH_BLOCKS = 8;
+const RECUT_PAUSE_PER_BATCH_TIME = 1;
 const RECUT_PAUSE_MAX_MS = 60_000;
-export const WS_WRITER_RECUT_CHUNKS_PER_PASS = 1_000;
+export const WS_WRITER_RECUT_CHUNKS_PER_PASS = 2_000;
 
 /**
  * #5694 — how many embedding batches the write loop runs before it collects and
@@ -687,7 +692,8 @@ export const WS_WRITER_RECUT_CHUNKS_PER_PASS = 1_000;
  * corpus) and a dry run showed the same `files_to_index` from start to end.
  * One flush per interval bounds the extra write requests: with the default
  * batch size (32 blocks) that is one cache upsert per 256 blocks, at most
- * `ceil(batches / 8) + 1` flushes per run.
+ * `ceil(batches / 8) + 1` flushes per run. The interval is counted in blocks:
+ * the shorter batches of a rewrite (#6082) do not flush more often.
  */
 export const WS_WRITER_CACHE_FLUSH_EVERY_BATCHES = 8;
 
@@ -1594,10 +1600,16 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let written = 0;
 	let flushesFailed = 0;
 	let lastFlushError = '';
-	const batchTotal = Math.ceil(pending.length / batchSize);
-	for (let i = 0; i < pending.length; i += batchSize) {
-		const batch = pending.slice(i, i + batchSize);
-		const batchNo = Math.floor(i / batchSize) + 1;
+	let blocksSinceFlush = 0;
+	const batches: (typeof pending)[] = [];
+	for (let i = 0; i < pending.length; i += batches[batches.length - 1].length) {
+		const { recut } = pending[i];
+		const size = recut ? Math.min(batchSize, WS_WRITER_RECUT_BATCH_BLOCKS) : batchSize;
+		const batch = pending.slice(i, i + size);
+		const other = batch.findIndex((b) => b.recut !== recut);
+		batches.push(other === -1 ? batch : batch.slice(0, other));
+	}
+	for (const [index, batch] of batches.entries()) {
 		const batchStartedAt = Date.now();
 		try {
 			const vectors = await deps.embed(batch.map((b) => b.block.content));
@@ -1632,11 +1644,13 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			const affected = Array.from(new Set(batch.map((b) => b.relPath)));
 			const preview = affected.slice(0, 3).join(', ') + (affected.length > 3 ? `, +${affected.length - 3} more` : '');
 			warnings.push(
-				`batch ${batchNo}/${batchTotal} failed (${message}) — ${batch.length} chunk(s) across ` +
+				`batch ${index + 1}/${batches.length} failed (${message}) — ${batch.length} chunk(s) across ` +
 				`${affected.length} file(s) not written: ${preview}`
 			);
 		}
-		if (batchNo % WS_WRITER_CACHE_FLUSH_EVERY_BATCHES === 0) {
+		blocksSinceFlush += batch.length;
+		if (blocksSinceFlush >= WS_WRITER_CACHE_FLUSH_EVERY_BATCHES * batchSize) {
+			blocksSinceFlush = 0;
 			try {
 				await flushCachePoints();
 			} catch (error) {
@@ -1646,10 +1660,10 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				lastFlushError = describeErrorWithCause(error);
 			}
 		}
-		const pauseMs = batch.every((b) => b.recut)
+		const pauseMs = batch[0].recut
 			? Math.max(throttleMs, Math.min(RECUT_PAUSE_MAX_MS, RECUT_PAUSE_PER_BATCH_TIME * (Date.now() - batchStartedAt)))
 			: throttleMs;
-		if (pauseMs > 0 && i + batchSize < pending.length) await sleep(pauseMs);
+		if (pauseMs > 0 && index + 1 < batches.length) await sleep(pauseMs);
 	}
 	if (flushesFailed > 0) {
 		warnings.push(
