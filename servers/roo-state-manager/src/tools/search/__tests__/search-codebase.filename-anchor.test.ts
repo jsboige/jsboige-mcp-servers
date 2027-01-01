@@ -26,9 +26,16 @@ const { mockQdrant, mockEmbeddingCreate, mockExecFile, mockListGitAncestors, sta
 		originUrl: 'https://github.com/jsboige/roo-extensions.git' as string | null,
 		gitFiles: null as string | null,
 		alignedQueries: [] as string[],
+		// #6075: what `git check-ignore` answers. `null` = exit 0 (the path is ignored); an error
+		// carrying another exit code (1 = not ignored); undefined = git does not answer at all.
+		checkIgnoreErr: undefined as Error | null | undefined,
 	};
 	const mockListGitAncestors = vi.fn();
 	const mockExecFile = vi.fn((_cmd: string, args: string[], _opts: unknown, cb: (err: any, stdout?: string) => void) => {
+		if (args.includes('check-ignore')) {
+			cb(state.checkIgnoreErr === undefined ? Object.assign(new Error('not a git repository'), { code: 128 }) : state.checkIgnoreErr, '');
+			return;
+		}
 		if (args.includes('config') && state.originUrl !== null) {
 			cb(null, `${state.originUrl}\n`);
 			return;
@@ -87,6 +94,7 @@ vi.mock('../../../services/code-index/embedding-client.js', () => ({
 	resetCodebaseEmbeddingClient: vi.fn(),
 }));
 
+import * as fs from 'fs';
 import { handleCodebaseSearch, getWorkspaceCollectionName, getWorkspaceCollectionVariants } from '../search-codebase.tool.js';
 import {
 	filenameAnchorsOf,
@@ -154,6 +162,16 @@ describe('filenameAnchorsOf — which tokens are file names', () => {
 		expect(filenameAnchorsOf('C:\\work\\x\\deploy.ps1')).toEqual([{ name: 'deploy.ps1', path: null }]);
 		expect(filenameAnchorsOf('')).toEqual([]);
 	});
+
+	test('#6075: a wildcard extends a name; a stem with nothing but wildcards is a folder, not a file', () => {
+		expect(filenameAnchorsOf('DL-08-Representations-Contrastives-CSharp*.ipynb'))
+			.toEqual([{ name: 'dl-08-representations-contrastives-csharp*.ipynb', path: null }]);
+		expect(filenameAnchorsOf('where is coursia/DL-08*.ipynb used'))
+			.toEqual([{ name: 'dl-08*.ipynb', path: 'coursia/dl-08*.ipynb' }]);
+		expect(filenameAnchorsOf('main*.c')).toEqual([{ name: 'main*.c', path: null }]);
+		// `*.ipynb` alone matches every notebook of the workspace: not a name
+		expect(filenameAnchorsOf('list *.ipynb, **/*.ts and *.log')).toEqual([]);
+	});
 });
 
 describe('filePathMatchesFilenameAnchor / filesNamedByAnchors / dedupePointsById', () => {
@@ -167,6 +185,26 @@ describe('filePathMatchesFilenameAnchor / filesNamedByAnchors / dedupePointsById
 		expect(filePathMatchesFilenameAnchor('other/counter-evidence.ps1', path)).toBe(false);
 		expect(filesNamedByAnchors(['a/counter-evidence.ps1', 'b/x.ts', 'c/counter-evidence.ps1'], [name]))
 			.toEqual(['a/counter-evidence.ps1', 'c/counter-evidence.ps1']);
+	});
+
+	test('#6075: a wildcard matches any run of characters but a separator, in the name or in a spelled path', () => {
+		const name = filenameAnchorsOf('DL-08-Representations-Contrastives-CSharp*.ipynb')[0];
+		expect(filesNamedByAnchors([
+			'docs/README.md',
+			'coursia/DL-08-Representations-Contrastives-CSharp-Fr.ipynb',
+			'CoursIA/DL-08-Representations-Contrastives-CSharp/notes.md',
+			'x/DL-08-Representations-Contrastives-CSharp.ipynb',
+		], [name])).toEqual([
+			'coursia/DL-08-Representations-Contrastives-CSharp-Fr.ipynb',
+			'x/DL-08-Representations-Contrastives-CSharp.ipynb',
+		]);
+		const path = filenameAnchorsOf('coursia/DL-08*.ipynb')[0];
+		expect(filePathMatchesFilenameAnchor('CoursIA\\DL-08-Contrastives.ipynb', path)).toBe(true);
+		// the tail of a deeper path: a submodule's file is listed behind its submodule
+		expect(filePathMatchesFilenameAnchor('mcps/x/coursia/DL-08-Contrastives.ipynb', path)).toBe(true);
+		expect(filePathMatchesFilenameAnchor('other/DL-08-Contrastives.ipynb', path)).toBe(false);
+		// the star does not cross a separator
+		expect(filePathMatchesFilenameAnchor('coursia/sub/DL-08-Contrastives.ipynb', path)).toBe(false);
 	});
 
 	test('dedupePointsById keeps a chunk once, by point id; id-less points are kept', () => {
@@ -198,6 +236,7 @@ describe('codebase_search pins the file a query names (#5990)', () => {
 		state.originUrl = 'https://github.com/jsboige/roo-extensions.git';
 		state.gitFiles = `src/a.ts\0${TARGET}\0`;
 		state.alignedQueries = [];
+		state.checkIgnoreErr = undefined;
 		delete process.env.QDRANT_SEARCH_TIMEOUT_ALIGN;
 		delete process.env.QDRANT_SEARCH_TIMEOUT_MS;
 		mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: [0.1, 0.2, 0.3] }] });
@@ -315,6 +354,8 @@ describe('codebase_search pins the file a query names (#5990)', () => {
 		expect(body.results.map((r: any) => r.file_path)).toEqual(['src/a.ts']);
 		expect(body.filename_anchor).toMatchObject({ names: ['no-such-file.ps1'], files: [], fetched: 0, pinned: 0, pin_applied: false });
 		expect(body.filename_anchor.reason).toMatch(/use Grep/);
+		// #6075: a bare name is looked for under the roots alone, so the disk says "not checked"
+		expect(body.filename_anchor.disk).toEqual([{ path: 'no-such-file.ps1', on_disk: 'not_checked' }]);
 	});
 
 	test('a failed anchored fetch leaves the search intact (fail-open)', async () => {
@@ -454,5 +495,126 @@ describe('codebase_search pins the file a query names (#5990)', () => {
 		// the main corpus is asked for the served spelling only
 		const mainAsked = mockQdrant.query.mock.calls.find((c: any[]) => isAnchoredQuery(c[1]) && c[0] !== SUPPLEMENT)![1].filter.must[0].match.any;
 		expect(mainAsked).not.toContain(TARGET);
+	});
+
+	// ─── #6075: the name with a wildcard, and the file the disk holds but git does not list ───
+	//
+	// Measured on po-2024 (the replay of #5564, 01/01): five calls ended on a miss that
+	// read like a success. Call #6 named `DL-08-Representations-Contrastives-CSharp*.ipynb`
+	// — a name with a wildcard, which the reader did not take for a file name. Calls #18 to
+	// #20 named `.tmp/cycle-20261227-1356/34937_table_lot5.md`, a file that IS on the disk
+	// and that git ignores: the answer said "no workspace file carries that name", and the
+	// caller read the page as a search that had nothing to do with the file.
+
+	test('#6075: a name written with a wildcard is a name, and pins the file it stands for', async () => {
+		const notebook = 'coursia/DL-08-Representations-Contrastives-CSharp-Fr.ipynb';
+		state.gitFiles = `src/a.ts\0${notebook}\0`;
+		mockQdrant.query.mockImplementation(async (collection: string, params: any) => {
+			if (isAnchoredQuery(params)) return { points: collection === MAIN ? [point(notebook, 0.4, 'notebook cell', 1, 'q-nb')] : [] };
+			return { points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] };
+		});
+
+		const body = parse(await handleCodebaseSearch({ query: 'DL-08-Representations-Contrastives-CSharp*.ipynb', workspace: WORKSPACE } as any, [] as any, undefined));
+
+		expect(body.filename_anchor).toMatchObject({
+			names: ['dl-08-representations-contrastives-csharp*.ipynb'],
+			files: [notebook],
+			fetched: 1,
+			pinned: 1,
+			pin_applied: true,
+		});
+		expect(body.results[0]).toMatchObject({ file_path: notebook, filename_match: true, score: FILENAME_ANCHOR_SCORE });
+	});
+
+	test('#6075: the same wildcard on a seat where the file does not exist says so, and names nothing', async () => {
+		state.gitFiles = 'src/a.ts\0docs/README.md\0';
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+
+		const body = parse(await handleCodebaseSearch({ query: 'DL-08-Representations-Contrastives-CSharp*.ipynb', workspace: WORKSPACE } as any, [] as any, undefined));
+
+		expect(body.filename_anchor).toMatchObject({ files: [], fetched: 0, pinned: 0, pin_applied: false });
+		// a wildcard is not stat'ed: nothing was looked at, and the answer says so
+		expect(body.filename_anchor.disk).toEqual([{ path: 'dl-08-representations-contrastives-csharp*.ipynb', on_disk: 'not_checked' }]);
+		expect(body.filename_anchor.reason).toMatch(/no workspace file carries that name/);
+	});
+
+	test('#6075: a file on disk that git ignores is told apart from a name no file carries', async () => {
+		const ignored = '.tmp/cycle-20261227-1356/34937_table_lot5.md';
+		state.gitFiles = 'src/a.ts\0';
+		state.checkIgnoreErr = null; // `git check-ignore` exits 0: the path IS ignored
+		const stat = vi.mocked(fs.statSync);
+		const original = stat.getMockImplementation();
+		stat.mockImplementation(((p: any) => {
+			if (String(p).endsWith('34937_table_lot5.md')) return { isFile: () => true } as fs.Stats;
+			throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+		}) as any);
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+		try {
+			const body = parse(await handleCodebaseSearch({ query: ignored, workspace: WORKSPACE } as any, [] as any, undefined));
+
+			expect(body.filename_anchor).toMatchObject({ names: [ignored], files: [], fetched: 0, pinned: 0, pin_applied: false });
+			expect(body.filename_anchor.disk).toEqual([{ path: ignored, on_disk: true, git_ignored: true }]);
+			expect(body.filename_anchor.reason).toMatch(/exists on disk but git ignores it/);
+			// the old sentence would have sent the caller to Grep for a file that is there
+			expect(body.filename_anchor.reason).not.toMatch(/no workspace file carries/);
+			// the one git call the probe costs, under the requested root
+			const probe = mockExecFile.mock.calls.find((c: any[]) => c[1].includes('check-ignore'));
+			expect(probe?.[1]).toEqual(['-C', WORKSPACE, 'check-ignore', '-q', '--', ignored]);
+		} finally {
+			stat.mockImplementation(original as any);
+		}
+	});
+
+	test('#6075: a file on disk that git does NOT ignore is said apart from an ignored one', async () => {
+		const present = 'docs/huberman.csv';
+		state.gitFiles = 'src/a.ts\0';
+		state.checkIgnoreErr = Object.assign(new Error('exit 1'), { code: 1 }); // git: not ignored
+		const stat = vi.mocked(fs.statSync);
+		const original = stat.getMockImplementation();
+		stat.mockImplementation(((p: any) => {
+			if (String(p).endsWith('huberman.csv')) return { isFile: () => true } as fs.Stats;
+			throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+		}) as any);
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+		try {
+			const body = parse(await handleCodebaseSearch({ query: present, workspace: WORKSPACE } as any, [] as any, undefined));
+			expect(body.filename_anchor.disk).toEqual([{ path: present, on_disk: true, git_ignored: false }]);
+			expect(body.filename_anchor.reason).toMatch(/git does not ignore it/);
+		} finally {
+			stat.mockImplementation(original as any);
+		}
+	});
+
+	test('#6075: git not answering is not "not ignored" — the block says the disk answered, git did not', async () => {
+		const present = '.tmp/x.md';
+		state.gitFiles = 'src/a.ts\0';
+		state.checkIgnoreErr = undefined; // git does not answer (not a repository)
+		const stat = vi.mocked(fs.statSync);
+		const original = stat.getMockImplementation();
+		stat.mockImplementation(((p: any) => {
+			if (String(p).endsWith('x.md')) return { isFile: () => true } as fs.Stats;
+			throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+		}) as any);
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+		try {
+			const body = parse(await handleCodebaseSearch({ query: present, workspace: WORKSPACE } as any, [] as any, undefined));
+			expect(body.filename_anchor.disk).toEqual([{ path: present, on_disk: true }]);
+			expect(body.filename_anchor.reason).toMatch(/git did not say whether it ignores it/);
+		} finally {
+			stat.mockImplementation(original as any);
+		}
+	});
+
+	test('#6075: a spelled path that is nowhere says so — absent from the disk AND from the listing', async () => {
+		const absent = 'scripts/scheduling/no-such-file.ps1';
+		state.gitFiles = 'src/a.ts\0';
+		mockQdrant.query.mockImplementation(async (collection: string) => ({ points: collection === MAIN ? [point('src/a.ts', 0.9)] : [] }));
+
+		const body = parse(await handleCodebaseSearch({ query: absent, workspace: WORKSPACE } as any, [] as any, undefined));
+
+		expect(body.filename_anchor.disk).toEqual([{ path: absent, on_disk: false }]);
+		expect(body.filename_anchor.reason).toMatch(/no file of that path exists on disk, and no workspace file carries that name/);
+		// nothing on disk to ask git about
+		expect(mockExecFile.mock.calls.some((c: any[]) => c[1].includes('check-ignore'))).toBe(false);
 	});
 });

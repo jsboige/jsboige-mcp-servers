@@ -888,6 +888,19 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   path relative to the served root AND to the requested one: it is keyed on the requested
   workspace's remote. A query that carries no name issues exactly the two vector queries
   it always did.
+  - *A name no listed file carries* (roo-extensions#6075). The listing holds no file git
+    ignores, so the answer does not stop at "no workspace file carries that name": the
+    disk is asked, where the query spells the name — the ignored files are NOT listed to
+    find it (one listing of roo-extensions: 24 s, 176,130 files). `filename_anchor.disk`
+    then carries one entry per name, `{path, on_disk, git_ignored?}`: a file that is on
+    the disk and that git ignores (`git_ignored: true`) is told apart from a spelled path
+    that is nowhere (`on_disk: false`) and from a name nothing was looked at
+    (`"not_checked"`: a bare name, looked for at the workspace root alone; a wildcard; a
+    disk that did not answer). `git_ignored` is omitted when git did not answer, and
+    `reason` says so. A name may carry a wildcard (`DL-08-…*.ipynb`): the `*` matches any
+    run of characters but a separator. A wildcard only extends a name — `*.ipynb` alone is
+    not read as a file name. The reader is `src/tools/search/filename-anchors.ts`;
+    `roosync_search` reads names with the same one.
 - A query that names a file WITHOUT its extension, or a rare identifier, finds it too
   (#6080, `src/tools/search/name-anchors.ts`). Census of one seat, 02/12 to 01/01, 355 real
   searches with a readable answer: a file named by its stem was on the page 3 times out of
@@ -1018,6 +1031,16 @@ runs instead.
 - Secrets are masked at the exit of the tool (roo-extensions#5699), with the masker of the
   dashboards and the messages: `<redacted…>` in a result means the source carried a value
   of that form, or a value this server holds in its environment.
+- When the query names a file (read by the reader of `codebase_search`,
+  `src/tools/search/filename-anchors.ts`), the answer carries
+  `named_path: {path, on_disk, note}` ahead of the passages (roo-extensions#6075): the
+  index holds conversations, not files — a passage that mentions a file is not the file,
+  and a `.tmp/` file is in no conversation. `on_disk` is `true` when a file of that name
+  is under the workspace of the call, and `false` only for a SPELLED path that is nowhere
+  there. Anything else is `"not_checked"`: the workspace is not a local folder (a name,
+  `"*"`, a share), the name is bare (looked for at the workspace root alone), or it
+  carries a wildcard. The field is the first key of the JSON payload; the rest of the
+  payload keeps its bytes. Other named files follow in `also`. `diagnose` never carries it.
 
 ---
 

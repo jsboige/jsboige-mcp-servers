@@ -11,8 +11,11 @@
 
 import { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { statSync } from 'fs';
 import type { StoredConversation } from '../../services/unified-store/types.js';
 import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
+import { filenameAnchorOnDisk, filenameAnchorsOf, namedPathOf, type FilenameAnchor } from './filename-anchors.js';
+import { statNamedPath } from '../../services/code-index/git-visible.js';
 
 // Import des handlers existants
 import { searchTasksByContentTool, SearchTasksByContentArgs, extractSemanticErrorMode, INFRASTRUCTURE_ERROR_MODES, TEXT_FALLBACK_NOT_ABSENCE } from './search-semantic.tool.js';
@@ -200,6 +203,96 @@ export function maskSearchResult(result: CallToolResult): CallToolResult {
 }
 
 /**
+ * #6075: the `named_path` field — when the query names a file, the answer says what the
+ * index holds.
+ *
+ * Measured on po-2024 (the replay of #5564, 27/12): three `roosync_search` calls about
+ * `.tmp/cycle-20261227-1356/34937_table_lot5.md` returned plausible passages and a
+ * success, without a word on the file. The index holds conversations: a conversation
+ * that mentions a file is not the file, and a `.tmp/` file is in no conversation's index.
+ * The caller read the page as a miss of the search.
+ *
+ * The names are read with the reader of `codebase_search` (one reader, not two).
+ * `on_disk` is tested under the workspace of the call only, and only when that is a
+ * local folder; anything else is `"not_checked"`, never `false`.
+ */
+interface NamedPathField {
+    /** The path the query names: the relative path it spelled, or the bare name. */
+    path: string;
+    on_disk: boolean | 'not_checked';
+    note: string;
+    /** The other files the query names. */
+    also?: Array<{ path: string; on_disk: boolean | 'not_checked' }>;
+}
+
+const NAMED_PATH_NOTE = 'this index holds conversations, not files: read the file directly; the passages below only mention it';
+const NAMED_PATH_NOT_CHECKED_NOTE = `${NAMED_PATH_NOTE} (the disk was not looked at: on_disk is tested only under a workspace that is a local folder, for a name that spells its path)`;
+const NAMED_PATH_ABSENT_NOTE = 'this index holds conversations, not files, and no file of that path exists on disk under the workspace of the call: the passages below only mention it (a past state, another machine, or a misspelled path)';
+
+/** The workspace of the call when it is a local folder: a drive path or a POSIX root — not a share, a name, `*`. */
+function localFolderOf(workspace: string | undefined): string | null {
+    if (!workspace || workspace === '*' || workspace === 'all') return null;
+    if (!/^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(workspace)) return null;
+    try {
+        return statSync(workspace).isDirectory() ? workspace : null;
+    } catch {
+        return null;
+    }
+}
+
+function namedPathFieldOf(query: string | undefined, workspace: string | undefined): NamedPathField | null {
+    const anchors = filenameAnchorsOf(query ?? '');
+    if (anchors.length === 0) return null;
+    const folder = localFolderOf(workspace);
+    const onDiskOf = (anchor: FilenameAnchor): boolean | 'not_checked' => (
+        folder ? filenameAnchorOnDisk(anchor, statNamedPath([folder], namedPathOf(anchor))) : 'not_checked'
+    );
+    // The name that spells a path goes first: it is the one the caller can read directly.
+    const first = anchors.find((a) => a.path !== null) ?? anchors[0];
+    const on_disk = onDiskOf(first);
+    const others = anchors.filter((a) => a !== first);
+    return {
+        path: namedPathOf(first),
+        on_disk,
+        note: on_disk === false ? NAMED_PATH_ABSENT_NOTE : on_disk === 'not_checked' ? NAMED_PATH_NOT_CHECKED_NOTE : NAMED_PATH_NOTE,
+        ...(others.length > 0 ? { also: others.map((a) => ({ path: namedPathOf(a), on_disk: onDiskOf(a) })) } : {}),
+    };
+}
+
+/** True for a text block that parses as one JSON object — the only shape the field can go into. */
+function isJsonObjectText(text: string): boolean {
+    try {
+        const parsed = JSON.parse(text);
+        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * #6075: the field goes into the first JSON object of the answer, ahead of the passages
+ * ("the passages below"), and nothing else moves: the block is not re-serialised, its
+ * text keeps every byte it had. An error, or an answer with no JSON object, is returned as is.
+ */
+function withNamedPath(result: CallToolResult, field: NamedPathField | null): CallToolResult {
+    if (!field || result?.isError || !Array.isArray(result?.content)) return result;
+    const index = result.content.findIndex(item => 'text' in item && typeof item.text === 'string' && isJsonObjectText(item.text));
+    if (index < 0) return result;
+    const block = result.content[index] as { type: 'text'; text: string };
+    const pretty = block.text.includes('\n');
+    const value = JSON.stringify(field, null, pretty ? 2 : undefined).replace(/\n/g, '\n  ');
+    // The object may be empty (`{}`): the field is then its only key, with no comma after it.
+    const open = block.text.indexOf('{');
+    const rest = block.text.slice(open + 1);
+    const empty = /^\s*}$/.test(rest);
+    const text = block.text.slice(0, open + 1)
+        + (pretty ? '\n  ' : '')
+        + `"named_path": ${value}${empty ? '' : ','}`
+        + rest;
+    return { ...result, content: result.content.map((item, i) => (i === index ? { type: 'text', text } : item)) };
+}
+
+/**
  * Handler unifié pour roosync_search : dispatche, puis masque la sortie.
  */
 export async function handleRooSyncSearch(
@@ -253,6 +346,8 @@ async function dispatchRooSyncSearch(
             const clampedMaxResults = Math.min(Math.max(args.max_results || 10, 1), 100);
             // #936: Pagination cursor for broad queries — clamp to Qdrant's sane bounds
             const clampedOffset = Math.min(Math.max(args.offset || 0, 0), 10000);
+            // #6075: the file the query names, if any (null = the query names none)
+            const namedPath = namedPathFieldOf(args.search_query, args.workspace);
 
             // #249: Try semantic with retry (handled inside search-semantic.tool.ts),
             // then auto-fallback to text search if semantic fails, WITH a warning flag.
@@ -300,8 +395,8 @@ async function dispatchRooSyncSearch(
                 diagnoseHandler
             );
 
-            // #249: If semantic succeeded, return as-is
-            if (!semanticResult.isError) return semanticResult;
+            // #249: If semantic succeeded, return it — carrying the file the query names (#6075)
+            if (!semanticResult.isError) return withNamedPath(semanticResult, namedPath);
 
             // #249 keeps the fallback for EVERY semantic failure (an agent must
             // still get an answer), but the classified mode travels with the
@@ -408,10 +503,10 @@ async function dispatchRooSyncSearch(
                 if (semanticErrorMode !== null) parsed.semantic_error_mode = semanticErrorMode;
                 content[payloadIndex] = { type: 'text', text: JSON.stringify(parsed, null, 2) };
             }
-            return {
+            return withNamedPath({
                 ...textResult,
                 content: [{ type: 'text', text: degradedWarning }, ...content]
-            };
+            }, namedPath);
         }
 
         case 'text': {
@@ -421,6 +516,7 @@ async function dispatchRooSyncSearch(
                     content: [{ type: 'text', text: 'Le paramètre "search_query" est requis pour action=text' }]
                 };
             }
+            const namedPath = namedPathFieldOf(args.search_query, args.workspace);
             // #1324: Translate workspace "all"/"*" to undefined (same as semantic path)
             let textWorkspace: string | undefined = args.workspace;
             if (textWorkspace === '*' || textWorkspace === 'all') {
@@ -446,7 +542,10 @@ async function dispatchRooSyncSearch(
                 start_date: args.start_date,
                 end_date: args.end_date
             };
-            return await handleSearchTasksSemanticFallback(fallbackArgs, conversationCache);
+            return withNamedPath(
+                await handleSearchTasksSemanticFallback(fallbackArgs, conversationCache),
+                namedPath,
+            );
         }
 
         case 'diagnose': {
