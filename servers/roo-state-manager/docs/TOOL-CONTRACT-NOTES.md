@@ -888,6 +888,25 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   path relative to the served root AND to the requested one: it is keyed on the requested
   workspace's remote. A query that carries no name issues exactly the two vector queries
   it always did.
+- A query that names a file WITHOUT its extension, or a rare identifier, finds it too
+  (#6080, `src/tools/search/name-anchors.ts`). Census of one seat, 02/12 to 01/01, 355 real
+  searches with a readable answer: a file named by its stem was on the page 3 times out of
+  13, an identifier held by 1 to 5 tracked files 12 times out of 22.
+  - *Which tokens.* A stem is a whole token, compound (`merge_ready`, `index-vibesync`) or
+    camel-case (`XmlExporterService`), carried by at most 3 files (data files excluded). An
+    identifier is snake-case or camel-case, six characters at least, held as a word by 1 to
+    5 tracked files: `git grep -l -w -F`, one process per identifier, at most 6, started
+    with the embedding and bounded to 2.5 s. Rarity is counted under `directory_prefix`. A
+    more common token is a word of the project: it pins nothing and is not reported.
+  - *What is pinned.* One chunk per name, `score` `0.99` (not a cosine), under a file named
+    in full and above everything else, at most half the page. The chunk is taken outside the
+    test files first, then the one that declares the name, then the closest to the query.
+    The hit carries `name_match`, the list of the names it answers.
+  - *What is said.* `name_anchor` appears when the query holds such a name: `names:
+    [{name, kind, files, pinned, reason?}]`, `in_no_tracked_file` (git finds the identifier
+    nowhere: misspelt, removed, or never written) and `not_measured` (git failed or ran out
+    of time: never read it as absent). "No corpus holds a chunk of these files with that
+    name" means the file is there and the index is not: read the file.
 
 ---
 

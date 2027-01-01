@@ -85,6 +85,30 @@ export async function listWsWriterPopulationPaths(workspaceRoot: string): Promis
 }
 
 /**
+ * #6080: the tracked files that hold `word` as a whole word, same spelling and same
+ * population roots as `listWsWriterPopulationPaths` (the parent, then each populated
+ * first-hand submodule). Empty array = git read everything and found nothing; `null` = one
+ * of the reads failed or ran out of time, so neither absence nor rarity is established.
+ */
+export async function listFilesHoldingWord(workspaceRoot: string, word: string, timeoutMs: number): Promise<string[] | null> {
+	const grep = (root: string) => new Promise<string[] | null>((resolveOut) => {
+		execFile(
+			'git',
+			['-C', root, 'grep', '-l', '-I', '-z', '-w', '-F', '-e', word],
+			{ maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, windowsHide: true },
+			// git grep exits 1 when nothing matches: an answer, not a failure.
+			(err, stdout) => resolveOut(err ? ((err as { code?: unknown }).code === 1 ? [] : null) : String(stdout).split('\0').filter(Boolean)),
+		);
+	});
+	const subs = WS_WRITER_FIRST_HAND_SUBMODULES.filter((sub) => existsSync(join(workspaceRoot, sub, '.git')));
+	const lists = await Promise.all([
+		grep(workspaceRoot),
+		...subs.map(async (sub) => (await grep(join(workspaceRoot, sub)))?.map((path) => `${sub}/${path}`) ?? null),
+	]);
+	return lists.some((list) => list === null) ? null : (lists as string[][]).flat();
+}
+
+/**
  * The files of the workspace's DEFAULT branch, read from the remote-tracking
  * ref — `origin/<default>`.
  *

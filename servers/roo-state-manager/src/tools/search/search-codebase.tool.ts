@@ -52,6 +52,7 @@ import {
 } from '../../services/code-index/collection-naming.js';
 import { listGitAncestors, type GitAncestor } from '../../services/code-index/git-ancestry.js';
 import { findLiveTwin, type LiveTwinMatch } from '../../services/code-index/live-twin.js';
+import { buildNameAnchorReport, fetchNamedChunks, NAME_ANCHOR_SCORE, resolveNameAnchors, type NamedChunk } from './name-anchors.js';
 
 export {
 	getWorkspaceCollectionName,
@@ -674,6 +675,9 @@ export function dropIdenticalChunks<T extends { point: any; score: number }>(
 	return { kept, merged };
 }
 
+/** A test file, by its path: demoted by TEST_FILE_MALUS, last choice of a name anchor (#6080). */
+const TEST_FILE_RE = /[\\/]__tests__[\\/]|\.test\.|\.spec\.|(^|[\\/])tests[\\/]manual[\\/]|(^|[\\/])test_[^\\/]*\.py$|(^|[\\/])[^\\/]*_test\.py$/;
+
 /**
  * A pool hit after the range pre-pass — the shape both merges and the cap walk read.
  * `expanded` is the block expansion when one applied (the renderer reuses it, never recomputes).
@@ -683,8 +687,12 @@ export type RangedHit = {
 	score: number;
 	expanded: ReturnType<typeof expandHitBlock>;
 	range: { s: number; e: number } | null;
-	/** #5990: the hit is on a file the query names — rendered with `filename_match`. */
+	/** #5990, #6080: pinned by something the query names — no malus, no cosine in `score`. */
 	anchored?: boolean;
+	/** #5990: what the query names is the file, in full — rendered as `filename_match`. */
+	byFilename?: boolean;
+	/** #6080: the stems and identifiers that pin the hit — rendered as `name_match`. */
+	named?: string[];
 };
 
 /**
@@ -1453,7 +1461,7 @@ export function buildWorkspaceRedirect(requested: string, collection: string, an
  */
 export const codebaseSearchTool: Tool = {
 	name: 'codebase_search',
-	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search). Une requête qui NOMME un fichier (`counter-evidence.ps1`, `scripts/scheduling/x.ps1`, `.env`) épingle ce fichier en tête de page : le hit porte `filename_match: true` et le score `1` n\'est pas un cosinus ; la réponse expose `filename_anchor: {names, files, fetched, pinned, pin_applied}`. Un nom partagé par plus de 3 fichiers n\'épingle rien.',
+	description: 'Recherche sémantique dans le code du workspace indexé par Zoo/Roo. Trouve du code par concept, pas par texte exact. Zoo n\'indexe jamais certains fichiers (.ps1, .psm1, .sh, .yml, .mjs, .cjs, .sql et tout répertoire caché : .claude, .roo, .github) : quand le workspace a une collection complémentaire `sup-` construite sur son remote, ces fichiers sont cherchés en parallèle et fusionnés dans le même classement — un hit porte alors `index: "supplement"`, et la réponse expose `supplement: {collection, points, hits}`. Sans collection complémentaire, ils restent invisibles : utiliser Grep pour eux. Un hit rendu en bloc dont l\'ancre stockée a été réadressée (dérive du fichier, correspondance de contenu unique) porte `relocated: true` et `stored_match_lines` ; absent quand l\'ancre tient, que le hit n\'est pas étendu ou que la relocalisation échoue ; `stale_anchors_relocated` compte les hits rendus réadressés (contrat : docs/TOOL-CONTRACT-NOTES.md#codebase-search). Une requête qui NOMME un fichier (`counter-evidence.ps1`, `scripts/scheduling/x.ps1`, `.env`) épingle ce fichier en tête de page : le hit porte `filename_match: true` et le score `1` n\'est pas un cosinus ; la réponse expose `filename_anchor: {names, files, fetched, pinned, pin_applied}`. Un nom partagé par plus de 3 fichiers n\'épingle rien. Un nom de fichier sans extension (`merge_ready`) ou un identifiant rare (`strip_quote_tail`, tenu par 1 à 5 fichiers suivis par git) épingle un extrait, sa déclaration d\'abord : le hit porte `name_match`, et `name_anchor` dit ce que chaque nom a donné, y compris quand aucun fichier ne le porte.',
 	inputSchema: {
 		type: 'object',
 		properties: {
@@ -2895,6 +2903,14 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			return buildBreakerOpenResponse(query, workspace);
 		}
 
+		// #6080: what the query names without an extension — a file stem, a rare identifier
+		// (name-anchors.ts). Started here so that git runs while the query is embedded.
+		const nameResolution = resolveNameAnchors(query, {
+			root: servedRoot,
+			population: () => listWsWriterPopulationPaths(servedRoot),
+			inScope: (path) => filePathMatchesDirectoryPrefix(path, mainPrefixSegments),
+		});
+
 		phase.current = 'embedding';
 		const embeddingClient = getCodebaseEmbeddingQueryClient();
 		const embeddingModel = getCodebaseEmbeddingModel();
@@ -3038,6 +3054,13 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const filenameAnchorPaths = new Set<string>();
 		let anchoredMain: any[] = [];
 		let anchoredSupplement: any[] = [];
+		// The listing spells its paths relative to the SERVED root. The supplement is keyed
+		// on the remote of the REQUESTED workspace: served from an ancestor (a submodule
+		// answered by its superproject, #5825), its paths are relative to the submodule.
+		// It is asked for both spellings; the main corpus only holds the first.
+		const supplementSpelling = (f: string): string[] => (servedPrefixSegments.length > 0 && filePathMatchesDirectoryPrefix(f, servedPrefixSegments)
+			? [f, stripLeadingPathSegments(f, servedPrefixSegments.length)]
+			: [f]);
 		if (filenameAnchors.length > 0) {
 			const population = await listWsWriterPopulationPaths(servedRoot).catch(() => null);
 			// An empty listing proves nothing (#5824 review): only a populated one can say
@@ -3047,15 +3070,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				filenameAnchorFiles = filesNamedByAnchors(population, filenameAnchors);
 			}
 			if (filenameAnchorFiles.length > 0 && filenameAnchorFiles.length <= FILENAME_ANCHOR_MAX_FILES) {
-				// The listing spells its paths relative to the SERVED root. The supplement is keyed
-				// on the remote of the REQUESTED workspace: served from an ancestor (a submodule
-				// answered by its superproject, #5825), its paths are relative to the submodule.
-				// It is asked for both spellings; the main corpus only holds the first.
-				const supplementAnchorFiles = servedPrefixSegments.length === 0
-					? filenameAnchorFiles
-					: filenameAnchorFiles.flatMap((f) => (filePathMatchesDirectoryPrefix(f, servedPrefixSegments)
-						? [f, stripLeadingPathSegments(f, servedPrefixSegments.length)]
-						: [f]));
+				const supplementAnchorFiles = filenameAnchorFiles.flatMap(supplementSpelling);
 				for (const f of supplementAnchorFiles) filenameAnchorPaths.add(f.toLowerCase());
 				const fetchAnchored = (collection: string, files: string[]) => withTransportRetry(() => searchQdrant.query(collection, {
 					query: queryVector,
@@ -3077,6 +3092,27 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				]);
 			}
 		}
+		// #6080: one chunk per named file or identifier, at most half the page, fetched while
+		// the main query is still in flight. Fail-open, like the two fetches above.
+		const nameAnchors = await nameResolution;
+		const named = await fetchNamedChunks(nameAnchors.anchors, {
+			corpora: [
+				{ supplement: false, collection: collectionName, spell: (f: string) => filePathFilterVariants([f]) },
+				...(supplement.collection
+					? [{ supplement: true, collection: supplement.collection, spell: (f: string) => filePathFilterVariants(supplementSpelling(f)) }]
+					: []),
+			],
+			most: Math.max(1, Math.floor(effectiveLimit / 2)),
+			isTest: (file) => TEST_FILE_RE.test(file),
+			query: (collection, must, lot) => withTransportRetry(() => searchQdrant.query(collection, {
+				query: queryVector,
+				filter: { must },
+				limit: lot,
+				params: { hnsw_ef: 256, exact: false },
+				timeout: searchTimeoutSec,
+				with_payload: { include: ['filePath', 'codeChunk', 'startLine', 'endLine', 'pathSegments'] },
+			})).then((res: any) => (res?.points ?? []) as any[]),
+		});
 		const searchResults = await searchPromise;
 		phase.current = 'post_processing';
 
@@ -3097,6 +3133,14 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				return { ...p, __anchored: true };
 			});
 		};
+		// #6080: `points` with the named chunks of that corpus added once and labelled.
+		const withNamed = (points: any[], supplementCorpus: boolean): any[] => {
+			const chunks = named.chunks.filter((c: NamedChunk) => c.supplement === supplementCorpus);
+			if (chunks.length === 0) return points;
+			const namesOf = new Map(chunks.map((c: NamedChunk) => [c.point.id, c.names]));
+			return dedupePointsById(points, chunks.map((c: NamedChunk) => c.point))
+				.map((p: any) => (namesOf.has(p.id) ? { ...p, __named: namesOf.get(p.id) } : p));
+		};
 
 		// #4352: the coverage count started before the embedding, read within
 		// CODEBASE_COVERAGE_WAIT_MS; still running → reported as pending.
@@ -3111,7 +3155,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// roo-code indexer failed to GC). Filter only AFTER building the full candidate
 		// list so we can detect the degenerate case where every hit is dead (e.g. wrong
 		// workspace root, unmounted drive) and avoid silently returning 0 results.
-		const rawHits: any[] = markAnchored(dedupePointsById(searchResults.points || [], anchoredMain)
+		const rawHits: any[] = markAnchored(withNamed(dedupePointsById(searchResults.points || [], anchoredMain), false)
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk));
 		// #5825: an ancestor's collection indexes the WHOLE ancestor checkout. Keep
 		// the requested root's subtree only, and make its paths relative to the
@@ -3129,7 +3173,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// #4352 (a3): supplement hits join the SAME pool — identical dead-path filter,
 		// identical maluses, identical per-file cap and dedup below. `__supplement`
 		// only labels the hit in the response; it never buys it rank.
-		const supplementPoints: any[] = markAnchored(dedupePointsById(supplement.points || [], anchoredSupplement)
+		const supplementPoints: any[] = markAnchored(withNamed(dedupePointsById(supplement.points || [], anchoredSupplement), true)
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk))
 			.map((p: any) => ({ ...p, __supplement: true }));
 		const candidateHits: any[] = [...mainHits, ...supplementPoints];
@@ -3322,7 +3366,6 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		//     Measured 26/12 on p4: three `scripts/testing/python/test_*.py` at full score
 		//     (0.68, 0.68, 0.68) filled the page of 3 above the organ the query asks for.
 		//     Same anchoring as tests/manual/ (start of path or after a separator).
-		const TEST_FILE_RE = /[\\/]__tests__[\\/]|\.test\.|\.spec\.|(^|[\\/])tests[\\/]manual[\\/]|(^|[\\/])test_[^\\/]*\.py$|(^|[\\/])[^\\/]*_test\.py$/;
 		const TEST_FILE_MALUS = 0.85;
 		const FIXTURE_FILE_RE = /(^|[\\/])tests[\\/]fixtures[\\/]/;
 		const FIXTURE_FILE_MALUS = 0.8;
@@ -3483,15 +3526,21 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// crowd; a named file is the intent). The pin is applied BEFORE the min_score
 		// re-filter below, so the measured 0.43 chunk survives min_score 0.5. Marked on
 		// the stored path above (ancestor case); the final path is checked too.
-		const adjusted: { point: any; score: number; anchored: boolean }[] = finalHits
+		// #6080: a chunk a stem or an identifier names is pinned the same way, one step below.
+		const adjusted: { point: any; score: number; anchored: boolean; byFilename?: boolean; named?: string[] }[] = finalHits
 			.map((point: any) => {
 				const fp = String(point.payload.filePath || '');
 				const anchored = filenameAnchorPin
 					&& (point.__anchored === true || filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a)));
+				const named = point.__named as string[] | undefined;
 				return {
 					point,
-					score: anchored ? Math.max(point.score, FILENAME_ANCHOR_SCORE) : point.score * classifyFilePath(fp).factor,
-					anchored,
+					score: anchored ? Math.max(point.score, FILENAME_ANCHOR_SCORE)
+						: named !== undefined ? Math.max(point.score, NAME_ANCHOR_SCORE)
+						: point.score * classifyFilePath(fp).factor,
+					anchored: anchored || named !== undefined,
+					byFilename: anchored,
+					named,
 				};
 			})
 			// Re-apply min_score on the ADJUSTED (post-malus) score. Qdrant already filters on
@@ -3565,7 +3614,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					: (typeof a.point.payload.startLine === 'number' ? a.point.payload.startLine : null);
 				const e = expanded ? expanded.endLine
 					: (typeof a.point.payload.endLine === 'number' ? a.point.payload.endLine : null);
-				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null, anchored: a.anchored };
+				return { point: a.point, score: a.score, expanded, range: (s !== null && e !== null) ? { s, e } : null, anchored: a.anchored, byFilename: a.byFilename, named: a.named };
 			}, mergeKeyOf, capKeyOf, MAX_CHUNKS_PER_FILE);
 		let testFileMalusApplied = 0;
 		let fixtureMalusApplied = 0;
@@ -3662,7 +3711,9 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// #5990: the hit is on a file the query named — the pin that put it on
 				// the page is visible, so the score (FILENAME_ANCHOR_SCORE, not a
 				// cosine) is never read as a similarity measure.
-				...(hit.anchored ? { filename_match: true as const } : {}),
+				// #6080: pinned by a stem or an identifier — the label says which.
+				...(hit.byFilename ? { filename_match: true as const } : {}),
+				...(hit.named !== undefined ? { name_match: hit.named } : {}),
 				...lineFields
 			};
 		});
@@ -3719,6 +3770,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 
 		// #5990: how many hits of the page are pinned — `filename_anchor` reads this, not the intent.
 		const filenamePinnedHits = results.filter((r) => (r as any).filename_match).length;
+		// #6080: what the query named without an extension, and what became of each name.
+		const nameAnchorReport = buildNameAnchorReport(nameAnchors, named, new Set(results.flatMap((r) => (r as any).name_match ?? [])));
 
 		// 7. Construire la réponse
 		const writerProbed = collectionResolvedBy === 'content-match'
@@ -3854,6 +3907,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					}),
 				},
 			} : {}),
+			...(nameAnchorReport ? { name_anchor: nameAnchorReport } : {}),
 			...(coverage?.below_threshold ? {
 				coverage_warning: `collection ${collectionName} is PARTIAL: ${coverage.indexed_files}/${coverage.eligible_files} eligible workspace files indexed (ratio ${coverage.coverage_ratio} < ${coverage.warn_threshold}). Files absent from the corpus cannot be retrieved by any ranking. The repair is a re-index by the seat that writes this collection (its Zoo index on this path); enabling a second index on the same path writes into the same collection.`
 			} : {}),
