@@ -9,6 +9,7 @@
 
 import { roosyncSearchTool, handleRooSyncSearch, maskSearchResult } from '../../../../src/tools/search/roosync-search.tool.js';
 import { _resetEmbeddingCircuitBreaker, INFRASTRUCTURE_ERROR_MODES } from '../../../../src/tools/search/search-semantic.tool.js';
+import { indexIdsOf } from '../../../../src/utils/conversation-part-id.js';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
@@ -463,7 +464,7 @@ describe('roosync_search - CONS-11', () => {
             // #883: Verify filter contains conversation_id and workspace
             const searchCall = mockQdrantClient.query.mock.calls[0][1];
             // conversation_id filter
-            expect(searchCall.filter.must).toContainEqual({ key: 'task_id', match: { value: 'conv-123' } });
+            expect(searchCall.filter.must).toContainEqual({ key: 'task_id', match: { any: indexIdsOf('conv-123') } });
             // workspace basename → workspace_name field
             expect(searchCall.filter.must).toContainEqual({ key: 'workspace_name', match: { value: 'test-ws' } });
         });

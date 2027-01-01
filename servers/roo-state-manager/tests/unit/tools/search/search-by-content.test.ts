@@ -1,4 +1,5 @@
 import { searchTasksByContentTool, _resetEmbeddingCircuitBreaker } from '../../../../src/tools/search/search-semantic.tool.js';
+import { indexIdsOf } from '../../../../src/utils/conversation-part-id.js';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
@@ -142,8 +143,8 @@ describe('🔍 search_tasks_by_content', () => {
     const searchCall = mockQdrantClient.query.mock.calls[0][1];
     expect(searchCall.filter).toBeDefined();
     expect(searchCall.filter.must).toBeDefined();
-    // conversation_id exact filter
-    expect(searchCall.filter.must).toContainEqual({ key: 'task_id', match: { value: 'task-123' } });
+    // conversation_id filter: every part of the conversation (rx#6058)
+    expect(searchCall.filter.must).toContainEqual({ key: 'task_id', match: { any: indexIdsOf('task-123') } });
     // #883: basename → workspace_name field for cross-machine matching
     expect(searchCall.filter.must).toContainEqual({ key: 'workspace_name', match: { value: 'specific-workspace' } });
   });

@@ -85,6 +85,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 
 import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, countGroupsKeptByPage, isCutAfterDedupEnabled, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
+import { indexIdsOf } from '../../../utils/conversation-part-id.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
 // ─────────────────── helpers ───────────────────
@@ -309,7 +310,7 @@ describe('searchTasksByContentTool', () => {
 
 			const searchCall = mockQdrantClient.query.mock.calls[0][1];
 			expect(searchCall.filter).toEqual({
-				must: [{ key: 'task_id', match: { value: 'conv-123' } }]
+				must: [{ key: 'task_id', match: { any: indexIdsOf('conv-123') } }]
 			});
 		});
 
@@ -326,6 +327,22 @@ describe('searchTasksByContentTool', () => {
 			const searchCall = mockQdrantClient.query.mock.calls[0][1];
 			expect(searchCall.filter).toEqual({
 				must: [{ key: 'workspace', match: { value: 'd:\\roo-extensions' } }]
+			});
+		});
+
+		test('#6058: applies the tool_name filter in the index, its only filter', async () => {
+			mockQdrantClient.query.mockResolvedValue([]);
+
+			await searchTasksByContentTool.handler(
+				{ search_query: 'test', tool_name: 'Bash' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const searchCall = mockQdrantClient.query.mock.calls[0][1];
+			expect(searchCall.filter).toEqual({
+				must: [{ key: 'tool_name', match: { value: 'Bash' } }]
 			});
 		});
 
@@ -1573,17 +1590,42 @@ describe('helper functions (indirect via handler)', () => {
 			);
 
 			const parsed = JSON.parse(getTextContent(result));
-			// Pre-fix: results: [] and unique_tasks: 0 (the bug). Post-fix: hits survive.
+			// Before #2426's follow-up: results: [] and unique_tasks: 0.
 			expect(parsed.results.length).toBe(2);
 			expect(parsed.current_machine.unique_tasks).toBe(2);
 			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-1', 'task-2']);
 		});
 
-		test('Postgres receives the content-adjusted scores for confirmation', async () => {
-			// A raw-ranked fragment falls behind the longer prose passage after the
-			// fragment malus; PG must confirm that adjusted order, not the raw ANN one.
+		test('#6058: a store that knows only some conversations removes nothing, parts included', async () => {
+			// Live 01/01/2027: 110 groups of 190 removed on six searches, 93 of them parts
+			// of long conversations (`…#unit-N`), which no store row can carry.
 			mockUnifiedStoreReader.isNull.mockReturnValue(false);
-			mockUnifiedStoreReader.joinFromQdrant.mockImplementation(async (hits: Array<{ task_id: string; score: number }>) => hits);
+			mockUnifiedStoreReader.joinFromQdrant.mockImplementation(async (hits: Array<{ task_id: string; score: number }>) =>
+				hits.filter(h => h.task_id === 'known'));
+			mockQdrantClient.query.mockResolvedValue([
+				{ score: 0.9, payload: { task_id: 'known#unit-3', content: 'the third part of a long conversation, about the release of the fleet', host_os: 'h1', timestamp: '2026-11-15T00:00:21.964Z' } },
+				{ score: 0.8, payload: { task_id: 'known', content: 'the first part of the same conversation, about the plan of the release', host_os: 'h1' } },
+				{ score: 0.7, payload: { task_id: 'never-ingested', content: 'a conversation the store has never ingested, about the release as well', host_os: 'h1' } },
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'release' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['known#unit-3', 'known', 'never-ingested']);
+			// The handle opens the conversation: no tool resolves a part's identifier.
+			expect(parsed.results[0].chunks[0].drill_down).toMatchObject({
+				task_id: 'known', messageTimestamp: '2026-11-15T00:00:21.964Z',
+			});
+		});
+
+		test('the page keeps the content-adjusted order', async () => {
+			// A raw-ranked fragment falls behind the longer prose passage after the
+			// fragment malus.
 			mockQdrantClient.query.mockResolvedValue([
 				{ score: 0.82, payload: { task_id: 'task-1', content: 'a', host_os: 'win32' } },
 				{ score: 0.71, payload: { task_id: 'task-2', content: 'a complete prose passage with enough context to remain useful', host_os: 'win32' } },
@@ -1598,13 +1640,6 @@ describe('helper functions (indirect via handler)', () => {
 
 			const parsed = JSON.parse(getTextContent(result));
 			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-2', 'task-1']);
-			// The expected score comes from the single helper, not a literal: the
-			// calibration is pinned once in the #2609 V3 describe, and this test
-			// stays about "PG confirms the ADJUSTED order, not the raw ANN one".
-			expect(mockUnifiedStoreReader.joinFromQdrant).toHaveBeenCalledWith([
-				{ task_id: 'task-2', score: 0.71 },
-				{ task_id: 'task-1', score: 0.82 * passageQualityFactor('a').factor },
-			], expect.any(Object));
 		});
 
 		test('requests host_os in the Qdrant payload include (machines_found populated)', async () => {
