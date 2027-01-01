@@ -2824,9 +2824,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 							existing_collections: collectionDiagnostics,
 							fallback_list_tried: true,
 							troubleshooting: {
-								ripgrep_vscode_1122: 'VS Code 1.122+ renamed ripgrep package to @vscode/ripgrep-universal. Roo Code 3.54 cannot find rg.exe → indexing never starts → collection stays empty. Workaround: copy rg.exe from new path to old path.',
-								hash_mismatch: 'Path format differs between indexing (Roo Code fsPath) and search (Claude Code). Common on Windows: backslash vs forward slash, case differences, UNC prefixes.',
-								action: 'Re-index the workspace from this machine via Roo Code, or verify the ripgrep binary is accessible.'
+								hash_mismatch: 'Path format differs between indexing and search. Common on Windows: backslash vs forward slash, case differences, UNC prefixes.',
+								action: 'Search under the path the collection was indexed from, or index this workspace with roosync_indexing(action:"index_code_ws") — the full call is in hint.'
 							}
 						}, null, 2)
 					}]
