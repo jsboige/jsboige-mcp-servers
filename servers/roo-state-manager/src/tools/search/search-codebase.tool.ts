@@ -51,6 +51,7 @@ import {
 	type WsWriterSignal,
 } from '../../services/code-index/collection-naming.js';
 import { listGitAncestors, type GitAncestor } from '../../services/code-index/git-ancestry.js';
+import { findLiveTwin, type LiveTwinMatch } from '../../services/code-index/live-twin.js';
 
 export {
 	getWorkspaceCollectionName,
@@ -250,6 +251,43 @@ export interface ContentMatchDetails {
 	unprobed_candidates?: number;
 	/** #4880: this resolution came from the cache — the sweep was NOT re-run. */
 	cached?: boolean;
+	/** #6074: the writer-less collection this path hashes to, left for the live one. */
+	left_frozen_collection?: string;
+}
+
+/** The `content_match` block of an accepted match. */
+function toContentMatchDetails(contentMatch: LiveTwinMatch): ContentMatchDetails {
+	// #2554/#2766: report BOTH metrics so observability shows how the match was
+	// made — Jaccard alone would hide that an inflated workspace matched via overlap.
+	// #2609 follow-up (ai-01, 2026-09-30): also NAME the criterion that accepted.
+	// A live probe read `jaccard: 0.167 < threshold 0.6` alongside
+	// resolved_by=content-match as self-contradictory — it isn't (the
+	// overlap/containment path accepted), but the reader had to re-derive the
+	// gate from source to know that. accepted_via says it in one field — as
+	// the service computes it, a writer second chance included (#5443).
+	return {
+		jaccard: contentMatch.jaccard,
+		jaccard_threshold: CONTENT_MATCH_MIN_JACCARD,
+		overlap: contentMatch.overlap,
+		overlap_threshold: CONTENT_MATCH_MIN_OVERLAP,
+		shared_discriminant_dirs: contentMatch.sharedDiscriminants,
+		accepted_via: contentMatch.accepted_via,
+		// #2609 grain 3: what selected the served collection among accepted
+		// candidates — liveness (share of sampled paths alive under this
+		// workspace) or structural score — plus the winner's liveness numbers.
+		selection_basis: contentMatch.selection_basis,
+		...(contentMatch.liveness ? {
+			liveness_ratio: Math.round(contentMatch.liveness.ratio * 1000) / 1000,
+			liveness_checked_paths: contentMatch.liveness.checked,
+		} : {}),
+		...(contentMatch.liveness_flipped_selection ? { liveness_flipped_selection: true } : {}),
+		writer: contentMatch.writer,
+		...(contentMatch.writer_flipped_selection ? { writer_flipped_selection: true } : {}),
+		// #4880: candidates the sweep could not probe (cold signature
+		// scroll) — the match was found WITHOUT them, so the reader
+		// knows the sweep was partial.
+		unprobed_candidates: contentMatch.unprobed_candidates ?? 0,
+	};
 }
 
 /**
@@ -2184,6 +2222,39 @@ export function buildDeadlineResponse(phase: CodebaseSearchPhaseName, deadlineMs
 	};
 }
 
+/**
+ * #6074: the live collection to serve instead of the writer-less one `root` hashes to,
+ * or null when `collection` is not frozen or no live twin is proven. The lookup is
+ * cached per root like a content-match resolution, a complete miss included: without
+ * it every search of a checkout that has no twin would pay the lookup again.
+ */
+async function liveTwinOf(
+	qdrant: any,
+	root: string,
+	collection: string,
+	writer: WsWriterSignal | null | undefined,
+): Promise<{ name: string; details: ContentMatchDetails; cacheKey: string } | null> {
+	if (writer !== null) return null; // claimed, or undecidable: only a collection READ without a writer is frozen
+	const cacheKey = `live-twin|${contentMatchCacheKey(root)}`;
+	const cached = readContentMatchCache(cacheKey);
+	if (cached && !cached.details) return null;
+	if (cached?.details) {
+		// Only the resolution is remembered: the sentinel is read again, as for a cached content-match.
+		const current = await probeWsWriterSentinel(qdrant, cached.name, { timeoutMs: WRITER_SENTINEL_PROBE_TIMEOUT_MS });
+		if (current !== null) return { name: cached.name, details: { ...cached.details, writer: current, cached: true }, cacheKey };
+		contentMatchCache.delete(cacheKey); // its writer is gone: look again
+	}
+	const { match, complete } = await findLiveTwin(
+		qdrant, root, collection, listWorkspaceCollections, WRITER_AGE_WARN_HOURS * 3_600_000);
+	if (!match) {
+		if (complete) writeContentMatchCache(cacheKey, collection);
+		return null;
+	}
+	const details = { ...toContentMatchDetails(match), left_frozen_collection: collection };
+	if (complete) writeContentMatchCache(cacheKey, match.name, details);
+	return { name: match.name, details, cacheKey };
+}
+
 /** One root's hash ladder: every spelling probed at once, then the reader's selection among the ones that exist. */
 interface HashLadder {
 	variants: string[];
@@ -2479,6 +2550,22 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		if (hashMatchedEmpty) {
 			collectionName = '';
 		}
+		// #6074: a collection no writer refreshes is left for the live one of the same
+		// repository — an exact path hash says which corpus this path owned, not that
+		// anyone still feeds it.
+		if (collectionName) {
+			phase.current = 'content_match_fallback';
+			const twin = await liveTwinOf(qdrant, workspace, collectionName, writerSignals?.get(collectionName));
+			if (twin) {
+				collectionName = twin.name;
+				collectionResolvedBy = 'content-match';
+				contentMatchDetails = twin.details;
+				contentMatchCacheEntry = { key: twin.cacheKey, name: twin.name };
+				// The response describes the collection it serves, not the ladder it left.
+				existingVariants = [];
+				variantSelection = null;
+			}
+		}
 		// #4880: a content-match resolution is cached per workspace — the sweep
 		// (listWorkspaceCollections + the getCollection ranking loop + up to 64
 		// signature scrolls) is paid ONCE per workspace per TTL, not once per search.
@@ -2529,22 +2616,25 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// An EMPTY ladder hit is no more a corpus than for the requested root: the
 				// ancestor's content-match below may still find the populated twin.
 				if (!served || served.points === 0) continue;
-				collectionName = served.name;
+				// #6074: the main checkout of a worktree can hash to a frozen collection too.
+				const twin = await liveTwinOf(qdrant, ancestor.root, served.name, ladder.writers?.get(served.name));
+				collectionName = twin?.name ?? served.name;
 				collectionResolvedBy = 'git-ancestor';
+				contentMatchDetails = twin?.details;
 				ancestorResolution = {
 					root: ancestor.root,
 					relation: ancestor.relation,
 					pathPrefix: ancestor.pathPrefix,
 					via: ancestor.via,
-					servedBy: 'hash',
+					servedBy: twin ? 'content-match' : 'hash',
 				};
 				// The response describes the collection it serves: the ancestor's ladder stands in.
-				existingVariants = ladder.existing;
+				existingVariants = twin ? [{ name: twin.name, points: null }] : ladder.existing;
 				unreachableVariants = ladder.unreachable;
 				variantLiveness = ladder.liveness;
-				writerSignals = ladder.writers;
-				variantSelection = ladder.selection;
-				writeContentMatchCache(contentMatchKey, collectionName, undefined, ancestorResolution);
+				writerSignals = twin ? new Map([[twin.name, twin.details.writer]]) : ladder.writers;
+				variantSelection = twin ? null : ladder.selection;
+				writeContentMatchCache(contentMatchKey, collectionName, contentMatchDetails, ancestorResolution);
 				break;
 			}
 		}
@@ -2610,37 +2700,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				} else {
 					collectionResolvedBy = 'content-match';
 				}
-				// #2554/#2766: report BOTH metrics so observability shows how the match was
-				// made — Jaccard alone would hide that an inflated workspace matched via overlap.
-				// #2609 follow-up (ai-01, 2026-09-30): also NAME the criterion that accepted.
-				// A live probe read `jaccard: 0.167 < threshold 0.6` alongside
-				// resolved_by=content-match as self-contradictory — it isn't (the
-				// overlap/containment path accepted), but the reader had to re-derive the
-				// gate from source to know that. accepted_via says it in one field — as
-				// the service computes it, a writer second chance included (#5443).
-				contentMatchDetails = {
-					jaccard: contentMatch.jaccard,
-					jaccard_threshold: CONTENT_MATCH_MIN_JACCARD,
-					overlap: contentMatch.overlap,
-					overlap_threshold: CONTENT_MATCH_MIN_OVERLAP,
-					shared_discriminant_dirs: contentMatch.sharedDiscriminants,
-					accepted_via: contentMatch.accepted_via,
-					// #2609 grain 3: what selected the served collection among accepted
-					// candidates — liveness (share of sampled paths alive under this
-					// workspace) or structural score — plus the winner's liveness numbers.
-					selection_basis: contentMatch.selection_basis,
-					...(contentMatch.liveness ? {
-						liveness_ratio: Math.round(contentMatch.liveness.ratio * 1000) / 1000,
-						liveness_checked_paths: contentMatch.liveness.checked,
-					} : {}),
-					...(contentMatch.liveness_flipped_selection ? { liveness_flipped_selection: true } : {}),
-					writer: contentMatch.writer,
-					...(contentMatch.writer_flipped_selection ? { writer_flipped_selection: true } : {}),
-					// #4880: candidates the sweep could not probe (cold signature
-					// scroll) — the match was found WITHOUT them, so the reader
-					// knows the sweep was partial.
-					unprobed_candidates: contentMatch.unprobed_candidates ?? 0,
-				};
+				contentMatchDetails = toContentMatchDetails(contentMatch);
 				// #4880: only a SUCCESSFUL resolution is cached — a miss or an
 				// error never reaches this line. And only a COMPLETE sweep: when a
 				// candidate was skipped cold, the winner was chosen without it — the
@@ -3696,6 +3756,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				},
 			} : {}),
 			...(servedWriter === null ? {
+				// #6074: the verdict as a field — the sentence below is 900 characters long.
+				corpus_frozen: true,
 				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine: ${writerRemedy(servedRoot)}`,
 			} : writerAgeWarning ? {
 				// #5655: a claimed corpus can still be stale — the warning names the writer
