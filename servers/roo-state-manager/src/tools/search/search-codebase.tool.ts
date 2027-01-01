@@ -1251,7 +1251,10 @@ export function filePathMatchesDirectoryPrefix(filePath: string, prefixSegments:
 // — against 266/133 ms unfiltered; `git ls-files` × 2 = 55 ms. Above this many files
 // under the prefix the filter is not sent and the #5493 post-filtered pool stays the
 // path (the body grows ~160 B per file).
-const PREFIX_QUERY_FILTER_MAX_FILES = 5000;
+// #6099: bound raised from 5,000 to 10,000, for the largest folder of CoursIA (9,903
+// files). Its 17 real searches since 01/12, replayed on 01/01: median 1,054 ms with the
+// filter, 1,398 ms without; two short pages before, none after.
+const PREFIX_QUERY_FILTER_MAX_FILES = 10000;
 const PREFIX_SUGGESTION_LIMIT = 5;
 
 /**
@@ -2902,9 +2905,15 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 						minScore: effectiveMinScore,
 					});
 				}
-				if (underPrefix.length <= PREFIX_QUERY_FILTER_MAX_FILES) {
-					prefixQueryFilter = filePathFilterVariants(underPrefix);
-					prefixFilterFiles = underPrefix.length;
+				// #6099: over the bound, count only what this collection can hold. CoursIA keeps
+				// 12,080 registry `.yaml` under `scripts/`, never indexed here: 15,836 files
+				// listed, 3,633 indexable, and every search in that folder lost its filter.
+				const filterFiles = underPrefix.length <= PREFIX_QUERY_FILTER_MAX_FILES
+					? underPrefix
+					: underPrefix.filter((path) => classifyZooPath(path) === 'eligible');
+				if (filterFiles.length > 0 && filterFiles.length <= PREFIX_QUERY_FILTER_MAX_FILES) {
+					prefixQueryFilter = filePathFilterVariants(filterFiles);
+					prefixFilterFiles = filterFiles.length;
 				}
 			}
 		}
