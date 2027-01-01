@@ -31,7 +31,7 @@
  * exactly what the writer replays — the subject is the writer's bookkeeping.
  */
 import { describe, test, expect, afterAll, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, unlinkSync } from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, unlinkSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'crypto';
@@ -60,7 +60,7 @@ import {
 	zooPointId,
 } from '../zoo-parity.js';
 import { getWorkspaceCollectionName, type WorkspaceCollectionProbe } from '../collection-naming.js';
-import { CODE_CHUNKER } from '../cover-chunker.js';
+import { CODE_CHUNKER, NOTEBOOK_CHUNKER, notebookLine } from '../cover-chunker.js';
 import type { QdrantLike } from '../supplement-index.js';
 import { HostCannotWriteError } from '../host-cannot-write-error.js';
 
@@ -1372,6 +1372,103 @@ describe('runWsIndexWriter (roo-extensions#6082) — a code file cut by another 
 		expect(recut.length).toBeGreaterThan(0);
 		expect(recut.every((b) => b.pause! >= 3 * (b.ms - 1))).toBe(true);
 		expect(batches.findIndex((b) => !b.changed)).toBe(batches.filter((b) => b.changed).length);
+	});
+});
+
+describe('runWsIndexWriter (roo-extensions#6085) — notebooks', () => {
+	const notebook = (source: string, output = ''): string => JSON.stringify({
+		cells: [
+			{ cell_type: 'markdown', source: '# Title of the notebook' },
+			{ cell_type: 'code', source, outputs: [{ output_type: 'stream', text: output }] },
+		],
+		metadata: { language_info: { name: 'python' } },
+	});
+	const cell = (name: string): string => `def ${name}(x):\n    return x + 1  # one line of python for ${name}`;
+	const INDEXED = { [COLLECTION]: { size: 4, payloadSchema: { filePath: 'keyword', type: 'keyword' } } };
+
+	function corpus(files: Record<string, string>) {
+		const ws = makeWorkspace({ ...files, 'docs/keep.md': DOC_V1 });
+		const fake = new FakeWsQdrant(INDEXED);
+		const points = () => fake.collections.get(COLLECTION)!.points;
+		return {
+			ws,
+			points,
+			pass: async (over: Partial<WsIndexWriterDeps> = {}) => {
+				const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+				const report = await runWsIndexWriter({ ...deps, dryRun: false, ...over });
+				return { report, embedded: (deps as any).embedLog.flat() as string[] };
+			},
+			cacheOf: (rel: string) => points().get(wsWriterCachePointId(rel))?.payload,
+			contentOf: (rel: string) => [...points().values()].map((p) => p.payload).filter((p) => p.filePath === toNativeRel(rel) && p.type !== 'metadata'),
+		};
+	}
+
+	test('ITS CELLS ARE SERVED, its outputs are not, whatever they weigh', async () => {
+		const { pass, cacheOf, contentOf } = corpus({ 'ML/a.ipynb': notebook(cell('train'), 'OUTPUT'.repeat(MAX_WS_WRITER_FILE_BYTES / 4)) });
+		const { report } = await pass();
+		expect([report.status, report.files_failed, report.files_recut_left]).toEqual(['success', [], 0]);
+		const [block] = contentOf('ML/a.ipynb');
+		expect(contentOf('ML/a.ipynb')).toHaveLength(1);
+		expect(block.codeChunk).toBe(`# Title of the notebook\n\n${cell('train')}`);
+		expect([block.startLine, block.endLine]).toEqual([notebookLine(0, 1), notebookLine(1, 2)]);
+		expect(cacheOf('ML/a.ipynb').chunker).toBe(NOTEBOOK_CHUNKER);
+	});
+
+	test('NEVER INDEXED, IT COMES AFTER THE CHANGED FILES and within the budget of the files cut again', async () => {
+		const files = { 'a.ipynb': notebook(cell('alpha')), 'b.ipynb': notebook(cell('beta')), 'z.md': DOC_V2 };
+		const { pass, cacheOf } = corpus(files);
+		const first = await pass({ maxRecutChunks: 1, batchSize: 1 });
+		expect([first.report.files_to_index, first.report.files_to_recut, first.report.files_recut_left, first.report.truncated]).toEqual([4, 2, 1, false]);
+		expect(first.embedded[first.embedded.length - 1]).toContain('def alpha');
+		expect(first.embedded.slice(0, -1).some((text) => text.includes('def '))).toBe(false);
+		const second = await pass({ maxRecutChunks: 1 });
+		expect([second.report.files_recut_left, cacheOf('b.ipynb').chunker]).toEqual([0, NOTEBOOK_CHUNKER]);
+	});
+
+	test('UNCHANGED, IT IS NOT READ AGAIN; changed, it is cut again before the backlog', async () => {
+		const { ws, pass, cacheOf, contentOf } = corpus({ 'a.ipynb': notebook(cell('alpha')) });
+		const abs = join(ws.root, 'a.ipynb');
+		const write = (name: string, second: number): void => {
+			writeFileSync(abs, notebook(cell(name)));
+			utimesSync(abs, second, second);
+		};
+		write('alpha', 1_700_000_000);
+		await pass();
+
+		// same size and same date: the pass does not open it, so it cannot see this
+		write('omega', 1_700_000_000);
+		expect(cacheOf('a.ipynb').fileStamp).toBe(`${statSync(abs).size}-1700000000000`);
+		const same = await pass();
+		expect([same.report.files_to_index, same.report.files_skipped_unchanged, same.embedded]).toEqual([0, 2, []]);
+
+		write('omega', 1_700_000_060);
+		const changed = await pass();
+		expect([changed.report.files_to_index, changed.report.files_to_recut]).toEqual([1, 0]);
+		expect(contentOf('a.ipynb').map((p) => p.codeChunk)).toEqual([expect.stringContaining('def omega')]);
+
+		// only its date moved: read, and found unchanged
+		write('omega', 1_700_000_120);
+		const touched = await pass();
+		expect([touched.report.files_to_index, touched.embedded]).toEqual([0, []]);
+	});
+
+	test('A FILE THAT IS NOT A NOTEBOOK keeps what the index holds and does not keep the passes going', async () => {
+		const { ws, pass, contentOf } = corpus({ 'a.ipynb': notebook(cell('alpha')) });
+		await pass();
+		writeFileSync(join(ws.root, 'a.ipynb'), '<<<<<<< HEAD\n{"cells": []}');
+		const { report } = await pass();
+		expect(report.warnings.some((w) => w.startsWith('a.ipynb: parse failed'))).toBe(true);
+		expect([report.files_recut_left, contentOf('a.ipynb').length]).toEqual([0, 1]);
+	});
+
+	test('OFF WITH THE CODE: WS_WRITER_CODE_INDEXING=0 leaves the notebooks out', async () => {
+		const { pass } = corpus({ 'a.ipynb': notebook(cell('alpha')) });
+		vi.stubEnv('WS_WRITER_CODE_INDEXING', '0');
+		try {
+			expect((await pass()).report.files_considered).toBe(1);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 });
 

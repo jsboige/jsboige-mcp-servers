@@ -14,7 +14,7 @@ import {
 	type WsRefreshCheckDeps,
 	type WsRefreshLoopConfig,
 } from './ws-refresh-loop.js';
-import { CODE_CHUNKER } from './cover-chunker.js';
+import { CORPUS_CUT } from './cover-chunker.js';
 import type { WsIndexWriterReport } from './ws-index-writer.js';
 
 export interface WsRefreshTarget {
@@ -169,7 +169,7 @@ export function buildWsRefreshLoopConfig(targets: WsRefreshTarget[], wiring: WsR
 			workspaceRoot,
 			writer,
 			hashPathPrefix,
-			chunker: CODE_CHUNKER,
+			chunker: CORPUS_CUT,
 			pollSeconds: wiring.pollSeconds,
 			statePath: wsRefreshStatePathFor(workspaceRoot, targets.length, legacyPath),
 			runWriter: () => wiring.runWriter({ workspaceRoot, hashPathPrefix, writer }),

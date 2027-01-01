@@ -13,7 +13,7 @@ import {
 } from '../zoo-code-parser.js';
 
 describe('#4819 zoo-code-parser — population routing', () => {
-	it('routes exactly Zoo\'s effective scanner population', () => {
+	it('routes Zoo\'s effective scanner population, notebooks and Lean', () => {
 		expect(routeZooFileExtension('.md')).toBe('markdown');
 		expect(routeZooFileExtension('.markdown')).toBe('markdown');
 		expect(routeZooFileExtension('.ts')).toBe('grammar');
@@ -24,6 +24,9 @@ describe('#4819 zoo-code-parser — population routing', () => {
 		expect(routeZooFileExtension('.vb')).toBe('fallback');
 		expect(routeZooFileExtension('.scala')).toBe('fallback');
 		expect(routeZooFileExtension('.swift')).toBe('fallback');
+		// never in Zoo's population, added here (roo-extensions#6085)
+		expect(routeZooFileExtension('.lean')).toBe('fallback');
+		expect(routeZooFileExtension('.IPYNB')).toBe('notebook');
 		// elm/htm: in Zoo's scannerExtensions with NO grammar case — Zoo yields
 		// zero blocks there (load throws, caught); excluded up front instead
 		// (design-note divergence two, same net effect).

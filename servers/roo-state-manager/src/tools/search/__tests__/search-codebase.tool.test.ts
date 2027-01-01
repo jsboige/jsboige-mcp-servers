@@ -1024,6 +1024,22 @@ describe('search-codebase.tool', () => {
 				expect(parsed.test_file_malus_applied).toBeUndefined();
 			});
 
+			test('a notebook hit says its cells, the handle read_cells takes, not the lines of the JSON (#6085)', async () => {
+				mockQdrant.query.mockResolvedValue({
+					points: [
+						{ score: 0.70, payload: { filePath: 'ML\\Training.ipynb', codeChunk: '## Loop\n\ndef train(x):', startLine: 1200001, endLine: 1300007 } },
+						{ score: 0.69, payload: { filePath: 'ML\\Other.ipynb', codeChunk: 'def test(x):', startLine: 3, endLine: 9 } }
+					]
+				});
+
+				const result = await handleCodebaseSearch({ query: 'training loop', workspace: '/ws' });
+				const parsed = JSON.parse(result.content[0].text);
+				expect(parsed.results.map((r: any) => r.cells)).toEqual(['12-13', '0']);
+				for (const hit of parsed.results) {
+					for (const field of ['lines', 'start_line', 'end_line', 'match_lines']) expect(hit).not.toHaveProperty(field);
+				}
+			});
+
 			test('min_score is re-applied on the post-fixture-malus score — a borderline fixture is dropped', async () => {
 				// Same invariant as the test-file malus: no returned result may contradict
 				// its own announced min_score_used. Fixture raw 0.58 passes a 0.5 raw
@@ -3440,6 +3456,17 @@ describe('search-codebase.tool', () => {
 			expect(parsed.results_count).toBeGreaterThan(0);
 			expect(parsed.results[0].file_path).toBe('src/services/auth.ts');
 			expect(parsed.results[0].matched_tokens).toEqual(expect.arrayContaining(['authenticate', 'user', 'token']));
+		});
+
+		test('a notebook found by the text fallback says its cells (#6085)', async () => {
+			mockEmbeddingCreate.mockRejectedValue(new Error('fetch failed'));
+			mockQdrant.scroll.mockResolvedValue({
+				points: [{ payload: { filePath: 'ML/Auth.ipynb', codeChunk: 'def authenticate(user, token): ...', startLine: 400001, endLine: 400002 } }]
+			});
+			const parsed = JSON.parse((await handleCodebaseSearch({ query: 'authenticate user token', workspace: '/ws' })).content[0].text);
+			expect(parsed.fallback_used).toBe(true);
+			expect(parsed.results[0].cells).toBe('4');
+			expect(parsed.results[0]).not.toHaveProperty('start_line');
 		});
 
 		test('text fallback returns empty results when no token matches', async () => {

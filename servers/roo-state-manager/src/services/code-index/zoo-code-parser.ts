@@ -34,8 +34,11 @@ import type { ZooCodeBlock } from './zoo-parity.js';
 
 // ─── Population routing (supported-extensions.ts + languageParser.ts) ───────
 
-/** Zoo's fallbackExtensions — always chunked by size, never parsed. */
-export const ZOO_FALLBACK_EXTENSIONS: ReadonlySet<string> = new Set(['.vb', '.scala', '.swift']);
+/**
+ * Cut by whole lines, never parsed: Zoo's fallbackExtensions, and `.lean`, which
+ * Zoo never read (1,058 files of CoursIA, in no index before roo-extensions#6085).
+ */
+export const ZOO_FALLBACK_EXTENSIONS: ReadonlySet<string> = new Set(['.vb', '.scala', '.swift', '.lean']);
 
 /**
  * Extensions with a grammar case in Zoo's languageParser switch. `swift` and
@@ -89,10 +92,12 @@ const GRAMMAR_LANGUAGES: ReadonlyMap<string, string> = new Map(
  *  - 'markdown' → parseZooMarkdownContent (P3, unchanged)
  *  - 'grammar'  → this module's tree-sitter path
  *  - 'fallback' → size-based chunking (no grammar)
+ *  - 'notebook' → notebook-cells.ts, sources of the cells only (roo-extensions#6085)
  *  - null       → not in Zoo's effective population; skip
  */
-export function routeZooFileExtension(extension: string): 'markdown' | 'grammar' | 'fallback' | null {
+export function routeZooFileExtension(extension: string): 'markdown' | 'grammar' | 'fallback' | 'notebook' | null {
 	const ext = extension.toLowerCase();
+	if (ext === '.ipynb') return 'notebook';
 	if (ext === '.md' || ext === '.markdown') return 'markdown';
 	if (ZOO_FALLBACK_EXTENSIONS.has(ext)) return 'fallback';
 	if (GRAMMAR_LANGUAGES.has(ext)) return 'grammar';
@@ -187,9 +192,31 @@ export async function parseZooCodeContent(
 	const hash = fileHash ?? createHash('sha256').update(normalized).digest('hex');
 	if (normalized.trim().length < MIN_FILE_CHARS) return [];
 
+	const lines = normalized.split('\n');
 	// Fallback extensions have no grammar here: whole lines up to the cap.
-	if (ZOO_FALLBACK_EXTENSIONS.has(ext)) return coverBlocks(null, normalized, absWriterPath, hash);
+	if (ZOO_FALLBACK_EXTENSIONS.has(ext)) return coverBlocks(null, lines, absWriterPath, hash);
 
+	const tree = await parseSyntax(ext, normalized);
+	try {
+		return coverBlocks(tree?.rootNode ?? null, lines, absWriterPath, hash);
+	} finally {
+		tree?.delete();
+	}
+}
+
+/**
+ * A tree lives in the wasm heap, out of reach of the garbage collector: whoever
+ * parses deletes. Kept, they fill it: measured 01/01 on CoursIA, abort after
+ * 4,212 files (61 M characters), then every later parse of the process failed
+ * (roo-extensions#6082).
+ */
+export interface FreeableTree {
+	rootNode: CutNode;
+	delete(): void;
+}
+
+/** The syntax tree of `text` under the grammar of `ext`. Throws when the grammar cannot be loaded. */
+export async function parseSyntax(ext: string, text: string): Promise<FreeableTree | null> {
 	let parser: Parser;
 	try {
 		parser = loadedParsers.get(ext) ?? (await loadZooParser(ext));
@@ -201,21 +228,17 @@ export async function parseZooCodeContent(
 		);
 	}
 
-	const tree = parser.parse(normalized);
-	try {
-		return coverBlocks(tree?.rootNode ?? null, normalized, absWriterPath, hash);
-	} finally {
-		// A tree lives in the wasm heap, out of reach of the garbage collector.
-		// Kept, they fill it: measured 01/01 on CoursIA, abort after 4,212 files
-		// (61 M characters), then every later parse of the process failed
-		// (roo-extensions#6082).
-		tree?.delete();
-	}
+	return parser.parse(text);
 }
 
-/** The ranges of the cut as blocks. Returns plain data: no node outlives the tree. */
-function coverBlocks(root: CutNode | null, normalized: string, filePath: string, fileHash: string): ZooCodeBlock[] {
-	const lines = normalized.split('\n');
+/** The ranges of the cut as blocks, under the line numbers of `numberOf`. Plain data: no node outlives the tree. */
+export function coverBlocks(
+	root: CutNode | null,
+	lines: string[],
+	filePath: string,
+	fileHash: string,
+	numberOf: (row: number) => number = (row) => row + 1,
+): ZooCodeBlock[] {
 	const blocks: ZooCodeBlock[] = [];
 	const push = (type: string, startLine: number, endLine: number, content: string, offset?: number): void => {
 		const place = offset === undefined ? '' : `${offset}-`;
@@ -228,10 +251,10 @@ function coverBlocks(root: CutNode | null, normalized: string, filePath: string,
 		const content = lines.slice(first, last + 1).join('\n');
 		if (first === last && content.length > COVER_MAX_CHARS) {
 			for (let offset = 0; offset < content.length; offset += SEGMENT_CHARS) {
-				push('code_segment', first + 1, last + 1, content.slice(offset, offset + SEGMENT_CHARS), offset);
+				push('code_segment', numberOf(first), numberOf(last), content.slice(offset, offset + SEGMENT_CHARS), offset);
 			}
 		} else {
-			push('code', first + 1, last + 1, content);
+			push('code', numberOf(first), numberOf(last), content);
 		}
 	}
 	return blocks;

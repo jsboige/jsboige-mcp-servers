@@ -32,6 +32,25 @@ export interface RowRange {
  * ranges or the embedded text: every code file is then cut again, a few passes long.
  */
 export const CODE_CHUNKER = 'cover-1';
+/** The same for the cells of a notebook (notebook-cells.ts). */
+export const NOTEBOOK_CHUNKER = 'cells-1';
+/** The cut of the whole corpus: the refresh loop goes on while files are cut by another one. */
+export const CORPUS_CUT = `${CODE_CHUNKER}+${NOTEBOOK_CHUNKER}`;
+
+/**
+ * The line numbers a notebook is stored under carry the cell: line 7 of cell 12 is 1200007.
+ * A line of the laid-out cells would lead nowhere, and would not move when a cell is split in
+ * two; this one changes the id of every block that follows, so none keeps an old cell.
+ * `line` is 1-based, `cell` 0-based as the notebook tools count them (`read_cells`).
+ */
+const LINES_PER_CELL = 100_000;
+export const notebookLine = (cell: number, line: number): number => cell * LINES_PER_CELL + line;
+
+/** The cells of a stored range: `12`, or `12-14`. */
+export function notebookCells(startLine: number, endLine: number): string {
+	const [first, last] = [startLine, endLine].map((line) => Math.floor(line / LINES_PER_CELL));
+	return first === last ? `${first}` : `${first}-${last}`;
+}
 
 /** The most characters of a range — a single longer line stays alone, over the cap. */
 export const COVER_MAX_CHARS = 1150;
