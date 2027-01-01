@@ -50,6 +50,7 @@ import {
 	CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS,
 	WS_WRITER_SENTINEL_ID,
 	WS_WRITER_CACHE_FLUSH_EVERY_BATCHES,
+	WS_WRITER_RECUT_BATCH_BLOCKS,
 	wsWriterCachePointId,
 	MAX_WS_WRITER_FILE_BYTES,
 	type WsIndexWriterDeps,
@@ -1323,7 +1324,7 @@ describe('runWsIndexWriter (roo-extensions#6082) — a code file cut by another 
 				if (point.payload.filePath === rel && typeof point.payload.codeChunk === 'string') point.payload.codeChunk = 'older cut';
 			}
 		}
-		return { ws, run, chunkerOf: (rel: string) => points.get(wsWriterCachePointId(rel))!.payload.chunker };
+		return { ws, fake, run, chunkerOf: (rel: string) => points.get(wsWriterCachePointId(rel))!.payload.chunker };
 	}
 
 	test('ONE PASS CUTS A BOUNDED NUMBER OF BLOCKS AGAIN, and says how many files are left', async () => {
@@ -1351,7 +1352,7 @@ describe('runWsIndexWriter (roo-extensions#6082) — a code file cut by another 
 		}
 	});
 
-	test('THE SERVICE IS LEFT FREE three quarters of the time by these batches, and by these only', async () => {
+	test('THE SERVICE IS LEFT FREE half of the time by these batches, and by these only', async () => {
 		const { ws, run } = await olderCorpus({ 'a.ts': code('alpha'), 'b.ts': code('beta') });
 		writeFileSync(join(ws.root, 'b.ts'), code('omega'));
 		const batches: { changed: boolean; ms: number; pause?: number }[] = [];
@@ -1370,8 +1371,42 @@ describe('runWsIndexWriter (roo-extensions#6082) — a code file cut by another 
 		expect(paused.filter((b) => b.changed).every((b) => b.pause === 5)).toBe(true);
 		const recut = paused.filter((b) => !b.changed);
 		expect(recut.length).toBeGreaterThan(0);
-		expect(recut.every((b) => b.pause! >= 3 * (b.ms - 1))).toBe(true);
+		expect(recut.every((b) => b.pause! >= b.ms - 1)).toBe(true);
 		expect(batches.findIndex((b) => !b.changed)).toBe(batches.filter((b) => b.changed).length);
+	});
+
+	test('A SEARCH WAITS FOR A SHORT BATCH: blocks cut again go eight at a time, changed ones a full batch, never together', async () => {
+		const many = (name: string) => Array.from({ length: 10 }, (_, i) => code(`${name}${i}`)).join('\n\n');
+		const { ws, run } = await olderCorpus({ 'a.ts': many('alpha'), 'b.ts': many('beta') });
+		writeFileSync(join(ws.root, 'b.ts'), many('omega'));
+		const sizes: { changed: boolean[]; size: number }[] = [];
+		const report = await run({
+			batchSize: 12,
+			throttleMs: 0,
+			embed: async (texts) => {
+				sizes.push({ changed: [...new Set(texts.map((t) => t.includes('omega')))], size: texts.length });
+				return texts.map(() => [0.1, 0.2, 0.3, 0.4]);
+			},
+		});
+		expect(sizes.every((s) => s.changed.length === 1)).toBe(true);
+		const changed = sizes.filter((s) => s.changed[0]).map((s) => s.size);
+		const recut = sizes.filter((s) => !s.changed[0]).map((s) => s.size);
+		expect(changed.length).toBeGreaterThan(1);
+		expect(recut.length).toBeGreaterThan(1);
+		expect(changed.slice(0, -1).every((n) => n === 12)).toBe(true);
+		expect(recut.slice(0, -1).every((n) => n === WS_WRITER_RECUT_BATCH_BLOCKS)).toBe(true);
+		expect([...changed, ...recut].reduce((a, n) => a + n, 0)).toBe(report.chunks_embedded);
+	});
+
+	test('SHORTER BATCHES DO NOT WRITE THE CACHE MORE OFTEN: the flush interval is counted in blocks', async () => {
+		const files = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`f${i}.ts`, code(`name${i}`)]));
+		const { fake, run } = await olderCorpus(files);
+		const before = fake.upsertCalls.length;
+		const report = await run({ batchSize: 12, throttleMs: 0, sleep: async () => {} });
+		expect(report.batches).toBeGreaterThan(WS_WRITER_CACHE_FLUSH_EVERY_BATCHES);
+		expect(report.chunks_embedded).toBeLessThan(WS_WRITER_CACHE_FLUSH_EVERY_BATCHES * 12);
+		const cacheUpserts = fake.upsertCalls.slice(before).filter((call) => call.points.every((p) => p.payload?.source === 'rsm-ws-writer-cache'));
+		expect(cacheUpserts.length).toBe(1);
 	});
 });
 
