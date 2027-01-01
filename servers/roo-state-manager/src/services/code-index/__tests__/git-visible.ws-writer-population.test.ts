@@ -19,7 +19,7 @@ import { mkdtempSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { listWsWriterPopulationPaths } from '../git-visible.js';
+import { listFilesHoldingWord, listWsWriterPopulationPaths } from '../git-visible.js';
 
 const git = (cwd: string, args: string[]): string =>
 	execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf-8' }).trim();
@@ -103,5 +103,30 @@ describe('#2609 — listWsWriterPopulationPaths', () => {
 		const empty = join(tmp, 'not-a-repo');
 		expect(existsSync(empty)).toBe(false);
 		expect(await listWsWriterPopulationPaths(empty)).toBeNull();
+	});
+});
+
+describe('#6080 — listFilesHoldingWord', () => {
+	const files = {
+		'src/tail.py': 'def strip_quote_tail(x):\n    return x\n',
+		'src/other.py': 'strip_quote_tails = 1\n',
+		'docs/accentué.md': 'see strip_quote_tail\n',
+	};
+
+	test('the tracked files that hold the word as a whole word, paths unquoted', async () => {
+		const repo = makeRepo(join(tmp, 'g1'), files);
+		writeFileSync(join(repo, 'untracked.py'), 'strip_quote_tail');
+		expect((await listFilesHoldingWord(repo, 'strip_quote_tail', 20_000))?.sort()).toEqual(['docs/accentué.md', 'src/tail.py']);
+	});
+
+	test('no match is an empty list, an unreadable root is null: absence is never guessed', async () => {
+		const repo = makeRepo(join(tmp, 'g2'), files);
+		expect(await listFilesHoldingWord(repo, 'no_such_word', 20_000)).toEqual([]);
+		expect(await listFilesHoldingWord(join(tmp, 'not-a-repo'), 'strip_quote_tail', 20_000)).toBeNull();
+	});
+
+	test('a populated first-hand submodule is read too, prefixed', async () => {
+		const parent = makeParent('g3', { gitlink: true, populated: true });
+		expect(await listFilesHoldingWord(parent, 'export', 20_000)).toEqual(['mcps/internal/src/a.ts']);
 	});
 });
