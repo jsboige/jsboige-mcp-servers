@@ -112,6 +112,12 @@ export interface WsRefreshState {
 	/** Set while a writer pass over this workspace is in flight; null/absent otherwise. */
 	run_started_at?: string | null;
 	updated_at: string;
+	/**
+	 * The chunker that cut every code file of the collection. Another one, or none,
+	 * means files are still to be cut again: a pass runs although HEAD did not move
+	 * (roo-extensions#6082).
+	 */
+	chunker?: string | null;
 	/** The open `[DEGRADED]` escalation of the current failure episode; null/absent = none. */
 	degraded_escalation?: WsRefreshEscalation | null;
 }
@@ -377,6 +383,8 @@ export interface RefreshPassReport {
 	chunks_reused?: number;
 	elapsed_ms?: number;
 	truncated?: boolean;
+	/** Files whose content is served, still to be cut again by the current chunker. */
+	files_recut_left?: number;
 	files_failed?: { path: string; error: string }[];
 	warnings?: string[];
 }
@@ -391,6 +399,8 @@ export interface WsRefreshCheckDeps {
 	pollSeconds: number;
 	/** Default 'ws'. A 'supplement' check keeps its own state file and escalation ids. */
 	kind?: RefreshCheckKind;
+	/** The chunker this host cuts code with; absent = the corpus has a single cut. */
+	chunker?: string;
 	/**
 	 * One guarded writer pass over the workspace. Injected by the host so this
 	 * module stays free of the qdrant/embedding chains (same pattern as the
@@ -529,7 +539,8 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		return { ran: false, reason: 'no-head', head: null, state };
 	}
 
-	if (state.indexed_head === head) {
+	const sameCut = deps.chunker === undefined || state.chunker === deps.chunker;
+	if (state.indexed_head === head && sameCut) {
 		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: false, reason: 'unchanged', head, state };
 	}
@@ -542,7 +553,12 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 
 	const detectedMs = nowMs;
 	const startedIso = now().iso;
-	log(`[${label}] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`);
+	const headMoved = state.indexed_head !== head;
+	log(
+		headMoved
+			? `[${label}] HEAD ${head.slice(0, 10)} != indexed ${state.indexed_head?.slice(0, 10) ?? 'none'} — incremental run`
+			: `[${label}] HEAD ${head.slice(0, 10)} served, files left to cut again with ${deps.chunker}`
+	);
 	try {
 		state.run_started_at = startedIso;
 		try {
@@ -593,17 +609,21 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 			// commit "not served", and the retry only re-embeds the missing
 			// batches (files whose blocks all landed are hash-cached).
 			state.indexed_head = head;
+			const recutLeft = report.files_recut_left ?? 0;
+			if (deps.chunker !== undefined) state.chunker = recutLeft > 0 ? null : deps.chunker;
 			state.consecutive_failures = 0;
 			state.retry_not_before_ms = 0;
 			state.last_error = null;
-			state.last_refresh_ms = finished.ms - detectedMs;
+			// Detection→served is about a commit: a pass that only cuts files again has none.
+			if (headMoved) state.last_refresh_ms = finished.ms - detectedMs;
 			state.announced_delay_s =
 					deps.pollSeconds + Math.ceil(((report.elapsed_ms ?? 0) + (deps.waitBehindMs?.() ?? 0)) / 1000);
 			state.updated_at = finished.iso;
 			writeWsRefreshState(statePath, state);
 			log(
-				`[${label}] ${head.slice(0, 10)} served in ${state.last_refresh_ms} ms ` +
-				`(${run.files_indexed} file(s) indexed, ${run.points_deleted} stale point(s) purged) — ` +
+				`[${label}] ${head.slice(0, 10)} served in ${finished.ms - detectedMs} ms ` +
+				`(${run.files_indexed} file(s) indexed, ${run.points_deleted} stale point(s) purged` +
+				`${recutLeft > 0 ? `, ${recutLeft} left to cut again` : ''}) — ` +
 				`announced delay now ${state.announced_delay_s} s`
 			);
 			await settleDegradedEscalation(deps, statePath, state, now, log);

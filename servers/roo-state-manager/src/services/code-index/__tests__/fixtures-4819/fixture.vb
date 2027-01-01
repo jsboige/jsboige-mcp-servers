@@ -1,5 +1,4 @@
-' #4819 parity fixture (fallback chunking) — deterministic, never edit: goldens freeze this.
-' .vb has no tree-sitter grammar in Zoo: it goes through fallback chunking by lines.
+' #4819 fixture — read by cover-chunker.test.ts. No tree-sitter grammar: cut at whole lines.
 Module Inventory
     Sub Main()
         Dim parts As New List(Of String)

@@ -266,6 +266,8 @@ function syntheticReport(overrides: Partial<WsIndexWriterReport> = {}): WsIndexW
 		batches: 1,
 		batches_failed: 0,
 		truncated: false,
+		files_to_recut: 0,
+		files_recut_left: 0,
 		elapsed_ms: 5_000,
 		warnings: [],
 		...overrides,
@@ -403,6 +405,29 @@ describe('checkWsRefreshOnce — bookkeeping', () => {
 		expect(third.state.indexed_head).toBe('a'.repeat(40));
 		expect(third.state.last_run?.truncated).toBeUndefined();
 		expect((await checkWsRefreshOnce(deps)).reason).toBe('unchanged');
+	});
+
+	test('FILES LEFT TO CUT AGAIN: the commit is served at once, and the passes go on without a new commit', async () => {
+		const fx = unitFixture({ head: 'a'.repeat(40) });
+		const reports = [
+			syntheticReport({ files_recut_left: 2 }),
+			syntheticReport({ files_recut_left: 1 }),
+			syntheticReport({ files_recut_left: 0 }),
+		];
+		const deps: WsRefreshCheckDeps = { ...fx.deps, chunker: 'cut-1', runWriter: async () => reports.shift()! };
+		const first = await checkWsRefreshOnce(deps);
+		expect([first.reason, first.state.indexed_head, first.state.chunker]).toEqual(['refreshed', 'a'.repeat(40), null]);
+		const served = first.state.last_refresh_ms;
+		const second = await checkWsRefreshOnce({ ...deps, now: () => ({ iso: new Date().toISOString(), ms: Date.now() + 5_000 }) });
+		expect([second.reason, second.state.chunker, second.state.last_refresh_ms]).toEqual(['refreshed', null, served]);
+		const third = await checkWsRefreshOnce(deps);
+		expect([third.reason, third.state.chunker]).toEqual(['refreshed', 'cut-1']);
+		expect((await checkWsRefreshOnce(deps)).reason).toBe('unchanged');
+
+		// a host with another chunker takes the corpus again, HEAD unmoved
+		reports.push(syntheticReport({ files_recut_left: 0 }));
+		const next = await checkWsRefreshOnce({ ...deps, chunker: 'cut-2' });
+		expect([next.reason, next.state.chunker]).toEqual(['refreshed', 'cut-2']);
 	});
 
 	test('a pass cut short with NO file indexed is a failure with a backoff, never an endless loop', async () => {

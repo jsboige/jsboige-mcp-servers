@@ -1,4 +1,4 @@
-"""#4819 parity fixture (python) — deterministic, never edit: goldens freeze this."""
+"""#4819 fixture (python) — read by cover-chunker.test.ts."""
 
 
 class Calculator:
