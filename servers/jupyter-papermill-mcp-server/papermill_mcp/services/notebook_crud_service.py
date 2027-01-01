@@ -212,7 +212,11 @@ class NotebookCRUDService:
                 notebook = new_notebook()
                 notebook.nbformat = content.get("nbformat", 4)
                 notebook.nbformat_minor = content.get("nbformat_minor", 5)
-                notebook.metadata.update(content.get("metadata", {}))
+                # Some callers reach this tool through a layer that turns an
+                # empty object into "" (reported on 01/01/2027): "" and null
+                # mean {} here, as add_cell already reads them. Any other
+                # non-object is still refused by the nbformat validation.
+                notebook.metadata.update(content.get("metadata") or {})
 
                 # Add cells
                 from nbformat.v4 import new_code_cell, new_markdown_cell, new_raw_cell
@@ -220,7 +224,7 @@ class NotebookCRUDService:
                 for cell_data in content.get("cells", []):
                     cell_type = cell_data["cell_type"]
                     source = cell_data["source"]
-                    metadata = cell_data.get("metadata", {})
+                    metadata = cell_data.get("metadata") or {}
 
                     if cell_type == "code":
                         cell = new_code_cell(source=source, metadata=metadata)
@@ -231,7 +235,12 @@ class NotebookCRUDService:
                             # JSON-RPC delivers plain dicts; the v4 writer reads
                             # output.output_type as an attribute (rwbase.split_lines).
                             cell.outputs = [
-                                nbformat.from_dict(o) for o in cell_data["outputs"]
+                                nbformat.from_dict(
+                                    {**o, "metadata": {}}
+                                    if "metadata" in o and not o["metadata"]
+                                    else o
+                                )
+                                for o in cell_data["outputs"]
                             ]
                     elif cell_type == "markdown":
                         cell = new_markdown_cell(source=source, metadata=metadata)
