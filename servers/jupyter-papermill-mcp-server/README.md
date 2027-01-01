@@ -238,6 +238,25 @@ retenue + 90 s au-delà.
 
 Allonger l'attente ne sert à rien si le noyau ne peut pas joindre son client : un noyau lancé dans
 une VM WSL en mode réseau `nat` n'atteint pas les ports de bouclage de l'hôte et ne répond jamais.
+Le même symptôme apparaît quand la redirection est coupée (`localhostForwarding=false`) : voir la section suivante.
+
+### Noyaux installés dans WSL (Lean, Rust)
+
+Un serveur lancé sous Windows ne joint pas ces noyaux sans redirection de ports. La voie est de lancer **le
+serveur lui-même** dans la distribution ; Windows lui parle par l'entrée et la sortie standard, sans port ni
+changement de `.wslconfig`. C'est une seconde entrée MCP, à côté de celle de Windows :
+
+```jsonc
+"jupyter-papermill-wsl": {
+  "command": "wsl",
+  "args": ["-d", "<distribution>", "--", "<venv>/bin/python", "-m", "papermill_mcp.main"]
+}
+```
+
+- **Installation**, dans un venv de la distribution : `pip install /mnt/<lecteur>/<dépôt>/servers/jupyter-papermill-mcp-server`.
+- **Chemins** : ce serveur ne lit que des chemins Linux. `D:\x\y.ipynb` se passe `/mnt/d/x/y.ipynb`.
+- **Mémoire** : tous les noyaux lancés ainsi se partagent la limite de la distribution.
+- Une session déjà ouverte ne voit pas une entrée MCP ajoutée après son démarrage.
 
 Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
 `PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
