@@ -111,8 +111,9 @@ export interface IUnifiedStoreWriter {
   /**
    * rx#6061 — raise the header's announced message count to what the store
    * holds for the conversation, when it announces less. For the writers that
-   * add rows without a header (the heal); a header written through
-   * `upsertConversationOnly` already applies the rule. Resolves with the count
+   * add rows after or without a header (the dual-write of a windowed skeleton,
+   * the heal); `upsertConversationOnly` applies the rule to the rows stored
+   * BEFORE it. Resolves with the count
    * once raised, null when there was nothing to raise or the store did not
    * answer. Never rejects.
    */

@@ -264,6 +264,11 @@ export async function dualWriteConversationToStore(
       const messagesOutcome = await writer.upsertMessages(messageRows);
       const messagesFailure = failureOf(messagesOutcome);
       if (messagesFailure) return messagesFailure;
+      // rx#6061: the header went in BEFORE these rows (FK), so the top it read
+      // misses them. A windowed skeleton counts only what it read and cannot
+      // make up for it: the header would stay short by this batch, for good
+      // once the session is over.
+      if (skeleton.metadata?.partialRead === true) await writer.raiseHeaderMessageCount(taskId);
       // #5616 review: a split that only held rows is a success — the caller
       // gets the held count so the session is named apart from a refusal.
       if (messagesOutcome && messagesOutcome.ok === true && messagesOutcome.reason === 'written'

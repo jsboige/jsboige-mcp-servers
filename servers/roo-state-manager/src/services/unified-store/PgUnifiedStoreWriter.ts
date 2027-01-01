@@ -732,8 +732,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * rx#6061 — raise the header's announced count to what the store holds for
    * the conversation, when it announces less. A header written through
    * `upsertConversationOnly` applies the same rule as it is written
-   * (`upsertConversationRow`); this is for the writers that add rows WITHOUT a
-   * header — the heal of a frozen end (#5266), whose sessions would otherwise
+   * (`upsertConversationRow`), to the rows stored BEFORE it; this is for the
+   * writers that add rows after it (the dual-write of a windowed skeleton) or
+   * without it (the heal of a frozen end, #5266), whose sessions would otherwise
    * keep the count of their last skeleton refresh (2 162 for 46 099 rows).
    *
    * Resolves with the count the header announces once raised; null when the
