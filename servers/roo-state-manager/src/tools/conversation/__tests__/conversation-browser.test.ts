@@ -426,6 +426,19 @@ describe('conversation_browser', () => {
 			);
 		});
 
+		test('#6058 opens the conversation when the identifier names one of its parts', async () => {
+			await handleConversationBrowser(
+				{ action: 'view', task_id: 'claude-d--repo--uuid#unit-3' },
+				mockCache,
+				mockEnsureCache
+			);
+
+			expect(mockViewHandler).toHaveBeenCalledWith(
+				expect.objectContaining({ task_id: 'claude-d--repo--uuid' }),
+				mockCache
+			);
+		});
+
 		test('#3174 strips neutral wire sentinels before validating and delegating view', async () => {
 			const result = await handleConversationBrowser(
 				{

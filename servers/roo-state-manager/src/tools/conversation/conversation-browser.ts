@@ -26,6 +26,7 @@ import { handleBuildSkeletonCache } from '../cache/build-skeleton-cache.tool.js'
 import { handleGetConversationSynthesis } from '../summary/get-conversation-synthesis.tool.js';
 import { ServerState } from '../../services/state-manager.service.js';
 import { conversationBrowserDefinition } from '../tool-definitions.js';
+import { conversationIdOf } from '../../utils/conversation-part-id.js';
 
 /**
  * Type union pour les actions supportées
@@ -591,6 +592,13 @@ async function handleConversationBrowserCore(
 ): Promise<CallToolResult> {
     try {
         validateArgs(args);
+
+        // roo-extensions#6058: a search result may name a PART of a long conversation
+        // (`<conversation>#unit-3`), an identifier only the vector index knows.
+        args = { ...args };
+        for (const key of ['task_id', 'taskId', 'conversation_id'] as const) {
+            if (args[key]) args[key] = conversationIdOf(args[key]!);
+        }
 
         switch (args.action) {
             case 'list': {

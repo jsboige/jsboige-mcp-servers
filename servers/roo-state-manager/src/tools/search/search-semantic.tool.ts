@@ -13,8 +13,8 @@ import { resetEmbeddingCircuitBreaker as resetWriteCircuitBreaker } from '../../
 import { parseFilterDate, isWithinDateRange } from '../../utils/date-filters.js';
 import { classifySearchError, formatClassifiedError, qdrantServerReason } from './search-error-classifier.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
-import { getUnifiedStoreReader } from '../../services/unified-store/reader-factory.js';
-import type { StoredConversation, UnifiedStoreSearchFilters } from '../../services/unified-store/types.js';
+import type { StoredConversation } from '../../services/unified-store/types.js';
+import { conversationIdOf, indexIdsOf } from '../../utils/conversation-part-id.js';
 
 // #1232: Circuit breaker for embedding API failures
 // When the embedding API returns 502/503, skip semantic search and go directly to text fallback
@@ -1549,7 +1549,9 @@ function buildDrillDown(taskId: string, anchorTimestamp: string | undefined): Ra
     const drill: RawSearchResult['drill_down'] = {
         tool: 'conversation_browser',
         action: 'view',
-        task_id: taskId,
+        // #6058: a part of a long conversation is an index identifier; the view opens
+        // the conversation, and the timestamp below finds the message in it.
+        task_id: conversationIdOf(taskId),
     };
     if (anchorTimestamp) {
         drill.messageTimestamp = anchorTimestamp;
@@ -1954,7 +1956,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
  * (which dedups same-task) and to the per-task cap (each survives as its own
  * group). This collapses them.
  *
- * Runs AFTER groupResultsByTask + per-task cap + Postgres enrichment, on the
+ * Runs AFTER groupResultsByTask + per-task cap, on the
  * already ANN-ordered, budget-bounded set: a single O(n) pass with a Map keyed
  * by exact snippet text. The first occurrence (best-ranked in ANN order —
  * effectively best-scored, since exact-duplicate content shares an embedding
@@ -2062,11 +2064,7 @@ export function dedupGroupedChunksByContent(groups: GroupedTask[]): {
  *   - the ranking uses the window's own scores; the page ranks on the
  *     post-malus scores, which can move a group across the slice boundary;
  *   - the promotions the page makes from its passage pool are NOT counted
- *     (they can only ADD groups), so this count errs low, never high;
- *   - the Postgres join's own drop (when the derived store gates the page) is
- *     NOT counted: the loop cannot know it without a round trip to the
- *     store. The loop may therefore stop with the page short of the join's
- *     drop — the residual is measured by the page, not by the loop.
+ *     (they can only ADD groups), so this count errs low, never high.
  *
  * Exported for the unit suite: the loop's stop is a measurement, it must be
  * verifiable without a Qdrant.
@@ -2227,8 +2225,7 @@ export function isPassageSlotsEnabled(): boolean {
  *
  * ON (the default): the dedup runs on the whole ranked list, and the cut
  * takes the first groups that SURVIVED it — the freed slots are filled by the
- * next groups. The Postgres join keeps its input (the cut page): its cost
- * and its semantics are unchanged.
+ * next groups.
  *
  * OFF (`SEARCH_CUT_AFTER_DEDUP=0`): the legacy cut-then-dedup, byte for byte.
  * The rollback arm exists because the cut's position is a composition lever
@@ -2281,9 +2278,8 @@ export function isPassageGroup(group: GroupedTask): boolean {
  * the page itself below the window, then from `pool` — the groups the
  * max_results cut dropped (the measured registre case: 0/8 qualifying
  * groups in the page, the passages buried UNDER the cut). The caller is
- * responsible for the pool's validity (diversify cap already applied,
- * Postgres join semantics preserved) and for re-truncating the page to
- * max_results afterwards.
+ * responsible for the pool's validity (diversify cap already applied) and
+ * for re-truncating the page to max_results afterwards.
  *
  * Mutates `groups` in place (same contract as dedupGroupedChunksByContent /
  * applyDiversifyCap). With no promotions this is a no-op: order, membership
@@ -2602,7 +2598,7 @@ function readAdjacentTurns(
  * search results are never dropped or delayed by context expansion.
  * Rollback / A-B: SEARCH_CONTEXT_EXPANSION=0 (same convention as SEARCH_DEDUP_ENABLED).
  *
- * Must run AFTER grouping + diversify + Postgres enrichment + cross-task dedup,
+ * Must run AFTER grouping + diversify + cross-task dedup,
  * so no fetch is spent on a group that a later stage would prune.
  */
 async function attachConversationContext(groups: GroupedTask[], qdrant: any, collectionName: string, memo?: AdjacentTurnMemo): Promise<number> {
@@ -3065,10 +3061,11 @@ export const searchTasksByContentTool = {
             const filterMustNot = [];
 
             if (conversation_id && conversation_id !== 'undefined') {
+                // #6058: every part of the conversation, not the first 10,000 messages.
                 filterConditions.push({
                     key: "task_id",
                     match: {
-                        value: conversation_id
+                        any: indexIdsOf(conversation_id)
                     }
                 });
             }
@@ -3647,7 +3644,7 @@ export const searchTasksByContentTool = {
             // rollback arm. ON: the dedup runs here, on the whole ranked list,
             // and the cut below takes the first groups that SURVIVED it (the
             // slots the dedup frees are filled by the next groups). OFF: the
-            // legacy order — the dedup runs after the join, on the cut page.
+            // legacy order — the dedup runs after the cut, on the page.
             const cutAfterDedup = isCutAfterDedupEnabled();
             let dedupStats: ReturnType<typeof dedupGroupedChunksByContent> = {
                 duplicates_removed: 0, groups_pruned: 0, mode: 'exact', enabled: true,
@@ -3668,66 +3665,25 @@ export const searchTasksByContentTool = {
                 groupedResults = groupedResults.slice(0, effectiveMaxResults);
             }
 
-            // #2426 Phase C+: Unified-store Postgres enrichment (env-gate)
-            // When PgUnifiedStoreReader is active, use joinFromQdrant() to:
-            //   (a) Apply message-level filters (tool_name) via Postgres GIN index
-            //   (b) Enrich results with conversation metadata from Postgres
-            //   (c) Preserve ANN ranking (sorted by Qdrant score)
-            const unifiedStoreReader = getUnifiedStoreReader();
-            // #2609 q4: when the join acts as an inner-join filter, the promotion
-            // pool must respect it — promoting a task Postgres filtered out would
-            // undo the enrichment semantics (#2426). Null = join never gated.
-            let pgJoinTaskIds: Set<string> | null = null;
-            if (!unifiedStoreReader.isNull()) {
-                try {
-                    const qdrantHits = groupedResults.map(g => ({
-                        task_id: g.taskId,
-                        score: g.best_score,
-                    }));
-                    const pgFilters: UnifiedStoreSearchFilters = {};
-                    if (workspace) pgFilters.workspace = workspace;
-                    // tool_name filter: delegate to Postgres instead of Qdrant payload
-                    if (tool_name) pgFilters.tool_name = tool_name;
-
-                    const pgHits = await unifiedStoreReader.joinFromQdrant(qdrantHits, pgFilters);
-
-                    // #2426 follow-up (semantic-recall regression, 2026-06-16): the unified
-                    // Postgres store is a DERIVED index that may be incomplete (dual-write
-                    // backfill gap). Treat it as ENRICHMENT, not a gate: only apply the
-                    // inner-join filter when Postgres actually returned rows; otherwise keep
-                    // the Qdrant-only ANN ranking. Without this guard an empty/un-backfilled
-                    // Postgres silently nuked every semantic result fleet-wide (the tool
-                    // reported results_count > 0 but unique_tasks: 0, results: []).
-                    // tool_name filtering is already enforced upstream in the Qdrant filter
-                    // (see filterConditions above), so falling back to Qdrant-only when
-                    // Postgres has no rows loses no correctness.
-                    if (pgHits.length > 0) {
-                        const pgTaskIds = new Set(pgHits.map(h => h.task_id));
-                        pgJoinTaskIds = pgTaskIds;
-                        // Filter groupedResults to only those confirmed by Postgres,
-                        // re-ordered by ANN score (pgHits is already sorted by score DESC)
-                        const pgScoreMap = new Map(pgHits.map(h => [h.task_id, h.score]));
-                        groupedResults = groupedResults
-                            .filter(g => pgTaskIds.has(g.taskId))
-                            .sort((a, b) => (pgScoreMap.get(b.taskId) ?? 0) - (pgScoreMap.get(a.taskId) ?? 0));
-                    }
-                } catch (err) {
-                    // Postgres enrichment failed — fall back to Qdrant-only results (non-blocking)
-                    console.warn('[WARN] #2426: Unified-store Postgres JOIN failed, using Qdrant-only results:', err instanceof Error ? err.message : String(err));
-                }
-            }
+            // roo-extensions#6058: the page is NOT matched against the PostgreSQL store.
+            // It was (#2426), and every group the store did not return was removed: the
+            // parts of long conversations (`…#unit-N`, unknown to the store) and the
+            // conversations it has not ingested. Six searches lost 110 groups of 190.
+            // The store brought nothing in exchange: no field of its rows was used, its
+            // order is the one the page already has, and `tool_name` is filtered in the
+            // index (see filterConditions above).
 
             // #636 Phase 2: Enrich grouped results with conversation stats from cache
             // #1394 : champs header-level lus via la projection UnifiedTask.
             for (const group of groupedResults) {
-                const cached = conversationCache.get(group.taskId);
+                const cached = conversationCache.get(conversationIdOf(group.taskId));
                 if (cached) {
                     group.conversation_stats = buildConversationStats(cached);
                 }
             }
 
             // #2766 (SDDD echo pollution): collapse cross-task exact-duplicate
-            // chunks AFTER grouping + per-task cap + Postgres enrichment, so
+            // chunks AFTER grouping + per-task cap, so
             // duplicate_count reflects exactly what is shown. See
             // dedupGroupedChunksByContent for rationale and flags.
             // #5853 point 2: with the cut after the dedup (the default), the
@@ -3744,7 +3700,7 @@ export const searchTasksByContentTool = {
             // message_index±1 of a sub-100c representative. Bounded to the
             // shortfall (+3 spare fetches for excerpts that fail the form),
             // skipped entirely when real passage candidates already cover it.
-            const poolForSlots = passageSlotPool?.filter(g => pgJoinTaskIds === null || pgJoinTaskIds.has(g.taskId)) ?? [];
+            const poolForSlots = passageSlotPool ?? [];
             const adjacentStash = new Map<GroupedTask, GroupedTask['chunks'][number]>();
             // #5801: a group the pre-pass read and did not promote keeps its
             // anchor, so the context expansion reuses that read.
@@ -3778,13 +3734,12 @@ export const searchTasksByContentTool = {
 
             // #2609 q4 (composition lever, GO ai-01 2026-11-02): reserve the head
             // of the page for passage groups. Runs after EVERY group-removing
-            // stage (machine-output filter, per-task cap, PG enrichment join,
+            // stage (machine-output filter, per-task cap,
             // cross-task dedup) so the reservation composes the page that is
             // actually returned, and BEFORE context expansion so the neighbor
             // turns attach around the final representatives. Candidates come
             // from the page below the window, then from the pool captured
-            // above the cut — filtered to the Postgres join's semantics when
-            // the join gated. Rollback: SEMANTIC_PASSAGE_SLOTS=0.
+            // above the cut. Rollback: SEMANTIC_PASSAGE_SLOTS=0.
             const passageSlotStats = composePassageSlots(
                 groupedResults,
                 PASSAGE_SLOT_WINDOW,
@@ -3814,8 +3769,9 @@ export const searchTasksByContentTool = {
                 // window already carries), and re-truncate to max_results so
                 // the demoted tail gives way to the promotions, not to nothing.
                 for (const group of groupedResults) {
-                    if (!group.conversation_stats && conversationCache.has(group.taskId)) {
-                        group.conversation_stats = buildConversationStats(conversationCache.get(group.taskId)!);
+                    const cached = group.conversation_stats ? undefined : conversationCache.get(conversationIdOf(group.taskId));
+                    if (cached) {
+                        group.conversation_stats = buildConversationStats(cached);
                     }
                 }
                 const secondDedupPass = dedupGroupedChunksByContent(groupedResults);
