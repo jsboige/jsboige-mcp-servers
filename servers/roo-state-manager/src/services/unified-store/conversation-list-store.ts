@@ -286,8 +286,17 @@ export async function loadPgConversationMessageCount(taskId: string): Promise<nu
  * it is larger. The same object comes back when there is nothing to correct:
  * a complete read keeps its exact count, and a floor with no store row keeps
  * the floor — nothing better is known.
+ *
+ * `messageCountEstimated` (the scan of the local transcripts, which samples the
+ * head and the tail of a file) is not a floor but a guess, too high as often as
+ * too low: the store's count replaces it in both directions.
  */
 export function withStoredMessageCount(task: StoredConversation, stored: number | null): StoredConversation {
+  if (task.metadata?.messageCountEstimated === true) {
+    if (stored === null || stored <= 0) return task;
+    const { messageCountEstimated: _guess, ...metadata } = task.metadata;
+    return { ...task, metadata: { ...metadata, messageCount: stored, messageCountFromStore: true } };
+  }
   if (task.metadata?.partialRead !== true) return task;
   if (stored === null || stored <= task.metadata.messageCount) return task;
   // The count now comes from the store: the flag says so, so the view can say

@@ -165,6 +165,22 @@ describe('rx#6061 — withStoredMessageCount', () => {
     expect(withStoredMessageCount(skeleton, STORED)).toBe(skeleton);
     expect(skeleton.metadata.messageCount).toBe(3);
   });
+
+  test('a guess takes the count the store holds, in both directions', () => {
+    const guess = completeSkeleton();
+    guess.metadata = { ...guess.metadata, messageCount: 80_128, messageCountEstimated: true };
+
+    const lower = withStoredMessageCount(guess, 11_570);
+    expect(lower.metadata.messageCount).toBe(11_570);
+    expect(lower.metadata.messageCountFromStore).toBe(true);
+    expect('messageCountEstimated' in lower.metadata).toBe(false);
+    expect(withStoredMessageCount(guess, 266_514).metadata.messageCount).toBe(266_514);
+
+    // Nothing better is known: the guess stands, and the input is never rewritten.
+    expect(withStoredMessageCount(guess, null)).toBe(guess);
+    expect(withStoredMessageCount(guess, 0)).toBe(guess);
+    expect(guess.metadata.messageCount).toBe(80_128);
+  });
 });
 
 describe('rx#6061 — announceStoredMessageCount', () => {
