@@ -66,6 +66,14 @@ Paths are relative to `servers/roo-state-manager/`.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
   loudly (#2235) instead of rendering the whole thread: page a `view` with
   `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
+- A conversation in progress (#6123): `view` keeps what it read in memory, and compares
+  that copy with its source before serving it — the size of the local transcript, or the
+  message count of the store. When the source holds more, the conversation is read again
+  and the answer says so (`Conversation relue : … (N → M entrées)`). A long local
+  transcript is served as its head and its last part: that last part moves when the file
+  grows, so page a live session with `messageTimestamp`, not with an index kept from an
+  earlier call. A session of the store is announced as such at every call; when the store
+  does not answer within 3 s, the copy is served and called a copy.
 - `messageTimestamp` (#5998): anchor a `view` on a message by its ISO 8601 timestamp.
   This is the pointer `roosync_search` publishes (`drill_down.messageTimestamp`) —
   the search numbering (indexed JSONL lines) and the view numbering (rendered
@@ -132,7 +140,10 @@ Paths are relative to `servers/roo-state-manager/`.
   the `summarize` alias and `view` refuses it, #3173); `summarize` takes `taskId` (or
   `task_id`).
 - **`summarize` `source`**: omitted or `roo` reads the Roo/Zoo cache — a `claude-…` id is
-  resolved from the Claude store, then Tier 3, then the PG copy; `claude` opens only a
+  resolved from the Claude store, then Tier 3, then the PG copy. A local session is read
+  from its transcript at every call, messages up to 2,000 characters, exactly as with
+  `claude` (#6123: that call used to read the shared copy, 400 characters per message and
+  the state of the first read); `claude` opens only a
   `claude-<project>` id whose project owns it locally (or its PG copy) — no other project
   is scanned, a mismatch is « introuvable » (#5233, measured 12/12: a bare UUID rendered
   an empty trace of another task); `all` resolves by prefix (`claude-` → claude, else roo).
