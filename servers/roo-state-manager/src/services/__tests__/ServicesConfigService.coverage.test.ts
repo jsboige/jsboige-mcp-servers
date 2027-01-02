@@ -188,6 +188,9 @@ describe('ServicesConfigService — coverage complement (#833)', () => {
     process.env.ROOSYNC_MACHINE_ID = 'myia-ai-01'; // owns vllm
     const svc = new ServicesConfigService(mockExecutor);
     mockExecutor.executeScript.mockResolvedValue(psResult('{"Status":"Running"}')); // no Pid → strategy 2
+    // A running target is probed: on the seat that hosts it, the real request outlived
+    // runAllTimersAsync and the 2 s wait was armed too late (test timed out).
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200 } as any);
     vi.useFakeTimers();
 
     const p = svc.apply(['vllm'], 'stop');

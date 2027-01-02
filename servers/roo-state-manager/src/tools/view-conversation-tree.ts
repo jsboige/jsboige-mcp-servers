@@ -13,6 +13,7 @@ import { GenericError, GenericErrorCode } from '@vibesync/core/types/errors';
 import { RooStorageDetector } from '../utils/roo-storage-detector.js';
 import { announceStoredMessageCount, loadPgConversationBody } from '../services/unified-store/conversation-list-store.js';
 import { sanitizeInt } from '@vibesync/core/utils/int-validator';
+import { refreshCachedCopy } from './conversation/cached-copy.js';
 
 /**
  * Tronque un message en gardant le début et la fin
@@ -756,6 +757,16 @@ async function handleViewConversationTreeExecutionAsync(
         throw new GenericError(`Task with ID '${task_id}' not found in cache.`, GenericErrorCode.INVALID_ARGUMENT);
     }
 
+    // rx#6123 — a copy read earlier may be behind a session still being written:
+    // compared with its source, read again when that source holds more. Not when
+    // this render comes from the store: its body was loaded just before.
+    let copyNotice: string | null = null;
+    if (allowStoreFallback) {
+        const copy = await refreshCachedCopy(mainTask, conversationCache);
+        mainTask = copy.task;
+        copyNotice = copy.notice;
+    }
+
     // FIX #584: Lazy load full skeleton if sequence is empty but messageCount suggests content exists
     // This happens when scanDiskForNewTasks creates minimal skeletons for discovery
     // FIX #594: Throw explicit error instead of failing silently when lazy loading fails
@@ -1099,6 +1110,12 @@ async function handleViewConversationTreeExecutionAsync(
     // #5925 — un texte encore coupe est annonce, avec la maniere de le lire.
     if (contentCutNotice) {
         finalResult = prependNotice(finalResult, contentCutNotice);
+        finalResult = applyHardCap(finalResult, finalCap);
+    }
+
+    // rx#6123 — what the reader must know about the copy that was served.
+    if (copyNotice) {
+        finalResult = prependNotice(finalResult, copyNotice);
         finalResult = applyHardCap(finalResult, finalCap);
     }
 

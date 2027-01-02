@@ -270,6 +270,43 @@ async function withWholeMessageCount(skeleton: StoredConversation): Promise<Stor
 }
 
 /**
+ * A local Claude session, read from its transcript at every call, with the
+ * store's count when the read was partial. Null when no local project owns the id.
+ * Shared by both sources of `summarize` (rx#6123): the one of a call that names no
+ * `source` used to read the shared cache, hence messages cut at the 400 characters
+ * of a skeleton and the state of the first read.
+ */
+export async function readLocalClaudeConversation(
+    taskId: string,
+    maxContentLength?: number
+): Promise<StoredConversation | null> {
+    const allLocations = await ClaudeStorageDetector.detectStorageLocations();
+    // #5233 — seuls les projets qui POSSÈDENT l'id sont ouverts, même
+    // prédicat que `view` (findConversationById #852/#937). L'ancien
+    // repli « aucune location matchante → toutes » agrégeait le premier
+    // projet venu sous un id inconnu : un UUID nu avec source "claude"
+    // rendait la trace d'une AUTRE tâche, sans erreur (po-2024, 12/12).
+    // Un id hors de la forme rendue par `list` ne scanne rien : repli PG
+    // exact, puis « introuvable ».
+    const suffix = taskId.startsWith('claude-') ? taskId.substring(7) : null;
+    const searchLocations = suffix === null
+        ? []
+        : allLocations.filter(loc => loc.projectName === suffix || suffix.startsWith(loc.projectName + '--'));
+
+    for (const location of searchLocations) {
+        const skeleton = await ClaudeStorageDetector.analyzeConversation(
+            taskId,
+            location.projectPath,
+            { maxContentLength }
+        );
+        if (skeleton) {
+            return await withWholeMessageCount(skeleton);
+        }
+    }
+    return null;
+}
+
+/**
  * Crée le bon getter de conversation selon la source
  * @param source 'roo' ou 'claude'
  * @param options Options de parsing (maxContentLength pour contrôler la troncature)
@@ -292,30 +329,10 @@ export function createConversationGetter(
             if (requestCache.has(taskId)) {
                 return requestCache.get(taskId) ?? null;
             }
-            const allLocations = await ClaudeStorageDetector.detectStorageLocations();
-            // #5233 — seuls les projets qui POSSÈDENT l'id sont ouverts, même
-            // prédicat que `view` (findConversationById #852/#937). L'ancien
-            // repli « aucune location matchante → toutes » agrégeait le premier
-            // projet venu sous un id inconnu : un UUID nu avec source "claude"
-            // rendait la trace d'une AUTRE tâche, sans erreur (po-2024, 12/12).
-            // Un id hors de la forme rendue par `list` ne scanne rien : repli PG
-            // exact, puis « introuvable ».
-            const suffix = taskId.startsWith('claude-') ? taskId.substring(7) : null;
-            const searchLocations = suffix === null
-                ? []
-                : allLocations.filter(loc => loc.projectName === suffix || suffix.startsWith(loc.projectName + '--'));
-
-            for (const location of searchLocations) {
-                const skeleton = await ClaudeStorageDetector.analyzeConversation(
-                    taskId,
-                    location.projectPath,
-                    { maxContentLength: options?.maxContentLength }
-                );
-                if (skeleton) {
-                    const counted = await withWholeMessageCount(skeleton);
-                    requestCache.set(taskId, counted);
-                    return counted;
-                }
+            const local = await readLocalClaudeConversation(taskId, options?.maxContentLength);
+            if (local) {
+                requestCache.set(taskId, local);
+                return local;
             }
             // #5233 — conversation listée par le palier PG (session d'une autre
             // machine) : aucun fichier local, mais `view` la sert depuis le

@@ -233,6 +233,17 @@ export function registerCallToolHandler(
                     async () => { await ensureSkeletonCacheIsFresh(); },
                     CACHE_CONFIG.DEFAULT_WORKSPACE,  // contextWorkspace: utilise process.cwd() ou WORKSPACE_PATH
                     async (id: string) => {
+                        // 0. rx#6123 — a local Claude session is read from its transcript,
+                        //    as with `source: "claude"`: the copy of the cache is cut at
+                        //    400 characters per message and stays at its first read.
+                        //    Not written to the cache (budget of `summarize`, see 4.).
+                        if (id.startsWith('claude-')) {
+                            try {
+                                const { readLocalClaudeConversation } = await import('./summary/roosync-summarize.tool.js');
+                                const local = await readLocalClaudeConversation(id, 2000);
+                                if ((local?.sequence ?? []).length > 0) return local;
+                            } catch { /* the steps below still serve the copy */ }
+                        }
                         // 1. Try RAM cache first
                         const cached = cache.get(id);
                         if (cached) {
