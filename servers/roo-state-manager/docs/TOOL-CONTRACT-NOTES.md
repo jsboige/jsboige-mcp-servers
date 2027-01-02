@@ -890,7 +890,18 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 10,000
   files, the #5493 post-filtered pool stays the path (`applied: "filePath"`). Above that
   bound, only the files this index can hold are counted and sent (#6099): a folder of
-  15,836 files, 12,000 of them registry `.yaml`, is filtered on its 3,633 others.
+  15,836 files, 12,000 of them registry `.yaml`, is filtered on its 3,633 others. That
+  answer also says WHY nothing can be under the prefix (roo-extensions#6075): the folder is
+  read on the disk under the served root, then git is asked about it.
+  `directory_prefix_filter.folder` carries it once, `{on_disk, git_ignored?, not_indexed}`,
+  and the warning says it in words: a folder that is on the disk and that git ignores
+  (`on_disk: true`, `git_ignored: true`, `not_indexed: "git_ignored"`) can be in no index —
+  `Grep` or `Read` under it; one that is on the disk, that git does not ignore and under
+  which the listing holds no file (empty, or files ignored by their own rule:
+  `not_indexed: "no_listed_file"`) is in none either; `on_disk: false` = no folder of that
+  path exists, the closest folders are named; `"not_checked"` = the disk was not read, the
+  answer is the one above. `git_ignored` is omitted when git was not asked or did not
+  answer. `search_skipped` does not change.
 - A fixture hit carries no line fields: its stored lines point at the JSON container, not
   at the embedded code, so the tool omits them rather than render numbers that lead
   nowhere (#3172).

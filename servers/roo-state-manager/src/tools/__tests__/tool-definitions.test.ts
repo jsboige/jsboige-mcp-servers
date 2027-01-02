@@ -1066,6 +1066,13 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         expect(section).toContain('When the listing is unavailable or EMPTY (it proves nothing) or the prefix holds more than 10,000 files, the #5493 post-filtered pool stays the path (`applied: "filePath"`).');
     });
 
+    it('codebase_search notes say what the no-file answer reads on the disk for the folder itself (#6075)', () => {
+        const section = unwrapped(notesOf('codebase-search'));
+        expect(section).toContain('That answer also says WHY nothing can be under the prefix (roo-extensions#6075): the folder is read on the disk under the served root, then git is asked about it.');
+        expect(section).toContain('`directory_prefix_filter.folder` carries it once, `{on_disk, git_ignored?, not_indexed}`, and the warning says it in words');
+        expect(section).toContain('`search_skipped` does not change.');
+    });
+
     it('roosync_compare_config notes keep the per-level severity mapping of the baseline comparison', () => {
         const section = unwrapped(notesOf('roosync-compare-config'));
         expect(section).toContain('The severity is not one per level.');
