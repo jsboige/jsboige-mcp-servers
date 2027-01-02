@@ -611,6 +611,63 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 		expect(fake.upsertCalls).toHaveLength(0);
 	});
 
+	// roo-extensions#6127 — three workspaces had a primary collection with 0 points: the
+	// search served nothing, and bootstrap refused because the collection existed.
+	describe('BOOTSTRAP on a primary collection that exists with 0 points (roo-extensions#6127)', () => {
+		const setup = (files: Record<string, string>, cfg: { size?: number } = {}) => {
+			const ws = makeWorkspace(files);
+			const primary = getWorkspaceCollectionName(ws.root);
+			const fake = new FakeWsQdrant({ [primary]: cfg });
+			const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true });
+			delete (deps as any).collection;
+			return { ws, primary, fake, deps };
+		};
+
+		test('fills it: nothing is created, the points and the sentinel land there', async () => {
+			const { primary, fake, deps } = setup({ 'docs/a.md': DOC_V1 });
+			const report = await runWsIndexWriter({ ...deps, dryRun: false });
+			expect(report.collection).toBe(primary);
+			expect(report.created_collection).toBe(false);
+			expect(report.collection_exists).toBe(true);
+			expect(report.points_written).toBeGreaterThan(0);
+			expect(report.warnings.some(w => w.includes('exists with 0 points'))).toBe(true);
+			expect(fake.createCalls).toHaveLength(0);
+			expect(fake.upsertCalls.length).toBeGreaterThan(0);
+			expect(fake.upsertCalls.every(c => c.collection === primary)).toBe(true);
+			expect((await readWsWriterRecord(fake, primary))?.writer).toBe('web1:roo-extensions');
+		});
+
+		test('a dry run names it and writes nothing', async () => {
+			const { primary, fake, deps } = setup({ 'docs/a.md': DOC_V1 });
+			const report = await runWsIndexWriter(deps);
+			expect(report.status).toBe('dry_run');
+			expect(report.collection).toBe(primary);
+			expect(report.collection_exists).toBe(true);
+			expect(fake.ops).toHaveLength(0);
+			expect(fake.createCalls).toHaveLength(0);
+			expect(fake.upsertCalls).toHaveLength(0);
+		});
+
+		test('without bootstrap it is still refused', async () => {
+			const { fake, deps } = setup({ 'docs/a.md': DOC_V1 });
+			await expect(runWsIndexWriter({ ...deps, bootstrap: false, dryRun: false })).rejects.toThrow(/NEVER bootstraps/);
+			expect(fake.upsertCalls).toHaveLength(0);
+		});
+
+		test('refuses when its vectors have another size than the embeddings of this run', async () => {
+			const { fake, deps } = setup({ 'docs/a.md': DOC_V1 }, { size: 8 });
+			await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/holds 8d vectors while this run embeds in 4d/);
+			expect(fake.upsertCalls).toHaveLength(0);
+		});
+
+		test('without an eligible file it stays empty: the sentinel alone would make it look populated', async () => {
+			const { primary, fake, deps } = setup({ 'docs/a.md': DOC_V1 });
+			await expect(runWsIndexWriter({ ...deps, listFiles: async () => [], dryRun: false })).rejects.toThrow(/refuses to fill .* without an eligible file/);
+			expect(fake.upsertCalls).toHaveLength(0);
+			expect(fake.collections.get(primary)!.points.size).toBe(0);
+		});
+	});
+
 	test('refuses on an unvalidated prefix before writing anything', async () => {
 		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
 		const fake = new FakeWsQdrant({ [COLLECTION]: {} });

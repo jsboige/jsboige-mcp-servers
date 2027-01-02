@@ -17,7 +17,8 @@
  *    risk 1) and never changes a served collection's config (risk 2). A workspace
  *    with no served collection is refused unless `bootstrap: true` is set: #5197
  *    then creates only its missing PRIMARY hash, after checking every existing
- *    sibling variant for a foreign writer. The two payload indexes of #4938 remain
+ *    sibling variant for a foreign writer; a PRIMARY that exists and is proven
+ *    empty is filled, its config untouched (roo-extensions#6127). The two payload indexes of #4938 remain
  *    additive metadata, never a config change.
  *  - ID PARITY GATED ON EVIDENCE. Zoo's segmentHash embeds the ABSOLUTE writer
  *    path (`d:\dev\roo-extensions\docs\a.md`), not the relative one — so the
@@ -554,7 +555,7 @@ export interface WsIndexWriterDeps {
 	/** Default true: report what would happen, write nothing. */
 	dryRun?: boolean;
 	takeover?: boolean;
-	/** #5197 — create the missing primary collection; never recreates an existing one. */
+	/** #5197 — create the missing primary collection, or fill it when it exists with 0 points; never recreates one. */
 	bootstrap?: boolean;
 	/**
 	 * Write into this collection instead of the probed resolution. The tool
@@ -934,6 +935,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// extra request).
 	let payloadFields: Record<string, string> | null = null;
 	let needsCreate = false;
+	// roo-extensions#6127 — the primary collection exists with 0 points: nothing to create.
+	let fillsEmpty = false;
 	if (deps.collection) {
 		collection = deps.collection;
 		resolvedBy = 'explicit';
@@ -980,12 +983,11 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 					`failed (${probe.variants.find((v) => v.error)?.error}). Nothing was created (#5197).`
 				);
 			}
-			if (probe.existing.some((v) => v.name === probe.primary)) {
-				throw new Error(
-					`primary collection ${probe.primary} already exists but is not served; bootstrap never ` +
-					`recreates an existing collection (#4736 risk 2, #5197).`
-				);
-			}
+			// roo-extensions#6127 — the primary already exists. The two checks above proved
+			// every existing variant EMPTY (a count that was read, and is 0): it is filled,
+			// with the config it has. It was refused until now, and a workspace in that state
+			// could neither be searched nor get its index.
+			const emptyPrimary = probe.existing.find((v) => v.name === probe.primary) ?? null;
 			// One writer per PATH, not merely per collection: a foreign sentinel on
 			// any sibling spelling forbids creating a twin.
 			const siblingWriters: WsWriterRecord[] = [];
@@ -1001,7 +1003,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				}
 			}
 			const templates = new Map<string, { size: number; distance: string }>();
-			for (const variant of probe.existing) {
+			for (const variant of emptyPrimary ? [emptyPrimary] : probe.existing) {
 				if (variant.vectors) templates.set(JSON.stringify(variant.vectors), variant.vectors);
 			}
 			if (templates.size > 1) {
@@ -1011,17 +1013,31 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				);
 			}
 			vectorConfig = templates.values().next().value ?? null;
-			if (!vectorConfig) {
+			if (emptyPrimary && !vectorConfig) {
+				throw new Error(
+					`cannot read the vector config of ${probe.primary}, which exists and is empty. ` +
+					`Nothing was written (roo-extensions#6127).`
+				);
+			}
+			if (!vectorConfig || emptyPrimary) {
 				const vectors = await deps.embed(['bootstrap collection dimension probe']);
 				if (vectors.length !== 1 || vectors[0].length === 0 || !vectors[0].every(Number.isFinite)) {
 					throw new Error('cannot determine the embedding dimension for bootstrap — nothing was created (#5197).');
 				}
-				vectorConfig = { size: vectors[0].length, distance: 'Cosine' };
+				if (vectorConfig && vectorConfig.size !== vectors[0].length) {
+					throw new Error(
+						`${probe.primary} exists and is empty, but holds ${vectorConfig.size}d vectors while this run ` +
+						`embeds in ${vectors[0].length}d. Nothing was written (roo-extensions#6127).`
+					);
+				}
+				vectorConfig ??= { size: vectors[0].length, distance: 'Cosine' };
 			}
 			collection = probe.primary;
 			resolvedBy = 'hash';
-			payloadFields = {};
-			needsCreate = true;
+			payloadFields = emptyPrimary ? emptyPrimary.payload_fields : {};
+			fillsEmpty = emptyPrimary !== null;
+			needsCreate = !fillsEmpty;
+			if (fillsEmpty) warnings.push(`${collection} exists with 0 points: bootstrap fills it, its config untouched (roo-extensions#6127).`);
 			for (const sibling of siblingWriters) {
 				if (sibling.embeddingModelId != null && (
 					sibling.embeddingModelId !== deps.embeddingModelId
@@ -1403,13 +1419,14 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		return report;
 	}
 
+	// An empty collection too: the sentinel alone would make it look populated.
+	if ((needsCreate || fillsEmpty) && toIndex.length === 0) {
+		throw new Error(
+			`bootstrap refuses to ${needsCreate ? 'create' : 'fill'} ${collection} without an eligible file to index (#5197). ` +
+			`The workspace is not a semantic-search corpus yet; nothing was ${needsCreate ? 'created' : 'written'}.`
+		);
+	}
 	if (needsCreate) {
-		if (toIndex.length === 0) {
-			throw new Error(
-				`bootstrap refuses to create ${collection} without an eligible file to index (#5197). ` +
-				`The workspace is not a semantic-search corpus yet; nothing was created.`
-			);
-		}
 		if (typeof deps.client.createCollection !== 'function') throw new Error('qdrant client has no createCollection');
 		await deps.client.createCollection(collection, {
 			vectors: { size: vectorConfig.size, distance: vectorConfig.distance },

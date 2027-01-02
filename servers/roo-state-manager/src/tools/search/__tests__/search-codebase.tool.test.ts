@@ -2642,6 +2642,10 @@ describe('search-codebase.tool', () => {
 				expect(parsed.status).toBe('collection_not_found');
 				expect(parsed.hash_matched_empty).toBe(true);
 				expect(parsed.content_match_attempted).toBe(true);
+				// roo-extensions#6127: the hash is the right one, the collection is empty.
+				expect(parsed.hint).toContain(`${emptyCollectionName}), and it is EMPTY`);
+				expect(parsed.hint).toContain('bootstrap:true');
+				expect(parsed.hint).not.toContain('hash differs');
 			});
 		});
 	});

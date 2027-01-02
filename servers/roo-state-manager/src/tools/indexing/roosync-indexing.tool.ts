@@ -2001,7 +2001,7 @@ export async function handleRooSyncIndexing(
                         text: JSON.stringify({
                             status: 'ws_writer_failed',
                             message: error instanceof Error ? error.message : String(error),
-                            hint: 'index_code_ws needs: a workspace whose ws- collection RESOLVES (or explicit bootstrap: true for a missing PRIMARY collection, #5197), a hash_path_prefix, no existing corpus and no foreign writer. Dry run defaults to TRUE; a foreign writer on any sibling refuses bootstrap.',
+                            hint: 'index_code_ws needs: a workspace whose ws- collection RESOLVES (or explicit bootstrap: true for a missing or EMPTY PRIMARY collection, #5197), a hash_path_prefix, no existing corpus and no foreign writer. Dry run defaults to TRUE; a foreign writer on any sibling refuses bootstrap.',
                         }, null, 2)
                     }]
                 };
