@@ -344,6 +344,9 @@ def register_notebook_tools(app: FastMCP) -> None:
         source: Optional[str] = None,
         cell_id: Optional[str] = None,
         dry_run: bool = False,
+        source_file: Optional[str] = None,
+        old_text: Optional[str] = None,
+        new_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Modifie une cellule d'un notebook
@@ -352,19 +355,30 @@ def register_notebook_tools(app: FastMCP) -> None:
         decalage d'index (insertion ou suppression survenue entre deux appels).
         Si les deux sont fournis, ils doivent designer la meme cellule.
 
+        Nouveau contenu : UN des trois. `source` : le texte entier. Pour une
+        grande cellule, que l'appelant couperait en la recopiant :
+        `source_file`, un fichier qui contient le texte entier, ou `old_text`
+        avec `new_text`, un seul passage a remplacer.
+
         Le resultat renvoie la cellule reellement visee : `index`, `id` et
         `previous_source` (borne a 4000 caracteres, au-dela
         `previous_source_truncated` vaut True), avec les empreintes
         `previous_sha256` et `new_sha256` de la source complete avant et apres
-        l'ecriture. Un appelant qui garde une carte d'index peut ainsi
+        l'ecriture, et les longueurs `previous_length` et `new_length`.
+        Un appelant qui garde une carte d'index peut ainsi
         prouver ce qu'il a ecrase au lieu de le perdre silencieusement.
 
         Args:
             path: Chemin du fichier notebook (.ipynb)
             index: Index de la cellule a modifier (requis si cell_id absent)
-            source: Nouveau contenu de la cellule (requis sauf si dry_run)
+            source: Nouveau contenu entier de la cellule
             cell_id: Id de la cellule a modifier (alternative ou complement de index)
-            dry_run: Valider l'adressage sans ecrire
+            dry_run: Valider l'adressage et le nouveau contenu sans ecrire
+            source_file: Chemin d'un fichier texte UTF-8 qui contient le nouveau
+                contenu entier (fins de ligne lues comme LF)
+            old_text: Passage a remplacer ; refuse s'il n'est pas trouve
+                exactement une fois dans la cellule
+            new_text: Texte mis a la place de old_text (vide = supprimer le passage)
 
         Returns:
             Resultat de la modification, avec echo de la cellule visee
@@ -377,7 +391,8 @@ def register_notebook_tools(app: FastMCP) -> None:
             service = get_notebook_service()
             result = await _bounded_file_op(
                 lambda: service.update_cell(
-                    path, index, source, cell_id=cell_id, dry_run=dry_run
+                    path, index, source, cell_id=cell_id, dry_run=dry_run,
+                    source_file=source_file, old_text=old_text, new_text=new_text,
                 ),
                 "update_cell",
             )

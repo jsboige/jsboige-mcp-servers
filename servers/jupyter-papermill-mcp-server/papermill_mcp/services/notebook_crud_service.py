@@ -503,6 +503,9 @@ class NotebookCRUDService:
         metadata: Optional[Dict[str, Any]] = None,
         cell_id: Optional[str] = None,
         dry_run: bool = False,
+        source_file: Optional[Union[str, Path]] = None,
+        old_text: Optional[str] = None,
+        new_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Update a cell in a notebook, addressed by index and/or cell id.
@@ -514,22 +517,33 @@ class NotebookCRUDService:
         to index shifts caused by an insertion or a removal between two calls;
         passing both is accepted only when they designate the same cell.
 
+        roo-extensions#6118: a caller that must send a very large source itself
+        cuts it at its own output limit. The new text therefore comes in one of
+        three ways: ``source``, ``source_file``, or ``old_text``/``new_text``.
+
         Args:
             path: Path to the notebook file
             index: Index of cell to update (required unless cell_id is given)
-            source: New cell content (required unless dry_run is True)
+            source: New cell content (one new text is required unless dry_run
+                is True)
             metadata: Optional new metadata
             cell_id: ``id`` of the cell to update (alternative or complement
                 to ``index``)
             dry_run: Validate the addressing and return the echo without
                 writing anything
+            source_file: UTF-8 text file that holds the whole new content
+            old_text: Passage of the cell to replace; refused unless it is
+                found exactly once
+            new_text: Text that takes the place of ``old_text``
 
         Returns:
             Dictionary with operation result and the echo of the target cell
 
         Raises:
-            ValueError: Neither index nor cell_id given, unknown cell_id, or
-                no source in a non dry-run call
+            ValueError: Neither index nor cell_id given, unknown cell_id, no
+                new text in a non dry-run call, several new texts at once, or
+                an ``old_text`` that is not found exactly once
+            FileNotFoundError: ``source_file`` does not exist
             IndexError: Index out of range, or index and cell_id disagree
         """
         try:
@@ -549,15 +563,22 @@ class NotebookCRUDService:
                 previous_source = cell.get("source", "")
                 written_id = cell.get("id")
 
+                source = self._resolve_new_source(
+                    previous_source, source, source_file, old_text, new_text
+                )
                 if not dry_run and source is None:
                     raise ValueError(
-                        "update_cell requires 'source' when dry_run is False"
+                        "update_cell requires 'source', 'source_file' or "
+                        "'old_text' with 'new_text' when dry_run is False"
                     )
 
                 echo = self._echo_of_cell(
                     previous_source,
                     new_source=None if dry_run else source,
                 )
+                # Two lengths side by side show a cut text, which two hashes do not (#6118)
+                echo["previous_length"] = len(previous_source)
+                echo["new_length"] = None if source is None else len(source)
 
                 if dry_run:
                     result = {
@@ -599,6 +620,56 @@ class NotebookCRUDService:
         except Exception as e:
             logger.error(f"Error updating cell in notebook {path}: {e}")
             raise
+
+    def _resolve_new_source(
+        self,
+        previous_source: str,
+        source: Optional[str],
+        source_file: Optional[Union[str, Path]],
+        old_text: Optional[str],
+        new_text: Optional[str],
+    ) -> Optional[str]:
+        """
+        Return the new content of the cell, whichever way it was given (#6118).
+
+        Args:
+            previous_source: Source of the cell before the write
+            source: The whole new content, or None
+            source_file: File that holds the whole new content, or None
+            old_text: Passage to replace, or None
+            new_text: Text that replaces ``old_text``, or None
+
+        Returns:
+            The new content, or None when no new text was given
+
+        Raises:
+            ValueError: Several new texts, ``old_text`` without ``new_text``
+                (or the reverse), or ``old_text`` not found exactly once
+        """
+        if (old_text is None) != (new_text is None):
+            raise ValueError("'old_text' and 'new_text' are given together")
+
+        ways = {"source": source, "source_file": source_file, "old_text": old_text}
+        given = [name for name, value in ways.items() if value is not None]
+        if len(given) > 1:
+            raise ValueError(
+                f"update_cell takes one new text, got {len(given)}: {', '.join(given)}"
+            )
+
+        if source_file is not None:
+            # utf-8-sig: a file written by Windows PowerShell 5.1 starts with a BOM
+            return Path(self.resolve_path(source_file)).read_text(encoding="utf-8-sig")
+
+        if old_text is not None:
+            found = previous_source.count(old_text) if old_text else 0
+            if found != 1:
+                raise ValueError(
+                    f"'old_text' must be found exactly once in the cell, found {found} "
+                    f"time(s); nothing was written"
+                )
+            return previous_source.replace(old_text, new_text)
+
+        return source
 
     @staticmethod
     def _echo_of_cell(

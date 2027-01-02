@@ -248,6 +248,9 @@ class NotebookService:
         metadata: Optional[Dict[str, Any]] = None,
         cell_id: Optional[str] = None,
         dry_run: bool = False,
+        source_file: Optional[Union[str, Path]] = None,
+        old_text: Optional[str] = None,
+        new_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Update a cell in a notebook.
@@ -255,16 +258,20 @@ class NotebookService:
         Args:
             path: Path to the notebook file
             index: Index of cell to update (required unless cell_id is given)
-            source: New cell content (required unless dry_run is True)
+            source: New cell content (one new text is required unless dry_run is True)
             metadata: Optional new metadata
             cell_id: Cell ``id`` to update, alternative or complement to index
             dry_run: Validate the addressing without writing
+            source_file: UTF-8 text file that holds the whole new content
+            old_text: Passage to replace, found exactly once
+            new_text: Text that takes the place of ``old_text``
 
         Returns:
             Dictionary with operation result and the echo of the target cell
         """
         return await self.crud_service.update_cell(
-            path, index, source, metadata, cell_id, dry_run
+            path, index, source, metadata, cell_id, dry_run,
+            source_file=source_file, old_text=old_text, new_text=new_text,
         )
 
     async def normalize_papermill_paths(
