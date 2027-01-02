@@ -283,6 +283,14 @@ describe('summarize cluster', () => {
     expect(JSON.parse(text)).not.toHaveProperty('truncation');
     expect(JSON.parse(text).taskIndex).toHaveLength(3);
   });
+
+  it.each(['json', 'markdown', 'html'])('%s: the shorter mode the pointer names is shorter', async format => {
+    const whole = { summarize_output_format: format, max_output_length: 100_000_000 };
+    const cut = await cluster({ summarize_output_format: format, max_output_length: 20_000 });
+    const mode = cut.match(/Plus court : clusterMode \\?"(\w+)/)![1];
+
+    expect((await cluster({ ...whole, clusterMode: mode })).length).toBeLessThan((await cluster(whole)).length / 2);
+  });
 });
 
 // ─── tree ─────────────────────────────────────────────────────────────────

@@ -62,7 +62,7 @@ export interface GenerateClusterSummaryArgs {
 const CLUSTER_NOTICE_ROOM = 900;
 
 /** Comment lire ce qu'une grappe coupée laisse dehors. */
-const CLUSTER_NEXT = 'Une partie des tâches : childTaskIds. Une tâche en entier : summarize_type "trace" avec son taskId. Plus court : detailLevel "Summary" ou clusterTruncationChars.';
+const CLUSTER_NEXT = 'Une partie des tâches : childTaskIds. Une tâche en entier : summarize_type "trace" avec son taskId. Plus court : clusterMode "comparative".';
 
 /**
  * Définition du tool MCP
