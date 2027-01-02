@@ -594,7 +594,7 @@ Paths are relative to `servers/roo-state-manager/`.
 
 | action | does |
 |---|---|
-| `publish` | validates, then writes an immutable versioned canon; republishing a version with DIFFERENT content is refused |
+| `publish` | validates, then writes an immutable versioned canon; republishing a version with DIFFERENT content is refused, with the SAME content it confirms the head |
 | `list` | lists the published canon versions and the latest pointer |
 | `compare` | INTENDED vs WRITTEN vs RUNNING, concrete values, with coverage states |
 | `apply` | writes the LOCAL `.env` line by line, everything else byte-for-byte; `dry_run` DEFAULTS TO TRUE — writing requires `dry_run:false` |
@@ -609,6 +609,11 @@ Paths are relative to `servers/roo-state-manager/`.
 - States, never merged: INTENDED (published canon), WRITTEN (the `.env` on disk — what
   compose will read at the next create), RUNNING (the env the container received) and
   CONSUMER (the `[Failover]` line its parser accepted — the only proof of acceptance).
+- Freshness (#6119): a canon older than `max_age_ms` (24 h) is `stale`, so never applied. The age
+  counts from the last confirmation (`canon.verified_at`), else from `published_at`. To confirm an
+  unchanged canon, read the hub again and `publish` the same content under the same `version`: no
+  new version, `idempotent: true`, `verifiedAt` set. `verifiedAt: null` means the republished
+  version is not the head, so the head was not confirmed.
 - `unrepresentable_notes`: every action that evaluates the canon (publish, compare, status,
   apply, confirm) reports the notes the runtime will NOT read where the canon puts them.
   - The runtime reads `_NOTE` POSITIONALLY since claudish `34941b09`: an empty slot is a

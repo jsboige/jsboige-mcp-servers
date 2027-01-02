@@ -10,8 +10,9 @@
  *   - une racine de magasin absente est un REFUS (fail-closed #3459), pas un
  *     demi-succès ;
  *   - la rétention borne à 5 versions SANS jamais toucher `latest.json` ;
- *   - `verifiedAt` d'une lecture de tête est la date de PUBLICATION — la date
- *     du jour ferait passer n'importe quel canon pour frais.
+ *   - `verifiedAt` d'une lecture de tête est la date de PUBLICATION, ou de la
+ *     dernière CONFIRMATION (même contenu republié, #6119) — la date du jour
+ *     ferait passer n'importe quel canon pour frais.
  *
  * @module services/__tests__/cascade-store
  */
@@ -249,6 +250,83 @@ describe('rétention', () => {
         expect(last.pruned).toEqual([v1.version!.dirName]);
         expect(existsSync(join(cascadeStoreRoot(store), 'versions', v2.version!.dirName))).toBe(true);
         expect(readLatestCascade(store)?.canonicalHash).toBe(last.version!.canonicalHash);
+    });
+});
+
+describe('#6119 — republier le canon de TÊTE à l’identique le confirme', () => {
+    const PUBLISHED = '2026-10-27T18:00:00.000Z';
+    const CONFIRMED = '2026-10-30T18:00:00.000Z';
+    const latestFile = (store: string) => join(cascadeStoreRoot(store), 'latest.json');
+
+    test('la tête prend la date de confirmation, la version publiée ne bouge pas', () => {
+        const store = freshStore();
+        const first = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'v7', now: PUBLISHED });
+        expect(first.verifiedAt).toBe(PUBLISHED);
+        const versionDir = join(cascadeStoreRoot(store), 'versions', first.version!.dirName);
+        const before = ['payload.json', 'manifest.json'].map((f) => readFileSync(join(versionDir, f), 'utf8'));
+
+        const again = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'v7', now: CONFIRMED });
+
+        expect(again.idempotent).toBe(true);
+        expect(again.verifiedAt).toBe(CONFIRMED);
+        expect(['payload.json', 'manifest.json'].map((f) => readFileSync(join(versionDir, f), 'utf8'))).toEqual(before);
+        expect(readdirSync(join(cascadeStoreRoot(store), 'versions'))).toEqual([first.version!.dirName]);
+        expect(readLatestCascadePointer(store)).toMatchObject({ publishedAt: PUBLISHED, verifiedAt: CONFIRMED });
+        expect(readLatestCascade(store)!.verifiedAt).toBe(CONFIRMED);
+        expect(readLatestCascade(store)!.readAt).toBe(PUBLISHED);
+    });
+
+    test('republier une version qui n’est PLUS la tête ne confirme pas la tête', () => {
+        const store = freshStore();
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: PUBLISHED });
+        const second = publishCascadeCanon({ sharedStatePath: store, payload: OTHER_PAYLOAD, version: '2', now: '2026-10-28T18:00:00.000Z' });
+        expect(second.published).toBe(true);
+        const head = readFileSync(latestFile(store), 'utf8');
+
+        const again = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: CONFIRMED });
+
+        expect(again.idempotent).toBe(true);
+        expect(again.verifiedAt).toBeNull();
+        expect(readFileSync(latestFile(store), 'utf8')).toBe(head);
+    });
+
+    test('une nouvelle version n’hérite pas de la confirmation de la précédente', () => {
+        const store = freshStore();
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: PUBLISHED });
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: CONFIRMED });
+        const later = '2026-10-31T18:00:00.000Z';
+        publishCascadeCanon({ sharedStatePath: store, payload: OTHER_PAYLOAD, version: '2', now: later });
+        expect(readLatestCascadePointer(store)).not.toHaveProperty('verifiedAt');
+        expect(readLatestCascade(store)!.verifiedAt).toBe(later);
+    });
+
+    test('un contenu DIFFÉRENT sous le même label est refusé et ne confirme rien', () => {
+        const store = freshStore();
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: PUBLISHED });
+        const head = readFileSync(latestFile(store), 'utf8');
+        const refused = publishCascadeCanon({
+            sharedStatePath: store, payload: OTHER_PAYLOAD, version: '1', now: CONFIRMED,
+        });
+        expect(refused.reason).toMatch(/contenu DIFFÉRENT/);
+        expect(refused.verifiedAt).toBeNull();
+        expect(readFileSync(latestFile(store), 'utf8')).toBe(head);
+    });
+
+    test('une tête corrompue n’est pas réparée par une confirmation', () => {
+        const store = freshStore();
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: PUBLISHED });
+        writeFileSync(latestFile(store), '{ not json', 'utf8');
+        const again = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: CONFIRMED });
+        expect(again.verifiedAt).toBeNull();
+        expect(readFileSync(latestFile(store), 'utf8')).toBe('{ not json');
+    });
+
+    test.each([[42], [null], ['']])('un verifiedAt illisible (%j) ne retombe pas sur la date de publication', (bad) => {
+        const store = freshStore();
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '1', now: PUBLISHED });
+        const pointer = JSON.parse(readFileSync(latestFile(store), 'utf8')) as Record<string, unknown>;
+        writeFileSync(latestFile(store), JSON.stringify({ ...pointer, verifiedAt: bad }), 'utf8');
+        expect(readLatestCascade(store)!.verifiedAt).toBe('');
     });
 });
 
