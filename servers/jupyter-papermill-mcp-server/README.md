@@ -14,8 +14,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
 - `remove_cell` - Supprimer une cellule d'un notebook
 - `update_cell` - Modifier une cellule d'un notebook
   - Adressage par `index` et/ou `cell_id` ; les deux ensemble doivent désigner la même cellule
-  - Résultat : écho de la cellule écrite (`index`, `id`, `previous_source`, `previous_source_truncated`, `previous_sha256`, `new_sha256`)
-  - `dry_run=True` : valide l'adressage sans écrire (#4969)
+  - Nouveau contenu, un des trois : `source` (le texte entier), `source_file` (un fichier UTF-8 qui le contient), ou `old_text` avec `new_text` (un passage, refusé s'il n'est pas trouvé exactement une fois). Les deux derniers évitent de recopier une très grande cellule, que l'appelant couperait (roo-extensions#6118)
+  - Résultat : écho de la cellule écrite (`index`, `id`, `previous_source`, `previous_source_truncated`, `previous_sha256`, `new_sha256`, `previous_length`, `new_length`)
+  - `dry_run=True` : valide l'adressage et le nouveau contenu sans écrire (#4969)
 - `normalize_notebook_newlines` - Réécrire un notebook avec des fins de ligne LF, sans rien changer d'autre
   - CRLF et CR seuls deviennent LF ; cellules, sorties et mise en page sont conservées à l'octet près
   - Résultat : `rewritten`, `cr_before`, `cr_after` ; un chemin qui n'est pas un notebook `.ipynb` lisible est refusé et laissé intact (EPITA #3727 item 74, roo-extensions#5437)
