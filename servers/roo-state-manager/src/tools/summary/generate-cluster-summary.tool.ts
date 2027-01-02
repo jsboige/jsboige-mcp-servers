@@ -11,6 +11,8 @@ import { TraceSummaryService } from '../../services/TraceSummaryService.js';
 import { ExportConfigManager } from '../../services/ExportConfigManager.js';
 import { ClusterSummaryOptions } from '../../types/conversation.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { largestFit } from '../conversation/output-bound.js';
+import { ContentTruncator } from '../smart-truncation/content-truncator.js';
 
 /**
  * Arguments du tool generate_cluster_summary
@@ -52,7 +54,15 @@ export interface GenerateClusterSummaryArgs {
     startIndex?: number;
     /** Index de fin (1-based) pour traiter seulement une plage de messages */
     endIndex?: number;
+    /** Taille maximale de la réponse, en caractères (#5342). */
+    maxOutputLength?: number;
 }
+
+/** Place gardée pour l'avis de coupe et les métadonnées, en tête de la réponse. */
+const CLUSTER_NOTICE_ROOM = 900;
+
+/** Comment lire ce qu'une grappe coupée laisse dehors. */
+const CLUSTER_NEXT = 'Une partie des tâches : childTaskIds. Une tâche en entier : summarize_type "trace" avec son taskId. Plus court : clusterMode "comparative".';
 
 /**
  * Définition du tool MCP
@@ -250,16 +260,40 @@ export async function handleGenerateClusterSummary(
 
         // Format JSON : enveloppe parsable de bout en bout — le dispatch fait
         // JSON.parse sur cette sortie, la bannière <!-- --> la casserait (#3178)
+        const limit = args.maxOutputLength;
         if (args.outputFormat === 'json') {
-            return JSON.stringify({
+            const tasks = result.taskIndex ?? [];
+            const envelope = (content: string, shown: number = tasks.length, truncation?: object): string => JSON.stringify({
                 rootTaskId: args.rootTaskId,
+                ...(truncation ? { truncation } : {}),
                 clusterMetadata: result.clusterMetadata,
-                taskIndex: result.taskIndex,
+                taskIndex: shown < tasks.length ? tasks.slice(0, shown) : result.taskIndex,
                 statistics: result.statistics,
                 format: result.format,
                 size: result.size,
-                content: result.content
+                content
             }, null, 2);
+
+            const whole = envelope(result.content);
+            if (limit === undefined || whole.length <= limit) return whole;
+            // #5342 — l'enveloppe reste lisible par JSON.parse : `content` se coupe d'abord,
+            // puis la fin de `taskIndex` quand la liste des tâches dépasse à elle seule.
+            const budget = limit - CLUSTER_NOTICE_ROOM;
+            const shown = envelope('').length <= budget
+                ? tasks.length
+                : (await largestFit(tasks.length, budget, size => envelope('', size))).k;
+            const room = Math.max(0, budget - envelope('', shown).length);
+            const cut = (size: number): string => ContentTruncator.hardCapString(result.content, size);
+            const { k } = await largestFit(room, room, size => JSON.stringify(cut(size)));
+            const content = k > 0 ? cut(k) : '';
+            return envelope(content, shown, {
+                max_output_length: limit,
+                content_shown: content.length,
+                content_total: result.content.length,
+                tasks_shown: shown,
+                tasks_total: tasks.length,
+                next: CLUSTER_NEXT
+            });
         }
 
         // Construction du résultat final avec métadonnées
@@ -271,6 +305,12 @@ export async function handleGenerateClusterSummary(
             `<!-- Taille: ${result.size} caractères -->`,
             ''
         ].join('\n');
+
+        if (limit !== undefined && metadata.length + result.content.length > limit) {
+            const head = `> **Grappe partielle** : ${result.size} caractères, plafond ${limit} ; le milieu est coupé.\n> ${CLUSTER_NEXT}\n\n`
+                + metadata;
+            return head + ContentTruncator.hardCapString(result.content, limit - head.length);
+        }
 
         return metadata + result.content;
 

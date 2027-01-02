@@ -25,6 +25,8 @@ export interface TaskTreeNode {
         childrenCount?: number;
         depth?: number;
     };
+    /** Children left out of a tree cut to the size limit (#5342); absent otherwise. */
+    childrenOmitted?: number;
     children?: TaskTreeNode[];
 }
 
@@ -155,15 +157,12 @@ export function formatTaskTreeAscii(
             const childPrefix = prefix + (isLast ? '    ' : '│   ');
 
             node.children.forEach((child, index) => {
-                const isLastChild = index === node.children!.length - 1;
-                // DEBUG: Ajout d'un log pour diagnostiquer le problème de connecteur
-                if (isLastChild) {
-                    console.log(`[DEBUG] Dernier enfant: ${child.taskId}, should use └─`);
-                } else {
-                    console.log(`[DEBUG] Enfant intermédiaire: ${child.taskId}, should use ├─`);
-                }
+                const isLastChild = index === node.children!.length - 1 && !node.childrenOmitted;
                 result += formatNode(child, childPrefix, isLastChild, false);
             });
+        }
+        if (node.childrenOmitted) {
+            result += `${prefix}${isLast ? '    ' : '│   '}└─ … ${node.childrenOmitted} sous-tâche(s) non affichée(s)\n`;
         }
 
         return result;

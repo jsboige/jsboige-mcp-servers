@@ -11,6 +11,7 @@ import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { StateManagerError } from '@vibesync/core/types/errors';
 import type { StoredConversation } from '../../services/unified-store/types.js';
 import { handleGetTaskTree, GetTaskTreeArgs } from './get-tree.tool.js';
+import { resolveMaxOutputLength } from '../conversation/output-bound.js';
 import { getCurrentTaskTool } from './get-current-task.tool.js';
 
 /**
@@ -40,6 +41,8 @@ export interface TaskBrowseArgs {
     truncate_instruction?: number;
     /** Afficher les métadonnées détaillées */
     show_metadata?: boolean;
+    /** Taille maximale de la réponse, en caractères (défaut : celui de `view`) */
+    max_output_length?: number;
 
     // Arguments pour action='current'
     /** Chemin du workspace (détection auto si omis) */
@@ -164,7 +167,8 @@ export async function handleTaskBrowse(
                     output_format: args.output_format,
                     current_task_id: args.current_task_id,
                     truncate_instruction: args.truncate_instruction,
-                    show_metadata: args.show_metadata
+                    show_metadata: args.show_metadata,
+                    max_output_length: resolveMaxOutputLength(args.max_output_length)
                 };
                 return await handleGetTaskTree(treeArgs, conversationCache, ensureSkeletonCacheIsFresh);
             }

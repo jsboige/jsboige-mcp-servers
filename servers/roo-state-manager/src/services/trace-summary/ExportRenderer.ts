@@ -341,11 +341,17 @@ export class ExportRenderer {
      * Génère les métadonnées de base
      */
     public generateMetadata(conversation: StoredConversation, statistics: SummaryStatistics): string {
+        // A long file is read by its two ends (#4352 g9): `view` says it, a trace must too (#5342).
+        // Only the store holds every message: without its count, the one at hand is a minimum.
+        const { partialRead, messageCountFromStore, messageCount } = conversation.metadata;
+        const partial = partialRead === true
+            ? `\n**Lecture partielle :** début et fin d'un long fichier seulement ; la conversation compte ${messageCountFromStore === true ? '' : 'au moins '}${messageCount} messages`
+            : '';
         return `**Taille totale du contenu :** ${Math.round(statistics.totalContentSize / 1024 * 10) / 10} KB
 **Nombre total d'échanges :** ${statistics.totalSections}
 **Créé le :** ${new Date(conversation.metadata.createdAt).toLocaleString('fr-FR')}
 **Dernière activité :** ${new Date(conversation.metadata.lastActivity).toLocaleString('fr-FR')}
-**Mode de conversation :** ${conversation.metadata.mode || 'N/A'}`;
+**Mode de conversation :** ${conversation.metadata.mode || 'N/A'}${partial}`;
     }
 
     /**

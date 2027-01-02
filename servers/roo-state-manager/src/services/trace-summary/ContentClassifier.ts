@@ -42,8 +42,9 @@ export class ContentClassifier {
             if (rawStart < 0) {
                 throw new Error(`Invalid startIndex: ${rawStart}. startIndex must be >= 0.`);
             }
-            if (rawStart >= rawEnd) {
-                throw new Error(`Invalid range: startIndex (${rawStart}) >= endIndex (${rawEnd}).`);
+            // Both bounds are included: start = end is one message (#5342, the last slice of a trace).
+            if (rawStart > rawEnd || rawEnd === 0) {
+                throw new Error(`Invalid range: startIndex (${rawStart}) > endIndex (${rawEnd}).`);
             }
 
             const startIdx = Math.max(0, rawStart - 1); // Convert to 0-based

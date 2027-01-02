@@ -19,6 +19,8 @@ import {
     formatTaskTreeHierarchical,
     type FormatHierarchicalTreeOptions
 } from './format-hierarchical-tree.js';
+import { restrictTree, treePriorityOrder } from './bound-tree.js';
+import { largestFit } from '../conversation/output-bound.js';
 import { globalTaskInstructionIndex } from '../../utils/task-instruction-index.js';
 
 export interface GetTaskTreeArgs {
@@ -32,7 +34,20 @@ export interface GetTaskTreeArgs {
     truncate_instruction?: number;
     /** Afficher les métadonnées détaillées (défaut: false) */
     show_metadata?: boolean;
+    /** Taille maximale de la réponse, en caractères (#5342). Absent = pas de limite (exports vers un fichier). */
+    max_output_length?: number;
 }
+
+/** Ce qu'une réponse limitée laisse dehors, et comment le lire. */
+interface TreeTruncation {
+    max_output_length: number;
+    shown_nodes: number;
+    total_nodes: number;
+    next: string;
+}
+
+/** Place gardée pour l'avis de coupe, en tête de la réponse. */
+const TREE_NOTICE_ROOM = 700;
 
 /**
  * Définition de l'outil get_task_tree
@@ -96,7 +111,8 @@ export async function handleGetTaskTree(
         output_format = 'json',
         current_task_id,
         truncate_instruction = 80,
-        show_metadata = false
+        show_metadata = false,
+        max_output_length
     } = args;
 
     // **FAILSAFE: Auto-rebuild cache si nécessaire**
@@ -434,78 +450,111 @@ export async function handleGetTaskTree(
         );
     }
 
-    // Format output based on output_format parameter
-    if (output_format === 'ascii-tree') {
-        // 🎯 CORRECTION : Format ASCII avec la nouvelle fonction
-        const options: FormatAsciiTreeOptions = {
-            truncateInstruction: truncate_instruction,
-            showMetadata: show_metadata,
-            showStatus: true,
-            highlightCurrent: true
-        };
+    const wholeTree = tree as TaskTreeNode;
+    const totalNodes = countTreeNodes(wholeTree);
+    const actualDepth = getMaxTreeDepth(wholeTree);
 
-        const asciiTree = formatTaskTreeAscii(tree as TaskTreeNode, options);
-        const header = generateTreeHeader(conversation_id, max_depth, include_siblings, tree.title);
-        const totalNodes = countTreeNodes(tree as TaskTreeNode);
-        const actualDepth = getMaxTreeDepth(tree as TaskTreeNode);
-        const footer = generateTreeFooter(totalNodes, actualDepth);
+    /** Rend `shown` (l'arbre entier, ou sa partie gardée) ; les statistiques restent celles de l'arbre entier. */
+    const render = (shown: TaskTreeNode, truncation?: TreeTruncation): string => {
+        const notice = truncation
+            ? `> **Arbre partiel** : ${truncation.shown_nodes} tâches sur ${truncation.total_nodes} (plafond ${truncation.max_output_length} caractères).\n> ${truncation.next}\n\n`
+            : '';
 
-        return { content: [{ type: 'text', text: header + asciiTree + footer }] };
-    } else if (output_format === 'hierarchical') {
-        // Format hiérarchique complet avec TOC et métadonnées
-        const options: FormatHierarchicalTreeOptions = {
-            includeToC: true,
-            includeLegend: true,
-            includeStats: true
-        };
+        if (output_format === 'ascii-tree') {
+            // 🎯 CORRECTION : Format ASCII avec la nouvelle fonction
+            const options: FormatAsciiTreeOptions = {
+                truncateInstruction: truncate_instruction,
+                showMetadata: show_metadata,
+                showStatus: true,
+                highlightCurrent: true
+            };
+            const header = generateTreeHeader(conversation_id, max_depth, include_siblings, tree.title);
+            return notice + header + formatTaskTreeAscii(shown, options) + generateTreeFooter(totalNodes, actualDepth);
+        }
 
-        const hierarchicalTree = formatTaskTreeHierarchical(tree as TaskTreeNode, options);
+        if (output_format === 'hierarchical') {
+            // Format hiérarchique complet avec TOC et métadonnées
+            const options: FormatHierarchicalTreeOptions = {
+                includeToC: true,
+                includeLegend: true,
+                includeStats: true,
+                statsTree: wholeTree
+            };
+            return notice + formatTaskTreeHierarchical(shown, options);
+        }
 
-        return { content: [{ type: 'text', text: hierarchicalTree }] };
-    } else if (output_format === 'markdown') {
-        // 🎯 CORRECTION : Format markdown avec titres hiérarchiques corrects
-        const formatTreeMarkdown = (node: any, level: number = 1): string => {
-            const indent = '#'.repeat(level);
-            let line = `${indent} ${node.title}\n`;
+        if (output_format === 'markdown') {
+            // 🎯 CORRECTION : Format markdown avec titres hiérarchiques corrects
+            const formatTreeMarkdown = (node: any, level: number = 1): string => {
+                const indent = '#'.repeat(level);
+                let line = `${indent} ${node.title}\n`;
 
-            if (node.metadata) {
-                line += `${indent} **Messages:** ${node.metadata.messageCount || 0}\n`;
-                line += `${indent} **Taille:** ${node.metadata.totalSizeKB || 0} KB\n`;
-                line += `${indent} **Mode:** ${node.metadata.mode || 'Unknown'}\n`;
-            }
+                if (node.metadata) {
+                    line += `${indent} **Messages:** ${node.metadata.messageCount || 0}\n`;
+                    line += `${indent} **Taille:** ${node.metadata.totalSizeKB || 0} KB\n`;
+                    line += `${indent} **Mode:** ${node.metadata.mode || 'Unknown'}\n`;
+                }
 
-            if (node.children && node.children.length > 0) {
-                node.children.forEach((child: any) => {
-                    line += formatTreeMarkdown(child, level + 1);
-                });
-            }
+                if (node.children && node.children.length > 0) {
+                    node.children.forEach((child: any) => {
+                        line += formatTreeMarkdown(child, level + 1);
+                    });
+                }
+                if (node.childrenOmitted) {
+                    line += `${indent} … ${node.childrenOmitted} sous-tâche(s) non affichée(s)\n`;
+                }
 
-            return line;
-        };
+                return line;
+            };
 
-        const markdownTree = formatTreeMarkdown(tree);
-        const metadata = `**Arbre des tâches:** ${conversation_id}\n**Profondeur max:** ${max_depth === Infinity ? '∞' : max_depth}\n**Inclure siblings:** ${include_siblings ? 'Oui' : 'Non'}\n**Racine:** ${tree.taskIdShort} - ${tree.title}\n\n`;
+            const metadata = `**Arbre des tâches:** ${conversation_id}\n**Profondeur max:** ${max_depth === Infinity ? '∞' : max_depth}\n**Inclure siblings:** ${include_siblings ? 'Oui' : 'Non'}\n**Racine:** ${tree.taskIdShort} - ${tree.title}\n\n`;
+            return notice + metadata + formatTreeMarkdown(shown);
+        }
 
-        return { content: [{ type: 'text', text: metadata + markdownTree }] };
-    } else {
         // Format JSON (défaut)
         // 🎯 CORRECTION : Pour le test, tree doit être un tableau avec la racine comme premier élément
-        const jsonOutput = {
+        return JSON.stringify({
             conversation_id: conversation_id,
+            ...(truncation ? { truncation } : {}),
             root_task: {
                 taskId: tree.taskId,
                 title: tree.title,
                 metadata: tree.metadata
             },
-            tree: [tree], // 🎯 CORRECTION : Mettre l'arbre dans un tableau pour le test
+            tree: [shown], // 🎯 CORRECTION : Mettre l'arbre dans un tableau pour le test
             metadata: {
-                total_nodes: countTreeNodes(tree as TaskTreeNode),
-                max_depth: getMaxTreeDepth(tree as TaskTreeNode),
+                total_nodes: totalNodes,
+                max_depth: actualDepth,
                 generated_at: new Date().toISOString(),
                 include_siblings: include_siblings,
                 output_format: output_format
             }
-        };
-        return { content: [{ type: 'text', text: JSON.stringify(jsonOutput, null, 2) }] };
+        }, null, 2);
+    };
+
+    let text = render(wholeTree);
+    if (max_output_length !== undefined && text.length > max_output_length) {
+        const order = treePriorityOrder(wholeTree, targetSkeleton.taskId);
+        const firstTasks = (k: number): TaskTreeNode => restrictTree(wholeTree, new Set(order.slice(0, k)));
+        const fit = await largestFit(
+            order.length,
+            max_output_length - TREE_NOTICE_ROOM,
+            k => render(firstTasks(k))
+        );
+        // Une tâche au moins : la racine.
+        const shownNodes = Math.max(1, fit.k);
+        text = render(firstTasks(shownNodes), {
+            max_output_length,
+            shown_nodes: shownNodes,
+            total_nodes: totalNodes,
+            next: `Arbre entier : max_output_length: ${text.length + 1}. `
+                // Les deux autres formats tiennent déjà chaque tâche en quelques lignes.
+                + (output_format === 'json' || output_format === 'hierarchical'
+                    ? 'Plus de tâches dans la même taille : output_format "ascii-tree". '
+                    : '')
+                + 'Un seul sous-arbre : l\'id de la tâche coupée en conversation_id, avec include_siblings: false.'
+        });
     }
+
+    return { content: [{ type: 'text', text }] };
 }

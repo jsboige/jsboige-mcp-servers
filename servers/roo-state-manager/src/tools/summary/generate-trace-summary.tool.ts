@@ -10,6 +10,8 @@ import { StateManagerError } from '@vibesync/core/types/errors';
 import { TraceSummaryService, SummaryOptions } from '../../services/TraceSummaryService.js';
 import { ExportConfigManager } from '../../services/ExportConfigManager.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { largestFit } from '../conversation/output-bound.js';
+import { ContentTruncator } from '../smart-truncation/content-truncator.js';
 import fs from 'fs/promises';
 import path from 'path';
 
@@ -37,6 +39,52 @@ export interface GenerateTraceSummaryArgs {
     startIndex?: number;
     /** Index de fin (1-based) pour traiter seulement une plage de messages */
     endIndex?: number;
+    /** Taille maximale de la réponse, en caractères (#5342). Ne limite pas le fichier de `filePath`. */
+    maxOutputLength?: number;
+}
+
+/** Place gardée pour l'avis de coupe, en tête de la réponse. */
+const TRACE_NOTICE_ROOM = 900;
+
+/**
+ * #5342 — la plus longue suite de messages entiers qui tient dans la réponse, précédée de
+ * ce qu'elle contient et de la façon de lire la suite. Un message qui dépasse la limite à
+ * lui seul est le seul cas coupé à l'intérieur.
+ */
+async function firstSlice(
+    whole: string,
+    conversation: StoredConversation,
+    options: SummaryOptions,
+    limit: number,
+    generate: (options: SummaryOptions) => Promise<string>
+): Promise<string> {
+    const total = (conversation.sequence ?? []).filter(item => 'role' in item && 'content' in item).length;
+    const first = Math.max(1, options.startIndex ?? 1);
+    const last = Math.min(total, options.endIndex ?? total);
+    const budget = limit - TRACE_NOTICE_ROOM;
+    const upTo = (k: number): Promise<string> =>
+        generate({ ...options, startIndex: first, endIndex: first + k - 1 });
+
+    let { k, text } = await largestFit(last - first + 1, budget, upTo);
+    const cutInside = k === 0;
+    if (cutInside) {
+        k = 1;
+        text = ContentTruncator.hardCapString(await upTo(1), budget);
+    }
+
+    const end = first + k - 1;
+    const sameEnd = options.endIndex !== undefined ? `, endIndex: ${options.endIndex}` : '';
+    const lines = [
+        `**Réponse partielle** : messages ${first} à ${end} sur ${total} (trace demandée : ${whole.length} caractères, plafond ${limit}).`
+            + (cutInside ? ' Ce message dépasse le plafond à lui seul : son milieu est coupé.' : ''),
+        end < last ? `Suite : même appel avec startIndex: ${end + 1}${sameEnd}.` : '',
+        'Tout dans un fichier : filePath. Plus court : detailLevel "Compact", "UserOnly" ou "Summary".',
+        'Les statistiques qui suivent portent sur ces messages seulement ; detailLevel "Summary" donne celles de la conversation.',
+    ].filter(line => line !== '');
+    const notice = options.outputFormat === 'html'
+        ? `<blockquote>${lines.join('<br>\n')}</blockquote>`
+        : lines.map(line => `> ${line}`).join('\n');
+    return `${notice}\n\n${text}`;
 }
 
 /**
@@ -234,6 +282,19 @@ if (args.filePath) {
             { filePath: args.filePath, error: String(writeError) }
         );
     }
+}
+
+// #5342 — le json d'une trace ne porte que des compteurs : il ne se coupe pas.
+if (args.maxOutputLength !== undefined
+    && result.content.length > args.maxOutputLength
+    && (summaryOptions.outputFormat as string) !== 'json') {
+    return await firstSlice(result.content, conversation, summaryOptions, args.maxOutputLength, async options => {
+        const slice = await summaryService.generateSummary(conversation, options);
+        if (!slice.success) {
+            throw new Error(slice.error ?? 'Erreur inconnue');
+        }
+        return slice.content;
+    });
 }
 
 // Retourner SEULEMENT le contenu du résumé (pas la conversation complète)

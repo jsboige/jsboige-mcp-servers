@@ -15,6 +15,7 @@
 import { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { StateManagerError } from '@vibesync/core/types/errors';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { resolveMaxOutputLength } from '../conversation/output-bound.js';
 
 // Import des handlers existants
 import {
@@ -105,6 +106,9 @@ export interface RooSyncSummarizeArgs {
 
     /** Montrer les relations entre tâches */
     showTaskRelationships?: boolean;
+
+    /** Taille maximale de la réponse, en caractères (#5342 ; défaut : celui de `view`) */
+    maxOutputLength?: number;
 }
 
 /**
@@ -252,6 +256,20 @@ async function loadPgBodyForSummarize(
 }
 
 /**
+ * #5342 — une conversation lue par ses deux bouts prend le compte du store, qui la tient
+ * entière ; comme `view` (rx#6061). Ne lève jamais : sans store, le compte lu reste.
+ */
+async function withWholeMessageCount(skeleton: StoredConversation): Promise<StoredConversation> {
+    if (skeleton.metadata?.partialRead !== true) return skeleton;
+    try {
+        const { announceStoredMessageCount } = await import('../../services/unified-store/conversation-list-store.js');
+        return await announceStoredMessageCount(skeleton);
+    } catch {
+        return skeleton;
+    }
+}
+
+/**
  * Crée le bon getter de conversation selon la source
  * @param source 'roo' ou 'claude'
  * @param options Options de parsing (maxContentLength pour contrôler la troncature)
@@ -294,8 +312,9 @@ export function createConversationGetter(
                     { maxContentLength: options?.maxContentLength }
                 );
                 if (skeleton) {
-                    requestCache.set(taskId, skeleton);
-                    return skeleton;
+                    const counted = await withWholeMessageCount(skeleton);
+                    requestCache.set(taskId, counted);
+                    return counted;
                 }
             }
             // #5233 — conversation listée par le palier PG (session d'une autre
@@ -470,7 +489,8 @@ async function dispatchTraceHandler(
         includeCss: args.includeCss,
         generateToc: args.generateToc,
         startIndex: args.startIndex,
-        endIndex: args.endIndex
+        endIndex: args.endIndex,
+        maxOutputLength: resolveMaxOutputLength(args.maxOutputLength)
     };
 
     const result = await handleGenerateTraceSummary(
@@ -515,7 +535,8 @@ async function dispatchClusterHandler(
         clusterTruncationChars: args.clusterTruncationChars,
         showTaskRelationships: args.showTaskRelationships,
         startIndex: args.startIndex,
-        endIndex: args.endIndex
+        endIndex: args.endIndex,
+        maxOutputLength: resolveMaxOutputLength(args.maxOutputLength)
     };
 
     const result = await handleGenerateClusterSummary(
