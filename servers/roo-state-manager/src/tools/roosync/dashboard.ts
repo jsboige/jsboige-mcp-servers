@@ -11064,6 +11064,27 @@ export interface DashboardReadTruncation {
   resume: { messageEnd: number } | null;
 }
 
+/** #5342 — what a cut `census` leaves out. It serves the OLDEST rows, whole. */
+export interface DashboardCensusTruncation {
+  servedMessages: number;
+  totalMessages: number;
+  /** Characters of the rows served, as the MCP edge renders them. */
+  servedChars: number;
+  budgetChars: number;
+  newerOmitted: number;
+  /** Same call with this `since` serves the next rows: none twice, none lost. */
+  resume: { since: string };
+}
+
+/** #5342 — what a cut list of archives leaves out. It serves the NEWEST names. */
+export interface DashboardArchiveListTruncation {
+  servedArchives: number;
+  totalArchives: number;
+  servedChars: number;
+  budgetChars: number;
+  olderOmitted: number;
+}
+
 /** Size metrics for dashboard content */
 export interface DashboardSizes {
   statusLength: number;
@@ -11096,9 +11117,12 @@ export interface DashboardResult {
   /**
    * #5342 — what a read left out; absent when nothing was left out. `read`:
    * the intercom page (`DashboardReadTruncation`). `user_questions`: the lanes
-   * page (`UserQuestionsTruncation`). The action tells them apart.
+   * page (`UserQuestionsTruncation`). `census`: the oldest rows
+   * (`DashboardCensusTruncation`). `read_archive` without a file: the newest
+   * names (`DashboardArchiveListTruncation`). The action tells them apart.
    */
-  truncation?: DashboardReadTruncation | UserQuestionsTruncation;
+  truncation?: DashboardReadTruncation | UserQuestionsTruncation
+    | DashboardCensusTruncation | DashboardArchiveListTruncation;
   data?: Partial<Dashboard>;
   messageCount?: number;
   condensed?: boolean;
@@ -11496,6 +11520,89 @@ function buildSizes(dashboard: Dashboard): DashboardSizes {
 
 /** #5342 — intercom characters a markdown read serves unless `maxChars` says otherwise. */
 export const DEFAULT_READ_INTERCOM_CHARS = 8000;
+
+/**
+ * #5342 — characters a `census`, or a list of archives, serves unless `maxChars`
+ * says otherwise. Measured on 2 January 2027: one day of the tag DONE was 666 105
+ * characters, more than twice the 300 000 at which the server cuts any output (the
+ * JSON then no longer parses); 856 archive names were 47 970.
+ */
+export const DEFAULT_JOURNAL_READ_CHARS = 16_000;
+
+/** Size of one element of a top-level array in the answer, as `registry.ts` renders it (two-space JSON). */
+function renderedRowChars(row: unknown): number {
+  const json = JSON.stringify(row, null, 2);
+  return json.length + 4 * json.split('\n').length + 2;
+}
+
+/**
+ * #5342 — the rows a `census` serves: the oldest first, whole, until the budget.
+ *
+ * A page breaks only where the timestamp changes. `since` is inclusive: rows of one
+ * instant on both sides of a break would be served twice, and a page made of that
+ * instant alone would resume on itself. The first instant is always served whole, so a
+ * page is never empty and paging always advances.
+ */
+function selectCensusPage(
+  rows: IntercomMessage[],
+  maxChars: number | undefined,
+): { messages: IntercomMessage[]; truncation?: DashboardCensusTruncation } {
+  const budget = maxChars ?? DEFAULT_JOURNAL_READ_CHARS;
+  if (budget === 0) return { messages: rows };
+  let end = 0;
+  let servedChars = 0;
+  while (end < rows.length) {
+    let next = end;
+    let cost = 0;
+    do {
+      cost += renderedRowChars(rows[next]);
+      next++;
+    } while (next < rows.length && rows[next].timestamp === rows[end].timestamp);
+    if (end > 0 && servedChars + cost > budget) break;
+    servedChars += cost;
+    end = next;
+  }
+  if (end === rows.length) return { messages: rows };
+  return {
+    messages: rows.slice(0, end),
+    truncation: {
+      servedMessages: end,
+      totalMessages: rows.length,
+      servedChars,
+      budgetChars: budget,
+      newerOmitted: rows.length - end,
+      resume: { since: rows[end].timestamp },
+    },
+  };
+}
+
+/** #5342 — the names a list of archives serves: the newest first, until the budget. */
+function selectArchiveNames(
+  archives: string[],
+  maxChars: number | undefined,
+): { archives: string[]; truncation?: DashboardArchiveListTruncation } {
+  const budget = maxChars ?? DEFAULT_JOURNAL_READ_CHARS;
+  if (budget === 0) return { archives };
+  let end = 0;
+  let servedChars = 0;
+  while (end < archives.length) {
+    const cost = renderedRowChars(archives[end]);
+    if (end > 0 && servedChars + cost > budget) break;
+    servedChars += cost;
+    end++;
+  }
+  if (end === archives.length) return { archives };
+  return {
+    archives: archives.slice(0, end),
+    truncation: {
+      servedArchives: end,
+      totalArchives: archives.length,
+      servedChars,
+      budgetChars: budget,
+      olderOmitted: archives.length - end,
+    },
+  };
+}
 
 /** #5342 — omitted messages listed one per line; beyond, only their number is given. */
 const MAX_LISTED_OMITTED = 40;
@@ -16501,6 +16608,8 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
   }
   const { messages, gap, step, predicate } = await fetchTaggedDashboardMessages(tags, since, key || null);
   if (gap !== null || messages === null) return unserved(gap, step, predicate);
+  const page = selectCensusPage(messages, args.maxChars);
+  const cut = page.truncation;
   // #5042 — the summary fields BEFORE the rows: a 30-day census of `global` is
   // 4.86 MB, the tool output is cut at 300 000 characters, and a count placed
   // after the rows was cut with them.
@@ -16512,10 +16621,18 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
     request: requestEcho,
     messageCount: messages.length,
     pgCensusWindow: 'complete',
-    leadingTokens: true,
+    // #5342 — absent from a cut answer: a reader that does not know `truncation` (the
+    // escalation organ of a seat that has not pulled yet) requires this field, and then
+    // says « census not served » instead of counting a part as the whole.
+    ...(cut ? { truncation: cut } : { leadingTokens: true }),
     message: `${messages.length} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
-      + ` (en tag ou en jeton de tête du corps)${scope} — journal PG lu en une requête`,
-    messages,
+      + ` (en tag ou en jeton de tête du corps)${scope} — journal PG lu en une requête`
+      + (cut
+        ? `. Lecture bornée : les ${cut.servedMessages} plus ancien(s) servi(s) (${cut.servedChars} caractères,`
+          + ` plafond ${cut.budgetChars}), ${cut.newerOmitted} plus récent(s) hors de cette réponse.`
+          + ` Suite : même appel avec since: "${cut.resume.since}". Comptes seuls : aggregate: true. Tout servir : maxChars: 0.`
+        : ''),
+    messages: page.messages,
   };
 }
 
@@ -16555,13 +16672,16 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
       // proche mais non prouvé, il est listé EN PLUS et compté.
       const { archives, pgOnly, mergedByIdentity, unprovenTwins, uncheckedTwins, shadowedTwins, gap, identityBudgetStop } =
         await listArchivesWithPgBatches(key, localArchives, archiveDir);
+      const page = selectArchiveNames(archives, args.maxChars);
+      const cut = page.truncation;
       return {
         success: true,
         action: 'read_archive',
         key,
         type: args.type ?? '',
         request: requestEcho,
-        archives,
+        ...(cut ? { truncation: cut } : {}),
+        archives: page.archives,
         pgArchiveWindow: gap ?? 'complete',
         // Which identity budget ran out (null = none did) — the witness that
         // the listing bounded itself, without reading 64 log lines to find out.
@@ -16579,6 +16699,10 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
             ? ` [${shadowedTwins} lot(s) PG proche(s) d'un fichier local portent son nom sans preuve d'identité — non atteignables par ce nom]`
             : '')
           + archiveGapNote(gap)
+          + (cut
+            ? ` Lecture bornée : les ${cut.servedArchives} plus récente(s) listée(s), ${cut.olderOmitted} plus ancienne(s)`
+              + ` hors de cette réponse. Toute la liste : maxChars: 0.`
+            : '')
       };
     } catch (error) {
       // #4643 : un readdir en échec n'est PAS « aucune archive » — la liste

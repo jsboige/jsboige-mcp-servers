@@ -441,6 +441,30 @@
   "identityBudgetStop": "null",
   "message": "string"
  },
+ "read_archive.list.cut": {
+  "success": "boolean",
+  "action": "'read_archive'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read_archive'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "truncation": {
+   "servedArchives": "number",
+   "totalArchives": "number",
+   "servedChars": "number",
+   "budgetChars": "number",
+   "olderOmitted": "number"
+  },
+  "archives": ["string"],
+  "pgArchiveWindow": "'no-url'",
+  "identityBudgetStop": "null",
+  "message": "string"
+ },
  "read_archive.file": {
   "success": "boolean",
   "action": "'read_archive'",
@@ -512,6 +536,33 @@
     "timestamp": "string",
     "author": {"machineId":"string","workspace":"string"},
     "content": "string"
+   }
+  ]
+ },
+ "census.cut": {
+  "success": "boolean",
+  "action": "'census'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'census'","section":"null","intercomLimit":"null"},
+  "messageCount": "number",
+  "pgCensusWindow": "'complete'",
+  "truncation": {
+   "servedMessages": "number",
+   "totalMessages": "number",
+   "servedChars": "number",
+   "budgetChars": "number",
+   "newerOmitted": "number",
+   "resume": {"since":"string"}
+  },
+  "message": "string",
+  "messages": [
+   {
+    "id": "string",
+    "timestamp": "string",
+    "author": {"machineId":"string","workspace":"string"},
+    "content": "string",
+    "tags": ["string"]
    }
   ]
  },

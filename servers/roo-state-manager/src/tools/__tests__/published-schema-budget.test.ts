@@ -188,6 +188,15 @@
  * schema is paid once per session; the reply it bounds was 68 439 characters on 46 lanes
  * at each read, with no bound of its own (myia-po-2024, 31/12). FROZEN_TOTAL follows:
  * 42 420 → 42 576 (+156).
+ *
+ * LOWERED — roo-extensions#5342 (the last three reads without a limit of their own),
+ * 2027-01-02: `census`, the list of archives and `attachments_list` are bounded with the
+ * parameters already published (`maxChars`, `page`, `per_page`), so nothing is added.
+ * `maxChars` names the two new actions in a shorter sentence; `format` of
+ * `roosync_messages` now names the two actions that answer JSON, `inbox` and `stats`
+ * (it said `inbox/message`). Measured: inputSchema of `roosync_dashboard` 5 297 → 5 290
+ * (−7), of `roosync_messages` 3 177 → 3 175 (−2), descriptions and property counts
+ * unchanged. FROZEN_TOTAL follows: 42 576 → 42 567 (−9).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -221,13 +230,13 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5297, properties: 28 },
+    roosync_dashboard: { description: 321, inputSchema: 5290, properties: 28 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
     roosync_inventory: { description: 353, inputSchema: 1144, properties: 10 },
     roosync_mcp_management: { description: 177, inputSchema: 857, properties: 9 },
-    roosync_messages: { description: 260, inputSchema: 3177, properties: 34 },
+    roosync_messages: { description: 260, inputSchema: 3175, properties: 34 },
     roosync_search: { description: 173, inputSchema: 1356, properties: 15 },
     roosync_storage_management: { description: 208, inputSchema: 1049, properties: 9 },
 };
@@ -240,7 +249,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * raise of `roosync_dashboard` and the #5998 raise of `conversation_browser` (see
  * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 42_576;
+const FROZEN_TOTAL = 42_567;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

@@ -255,6 +255,16 @@ Paths are relative to `servers/roo-state-manager/`.
   migration 014 VALID? » — or `statement`) and which predicate the statement was
   sent on (`pgCensusPredicate`: `index`, `before`, `null`); the journal line of the
   timeout carries the same two fields (roo-extensions#5960).
+  The rows are bounded by `maxChars` (default 16000; `0` = no limit), whole and oldest
+  first (roo-extensions#5342). A cut answer keeps the whole count in `messageCount` and
+  carries `truncation`: the same call with `truncation.resume.since` serves the next rows,
+  none twice and none lost. A cut answer has no `leadingTokens`, so that a reader which
+  does not know `truncation` does not count a part as the whole. With `0`, the server
+  still cuts any output at 300 000 characters, in the middle of the JSON: to read
+  everything, page with `maxChars: 250000` instead.
+- `read_archive` without `archiveFile` lists the archives, the newest first, under the same
+  `maxChars` (default 16000, about 290 names); `truncation.olderOmitted` says how many are
+  left out, and `0` lists them all (roo-extensions#5342).
 - `user_questions` (#5295) is a read-only view of the questions asked to the user; a
   degraded view names its cause. Details: `docs/roosync/USER-QUESTIONS-USAGE.md`.
 - `user_questions` is bounded too (#5342), and it has no markdown form: a read
@@ -468,6 +478,9 @@ Paths are relative to `servers/roo-state-manager/`.
 
 ### Notes and pitfalls
 
+- `attachments_list` serves 40 attachments per page, the newest first
+  (roo-extensions#5342); the answer gives the total and the next `page`. `per_page`
+  changes the size of a page. With `message_id`, only the attachments of that message.
 - Created by the CONS-8 consolidation (#1841 Cluster G): send, read, manage and
   attachments were fused into `roosync_messages`.
 - Messages are point-to-point, not broadcast: for cross-machine coordination, prefer
