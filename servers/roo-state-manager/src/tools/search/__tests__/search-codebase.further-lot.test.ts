@@ -2,7 +2,7 @@
  * #6091: a lot cut above the page's floor is read further, and the response says so.
  *
  * Measured 01/01 on two real calls: the chunk looked for sat at raw rank 305 and 635, its
- * score above the one the page ended on, and the lot of 150 stopped before it — a page of
+ * score above the one the page ended on, and the lot (150 then) stopped before it — a page of
  * weaker hits, and no field to tell it from an absence.
  *
  * What is pinned here:
@@ -51,7 +51,7 @@ vi.mock('fs', async (importOriginal) => {
 vi.mock('../../../services/qdrant.js', () => ({ getQdrantClient: () => mockQdrant }));
 vi.mock('openai', () => ({ default: vi.fn(() => ({ embeddings: { create: mockEmbeddingCreate } })) }));
 
-import { getWorkspaceCollectionVariants, handleCodebaseSearch, pageFloor } from '../search-codebase.tool.js';
+import { CANDIDATE_LOT, getWorkspaceCollectionVariants, handleCodebaseSearch, pageFloor } from '../search-codebase.tool.js';
 
 const WORKSPACE = 'D:/Dev/roo-extensions';
 const MAIN = getWorkspaceCollectionVariants(WORKSPACE)[0];
@@ -64,6 +64,8 @@ const point = (filePath: string, score: number, id: string) => ({
 const crowd = (n: number, from: number, pathOf: (i: number) => string) =>
 	Array.from({ length: n }, (_, i) => point(pathOf(i), from - i * 0.0001, `c-${i}`));
 const testFile = (i: number) => `src/f${i}.test.ts`;
+/** A crowd the first lot does not hold whole. */
+const BEYOND = CANDIDATE_LOT + 54;
 
 const search = async (args: Record<string, unknown> = {}) => JSON.parse((await handleCodebaseSearch(
 	{ query: 'trims the quote of a message', workspace: WORKSPACE, limit: 10, ...args } as any, [] as any, undefined,
@@ -103,16 +105,16 @@ describe('codebase_search reads a further lot when the first one ends above the 
 		delete process.env.CODEBASE_SEARCH_DEADLINE_MS;
 	});
 
-	test('the measured case: 304 test files above the target, which leads the page once demoted hits are ranked', async () => {
-		// raw 0.72 → 0.69 × 0.85 = 0.612 → 0.587; the target's 0.65 beats them all, at raw rank 305
-		engine([...crowd(304, 0.72, testFile), point(TARGET, 0.65, 'target'), ...crowd(400, 0.58, (i) => `src/low${i}.ts`).map((p) => ({ ...p, id: `low-${p.id}` }))]);
+	test('the measured case: more test files above the target than the lot holds, and it leads the page once they are demoted', async () => {
+		// raw 0.72 → 0.66, × 0.85 = 0.612 → 0.565; the target's 0.65 beats them all, past the first lot
+		engine([...crowd(BEYOND, 0.72, testFile), point(TARGET, 0.65, 'target'), ...crowd(400, 0.58, (i) => `src/low${i}.ts`).map((p) => ({ ...p, id: `low-${p.id}` }))]);
 
 		const body = await search();
 
 		expect(body.results[0]).toMatchObject({ file_path: TARGET, score: 0.65 });
 		expect(body.results).toHaveLength(10);
-		expect(lotsAsked()).toEqual([150, 1000]);
-		expect(body.candidate_lot).toEqual({ read: 1000, first_read: 150, complete: true });
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT, 1000]);
+		expect(body.candidate_lot).toEqual({ read: 1000, first_read: CANDIDATE_LOT, complete: true });
 		// same search, same bounds: only the lot and its delay differ
 		const [first, further] = mockQdrant.query.mock.calls.filter((c: any[]) => c[0] === MAIN).map((c: any[]) => c[1]);
 		expect({ ...further, limit: 0, timeout: 0 }).toEqual({ ...first, limit: 0, timeout: 0 });
@@ -120,32 +122,32 @@ describe('codebase_search reads a further lot when the first one ends above the 
 	});
 
 	test('a lot that ends under the page floor is enough: one query, no field', async () => {
-		// the 10th source hit is at 0.90; the lot's last raw score is 0.70
-		engine([...crowd(10, 0.9, (i) => `src/a${i}.ts`), ...crowd(400, 0.72, testFile).map((p) => ({ ...p, id: `t-${p.id}` }))]);
+		// the 10th source hit is at 0.90; the lot's last raw score is 0.67
+		engine([...crowd(10, 0.9, (i) => `src/a${i}.ts`), ...crowd(BEYOND, 0.72, testFile).map((p) => ({ ...p, id: `t-${p.id}` }))]);
 
 		const body = await search();
 
-		expect(lotsAsked()).toEqual([150]);
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT]);
 		expect(body.candidate_lot).toBeUndefined();
 	});
 
 	test('a corpus smaller than the lot hides nothing, however short the page', async () => {
-		engine(crowd(149, 0.72, testFile).slice(0, 4));
+		engine(crowd(4, 0.72, testFile));
 		const body = await search();
 		expect(body.results).toHaveLength(4);
-		expect(lotsAsked()).toEqual([150]);
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT]);
 		expect(body.candidate_lot).toBeUndefined();
 	});
 
 	test('a page completed with a third hit of a file is not final: another file takes the slot', async () => {
-		// 150 chunks of three files: the cap leaves 6 hits, the backfill completes the page
-		engine([...crowd(160, 0.8, (i) => `src/big${i % 3}.ts`).map((p, i) => ({ ...p, payload: { ...p.payload, startLine: i * 20, endLine: i * 20 + 5 } })), point(TARGET, 0.6, 'target')]);
+		// a whole lot of three files' chunks: the cap leaves 6 hits, the backfill completes the page
+		engine([...crowd(CANDIDATE_LOT + 10, 0.8, (i) => `src/big${i % 3}.ts`).map((p, i) => ({ ...p, payload: { ...p.payload, startLine: i * 20, endLine: i * 20 + 5 } })), point(TARGET, 0.6, 'target')]);
 
 		const body = await search();
 
-		expect(lotsAsked()).toEqual([150, 1000]);
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT, 1000]);
 		expect(body.results.map((r: any) => r.file_path)).toContain(TARGET);
-		expect(body.candidate_lot).toEqual({ read: 1000, first_read: 150, complete: true });
+		expect(body.candidate_lot).toEqual({ read: 1000, first_read: CANDIDATE_LOT, complete: true });
 	});
 
 	test('the further lot is cut too: the response says it, with both scores and what to do', async () => {
@@ -153,14 +155,14 @@ describe('codebase_search reads a further lot when the first one ends above the 
 
 		const body = await search();
 
-		expect(lotsAsked()).toEqual([150, 1000]); // once, never a third lot
-		expect(body.candidate_lot).toMatchObject({ read: 1000, first_read: 150, complete: false, last_score: 0.7001 });
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT, 1000]); // once, never a third lot
+		expect(body.candidate_lot).toMatchObject({ read: 1000, first_read: CANDIDATE_LOT, complete: false, last_score: 0.7001 });
 		expect(body.candidate_lot.page_floor).toBeCloseTo((0.8 - 9 * 0.0001) * 0.85, 4);
 		expect(body.candidate_lot.note).toContain('directory_prefix');
 	});
 
 	test('a further query that fails leaves the first page, and the response says it was not read', async () => {
-		const corpus = crowd(400, 0.72, testFile);
+		const corpus = crowd(BEYOND, 0.72, testFile);
 		mockQdrant.query.mockImplementation(async (_c: string, params: any) => {
 			if (params.limit === 1000) throw new Error('boom');
 			return { points: corpus.slice(0, params.limit) };
@@ -170,13 +172,13 @@ describe('codebase_search reads a further lot when the first one ends above the 
 
 		expect(body.status).toBe('success');
 		expect(body.results.map((r: any) => r.file_path)).toEqual(corpus.slice(0, 10).map((p) => p.payload.filePath));
-		expect(body.candidate_lot).toMatchObject({ read: 150, first_read: 150, complete: false, further_lot_not_read: 'the query failed' });
-		expect(lotsAsked()).toEqual([150, 1000]); // not retried
+		expect(body.candidate_lot).toMatchObject({ read: CANDIDATE_LOT, first_read: CANDIDATE_LOT, complete: false, further_lot_not_read: 'the query failed' });
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT, 1000]); // not retried
 	});
 
 	test('a further query that does not answer costs at most its own delay', async () => {
 		vi.useFakeTimers();
-		const corpus = crowd(400, 0.72, testFile);
+		const corpus = crowd(BEYOND, 0.72, testFile);
 		mockQdrant.query.mockImplementation((_c: string, params: any) => (params.limit === 1000
 			? new Promise(() => {})
 			: Promise.resolve({ points: corpus.slice(0, params.limit) })));
@@ -186,28 +188,28 @@ describe('codebase_search reads a further lot when the first one ends above the 
 		const body = await pending;
 
 		expect(body.results).toHaveLength(10);
-		expect(body.candidate_lot).toMatchObject({ read: 150, complete: false, further_lot_not_read: 'no answer within 5000 ms' });
+		expect(body.candidate_lot).toMatchObject({ read: CANDIDATE_LOT, complete: false, further_lot_not_read: 'no answer within 5000 ms' });
 	});
 
 	test('with no time left before the deadline the further query is not started', async () => {
 		process.env.CODEBASE_SEARCH_DEADLINE_MS = '900'; // under the 1,000 ms kept for the page itself
-		engine(crowd(400, 0.72, testFile));
+		engine(crowd(BEYOND, 0.72, testFile));
 
 		const body = await search();
 
 		expect(body.results).toHaveLength(10);
-		expect(lotsAsked()).toEqual([150]);
-		expect(body.candidate_lot).toMatchObject({ read: 150, complete: false, further_lot_not_read: 'no time left before the deadline' });
+		expect(lotsAsked()).toEqual([CANDIDATE_LOT]);
+		expect(body.candidate_lot).toMatchObject({ read: CANDIDATE_LOT, complete: false, further_lot_not_read: 'no time left before the deadline' });
 	});
 
 	test('under a directory_prefix the further lot keeps the filter, and the block counts the final pool', async () => {
-		state.gitFiles = [TARGET, ...Array.from({ length: 400 }, (_, i) => testFile(i))].join('\0') + '\0';
-		engine([...crowd(304, 0.72, testFile), point(TARGET, 0.65, 'target')]);
+		state.gitFiles = [TARGET, ...Array.from({ length: BEYOND }, (_, i) => testFile(i))].join('\0') + '\0';
+		engine([...crowd(BEYOND, 0.72, testFile), point(TARGET, 0.65, 'target')]);
 
 		const body = await search({ directory_prefix: 'src' });
 
 		expect(body.results[0].file_path).toBe(TARGET);
-		expect(body.directory_prefix_filter).toMatchObject({ applied: 'query', query_limit: 1000, candidates_matched: 305 });
+		expect(body.directory_prefix_filter).toMatchObject({ applied: 'query', query_limit: 1000, candidates_matched: BEYOND + 1 });
 		const filters = mockQdrant.query.mock.calls.filter((c: any[]) => c[0] === MAIN).map((c: any[]) => c[1].filter);
 		expect(filters[1]).toEqual(filters[0]);
 	});

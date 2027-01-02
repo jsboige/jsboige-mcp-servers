@@ -841,15 +841,22 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   the pattern also covers the Python test names `test_*.py` and `*_test.py`). Archived
   documents take the archive malus, ×0.7, wherever they sit — a path segment `archive`
   or `_archive` (since #5820 PR 2; was `docs/archive/` alone; segment-exact, so
-  `archives/` and `archive-configuration/` are not in the class). `score`
-  reports the demoted score and `min_score` filters on it, so a demoted hit can fall
-  under the threshold.
+  `archives/` and `archive-configuration/` are not in the class). `min_score` bounds
+  the demoted similarity (cosine × malus), so a demoted hit can fall under the threshold.
+- The words the query shares with a candidate raise its rank (#5564): each word of the query
+  weighs by its rarity inside the candidate lot, looked for in the chunk, in its path and in
+  the other chunks of the same file, and the cosine is raised by the share held —
+  `1 - (1 - cosine) × (1 - 0.7 × share)` — before the malus. So name the thing with its own
+  words: a rare identifier, a message, a file's vocabulary. `score` reports that ranking
+  score, not the cosine; `min_score` does not read it, so shared words order the page and
+  let nothing in. `relevance` puts words on `score`. Replayed offline on 972 questions of four repositories whose answer is
+  known, the right file is in the first ten for 82 %, against 73 % before.
 - YAML is source, not data (#6099): a workflow, a compose file or an environment file is
   written by hand and has no other source, so it keeps its score. Two kinds still take the
   data malus: an entry of a `*.d/` registry and a lock file (`conda-lock.yml`,
   `pnpm-lock.yaml`).
 - The first candidate lot is a fixed size, whatever the page asked (#5820): the vector query
-  retrieves 150 candidates for every call — 300 when the call carries a `directory_prefix`
+  retrieves 500 candidates for every call (150 before #5564) — 300 when the call carries a `directory_prefix`
   that stays a post-filter on the lot (#5493): a prefix the workspace listing could not be
   read for (not a git checkout, see the `directory_prefix` bullet below) or one holding
   more than 10,000 files it can hold, still `limit × 10` up to the 500 cap when that is larger (the
@@ -862,10 +869,11 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   walk of the whole lot returns, and `overlapping_chunks_merged` and `identical_chunks_merged`
   count the hits the walk examined — echoes past a full page are not looked at, so not
   counted.
-- A lot of 150 is read further when it was cut too early (#6091). The lot is enough when its
+- The lot is read further when it was cut too early (#6091). The lot is enough when its
   last raw score is at or under the page's floor — the last hit's score on a full page,
   `min_score` on a page that is short or completed with a third hit of a file — because a
-  malus only lowers a score. Above the floor, one further query reads 1,000 candidates (5 s at
+  malus only lowers a score, and what shared words would add to a candidate that was not read
+  is not known. Above the floor, one further query reads 1,000 candidates (5 s at
   most, never retried) and the page is rebuilt from both lots. The response then carries
   `candidate_lot`: `read`, `first_read`, and `complete`. `complete: false` means that
   candidates were left unread which could belong on the page: `last_score` and `page_floor`
@@ -875,7 +883,7 @@ Semantic search by concept in the indexed code of one workspace (`query`, `works
   the prefix (the checkout's git-visible listing plus its first-hand submodule
   `mcps/internal`; each path spelled with both separators, because the payload stores the
   writer's native form) become a keyword `filePath` filter, so the vector query ranks
-  that prefix's corpus and the lot is the normal one (150). Measured on the roo-extensions
+  that prefix's corpus and the lot is the normal one (500). Measured on the roo-extensions
   collection: an unfiltered 300-candidate pool held 1 of the 599 `docs` files and returned
   nothing; the filtered query returns documents passages. The response then reports
   `applied: "query"`, `filter_files` (the files the filter carried) and
