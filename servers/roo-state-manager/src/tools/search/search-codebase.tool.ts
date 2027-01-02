@@ -54,6 +54,7 @@ import {
 import { listGitAncestors, type GitAncestor } from '../../services/code-index/git-ancestry.js';
 import { findLiveTwin, type LiveTwinMatch } from '../../services/code-index/live-twin.js';
 import { buildNameAnchorReport, fetchNamedChunks, NAME_ANCHOR_SCORE, resolveNameAnchors, type NamedChunk } from './name-anchors.js';
+import { wordShares, withWordSignal } from './word-signal.js';
 import { filenameAnchorOnDisk, filenameAnchorsOf, filePathMatchesFilenameAnchor, filesNamedByAnchors, namedPathOf, type FilenameAnchor } from './filename-anchors.js';
 
 export {
@@ -787,9 +788,10 @@ export function selectRankedHits<T extends { point: any; score: number }>(
  * hit's own. A page short of `limit`, or completed with a third hit of a file (the backfill),
  * takes any candidate that reaches `minScore`: the floor is `minScore`.
  *
- * A malus only lowers a score, so a candidate the vector query did not return — its raw score is
- * at most the lot's last one — cannot enter the page while that last raw score is at or under
- * the floor. Above it, it can: the lot was cut too early to answer.
+ * A candidate the vector query did not return has a raw score at most the lot's last one, and a
+ * malus only lowers it: on its similarity, it cannot enter the page while that last raw score is
+ * at or under the floor. Above it, it can: the lot was cut too early to answer. What the words it
+ * shares with the query would add (#5564) is not known without reading it, and is not claimed.
  */
 export function pageFloor(
 	page: { ranked: { score: number }[]; backfilled: number },
@@ -1200,9 +1202,14 @@ const PREFIX_OVERFETCH_CAP = 500;
 // PR 2 (same seat, collection, probes and 468 pairs) bounds that pre-pass to the prefix the
 // page needs: -36 ms of paired median latency (95 % CI -76 to -5), the stage itself -26 ms
 // (the note at the call site), and no page changed by the walk itself.
-const CANDIDATE_LOT = 150;
+// #5564 (02/01): 500, was 150. The words a candidate shares with the query now count beside
+// its cosine (word-signal.ts), and they can only raise what the lot holds. Over the same 972
+// questions, the right file is in the first ten for 80 % with a lot of 150, 82 % with 500 and
+// 83 % with 1,000; the last point is not worth twice the text for a seat far from the engine.
+export const CANDIDATE_LOT = 500;
+// Only for a prefix the query could not be filtered on: its walk then widens to the cap above.
 const CANDIDATE_LOT_WITH_PREFIX = 300;
-// #6091: 150 is enough for most pages, not for all. Replayed 01/01 on two real calls, the
+// #6091: one lot is enough for most pages, not for all. Replayed 01/01 on two real calls, the
 // target sat at raw rank 305 and 635, above the score the page ended on, and nothing said the
 // lot had been cut before it. A full lot whose last raw score is still above the page's floor
 // may hide a better hit (see pageFloor): a further lot of this size is then read, once. It is a
@@ -3587,29 +3594,39 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// the stored path above (ancestor case); the final path is checked too.
 		// #6080: a chunk a stem or an identifier names is pinned the same way, one step below.
 		type AdjustedHit = { point: any; score: number; anchored: boolean; byFilename?: boolean; named?: string[] };
-		const adjustedOf = (hits: any[]): AdjustedHit[] => hits
-			.map((point: any): AdjustedHit => {
-				const fp = String(point.payload.filePath || '');
-				const anchored = filenameAnchorPin
-					&& (point.__anchored === true || filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a)));
-				const named = point.__named as string[] | undefined;
-				return {
-					point,
-					score: anchored ? Math.max(point.score, FILENAME_ANCHOR_SCORE)
-						: named !== undefined ? Math.max(point.score, NAME_ANCHOR_SCORE)
-						: point.score * classifyFilePath(fp).factor,
-					anchored: anchored || named !== undefined,
-					byFilename: anchored,
-					named,
-				};
-			})
-			// Re-apply min_score on the ADJUSTED (post-malus) score. Qdrant already filters on
-			// the RAW score (score_threshold above), but a test file at raw 0.71 passes a 0.70
-			// threshold, gets malussed to 0.6035, and would otherwise be returned — contradicting
-			// min_score_used. Filtering BEFORE the per-file cap ensures a threshold-eliminated hit
-			// doesn't consume a slot of its file (then get dropped, wasting the slot).
-			.filter(a => a.score >= effectiveMinScore)
-			.sort((a, b) => b.score - a.score);
+		// #5564: the cosine is raised by the words the candidate shares with the query, weighted by
+		// their rarity in this lot (word-signal.ts), then the malus applies. `min_score` stays a
+		// bound on the SIMILARITY: the signal orders the candidates, it lets none in.
+		const adjustedOf = (hits: any[]): AdjustedHit[] => {
+			const shares = wordShares(query, hits.map((point: any) => ({
+				filePath: String(point.payload.filePath || ''),
+				text: String(point.payload.codeChunk || ''),
+			})));
+			return hits
+				.map((point: any, i: number): AdjustedHit & { similarity: number } => {
+					const fp = String(point.payload.filePath || '');
+					const factor = classifyFilePath(fp).factor;
+					const anchored = filenameAnchorPin
+						&& (point.__anchored === true || filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a)));
+					const named = point.__named as string[] | undefined;
+					const pin = anchored ? FILENAME_ANCHOR_SCORE : named !== undefined ? NAME_ANCHOR_SCORE : null;
+					return {
+						point,
+						score: pin !== null ? Math.max(point.score, pin) : withWordSignal(point.score, shares[i]) * factor,
+						similarity: pin !== null ? Math.max(point.score, pin) : point.score * factor,
+						anchored: anchored || named !== undefined,
+						byFilename: anchored,
+						named,
+					};
+				})
+				// Re-apply min_score on the ADJUSTED (post-malus) score. Qdrant already filters on
+				// the RAW score (score_threshold above), but a test file at raw 0.71 passes a 0.70
+				// threshold, gets malussed to 0.6035, and would otherwise be returned — contradicting
+				// min_score_used. Filtering BEFORE the per-file cap ensures a threshold-eliminated hit
+				// doesn't consume a slot of its file (then get dropped, wasting the slot).
+				.filter(a => a.similarity >= effectiveMinScore)
+				.sort((a, b) => b.score - a.score);
+		};
 
 		// Per-file cap (A): greedy walk by adjusted score, then backfill with leftovers so
 		// recall is preserved when the cap drops hits below the requested limit.
@@ -3794,7 +3811,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const results = rankedHits.map((hit) => {
 			const point = hit.point;
 			const fp = String(point.payload.filePath || '');
-			const { isTestFile, isFixtureFile, isDataFile, isArchiveFile, isBuildDirFile, isLocaleFile, factor } = classifyFilePath(fp);
+			const { isTestFile, isFixtureFile, isDataFile, isArchiveFile, isBuildDirFile, isLocaleFile } = classifyFilePath(fp);
 			// #5990: the counters report the hits a malus actually demoted — a pinned
 			// hit took none, whatever its class.
 			if (!hit.anchored) {
@@ -3805,12 +3822,12 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				if (isBuildDirFile) buildDirMalusApplied++;
 				if (isLocaleFile) localeFileMalusApplied++;
 			}
-			// Expose the adjusted (post-malus) score so the value matches the rank order;
-			// an unadjusted test at 0.72 ranked below a source at 0.68 would otherwise read
-			// as a contradiction. The raw cosine is not surfaced (the order is the signal).
-			// #5990: a pinned hit carries the score the sort read (FILENAME_ANCHOR_SCORE);
-			// every other hit keeps the malus-adjusted cosine.
-			const adjustedScore = hit.anchored ? hit.score : point.score * factor;
+			// Expose the score the sort read, so the value matches the rank order: an
+			// unadjusted test at 0.72 ranked below a source at 0.68 would otherwise read as a
+			// contradiction. The raw cosine is not surfaced (the order is the signal).
+			// #5990: FILENAME_ANCHOR_SCORE on a pinned hit; #5564: elsewhere the cosine raised
+			// by the shared words, then the malus.
+			const adjustedScore = hit.score;
 			// #2609 V2(a): expand source-code hits to their enclosing declaration block,
 			// read from the CURRENT file on disk (anchor-verified against the stored chunk;
 			// see expandHitBlock). The rendered snippet becomes the block passage, and

@@ -9,6 +9,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
+	CANDIDATE_LOT,
 	handleCodebaseSearch,
 	getWorkspaceCollectionName
 } from '../../../../src/tools/search/search-codebase.tool.js';
@@ -198,7 +199,9 @@ describe('codebase_search - handleCodebaseSearch - Search success', () => {
 	it('devrait inclure le score et la relevance', async () => {
 		const result = await hcs({ query: 'test', workspace: '/test' });
 		const response = JSON.parse(result.content[0].text);
-		expect(response.results[0].score).toBe(0.95);
+		// #5564: the first hit holds the word of the query, 1 - (1 - 0.95) × (1 - 0.7); the second does not.
+		expect(response.results[0].score).toBeCloseTo(0.985, 5);
+		expect(response.results[1].score).toBe(0.75);
 		expect(response.results[0].relevance).toBe('excellent');
 		expect(response.results[1].relevance).toBe('good');
 	});
@@ -220,14 +223,14 @@ describe('codebase_search - handleCodebaseSearch - Search success', () => {
 
 	it('devrait respecter le paramètre limit', async () => {
 		// tests-rank-reranking (po-2024 c.194, GO ai-01 c.197): the tool over-fetches a candidate
-		// pool so post-retrieval re-ranking has headroom. #5820 PR 1: the pool is a FIXED lot of
-		// 150, whatever the page (it was 3× the requested limit, capped at MAX_LIMIT), so the
-		// qdrant query requests 150 for limit:5; the RESULT-level cap at the requested limit (5)
+		// pool so post-retrieval re-ranking has headroom. #5820 PR 1: the pool is a FIXED lot,
+		// whatever the page (it was 3× the requested limit, capped at MAX_LIMIT), so the
+		// qdrant query requests it whole for limit:5; the RESULT-level cap at the requested limit (5)
 		// is validated in the diversification tests in src/tools/search/__tests__/search-codebase.tool.test.ts.
 		await hcs({ query: 'test', workspace: '/test', limit: 5 });
 		expect(mockQuery).toHaveBeenCalledWith(
 			expect.anything(),
-			expect.objectContaining({ limit: 150 })
+			expect.objectContaining({ limit: CANDIDATE_LOT })
 		);
 	});
 
@@ -254,7 +257,7 @@ describe('codebase_search - handleCodebaseSearch - Search success', () => {
 		expect(response.results).toHaveLength(50);
 		expect(mockQuery).toHaveBeenCalledWith(
 			expect.anything(),
-			expect.objectContaining({ limit: 150 })
+			expect.objectContaining({ limit: CANDIDATE_LOT })
 		);
 	});
 

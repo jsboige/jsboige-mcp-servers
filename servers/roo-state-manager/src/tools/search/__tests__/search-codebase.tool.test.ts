@@ -59,6 +59,14 @@ vi.mock('openai', () => ({
 	}))
 }));
 
+// #5564: this file pins the cosine, the maluses, the caps and the filters, with exact scores.
+// The words a query shares with a candidate are left out of it (a share of 0 keeps the cosine);
+// search-codebase.word-signal.test.ts runs the same handler with them.
+vi.mock('../word-signal.js', async (importOriginal) => ({
+	...(await importOriginal<typeof import('../word-signal.js')>()),
+	wordShares: (_query: string, candidates: unknown[]) => candidates.map(() => 0),
+}));
+
 /**
  * #4863: the COVERAGE scroll, named precisely.
  *
@@ -80,6 +88,7 @@ import {
 	findCollectionByContent,
 	codebaseSearchTool,
 	handleCodebaseSearch,
+	CANDIDATE_LOT,
 	resetCodebaseEmbeddingBreaker,
 	resetCodebaseEmbeddingClient,
 	computeBlockRange,
@@ -4072,7 +4081,7 @@ describe('#3344 transport resilience + hash convergence', () => {
 			payload: { filePath, codeChunk: `chunk of ${filePath}`, startLine: 1, endLine: 2 }
 		});
 
-		test('the lot is 150 whatever the page asked — 3, 15 or 50', async () => {
+		test('the lot is the same whatever the page asked — 3, 15 or 50', async () => {
 			for (const limit of [3, 15, 50]) {
 				mockQdrant.query.mockClear();
 				mockQdrant.query.mockResolvedValue({ points: [wsPoint('src/a.ts', 0.9)] });
@@ -4081,7 +4090,7 @@ describe('#3344 transport resilience + hash convergence', () => {
 				// Every vector query of the call (main corpus, supplement) is bounded by the lot.
 				expect(mockQdrant.query.mock.calls.length).toBeGreaterThan(0);
 				for (const [, opts] of mockQdrant.query.mock.calls) {
-					expect(opts.limit).toBe(150);
+					expect(opts.limit).toBe(CANDIDATE_LOT);
 				}
 			}
 		});
@@ -4101,7 +4110,7 @@ describe('#3344 transport resilience + hash convergence', () => {
 		test('a target beyond the old lot of its page is a candidate, and the malus does the rest (p39 of #5820)', async () => {
 			// 60 test files, 2 chunks each, at 0.80 — then the organ script at 0.70: raw rank
 			// 121. Before #5820 a page of 15 drew 45 candidates: the script was never one.
-			// In a lot of 150 it is, and 0.80 × 0.85 = 0.68 leaves it first of the page.
+			// In the fixed lot it is, and 0.80 × 0.85 = 0.68 leaves it first of the page.
 			mockQdrant.query.mockResolvedValue({
 				points: [
 					...Array.from({ length: 60 }, (_, i) => wsPoint(`src/__tests__/t${i}.test.ts`, 0.80)),
@@ -5510,7 +5519,7 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		// The filter went INTO the query: keyword filePath any-list, both separators, only docs files.
 		expect(mockQdrant.query).toHaveBeenCalledTimes(1);
 		const [, opts] = mockQdrant.query.mock.calls[0];
-		expect(opts.limit).toBe(150);
+		expect(opts.limit).toBe(CANDIDATE_LOT);
 		expect(opts.filter.must).toEqual([{ key: 'filePath', match: { any: expect.arrayContaining([
 			'docs/architecture/team-pipeline.md', 'docs\\architecture\\team-pipeline.md',
 			'docs\\harness\\g.md', 'docs/harness/g.md',
@@ -5522,7 +5531,7 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 			segments: ['docs'],
 			applied: 'query',
 			filter_files: 8,
-			query_limit: 150,
+			query_limit: CANDIDATE_LOT,
 			candidates_matched: 3,
 			candidates_filtered_out: 0,
 		});
@@ -5542,7 +5551,7 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		expect([...opts.filter.must[0].match.any].sort()).toEqual([
 			'scripts/README.md', 'scripts/ci/gh_identity.py', 'scripts\\README.md', 'scripts\\ci\\gh_identity.py',
 		].sort());
-		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'query', filter_files: 2, query_limit: 150 });
+		expect(parsed.directory_prefix_filter).toMatchObject({ applied: 'query', filter_files: 2, query_limit: CANDIDATE_LOT });
 	});
 
 	test('over the bound with no indexable file, the search stays on the post-filtered pool', async () => {
@@ -5596,7 +5605,7 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 			prefix: 'mcps/internal/servers/jupyter-mcp-server',
 			applied: 'query',
 			filter_files: 6,
-			query_limit: 150,
+			query_limit: CANDIDATE_LOT,
 			candidates_matched: 1,
 			candidates_filtered_out: 0,
 		});
