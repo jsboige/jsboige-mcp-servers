@@ -110,3 +110,69 @@ describe('roo-extensions#6082 — cover chunker', () => {
 		}
 	});
 });
+
+describe('roo-extensions#6107 — a segment never ends inside a pair of surrogates', () => {
+	/** False for a string that holds a UTF-16 unit without its partner: no service reads it as text. */
+	const wellFormed = (text: string): boolean =>
+		!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+	/** One astral character: two UTF-16 units (D83E DE33), the pair of the measured fixture. */
+	const astral = '\u{1F833}';
+	/** A `const DATA` line of `units` + 2 code units, each pair astride one offset of `boundaries`. */
+	const dataLine = (boundaries: number[], units: number): string => {
+		const head = 'const DATA = "';
+		const parts: string[] = [];
+		let at = head.length;
+		for (const boundary of boundaries) {
+			parts.push('x'.repeat(boundary - 1 - at), astral);
+			at = boundary + 1;
+		}
+		parts.push('x'.repeat(units - at), '";');
+		return head + parts.join('');
+	};
+	const segmentsOf = async (line: string): Promise<ZooCodeBlock[]> => {
+		const source = `import { x } from './x.js';\n${line}\nexport const after = x(DATA, 'the line that follows');\n`;
+		const blocks = await cut('.ts', source);
+		expectCover(source, blocks);
+		return blocks.filter((b) => b.type === 'code_segment');
+	};
+
+	it('a pair astride a boundary goes whole to the next segment; two blocks change, the grid stays', async () => {
+		const line = dataLine([1000], 2500);
+		const segments = await segmentsOf(line);
+		expect(segments.map((b) => b.content).join('')).toBe(line);
+		expect(segments).toHaveLength(Math.ceil(line.length / 1000));
+		expect(segments.map((b) => b.content.length)).toEqual([999, 1001, line.length - 2000]);
+		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
+		expect(new Set(segments.map((b) => b.segmentHash)).size).toBe(segments.length);
+		// Two ordinary units where the pair stands: the same line is cut at 1000 and at 2000.
+		const plain = await segmentsOf(line.replace(astral, 'yz'));
+		expect(plain.map((b) => b.content.length)).toEqual([1000, 1000, line.length - 2000]);
+		expect(plain[2].content).toBe(segments[2].content);
+	});
+
+	it('two pairs astride two boundaries: 999, 1 000 and 1 001 units, each well-formed', async () => {
+		const line = dataLine([1000, 2000], 3500);
+		const segments = await segmentsOf(line);
+		expect(segments.map((b) => b.content).join('')).toBe(line);
+		expect(segments).toHaveLength(Math.ceil(line.length / 1000));
+		expect(segments.map((b) => b.content.length)).toEqual([999, 1000, 1001, line.length - 3000]);
+		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
+	});
+
+	it('a pair that crosses no boundary changes nothing: the cut is the plain one', async () => {
+		const line = dataLine([1500], 2500);
+		const segments = await segmentsOf(line);
+		expect(segments.map((b) => b.content.length)).toEqual([1000, 1000, line.length - 2000]);
+		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
+	});
+
+	it('the line measured on web2 (318 255 units, one pair astride 233 000) gives 319 well-formed segments', async () => {
+		const line = dataLine([233000], 318253);
+		const segments = await segmentsOf(line);
+		expect(segments).toHaveLength(319);
+		expect(segments.map((b) => b.content).join('')).toBe(line);
+		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
+		expect(segments[232].content.length).toBe(999);
+		expect(segments[233].content.length).toBe(1001);
+	});
+});
