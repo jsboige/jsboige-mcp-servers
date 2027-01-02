@@ -307,9 +307,9 @@ export async function handleGenerateClusterSummary(
         ].join('\n');
 
         if (limit !== undefined && metadata.length + result.content.length > limit) {
-            return `> **Grappe partielle** : ${result.size} caractères, plafond ${limit} ; le milieu est coupé.\n> ${CLUSTER_NEXT}\n\n`
-                + metadata
-                + ContentTruncator.hardCapString(result.content, limit - CLUSTER_NOTICE_ROOM);
+            const head = `> **Grappe partielle** : ${result.size} caractères, plafond ${limit} ; le milieu est coupé.\n> ${CLUSTER_NEXT}\n\n`
+                + metadata;
+            return head + ContentTruncator.hardCapString(result.content, limit - head.length);
         }
 
         return metadata + result.content;

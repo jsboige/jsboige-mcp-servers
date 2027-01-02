@@ -12,8 +12,11 @@
 /** Default of `view` (`max_output_length`), shared by `summarize` and `tree`. */
 export const DEFAULT_MAX_OUTPUT_LENGTH = 300_000;
 
-/** Below this, a notice and one unit no longer fit: a smaller value is raised to it. */
-export const MIN_MAX_OUTPUT_LENGTH = 2_000;
+/**
+ * Below this, the parts that are always served no longer fit (the notice, one task of a
+ * JSON tree, the statistics of a JSON cluster): a smaller value is raised to it.
+ */
+export const MIN_MAX_OUTPUT_LENGTH = 4_000;
 
 /** The limit to apply: the default when absent or not a positive number, never under the floor. */
 export function resolveMaxOutputLength(requested?: number): number {

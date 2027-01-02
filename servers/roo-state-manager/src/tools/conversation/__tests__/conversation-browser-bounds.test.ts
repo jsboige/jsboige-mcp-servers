@@ -271,6 +271,11 @@ describe('summarize cluster', () => {
     expect(text).toContain('childTaskIds');
   });
 
+  it.each(['json', 'markdown', 'html'])('%s: the smallest limit holds too', async format => {
+    const text = await cluster({ summarize_output_format: format, max_output_length: 1 });
+    expect(text.length).toBeLessThanOrEqual(MIN_MAX_OUTPUT_LENGTH);
+  });
+
   it('the pointer leads to a whole answer: a few tasks by childTaskIds', async () => {
     const text = await cluster({
       summarize_output_format: 'json', max_output_length: 20_000, childTaskIds: ['child-0001', 'child-0002'],
@@ -324,6 +329,12 @@ describe('tree', () => {
     expect(whole.length).toBeLessThanOrEqual(size);
     expect(whole).not.toContain('Arbre entier : max_output_length');
     for (const id of ['n0001-child', 'n0400-child', DEEP]) expect(shows(whole, id), id).toBe(true);
+  });
+
+  it.each(formats)('%s: the smallest limit holds too, with one task at least', async output_format => {
+    const text = await tree({ output_format, max_output_length: 1 });
+    expect(text.length).toBeLessThanOrEqual(MIN_MAX_OUTPUT_LENGTH);
+    expect(shows(text, ROOT)).toBe(true);
   });
 
   it('json: says what it shows, and every missing task is counted where it is missing', async () => {

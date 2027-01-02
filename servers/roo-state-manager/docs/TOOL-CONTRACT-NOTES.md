@@ -79,7 +79,7 @@ Paths are relative to `servers/roo-state-manager/`.
   at the same millisecond an empty message gives way to the one that carries text
   (the search never indexes an empty message).
 - `max_output_length` (#5342) bounds `view`, `summarize` and `tree` alike: 300,000
-  characters when absent, never under 2,000. What is over it is cut between two units,
+  characters when absent; `summarize` and `tree` raise anything under 4,000 to it. What is over it is cut between two units,
   and the answer says at its top what it holds and how to get the rest:
   - `summarize` `trace` (markdown, html): the longest run of WHOLE messages, and the
     `startIndex` of the next call (the `endIndex` of the call is repeated). A single message
