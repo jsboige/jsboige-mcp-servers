@@ -102,6 +102,15 @@ describe('codebase_search counts the words a query shares with a candidate (#556
 		expect(pathsOf(body)).toEqual(['src/other.ts']);
 	});
 
+	test('min_score bounds a hit a name pins as well: 0.995 is above the score it is pinned at', async () => {
+		mockQdrant.query.mockResolvedValue({ points: [
+			{ ...point('src/claim.ts', 0.7, 'function releaseClaimLock() {}'), __named: ['releaseClaimLock'] },
+		] });
+
+		expect(pathsOf(await search('claim lock', { min_score: 0.98 }))).toEqual(['src/claim.ts']);
+		expect(pathsOf(await search('claim lock', { min_score: 0.995 }))).toEqual([]);
+	});
+
 	test('the malus applies to the raised score: at equal words, the source leads its test', async () => {
 		mockQdrant.query.mockResolvedValue({ points: [
 			point('src/claim.test.ts', 0.74, 'it releases the claim lock'),

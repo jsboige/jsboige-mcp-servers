@@ -3609,12 +3609,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 					const anchored = filenameAnchorPin
 						&& (point.__anchored === true || filenameAnchors.some((a) => filePathMatchesFilenameAnchor(fp, a)));
 					const named = point.__named as string[] | undefined;
+					const pin = anchored ? FILENAME_ANCHOR_SCORE : named !== undefined ? NAME_ANCHOR_SCORE : null;
 					return {
 						point,
-						score: anchored ? Math.max(point.score, FILENAME_ANCHOR_SCORE)
-							: named !== undefined ? Math.max(point.score, NAME_ANCHOR_SCORE)
-							: withWordSignal(point.score, shares[i]) * factor,
-						similarity: anchored || named !== undefined ? 1 : point.score * factor,
+						score: pin !== null ? Math.max(point.score, pin) : withWordSignal(point.score, shares[i]) * factor,
+						similarity: pin !== null ? Math.max(point.score, pin) : point.score * factor,
 						anchored: anchored || named !== undefined,
 						byFilename: anchored,
 						named,
