@@ -46,12 +46,13 @@ async function localTranscript(taskId: string): Promise<{ projectPath: string; s
 
 /** One line: the conversation was read again, and what it changes for a reader who pages. */
 function rereadNotice(before: StoredConversation, after: StoredConversation): string {
-    const line = `ℹ️ Conversation relue : elle a grandi depuis la lecture précédente (${(before.sequence ?? []).length} → ${(after.sequence ?? []).length} entrées).`;
-    // A long transcript is served as its head and its last part: that last part
-    // moves when the file grows, and so do the positions inside it.
+    const head = 'ℹ️ Conversation relue : elle a grandi depuis la lecture précédente';
+    // A long transcript is served as its head and its last part, both of a fixed size:
+    // the number of entries says nothing of its growth (it can even go down), the bytes do.
+    // That last part moves when the file grows, and so do the positions inside it.
     return after.metadata?.partialRead === true
-        ? `${line} Les positions de la partie finale ont glissé : pour reprendre à un message précis, passer son horodatage (messageTimestamp).`
-        : line;
+        ? `${head} (${before.metadata.totalSize} → ${after.metadata.totalSize} octets). Les positions de la partie finale ont glissé : pour reprendre à un message précis, passer son horodatage (messageTimestamp).`
+        : `${head} (${(before.sequence ?? []).length} → ${(after.sequence ?? []).length} entrées).`;
 }
 
 async function refreshFromStore(

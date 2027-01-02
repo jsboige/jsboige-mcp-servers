@@ -148,6 +148,9 @@ describe('rx#6123 — a conversation in progress', () => {
             expect(second).toContain('written-since');
             expect(second).toContain('Messages: 1001');
             expect(second).toContain('ont glissé');
+            // Its entries are a fixed count: the growth is told in bytes, and it is a growth.
+            const [, from, to] = /\((\d+) → (\d+) octets\)/.exec(second) ?? [];
+            expect(Number(to)).toBeGreaterThan(Number(from));
             expect(second).toContain('messageTimestamp');
         }, 60_000);
     });

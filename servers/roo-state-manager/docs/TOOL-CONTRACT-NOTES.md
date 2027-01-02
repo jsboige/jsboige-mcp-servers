@@ -69,7 +69,8 @@ Paths are relative to `servers/roo-state-manager/`.
 - A conversation in progress (#6123): `view` keeps what it read in memory, and compares
   that copy with its source before serving it — the size of the local transcript, or the
   message count of the store. When the source holds more, the conversation is read again
-  and the answer says so (`Conversation relue : … (N → M entrées)`). A long local
+  and the answer says so (`Conversation relue : … (N → M entrées)`, in bytes when the
+  transcript is served in part). A long local
   transcript is served as its head and its last part: that last part moves when the file
   grows, so page a live session with `messageTimestamp`, not with an index kept from an
   earlier call. A session of the store is announced as such at every call; when the store
