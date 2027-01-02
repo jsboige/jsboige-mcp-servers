@@ -10,7 +10,7 @@
  * so the two git calls live here and nowhere else.
  */
 import { execFile } from 'child_process';
-import { existsSync, readdirSync, statSync } from 'fs';
+import { existsSync, readdirSync, statSync, type Stats } from 'fs';
 import { join } from 'path';
 
 /**
@@ -136,19 +136,21 @@ function isAbsentPathError(err: unknown): boolean {
 }
 
 /**
- * A spelled path under `root`: `true` = a file is there, `false` = none is, `null` = the
- * disk did not answer. The query lowercases a name, so once the stat of the spelled path
- * has said absent, each segment is looked for in its folder under the other spellings of
- * its case — a disk may distinguish them (Linux, WSL), and one folder is read by segment,
+ * A spelled path under `root` that `isWanted` accepts: its path as the DISK spells it
+ * (forward slashes, root-relative) when it is there, `false` = none is, `null` = the disk
+ * did not answer. The query lowercases a name, so once the stat of the spelled path has
+ * said absent, each segment is looked for in its folder under the other spellings of its
+ * case — a disk may distinguish them (Linux, WSL), and one folder is read by segment,
  * never the ignored files of the workspace.
  */
-function fileUnderRoot(root: string, relativePath: string): boolean | null {
+function locatedUnderRoot(root: string, relativePath: string, isWanted: (stats: Stats) => boolean): string | false | null {
 	try {
-		return statSync(join(root, relativePath)).isFile();
+		if (isWanted(statSync(join(root, relativePath)))) return relativePath;
 	} catch (err) {
 		if (!isAbsentPathError(err)) return null;
 	}
 	let candidate = root;
+	const spelled: string[] = [];
 	for (const segment of relativePath.split('/')) {
 		let entries: string[];
 		try {
@@ -158,13 +160,20 @@ function fileUnderRoot(root: string, relativePath: string): boolean | null {
 		}
 		const other = entries.find((entry) => entry.toLowerCase() === segment.toLowerCase());
 		if (other === undefined) return false;
+		spelled.push(other);
 		candidate = join(candidate, other);
 	}
 	try {
-		return statSync(candidate).isFile();
+		return isWanted(statSync(candidate)) ? spelled.join('/') : false;
 	} catch (err) {
 		return isAbsentPathError(err) ? false : null;
 	}
+}
+
+/** A spelled path under `root`: `true` = a file is there, `false` = none is, `null` = the disk did not answer. */
+function fileUnderRoot(root: string, relativePath: string): boolean | null {
+	const found = locatedUnderRoot(root, relativePath, (stats) => stats.isFile());
+	return found === null ? null : found !== false;
 }
 
 function locateNamedPath(roots: readonly string[], relativePath: string): { stat: NamedPathStat; root: string | null } {
@@ -212,6 +221,43 @@ export async function probeNamedPathOnDisk(roots: readonly string[], relativePat
 	const { stat, root } = locateNamedPath(roots, relativePath);
 	const git_ignored = root === null ? null : await gitIgnoresPath(root, relativePath);
 	return { stat, root, git_ignored };
+}
+
+/**
+ * #6075: what a stat says about a FOLDER a `directory_prefix` named, under one root.
+ *
+ * `'not_checked'`: nothing was looked at — no segment, a dotted segment (`..`: the root is
+ * a boundary), or a disk that did not let the read through. It is NOT "absent".
+ */
+export type DirectoryStat = 'folder' | 'absent' | 'not_checked';
+
+/** #6075: the disk and git on a folder a `directory_prefix` named. */
+export interface DirectoryProbe {
+	stat: DirectoryStat;
+	/**
+	 * `true` = git ignores the folder under the root, `false` = it does not, `null` = not
+	 * read (no folder to ask of) or git did not answer.
+	 */
+	git_ignored: boolean | null;
+}
+
+/**
+ * #6075: is a folder at `segments` under `root`, and does git ignore it there? The listing
+ * the corpora are built from holds no file git ignores, so a prefix whose listing is empty
+ * may still name a full folder (`.tmp/census-po2024`, po-2024). `fileUnderRoot` is written
+ * for files and answers `false` for a folder: the folder is located for what it is. The
+ * segments come as the reader lowercases them; git is asked for the path the disk
+ * answered, and only when the folder is there. The ignored files are NOT listed (see
+ * `NamedPathStat`).
+ */
+export async function probeDirectoryOnDisk(root: string, segments: readonly string[]): Promise<DirectoryProbe> {
+	const relativePath = segments.join('/');
+	const located = relativePath === '' || segments.some((segment) => /^\.+$/.test(segment))
+		? null
+		: locatedUnderRoot(root, relativePath, (stats) => stats.isDirectory());
+	if (located === null) return { stat: 'not_checked', git_ignored: null };
+	if (located === false) return { stat: 'absent', git_ignored: null };
+	return { stat: 'folder', git_ignored: await gitIgnoresPath(root, located) };
 }
 
 /**

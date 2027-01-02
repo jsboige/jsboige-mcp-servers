@@ -5733,6 +5733,43 @@ describe('handleCodebaseSearch - directory_prefix in the query (#5824)', () => {
 		expect(mockEmbeddingCreate).not.toHaveBeenCalled();
 	});
 
+	// #6075: the no-file answer reads the folder itself (probeDirectoryOnDisk). The three
+	// answers of a real repository are in search-codebase.ignored-folder.test.ts; these two
+	// need a git, or a disk, that does not answer.
+	test('the folder is on the disk and git does not answer: the answer says so, never that git does not ignore it (#6075)', async () => {
+		const ws = '/ws/6075-folder-nogit';
+		mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout?: string) => void) => {
+			if (args.includes('ls-files')) cb(null, args.includes('--others') ? '' : 'README.md\0');
+			else cb(Object.assign(new Error('fatal: not a git repository'), { code: 128 }));
+		});
+		mockStatSync.mockImplementation(((path: unknown) => {
+			if (String(path).replace(/\\/g, '/').toLowerCase() === `${ws}/logs`) return { isDirectory: () => true, isFile: () => false };
+			throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+		}) as any);
+
+		const parsed = JSON.parse((await handleCodebaseSearch({ query: 'logs', workspace: ws, directory_prefix: 'logs', limit: 5 })).content[0].text);
+		expect(parsed.search_skipped).toBe('directory_prefix_no_files');
+		expect(parsed.directory_prefix_filter.folder).toEqual({ on_disk: true, not_indexed: 'no_listed_file' });
+		expect(parsed.directory_prefix_warning).toContain('The folder exists on disk, git did not say whether it ignores it, and the listing the corpora are built from holds no file under it — no index holds it: use Grep or Read under that folder.');
+		expect(parsed.directory_prefix_warning).not.toMatch(/git does not ignore|git ignores it/);
+	});
+
+	test('a disk that does not let the read through changes nothing: the answer of before (#6075)', async () => {
+		const ws = '/ws/6075-folder-unreadable';
+		mockExecFile.mockImplementation(gitListing({ [ws]: { tracked: ['README.md', 'docs/a.md'] } }));
+		mockStatSync.mockImplementation(((path: unknown) => {
+			if (String(path).replace(/\\/g, '/').toLowerCase() === `${ws}/logs`) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+			throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+		}) as any);
+
+		const parsed = JSON.parse((await handleCodebaseSearch({ query: 'logs', workspace: ws, directory_prefix: 'logs', limit: 5 })).content[0].text);
+		expect(parsed.search_skipped).toBe('directory_prefix_no_files');
+		expect(parsed.directory_prefix_filter.folder).toEqual({ on_disk: 'not_checked', not_indexed: null });
+		expect(parsed.directory_prefix_warning).toMatch(
+			/^directory_prefix 'logs' holds no file of the workspace \S+ — no search was run \(no embedding, no vector query\)\. Closest existing folders under the workspace: docs\. Check the path spelling or widen the prefix\.$/
+		);
+	});
+
 	test('a query-filtered call where no candidate reaches min_score warns instead of reading as an absence of match', async () => {
 		const ws = '/ws/5824-zero';
 		const docsFiles = Array.from({ length: 8 }, (_, i) => `docs/h${i}.md`);

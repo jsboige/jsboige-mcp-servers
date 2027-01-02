@@ -12,7 +12,7 @@ import { classifySearchError, formatClassifiedError, isNetworkErrorLike, isTimeo
 import { getQdrantClient } from '../../services/qdrant.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
 import { getCachedRoots, resolveWorkspace } from '../../utils/workspace-resolver.js';
-import { listWsWriterPopulationPaths, probeNamedPathOnDisk } from '../../services/code-index/git-visible.js';
+import { listWsWriterPopulationPaths, probeDirectoryOnDisk, probeNamedPathOnDisk, type DirectoryProbe } from '../../services/code-index/git-visible.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { ZOO_ELIGIBLE_EXTENSIONS, classifyZooPath, isZooSkippedDir } from '../../services/code-index/zoo-eligibility.js';
@@ -1404,9 +1404,30 @@ export function closestExistingDirectories(population: string[], prefixSegments:
 }
 
 /**
+ * #6075 (decision ai-01, 02/01): why no index holds anything under a prefix that names no
+ * listed file — said from what the DISK and git answered. "Holds no file of the workspace …
+ * check the path spelling" read as "the folder is not there" while it sat on the disk,
+ * full, under a `.gitignore` rule (po-2024: `.tmp/census-po2024`). `not_indexed` names the
+ * case once; `text` is the sentence the warning carries (empty when nothing was read).
+ */
+function directoryPrefixFolderSay(folder: DirectoryProbe): { not_indexed: 'git_ignored' | 'no_listed_file' | null; text: string } {
+	if (folder.stat !== 'folder') {
+		return { not_indexed: null, text: folder.stat === 'absent' ? 'No folder of that path exists on disk.' : '' };
+	}
+	if (folder.git_ignored === true) {
+		return { not_indexed: 'git_ignored', text: 'The folder exists on disk but git ignores it (a .gitignore rule): no index can hold it — use Grep or Read under that folder.' };
+	}
+	if (folder.git_ignored === false) {
+		return { not_indexed: 'no_listed_file', text: 'The folder exists on disk and git does not ignore it, but the listing the corpora are built from holds no file under it (an empty folder, or files ignored by their own rule) — no index holds it: use Grep or Read under that folder.' };
+	}
+	return { not_indexed: 'no_listed_file', text: 'The folder exists on disk, git did not say whether it ignores it, and the listing the corpora are built from holds no file under it — no index holds it: use Grep or Read under that folder.' };
+}
+
+/**
  * #5824: the answer for a directory_prefix that holds no file of the workspace — no
  * embedding and no vector query are run: the workspace listing already proves the
- * corpus under that prefix is empty. The response names the closest existing folders.
+ * corpus under that prefix is empty. The response names the closest existing folders,
+ * and (#6075) what the disk and git say of the folder itself.
  */
 function buildDirectoryPrefixNoFilesResponse(input: {
 	query: string;
@@ -1420,11 +1441,16 @@ function buildDirectoryPrefixNoFilesResponse(input: {
 	servedRoot: string;
 	closest: string[];
 	minScore: number;
+	/** #6075: the folder under the served root, read by `probeDirectoryOnDisk`. */
+	folder: DirectoryProbe;
 }): CallToolResult {
-	const { query, workspace, workspaceSource, collection, collectionResolvedBy, ancestorResolution, directoryPrefix, prefixSegments, servedRoot, closest, minScore } = input;
+	const { query, workspace, workspaceSource, collection, collectionResolvedBy, ancestorResolution, directoryPrefix, prefixSegments, servedRoot, closest, minScore, folder } = input;
 	const suggestions = closest.length > 0
 		? `Closest existing folders under the workspace: ${closest.join(', ')}.`
 		: 'The workspace lists no folder to suggest.';
+	const folderSay = directoryPrefixFolderSay(folder);
+	// The disk found the folder as spelled: the spelling is right, no prefix to widen.
+	const advice = folder.stat === 'folder' ? '' : ' Check the path spelling or widen the prefix.';
 	return {
 		isError: false,
 		content: [{
@@ -1448,8 +1474,14 @@ function buildDirectoryPrefixNoFilesResponse(input: {
 					applied: 'none',
 					workspace_files_under_prefix: 0,
 					closest_directories: closest,
+					// #6075: the folder itself, read on the disk under the served root
+					folder: {
+						on_disk: folder.stat === 'folder' ? true : folder.stat === 'absent' ? false : 'not_checked',
+						...(folder.git_ignored !== null ? { git_ignored: folder.git_ignored } : {}),
+						not_indexed: folderSay.not_indexed,
+					},
 				},
-				directory_prefix_warning: `directory_prefix '${directoryPrefix}' holds no file of the workspace ${servedRoot} — no search was run (no embedding, no vector query). ${suggestions} Check the path spelling or widen the prefix.`,
+				directory_prefix_warning: `directory_prefix '${directoryPrefix}' holds no file of the workspace ${servedRoot} — no search was run (no embedding, no vector query).${folderSay.text ? ` ${folderSay.text}` : ''} ${suggestions}${advice}`,
 			}, null, 2),
 		}],
 	};
@@ -2905,6 +2937,10 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 						servedRoot,
 						closest: closestExistingDirectories(population, mainPrefixSegments),
 						minScore: effectiveMinScore,
+						// #6075: the listing proves no corpus holds the prefix; the disk says
+						// whether the folder is there and git ignores it. One stat and, when
+						// the folder is there, one `git check-ignore`.
+						folder: await probeDirectoryOnDisk(servedRoot, mainPrefixSegments),
 					});
 				}
 				// #6099: over the bound, count only what this collection can hold. CoursIA keeps
