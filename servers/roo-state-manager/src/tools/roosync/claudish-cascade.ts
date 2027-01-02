@@ -135,8 +135,9 @@ function assessPublishedCanon(sharedStatePath: string, maxAgeMs: number, now: st
             now,
         });
     }
-    return assessCascadePayload({
-        source: `canon ${readLatestCascadePointer(sharedStatePath)?.version ?? '?'}`,
+    const version = readLatestCascadePointer(sharedStatePath)?.version ?? '?';
+    const snapshot = assessCascadePayload({
+        source: `canon ${version}`,
         payload: latest.payload,
         readAt: latest.readAt,
         verifiedAt: latest.verifiedAt,
@@ -144,6 +145,13 @@ function assessPublishedCanon(sharedStatePath: string, maxAgeMs: number, now: st
         now,
         text: latest.text,
     });
+    if (snapshot.coverage !== 'stale') return snapshot;
+    // #6119 : un canon stable vieillit sans avoir changé — le détail nomme le geste
+    // qui le confirme, plutôt que de laisser élargir `max_age_ms`.
+    return {
+        ...snapshot,
+        detail: `${snapshot.detail} — relire la cascade du hub, puis la republier (publish, version « ${version} ») : un contenu identique confirme ce canon sans créer de version`,
+    };
 }
 
 /**
@@ -389,6 +397,7 @@ export async function roosyncClaudishCascade(rawArgs: unknown): Promise<Record<s
                 detail: canon.detail,
                 version: readLatestCascadePointer(sharedStatePath)?.version ?? null,
                 published_at: readLatestCascadePointer(sharedStatePath)?.publishedAt ?? null,
+                verified_at: canon.provenance.verifiedAt,
                 hash: canon.canonicalHash,
                 age_ms: canon.provenance.ageMs,
             },

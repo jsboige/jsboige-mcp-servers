@@ -19,7 +19,9 @@
  * 1. **IMMUTABILITÉ** — republier une version EXISTANTE avec un contenu
  *    différent est REFUSÉ, jamais un écrasement silencieux : deux sièges qui
  *    publieraient la même version avec des contenus différents produiraient un
- *    canon qui dépend de l'ordre d'arrivée. Le même contenu, lui, est idempotent.
+ *    canon qui dépend de l'ordre d'arrivée. Le même contenu, lui, est idempotent :
+ *    aucune version en plus, et si c'est celui de la tête, il la CONFIRME
+ *    (`verifiedAt` du pointeur, #6119).
  * 2. **FAIL-CLOSED SUR STORE ABSENT** — la création passe par
  *    `ensureStoreSubdir` (#3459), et un `skipped-store-absent` est un REFUS,
  *    jamais un succès à moitié écrit.
@@ -62,8 +64,14 @@ export interface CascadePublishOutcome {
     /** Erreurs du validateur (payload invalide) — vide sinon. */
     errors: string[];
     version: CascadeVersionRecord | null;
-    /** Même version, même contenu : rien réécrit, rien perdu. */
+    /** Même version, même contenu : aucune version créée ni réécrite. */
     idempotent: boolean;
+    /**
+     * Date depuis laquelle le canon de TÊTE vaut comme vérifié, écrite par cet
+     * appel (publication ou confirmation). `null` quand l'appel n'a pas touché la
+     * tête : refus, ou republication d'une version qui n'est plus la tête.
+     */
+    verifiedAt: string | null;
     /** Versions retirées par la rétention (noms de répertoire). */
     pruned: string[];
     storeRoot: string;
@@ -160,6 +168,16 @@ export interface CascadeLatestPointer extends CascadeVersionRecord {
     schemaVersion: number;
     /** Chemin relatif du payload, sous la racine du magasin. */
     payloadPath: string;
+    /**
+     * Dernière confirmation du même contenu (#6119). Absent : jamais confirmé
+     * depuis sa publication.
+     */
+    verifiedAt?: string;
+}
+
+/** Écrit le pointeur de tête — seul écrivain de `latest.json`. */
+function writeLatestPointer(root: string, pointer: CascadeLatestPointer): void {
+    writeFileSync(join(root, 'latest.json'), `${JSON.stringify(pointer, null, 2)}\n`, 'utf8');
 }
 
 /**
@@ -182,6 +200,11 @@ export function readLatestCascadePointer(sharedStatePath: string): CascadeLatest
             dirName: parsed.dirName,
             schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 0,
             payloadPath: parsed.payloadPath,
+            // Un champ présent mais illisible reste ILLISIBLE (« '' » → `invalid` à
+            // l'évaluation) : le taire daterait la lecture à la publication.
+            ...(parsed.verifiedAt === undefined
+                ? {}
+                : { verifiedAt: typeof parsed.verifiedAt === 'string' ? parsed.verifiedAt : '' }),
         };
     } catch {
         return null;
@@ -191,9 +214,9 @@ export function readLatestCascadePointer(sharedStatePath: string): CascadeLatest
 /**
  * Lit le canon de tête : le payload PARSÉ, et le texte brut du fichier.
  *
- * `publishedAt` est la date de PUBLICATION : c'est elle qui date la lecture du
- * canon, et c'est sur elle que la politique de fraîcheur s'applique. Rendre la
- * date du jour ferait passer n'importe quel canon pour frais.
+ * La politique de fraîcheur s'applique à `verifiedAt` : la dernière CONFIRMATION
+ * du canon (le même contenu republié, #6119), à défaut sa date de PUBLICATION.
+ * Rendre la date du jour ferait passer n'importe quel canon pour frais.
  *
  * Un `payload.json` illisible rend `null` : le store ne recompose jamais un
  * canon partiel à partir d'un fichier corrompu.
@@ -211,7 +234,7 @@ export function readLatestCascade(
             payload: JSON.parse(text) as unknown,
             text,
             readAt: pointer.publishedAt,
-            verifiedAt: pointer.publishedAt,
+            verifiedAt: pointer.verifiedAt ?? pointer.publishedAt,
             canonicalHash: pointer.canonicalHash,
         };
     } catch {
@@ -246,6 +269,7 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
             errors: validation.errors,
             version: null,
             idempotent: false,
+            verifiedAt: null,
             pruned: [],
             storeRoot: root,
         };
@@ -261,6 +285,7 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
             errors: [],
             version: null,
             idempotent: false,
+            verifiedAt: null,
             pruned: [],
             storeRoot: root,
         };
@@ -275,6 +300,7 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
             errors: [],
             version: null,
             idempotent: false,
+            verifiedAt: null,
             pruned: [],
             storeRoot: root,
         };
@@ -287,12 +313,19 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
     for (const prior of existing) {
         const priorHash = manifestPayloadHash(join(versionsDir(root), prior.dirName));
         if (priorHash === canonicalHash) {
+            // #6119 : le même contenu republié CONFIRME la tête. Une version qui
+            // n'est plus la tête ne confirme rien : la dater rajeunirait un AUTRE
+            // canon que celui qui vient d'être republié.
+            const head = readLatestCascadePointer(args.sharedStatePath);
+            const confirmsHead = head !== null && head.dirName === prior.dirName;
+            if (confirmsHead) writeLatestPointer(root, { ...head, verifiedAt: args.now });
             return {
                 published: true,
                 reason: null,
                 errors: [],
                 version: prior,
                 idempotent: true,
+                verifiedAt: confirmsHead ? args.now : null,
                 pruned: [],
                 storeRoot: root,
             };
@@ -303,6 +336,7 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
             errors: [],
             version: prior,
             idempotent: false,
+            verifiedAt: null,
             pruned: [],
             storeRoot: root,
         };
@@ -316,6 +350,7 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
             errors: [],
             version: null,
             idempotent: false,
+            verifiedAt: null,
             pruned: [],
             storeRoot: root,
         };
@@ -344,22 +379,11 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
         )}\n`,
         'utf8',
     );
-    writeFileSync(
-        join(root, 'latest.json'),
-        `${JSON.stringify(
-            {
-                version,
-                publishedAt: args.now,
-                canonicalHash,
-                dirName,
-                schemaVersion: payload.schemaVersion,
-                payloadPath: `versions/${dirName}/payload.json`,
-            },
-            null,
-            2,
-        )}\n`,
-        'utf8',
-    );
+    writeLatestPointer(root, {
+        ...record,
+        schemaVersion: payload.schemaVersion,
+        payloadPath: `versions/${dirName}/payload.json`,
+    });
 
     const pruned = pruneVersions(root);
     return {
@@ -368,6 +392,7 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
         errors: [],
         version: record,
         idempotent: false,
+        verifiedAt: args.now,
         pruned,
         storeRoot: root,
     };

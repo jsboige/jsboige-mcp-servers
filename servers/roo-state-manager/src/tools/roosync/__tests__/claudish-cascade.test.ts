@@ -184,6 +184,41 @@ describe('apply — le dry_run par défaut protège le siège', () => {
         expect(readFileSync(env, 'utf8')).toBe(SEAT_ENV_TEXT);
     });
 
+    test('#6119 — un canon stable de 3 jours : périmé avec le geste nommé, couvert une fois republié', async () => {
+        process.env.ROOSYNC_SHARED_PATH = freshRoot();
+        const published = '2026-10-27T18:00:00.000Z';
+        const canonOf = async () =>
+            ((await roosyncClaudishCascade({ action: 'compare', env_path: envPath, now: T0 })) as {
+                canon: Record<string, unknown>;
+            }).canon;
+        await roosyncClaudishCascade({ action: 'publish', payload: PAYLOAD, version: 'v1', now: published });
+
+        const before = await canonOf();
+        expect(before).toMatchObject({ coverage: 'stale', published_at: published, verified_at: published });
+        expect(String(before.detail)).toMatch(/72 h > 24 h max.*publish, version « v1 »/);
+
+        await roosyncClaudishCascade({ action: 'publish', payload: PAYLOAD, version: 'v1', now: T0 });
+
+        expect(await canonOf()).toMatchObject({ coverage: 'ok', published_at: published, verified_at: T0, age_ms: 0 });
+    });
+
+    test.each([
+        ['illisible', 'hier', /illisible/],
+        ['dans le futur', '2026-11-30T18:00:00.000Z', /futur/],
+    ])('#6119 — une confirmation %s rend le canon INVALIDE, jamais frais', async (_label, verifiedAt, detail) => {
+        const root = freshRoot();
+        process.env.ROOSYNC_SHARED_PATH = root;
+        await roosyncClaudishCascade({ action: 'publish', payload: PAYLOAD, version: 'v1', now: T0 });
+        const latest = join(cascadeStoreRoot(root), 'latest.json');
+        writeFileSync(latest, JSON.stringify({ ...JSON.parse(readFileSync(latest, 'utf8')), verifiedAt }), 'utf8');
+
+        const result = (await roosyncClaudishCascade({ action: 'compare', env_path: envPath, now: T0 })) as {
+            canon: Record<string, unknown>;
+        };
+        expect(result.canon.coverage).toBe('invalid');
+        expect(String(result.canon.detail)).toMatch(detail);
+    });
+
     test('un siège déjà aligné n’écrit rien (aucune écriture vide)', async () => {
         // Après application, une seconde application est un no-op.
         await roosyncClaudishCascade({ action: 'apply', env_path: envPath, dry_run: false, now: T0 });
