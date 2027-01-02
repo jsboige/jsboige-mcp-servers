@@ -838,7 +838,7 @@ export const roosyncMessagesDefinition = {
             filename: { type: 'string', description: "attachments_get: file name alternative to uuid, resolved via the given message_id." },
             targetPath: { type: 'string' },
             as: { type: 'string', description: "Caller identity assertion (gateway seats): machine or machine:workspace; honoured only if ROOSYNC_TRUSTED_CALLER_IDS lists it." },
-            format: { type: 'string', enum: ['json', 'markdown'], description: 'inbox/message: output format (default markdown).' }
+            format: { type: 'string', enum: ['json', 'markdown'], description: 'inbox/stats: output format (default markdown).' }
         },
         required: ['action'],
         additionalProperties: false

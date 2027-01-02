@@ -92,8 +92,15 @@ async function resolveMessageAttachmentRefs(
 // roosync_list_attachments
 // ============================================================
 
+/**
+ * roo-extensions#5342 — attachments listed per page unless `per_page` says otherwise.
+ * A row is about 190 characters: a page is about the 8 000 of a default `inbox` read.
+ * Measured on 2 January 2027: the whole list of the store was 190 000 characters.
+ */
+export const DEFAULT_ATTACHMENTS_PER_PAGE = 40;
+
 export async function roosyncListAttachments(
-  args: { message_id?: string }
+  args: { message_id?: string; page?: number; per_page?: number }
 ): Promise<{ content: Array<{ type: string; text: string }> }> {
   logger.info('📎 roosync_list_attachments called', { messageId: args.message_id });
 
@@ -164,7 +171,21 @@ export async function roosyncListAttachments(
       };
     }
 
-    const rows = attachments.map(a =>
+    // #5342 — one page, the newest first: the two readers do not promise the same order.
+    const perPage = Math.max(1, Math.floor(args.per_page ?? DEFAULT_ATTACHMENTS_PER_PAGE));
+    const page = Math.max(1, Math.floor(args.page ?? 1));
+    const pages = Math.ceil(attachments.length / perPage);
+    const served = [...attachments]
+      .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt))
+      .slice((page - 1) * perPage, page * perPage);
+    const pageLine = pages > 1 || page > 1
+      ? `\n**Page :** ${page} sur ${pages}, ${served.length} servie(s), les plus récentes d'abord.`
+        + (page < pages
+          ? ` Suite : même appel avec \`page: ${page + 1}\`${args.per_page !== undefined ? ` et \`per_page: ${perPage}\`` : ''}.`
+          : page > pages ? ` Rien à cette page : la dernière est la ${pages}.` : '')
+      : '';
+
+    const rows = served.map(a =>
       `| \`${a.uuid}\` | ${a.originalName} | ${formatSize(a.sizeBytes)} | ${a.mimeType} | ${a.uploadedAt.slice(0, 10)} | ${a.uploaderMachineId} | ${a.messageId || '—'} |`
     ).join('\n');
 
@@ -183,7 +204,7 @@ export async function roosyncListAttachments(
 
     const text = `## 📎 Pièces Jointes — ${scopeLabel}
 
-**Total :** ${attachments.length}
+**Total :** ${attachments.length}${pageLine}
 ${skipLine}
 | UUID | Fichier | Taille | Type | Date | Machine | Message |
 |------|---------|--------|------|------|---------|---------|
@@ -192,8 +213,8 @@ ${rows}
 ---
 
 💡 **Actions :**
-- **Récupérer :** \`roosync_attachments\` avec \`action: "get"\`, \`uuid\` et \`targetPath\`
-- **Supprimer :** \`roosync_attachments\` avec \`action: "delete"\` et \`uuid\``;
+- **Récupérer :** \`roosync_messages\` avec \`action: "attachments_get"\`, \`uuid\` et \`targetPath\`
+- **Supprimer :** \`roosync_messages\` avec \`action: "attachments_delete"\` et \`uuid\``;
 
     return { content: [{ type: 'text', text }] };
   } catch (error) {
@@ -469,13 +490,16 @@ Utilisez \`roosync_list_attachments\` pour voir les UUIDs disponibles.`
 // ============================================================
 
 export async function roosyncAttachments(
-  args: { action: 'list' | 'get' | 'delete'; message_id?: string; uuid?: string; filename?: string; targetPath?: string }
+  args: {
+    action: 'list' | 'get' | 'delete'; message_id?: string; uuid?: string; filename?: string; targetPath?: string;
+    page?: number; per_page?: number;
+  }
 ): Promise<{ content: Array<{ type: string; text: string }> }> {
   logger.info('📎 roosync_attachments called', { action: args.action, uuid: args.uuid });
 
   switch (args.action) {
     case 'list':
-      return roosyncListAttachments({ message_id: args.message_id });
+      return roosyncListAttachments({ message_id: args.message_id, page: args.page, per_page: args.per_page });
 
     case 'get':
       // #3256 — uuid OU (message_id + filename) ; la résolution vit dans

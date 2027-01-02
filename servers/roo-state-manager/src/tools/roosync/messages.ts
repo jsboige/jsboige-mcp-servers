@@ -446,7 +446,9 @@ export async function roosyncMessages(args: MessagesArgs) {
     case 'attachments_list':
       return roosyncAttachments({
         action: 'list',
-        message_id: args.message_id
+        message_id: args.message_id,
+        page: args.page,
+        per_page: args.per_page
       });
 
     case 'attachments_get':

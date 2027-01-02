@@ -299,6 +299,14 @@ const CASES: ContractCase[] = [
   { name: 'read_archive.list', expect: 'ok',
     setup: async (c) => { await c.seed(); await c.seedArchive(); },
     args: { action: 'read_archive', ...WS } },
+  // #5342 — a cut list: `truncation` precedes the names.
+  { name: 'read_archive.list.cut', expect: 'ok',
+    setup: async (c) => {
+      await c.seed();
+      await c.seedArchive();
+      await writeFile(path.join(storePath, 'dashboards', 'archive', `${KEY}-2026-11-23T06-05-25.md`), '---\n', 'utf-8');
+    },
+    args: { action: 'read_archive', ...WS, maxChars: 1 } },
   { name: 'read_archive.file', expect: 'ok',
     setup: async (c) => { await c.seed(); await c.seedArchive(); },
     args: { action: 'read_archive', ...WS, archiveFile: ARCHIVE_FILE } },
@@ -311,6 +319,12 @@ const CASES: ContractCase[] = [
       mockFetchCensus.mockResolvedValue({ messages: CENSUS_ROWS, gap: null });
     },
     args: { action: 'census', tags: ['degraded'] } },
+  // #5342 — a cut census: `truncation` takes the place of `leadingTokens`.
+  { name: 'census.cut', expect: 'ok',
+    setup: () => {
+      mockFetchCensus.mockResolvedValue({ messages: CENSUS_ROWS, gap: null });
+    },
+    args: { action: 'census', tags: ['degraded'], maxChars: 1 } },
   { name: 'census.aggregate', expect: 'ok',
     setup: () => {
       mockFetchCounts.mockResolvedValue({

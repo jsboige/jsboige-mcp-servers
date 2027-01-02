@@ -852,8 +852,8 @@ Aucune pièce jointe pour ce message.
 
   result += `\n---\n\n`;
   result += `**💡 Actions disponibles :**\n`;
-  result += `- 📥 **Télécharger** : Utilisez \`roosync_attachments\` avec \`action: "get"\`, l'UUID et un \`targetPath\`\n`;
-  result += `- 🗑️ **Supprimer** : Utilisez \`roosync_attachments\` avec \`action: "delete"\` et l'UUID\n`;
+  result += `- 📥 **Télécharger** : Utilisez \`roosync_messages\` avec \`action: "attachments_get"\`, l'UUID et un \`targetPath\`\n`;
+  result += `- 🗑️ **Supprimer** : Utilisez \`roosync_messages\` avec \`action: "attachments_delete"\` et l'UUID\n`;
   result += `- 📋 **Voir détails message** : Utilisez \`roosync_messages\` avec \`action: "message"\` et l'ID du message`;
 
   return result;
