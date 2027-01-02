@@ -166,13 +166,30 @@ describe('roo-extensions#6107 — a segment never ends inside a pair of surrogat
 		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
 	});
 
-	it('the line measured on web2 (318 255 units, one pair astride 233 000) gives 319 well-formed segments', async () => {
-		const line = dataLine([233000], 318253);
+	it('the first line measured on web2 (318 255 units, one pair astride 234 000) gives 319 well-formed segments', async () => {
+		const line = dataLine([234000], 318253);
 		const segments = await segmentsOf(line);
 		expect(segments).toHaveLength(319);
 		expect(segments.map((b) => b.content).join('')).toBe(line);
 		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
-		expect(segments[232].content.length).toBe(999);
-		expect(segments[233].content.length).toBe(1001);
+		// Segment 233 used to end with the high half, segment 234 to begin with the low half.
+		expect(segments[233].content.length).toBe(999);
+		expect(segments[234].content.length).toBe(1001);
+	});
+
+	it('the second line measured on web2 (789 442 units, two pairs astride 207 000 and 393 000) gives 790 well-formed segments', async () => {
+		const line = dataLine([207000, 393000], 789438);
+		const segments = await segmentsOf(line);
+		expect(segments).toHaveLength(790);
+		expect(segments.map((b) => b.content).join('')).toBe(line);
+		expect(segments.every((b) => wellFormed(b.content))).toBe(true);
+		// Only the two blocks of each cut pair differ from the plain cut.
+		const lengths = segments.map((b) => b.content.length);
+		expect(lengths[206]).toBe(999);
+		expect(lengths[207]).toBe(1001);
+		expect(lengths[392]).toBe(999);
+		expect(lengths[393]).toBe(1001);
+		expect(lengths.filter((n) => n === 999)).toHaveLength(2);
+		expect(lengths.filter((n) => n === 1001)).toHaveLength(2);
 	});
 });
