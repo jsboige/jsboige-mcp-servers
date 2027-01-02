@@ -359,3 +359,41 @@ def test_minimal_diff_write_does_not_apply_to_whole_notebook_writes(tmp_path):
     notebook = FileUtils.add_cell(notebook, "code", "x = 1\n")
     FileUtils.write_notebook(notebook, path)
     assert FileUtils.read_notebook(path).cells[0].source == "x = 1\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fragments",
+    [
+        list("print(1)\nprint(2)\n"),
+        ["print(1)", "\n", "print(2)", "\n"],
+    ],
+    ids=["one character per fragment", "line break on its own"],
+)
+async def test_a_source_cut_elsewhere_than_at_line_breaks_is_left_alone(tmp_path, fragments):
+    """CoursIA notebooks hold such cells (Texte-21 and Texte-23, for two).
+
+    Both spellings are valid and read back as the same source, but the
+    alignment compared the file's list to the lines nbformat writes: the cell
+    never matched itself, and editing its neighbour rewrote it.
+    """
+    spelled = json.dumps(fragments, ensure_ascii=False)
+    path = tmp_path / "nb.ipynb"
+    path.write_text(
+        '{\n "cells": [\n'
+        '  {"cell_type": "code", "execution_count": 1, "id": "cell-plot", "metadata": {},'
+        f' "outputs": [{{"name": "stdout", "output_type": "stream", "text": {spelled}}}],'
+        f' "source": {spelled}}},\n'
+        '  {"cell_type": "markdown", "id": "cell-target", "metadata": {}, "source": ["a"]}\n'
+        ' ],\n "metadata": {},\n "nbformat": 4,\n "nbformat_minor": 5\n}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    before_text = path.read_text(encoding="utf-8")
+    service = NotebookCRUDService(workspace_dir=str(tmp_path))
+
+    await service.update_cell("nb.ipynb", cell_id="cell-target", source="b")
+
+    after_text = path.read_text(encoding="utf-8")
+    assert _source(json.loads(after_text)["cells"][1]) == "b"
+    assert _raw_cell(after_text, "cell-plot") == _raw_cell(before_text, "cell-plot")
