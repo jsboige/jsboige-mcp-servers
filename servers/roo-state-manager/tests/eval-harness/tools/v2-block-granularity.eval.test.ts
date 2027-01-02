@@ -55,9 +55,12 @@
  * blocks by construction) records INCONCLUSIVE, never FAIL. The workspace
  * resolves from the running checkout, not the 2026-06 baseline path.
  *
- * The JOIN home (`search-semantic.tool.ts`, source or compiled echo) is a
+ * The JOIN home (`PgUnifiedStoreReader.ts`, source or compiled echo) is a
  * known-answer gate on a healthy semantic run: an unrelated well-formed block
- * is not the answer to this query.
+ * is not the answer to this query. Until 2027-01-01 the answer was the call in
+ * `search-semantic.tool.ts`; ms#2584 removed that call, and the gate read FAIL
+ * on a run whose first result was the JOIN itself. The answer is looked for in
+ * the CURRENT file, so a target that left the code now fails by name.
  *
  * @issue Epic #2609 V2(a)
  */
@@ -170,8 +173,8 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 		const checks: CheckResult[] = [];
 
 		// ---- the known answer, located once: the executable `joinFromQdrant(` line of the CURRENT file ----
-		const KNOWN_ANSWER_REL = 'mcps/internal/servers/roo-state-manager/src/tools/search/search-semantic.tool.ts';
-		const KNOWN_ANSWER_FILE_RE = /search-semantic\.tool\.(ts|js)$/;
+		const KNOWN_ANSWER_REL = 'mcps/internal/servers/roo-state-manager/src/services/unified-store/PgUnifiedStoreReader.ts';
+		const KNOWN_ANSWER_FILE_RE = /(^|[\\/])PgUnifiedStoreReader\.(ts|js)$/;
 		let neededStart = 0;
 		try {
 			const answerLines = readFileSync(join(SCENARIO_3_WORKSPACE!, KNOWN_ANSWER_REL), 'utf8').split(/\r?\n/);
@@ -180,6 +183,11 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 		} catch {
 			neededStart = 0;
 		}
+		checks.push({
+			name: 'the known answer is still in the code (scenario target)',
+			ok: neededStart > 0,
+			observed: neededStart > 0 ? `${KNOWN_ANSWER_REL}:${neededStart}` : `no executable joinFromQdrant( line in ${KNOWN_ANSWER_REL}`,
+		});
 
 		// ---- recorded measure, NO GATE (roo-extensions#5818, decision of ai-01 2026-12-25) ----
 		// The 16/06 keyword bag gates nothing (header). It is recorded on every pass
@@ -419,8 +427,8 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 			&& typeof joinHit.end_line === 'number'
 			&& joinHit.end_line > joinHit.start_line
 			&& !!joinHit.match_lines;
-		checks.push({ name: 'search-semantic JOIN block + navigable line handle', ok: joinBlockOk, observed: joinHit ? `${joinHit.file_path} ${joinHit.start_line}-${joinHit.end_line}` : 'ABSENT' });
-		console.log(`[golden] search-semantic JOIN block: ${joinHit ? `${joinHit.file_path} lines ${joinHit.start_line}-${joinHit.end_line} (matched ${joinHit.match_lines})` : 'ABSENT'}`);
+		checks.push({ name: 'Postgres JOIN block + navigable line handle', ok: joinBlockOk, observed: joinHit ? `${joinHit.file_path} ${joinHit.start_line}-${joinHit.end_line}` : 'ABSENT' });
+		console.log(`[golden] Postgres JOIN block: ${joinHit ? `${joinHit.file_path} lines ${joinHit.start_line}-${joinHit.end_line} (matched ${joinHit.match_lines})` : 'ABSENT'}`);
 
 		// ---- index coverage of the known answer (Epic #2609 q3, 2026-10-31) ----
 		// The known answer is a region of the CURRENT file. When the index never
@@ -486,6 +494,7 @@ describe('codebase_search — Epic #2609 scenario 3 (block granularity)', () => 
 		expect(hasSourceClassHit).toBe(true);
 		expect(assessment.report.verdict).toBe('pass');
 		expect(expansionObserved).toBe(true);
+		expect(neededStart, `the known answer left ${KNOWN_ANSWER_REL}: point the scenario at its new place, the search is not at fault`).toBeGreaterThan(0);
 		expect(joinBlockOk).toBe(true);
 	});
 });
