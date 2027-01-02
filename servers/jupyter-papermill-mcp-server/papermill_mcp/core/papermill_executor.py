@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -18,7 +19,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 
 import papermill as pm
+from jupyter_client import AsyncKernelManager
 from papermill.exceptions import PapermillExecutionError
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover - psutil is a declared dependency
+    psutil = None
 
 from ..config import get_config, MCPConfig
 from ..utils.dotnet_environment import inject_dotnet_environment
@@ -82,6 +89,65 @@ class ExecutionResult:
             "warnings": self.warnings,
             "timestamp": self.metrics.start_time.isoformat(),
         }
+
+
+class _RunStop:
+    """Stops one synchronous run from outside the thread it blocks (#6113).
+
+    papermill waits on the kernel inside its thread, where neither the caller's
+    ``timeout`` nor a cancelled call can reach it. Ending the kernel process
+    frees it at once: nbclient raises DeadKernelError and papermill saves the
+    cells already run.
+    """
+
+    def __init__(self) -> None:
+        self.reason: Optional[str] = None
+        self._manager: Optional[AsyncKernelManager] = None
+        run = self
+
+        class RecordingKernelManager(AsyncKernelManager):
+            """The manager nbclient would create, known to this run."""
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                run._manager = self
+
+        self.manager_class = RecordingKernelManager
+
+    def before_cell(self, _cell: Any) -> None:
+        """nbclient's ``timeout_func``: no limit per cell, no cell after a stop.
+
+        A stop that comes while the kernel is still starting finds no process
+        to end; the run then ends here, and nbclient shuts the kernel down.
+        """
+        if self.reason is not None:
+            raise RuntimeError(self.reason)
+
+    def stop(self, reason: str) -> None:
+        """Record why the run ends, then end the kernel and its descendants."""
+        if self.reason is None:
+            self.reason = reason
+        provisioner = getattr(self._manager, "provisioner", None)
+        process = getattr(provisioner, "process", None)
+        if process is None:
+            return
+        # Listed before the parent ends: afterwards nothing links them to it.
+        # A venv's python.exe on Windows is a launcher, the kernel is its child.
+        descendants = []
+        if psutil is not None:
+            try:
+                descendants = psutil.Process(process.pid).children(recursive=True)
+            except psutil.Error:
+                pass
+        try:
+            process.kill()
+        except OSError:
+            pass  # already ended
+        for child in descendants:
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
 
 
 class PapermillExecutor:
@@ -266,7 +332,7 @@ class PapermillExecutor:
         log_output: bool = True,
     ) -> ExecutionResult:
         """
-        Execute notebook with robust error handling and extended timeout support.
+        Execute notebook with robust error handling.
 
         Args:
             input_path: Path to input notebook
@@ -274,7 +340,9 @@ class PapermillExecutor:
                 ``output_path == input_path`` executes in place (#5337).
             parameters: Parameters to inject into notebook
             kernel: Specific kernel to use (auto-detected if None)
-            timeout: Execution timeout in seconds (uses config default if None, auto-extends for SemanticKernel notebooks)
+            timeout: Limit in seconds for the whole run, counted from its start
+                (None = no limit). At the limit the kernel is stopped and the
+                cells already run stay in the output notebook (#6113).
             relative_paths: When True (default), rewrite Papermill's absolute
                 ``metadata.papermill.input_path`` / ``output_path`` to file
                 names so an in-place run does not stamp the workstation path
@@ -326,43 +394,14 @@ class PapermillExecutor:
 
         metrics.kernel_used = kernel
 
-        # Configure timeout avec extension automatique pour notebooks complexes
-        if timeout is None:
-            timeout = self.config.papermill.timeout
-
-            # Extension automatique pour notebooks SemanticKernel
-            notebook_name = Path(input_path).name.lower()
-            if "semantickernel" in notebook_name:
-                # Extend timeout pour notebooks SemanticKernel (installation packages, API calls)
-                if "04" in notebook_name or "clr" in notebook_name:
-                    timeout = max(
-                        timeout, 1200
-                    )  # 20 minutes pour notebook 04 (pythonnet installation)
-                    self.logger.info(
-                        f"🔧 Extended timeout for .NET CLR notebook: {timeout}s"
-                    )
-                elif "05" in notebook_name or "notebookmaker" in notebook_name:
-                    timeout = max(
-                        timeout, 900
-                    )  # 15 minutes pour notebook 05 (widgets + API)
-                    self.logger.info(
-                        f"🎛️ Extended timeout for widgets notebook: {timeout}s"
-                    )
-                else:
-                    timeout = max(
-                        timeout, 720
-                    )  # 12 minutes pour autres notebooks SemanticKernel
-                    self.logger.info(
-                        f"🧠 Extended timeout for SemanticKernel notebook: {timeout}s"
-                    )
-
         self.logger.info(f"Starting notebook execution: {Path(input_path).name}")
         self.logger.info(f"  Kernel: {kernel}")
-        self.logger.info(f"  Timeout: {timeout}s")
+        self.logger.info(f"  Timeout: {timeout}s" if timeout else "  Timeout: none")
         self.logger.info(f"  Output: {output_path}")
         if parameters:
             self.logger.info(f"  Parameters: {list(parameters.keys())}")
 
+        run_stop = _RunStop()
         try:
             # Execute Papermill in thread pool
             loop = asyncio.get_event_loop()
@@ -377,9 +416,17 @@ class PapermillExecutor:
                 metrics,
                 relative_paths,
                 log_output,
+                run_stop,
             )
 
             return result
+
+        except asyncio.CancelledError:
+            # The thread does not see the cancellation: without this the kernel
+            # runs on, and holds one of the two threads of the pool (#6113).
+            run_stop.stop("Execution cancelled by the caller")
+            self.logger.warning(f"Run cancelled, kernel stopped: {input_path}")
+            raise
 
         except Exception as e:
             metrics.end_time = datetime.now()
@@ -387,7 +434,7 @@ class PapermillExecutor:
                 metrics.end_time - metrics.start_time
             ).total_seconds()
 
-            error_msg = f"Execution failed: {str(e)}"
+            error_msg = run_stop.reason or f"Execution failed: {str(e)}"
             self.logger.error(error_msg)
 
             return ExecutionResult(
@@ -404,10 +451,11 @@ class PapermillExecutor:
         output_path: str,
         parameters: Optional[Dict[str, Any]],
         kernel: str,
-        timeout: int,
+        timeout: Optional[int],
         metrics: ExecutionMetrics,
         relative_paths: bool = True,
         log_output: bool = True,
+        run_stop: Optional[_RunStop] = None,
     ) -> ExecutionResult:
         """
         Synchronous Papermill execution avec injection d'environnement .NET.
@@ -423,6 +471,20 @@ class PapermillExecutor:
         # once, against the cwd it was given in, before any chdir.
         output_path = os.path.abspath(output_path)
 
+        run_stop = run_stop or _RunStop()
+        limit = None
+        if timeout:
+            limit = threading.Timer(
+                timeout,
+                run_stop.stop,
+                [
+                    f"Execution stopped: the run passed its timeout of {timeout} s. "
+                    f"The cells already run are in {output_path}"
+                ],
+            )
+            limit.daemon = True
+            limit.start()
+
         try:
             # CORRECTION BUG CRITIQUE : Context manager robuste pour working directory
             notebook_dir = os.path.dirname(os.path.abspath(input_path))
@@ -437,7 +499,10 @@ class PapermillExecutor:
                 "kernel_name": kernel,
                 "progress_bar": False,  # Disable for MCP server
                 "log_output": log_output,
-                "request_timeout": timeout,
+                # Not "request_timeout": the engine accepts any keyword and drops
+                # the ones it does not know, so that limit never existed (#6113).
+                "timeout_func": run_stop.before_cell,
+                "kernel_manager_class": run_stop.manager_class,
                 "store_widget_state": True,  # Support ipywidgets for notebook 05
             }
 
@@ -595,8 +660,10 @@ class PapermillExecutor:
             )
 
         finally:
-            # Every exit path, not the two we happened to think of: a timeout
-            # raises CellTimeoutError, which papermill does NOT wrap in
+            if limit is not None:
+                limit.cancel()
+            # Every exit path, not the two we happened to think of: a stopped
+            # run raises DeadKernelError, which papermill does NOT wrap in
             # PapermillExecutionError, after its engine saved the partial
             # notebook -- that one reached the outer except Exception of
             # execute_notebook with no normalization at all. The helper is
@@ -622,7 +689,6 @@ class PapermillExecutor:
         elif "timeout" in error_str:
             context.append("Suggestion: Notebook execution exceeded timeout. Consider:")
             context.append("  - Increasing timeout with timeout parameter")
-            context.append("  - For SemanticKernel notebooks, timeout is auto-extended")
             context.append("  - Optimizing slow operations in notebook cells")
         elif "kernel" in error_str:
             context.append("Suggestion: Check kernel configuration and availability")

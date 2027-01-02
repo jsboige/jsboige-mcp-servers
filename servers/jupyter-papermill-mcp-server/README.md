@@ -526,6 +526,11 @@ result = await client.call_tool(
 }
 ```
 
+`timeout` borne tout le run, en secondes, depuis son départ. À l'échéance, le noyau et les
+processus qu'il a lancés sont arrêtés, `status` vaut `"error"`, et les cellules déjà exécutées
+restent dans le notebook de sortie. Sans `timeout`, aucun délai. Annuler l'appel arrête aussi le
+noyau (roo-extensions#6113).
+
 #### Mode "sync" avec Paramètres - Injection de Paramètres
 ```python
 # Exécution avec injection de paramètres
