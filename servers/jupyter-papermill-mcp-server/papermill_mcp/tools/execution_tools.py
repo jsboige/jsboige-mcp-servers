@@ -119,7 +119,9 @@ def register_execution_tools(app: FastMCP) -> None:
                 - "sync": Exécution synchrone (bloquant, pour notebooks courts)
                 - "async": Exécution asynchrone (non-bloquant, retourne job_id)
             kernel_name: Nom du kernel à utiliser (auto-détecté si None)
-            timeout: Timeout global en secondes (None = illimité)
+            timeout: Limite en secondes pour tout le run (None = illimité). À
+                l'échéance le noyau est arrêté ; les cellules déjà exécutées
+                restent dans le notebook de sortie
             log_output: Activer logging des outputs pendant exécution
             progress_bar: Afficher barre de progression (mode sync uniquement)
             report_mode: Niveau de détail du rapport
