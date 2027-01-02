@@ -244,7 +244,8 @@ Le même symptôme apparaît quand la redirection est coupée (`localhostForward
 
 Un serveur lancé sous Windows ne joint pas ces noyaux sans redirection de ports. La voie est de lancer **le
 serveur lui-même** dans la distribution ; Windows lui parle par l'entrée et la sortie standard, sans port ni
-changement de `.wslconfig`. C'est une seconde entrée MCP, à côté de celle de Windows :
+changement de `.wslconfig`. C'est une seconde entrée MCP, à côté de celle de Windows, qui garde les noyaux
+Windows :
 
 ```jsonc
 "jupyter-papermill-wsl": {
@@ -254,9 +255,19 @@ changement de `.wslconfig`. C'est une seconde entrée MCP, à côté de celle de
 ```
 
 - **Installation**, dans un venv de la distribution : `pip install /mnt/<lecteur>/<dépôt>/servers/jupyter-papermill-mcp-server`.
-- **Chemins** : ce serveur ne lit que des chemins Linux. `D:\x\y.ipynb` se passe `/mnt/d/x/y.ipynb`.
+- **Chemins** : ce serveur ne lit que des chemins Linux. `D:\x\y.ipynb` se passe `/mnt/d/x/y.ipynb`, en sortie
+  aussi, et le dossier de sortie doit déjà exister (« output folder … doesn't exist »).
+- **Git Bash** réécrit un argument `/mnt/d/x` en `C:/Program Files/Git/mnt/d/x` (« Input notebook not
+  found ») : passer par PowerShell, ou poser `MSYS_NO_PATHCONV=1`.
+- **Noyaux visibles** : ceux de la distribution seulement. Un notebook qui déclare `lean4-wsl` demande
+  `kernel_name="lean4"` si la distribution ne connaît que ce nom.
+- **Toujours passer `kernel_name`** : sans lui, un noyau absent n'est pas signalé, et le source Lean part sur le
+  noyau Python. Un `SyntaxError` à la première cellule se lit d'abord ainsi.
 - **Mémoire** : tous les noyaux lancés ainsi se partagent la limite de la distribution.
 - Une session déjà ouverte ne voit pas une entrée MCP ajoutée après son démarrage.
+
+Mesuré le 01/01/2027 (Ubuntu, WSL2) : 30 outils listés en 1,75 s ; un notebook Lean de 23 cellules, dont 7 de
+code, exécuté en 5,93 s sans erreur.
 
 Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
 `PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
