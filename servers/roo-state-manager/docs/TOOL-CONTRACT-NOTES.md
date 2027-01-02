@@ -78,6 +78,29 @@ Paths are relative to `servers/roo-state-manager/`.
   Two messages at the same distance are refused as ambiguous, with one exception:
   at the same millisecond an empty message gives way to the one that carries text
   (the search never indexes an empty message).
+- `max_output_length` (#5342) bounds `view`, `summarize` and `tree` alike: 300,000
+  characters when absent, never under 2,000. What is over it is cut between two units,
+  and the answer says at its top what it holds and how to get the rest:
+  - `summarize` `trace` (markdown, html): the longest run of WHOLE messages, and the
+    `startIndex` of the next call (the `endIndex` of the call is repeated). A single message
+    over the limit is cut in its middle, and the notice says so. On a session still being
+    written, the numbers can shift between two calls. `filePath` writes the whole trace;
+    the `json` form carries counters only and is never cut;
+  - `summarize` `cluster`: `content` is cut in its middle; the `json` form stays parseable,
+    carries `truncation: {max_output_length, content_shown, content_total, tasks_shown,
+    tasks_total, next}`, and cuts the end of `taskIndex` only when the task list is over the
+    limit by itself (its other fields, about 3,000 characters, are always served);
+  - `tree`: whole tasks — the way from the root to the requested task, then its descendants,
+    then the rest of the family, level by level. `childrenOmitted` says where tasks are
+    missing and how many; totals and depth are those of the WHOLE tree. The `json` form
+    carries `truncation: {max_output_length, shown_nodes, total_nodes, next}`; the three
+    text forms open with the same facts.
+  `truncation` is absent from an answer that was not cut. `list` is bounded by its page
+  (`per_page` ≤ 100, every text field of a row cut at the source).
+- `summarize` `cluster` does not read `startIndex`, `endIndex` nor `filePath`: these belong
+  to `trace`.
+- A session file over the read bound is read from both ends (#6061): `trace` says so —
+  « Lecture partielle » with the store's message count, `partialRead: true` in `json`.
 - The view header counts messages and actions on the **served sequence** (#5998):
   their sum is `messageRange.total`, the only bound of `messageStart`/`messageEnd`.
   `list` still shows the write-time `messageCount`, which can differ.

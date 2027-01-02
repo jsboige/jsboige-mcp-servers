@@ -9,6 +9,8 @@ export interface FormatHierarchicalTreeOptions {
     includeToC?: boolean;
     includeLegend?: boolean;
     includeStats?: boolean;
+    /** The whole tree, when the one to draw was cut (#5342): the statistics describe it. */
+    statsTree?: TaskTreeNode;
 }
 
 /**
@@ -99,9 +101,10 @@ function getMaxDepth(node: TaskTreeNode): number {
  * Génère l'en-tête avec table des matières et statistiques
  */
 function generateHeader(rootNode: TaskTreeNode, options: FormatHierarchicalTreeOptions): string {
-    const totalTasks = countTotalTasks(rootNode);
-    const totalRelations = countRelations(rootNode);
-    const maxDepth = getMaxDepth(rootNode) + 1; // +1 car depth commence à 0
+    const statsNode = options.statsTree ?? rootNode;
+    const totalTasks = countTotalTasks(statsNode);
+    const totalRelations = countRelations(statsNode);
+    const maxDepth = getMaxDepth(statsNode) + 1; // +1 car depth commence à 0
     
     let header = `# Arbre Hiérarchique Complet - Cluster ${rootNode.taskIdShort}\n\n`;
     
@@ -180,6 +183,9 @@ function formatTaskNode(node: TaskTreeNode, indentLevel: number = 0): string {
         node.children.forEach(child => {
             output += formatTaskNode(child, indentLevel + 1);
         });
+    }
+    if (node.childrenOmitted) {
+        output += `${indent}… ${node.childrenOmitted} sous-tâche(s) non affichée(s)\n`;
     }
     
     output += `${indent}\n`;

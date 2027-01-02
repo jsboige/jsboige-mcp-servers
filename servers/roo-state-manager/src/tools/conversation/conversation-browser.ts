@@ -636,7 +636,8 @@ async function handleConversationBrowserCore(
                     output_format: args.output_format,
                     current_task_id: args.current_task_id,
                     truncate_instruction: args.truncate_instruction,
-                    show_metadata: args.show_metadata
+                    show_metadata: args.show_metadata,
+                    max_output_length: args.max_output_length
                 };
                 return await handleTaskBrowse(
                     treeArgs,
@@ -738,7 +739,8 @@ async function handleConversationBrowserCore(
                     clusterSortBy: args.clusterSortBy,
                     includeClusterTimeline: args.includeClusterTimeline,
                     clusterTruncationChars: args.clusterTruncationChars,
-                    showTaskRelationships: args.showTaskRelationships
+                    showTaskRelationships: args.showTaskRelationships,
+                    maxOutputLength: args.max_output_length
                 };
 
                 const summaryResult = await handleRooSyncSummarize(

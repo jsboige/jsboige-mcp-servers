@@ -209,6 +209,7 @@ export class JsonCsvExporter {
             createdAt: conversation.metadata.createdAt,
             lastActivity: conversation.metadata.lastActivity,
             messageCount: conversation.metadata.messageCount,
+            ...(conversation.metadata.partialRead === true ? { partialRead: true } : {}),
             actionCount: conversation.metadata.actionCount,
             totalSize: conversation.metadata.totalSize,
             children: []

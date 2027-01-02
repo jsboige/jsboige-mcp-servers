@@ -831,7 +831,7 @@ describe('ContentClassifier', () => {
             })).toThrow(/endIndex.*must be >= 0/);
         });
 
-        it('should throw on startIndex >= endIndex', () => {
+        it('should throw on startIndex > endIndex (one message is a range)', () => {
             const conv = makeSkeleton([makeMessage('user', 'msg1')]);
             expect(() => classifier.classifyConversationContent(conv, {
                 startIndex: 5,
@@ -842,7 +842,7 @@ describe('ContentClassifier', () => {
                 includeCss: false,
                 generateToc: false,
                 outputFormat: 'markdown',
-            })).toThrow(/startIndex.*>=.*endIndex/);
+            })).toThrow(/startIndex \(5\) > endIndex \(3\)/);
         });
 
         it('should set toolType and resultType for ToolResult user messages', () => {

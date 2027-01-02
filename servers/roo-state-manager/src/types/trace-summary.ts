@@ -124,6 +124,8 @@ export interface JsonConversationSkeleton {
     createdAt: string;
     lastActivity: string;
     messageCount: number;
+    /** Present (true) when a file over the read bound was read from both ends only. */
+    partialRead?: true;
     actionCount: number;
     totalSize: number;
     children: string[];

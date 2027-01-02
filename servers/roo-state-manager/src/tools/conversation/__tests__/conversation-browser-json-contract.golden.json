@@ -1,0 +1,526 @@
+{
+ "list": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "conversations": [
+      {
+       "taskId": "string",
+       "source": "string",
+       "firstUserMessage": "string",
+       "lastMessage": "string",
+       "lastMessageRole": "string",
+       "metadata": {
+        "createdAt": "string",
+        "lastActivity": "string",
+        "ago": "string",
+        "messageCount": "number",
+        "userMessageCount": "number",
+        "assistantMessageCount": "number",
+        "actionCount": "number",
+        "totalSize": "number",
+        "sizeHuman": "string",
+        "mode": "string",
+        "workspace": "string",
+        "workspaceShort": "string",
+        "title": "string"
+       },
+       "children": [
+        {
+         "taskId": "string",
+         "messageCount": "number",
+         "firstUserMessage": "string",
+         "mode": "string",
+         "ago": "string"
+        }
+       ],
+       "childrenCount": "number"
+      }
+     ],
+     "pagination": {
+      "page": "number",
+      "per_page": "number",
+      "total_count": "number",
+      "total_pages": "number",
+      "has_next": "boolean"
+     }
+    }
+   }
+  ]
+ },
+ "list / empty": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "conversations": [],
+     "pagination": {
+      "page": "number",
+      "per_page": "number",
+      "total_count": "number",
+      "total_pages": "number",
+      "has_next": "boolean"
+     }
+    }
+   }
+  ]
+ },
+ "list / refused argument": {"isError":true,"content":[{"type":"text","text":"text"}]},
+ "current": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "task_id": "string",
+     "title": "string",
+     "workspace_path": "string",
+     "created_at": "string",
+     "updated_at": "string",
+     "message_count": "number",
+     "action_count": "number",
+     "total_size": "number",
+     "mode": "string"
+    }
+   }
+  ]
+ },
+ "current / none": {"isError":true,"content":[{"type":"text","text":"text"}]},
+ "tree json": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "conversation_id": "string",
+     "root_task": {
+      "taskId": "string",
+      "title": "string",
+      "metadata": {
+       "messageCount": "number",
+       "actionCount": "number",
+       "totalSizeKB": "number",
+       "totalSizeBytes": "number",
+       "lastActivity": "string",
+       "createdAt": "string",
+       "mode": "string",
+       "workspace": "string",
+       "hasParent": "boolean",
+       "childrenCount": "number",
+       "depth": "number",
+       "isCompleted": "boolean",
+       "truncatedInstruction": "string",
+       "isCurrentTask": "boolean"
+      }
+     },
+     "tree": [
+      {
+       "taskId": "string",
+       "taskIdShort": "string",
+       "title": "string",
+       "metadata": {
+        "messageCount": "number",
+        "actionCount": "number",
+        "totalSizeKB": "number",
+        "totalSizeBytes": "number",
+        "lastActivity": "string",
+        "createdAt": "string",
+        "mode": "string",
+        "workspace": "string",
+        "hasParent": "boolean",
+        "childrenCount": "number",
+        "depth": "number",
+        "isCompleted": "boolean",
+        "truncatedInstruction": "string",
+        "isCurrentTask": "boolean"
+       },
+       "children": [
+        {
+         "taskId": "string",
+         "taskIdShort": "string",
+         "title": "string",
+         "metadata": {
+          "messageCount": "number",
+          "actionCount": "number",
+          "totalSizeKB": "number",
+          "totalSizeBytes": "number",
+          "lastActivity": "string",
+          "createdAt": "string",
+          "mode": "string",
+          "workspace": "string",
+          "hasParent": "boolean",
+          "childrenCount": "number",
+          "depth": "number",
+          "isCompleted": "boolean",
+          "truncatedInstruction": "string",
+          "isCurrentTask": "boolean"
+         },
+         "parentId": "string",
+         "parentTaskId": "string",
+         "children": [
+          {
+           "taskId": "string",
+           "taskIdShort": "string",
+           "title": "string",
+           "metadata": {
+            "messageCount": "number",
+            "actionCount": "number",
+            "totalSizeKB": "number",
+            "totalSizeBytes": "number",
+            "lastActivity": "string",
+            "createdAt": "string",
+            "mode": "string",
+            "workspace": "string",
+            "hasParent": "boolean",
+            "childrenCount": "number",
+            "depth": "number",
+            "isCompleted": "boolean",
+            "truncatedInstruction": "string",
+            "isCurrentTask": "boolean"
+           },
+           "parentId": "string",
+           "parentTaskId": "string"
+          }
+         ]
+        }
+       ]
+      }
+     ],
+     "metadata": {
+      "total_nodes": "number",
+      "max_depth": "number",
+      "generated_at": "string",
+      "include_siblings": "boolean",
+      "output_format": "string"
+     }
+    }
+   }
+  ]
+ },
+ "tree json / over the limit": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "conversation_id": "string",
+     "truncation": {"max_output_length":"number","shown_nodes":"number","total_nodes":"number","next":"string"},
+     "root_task": {
+      "taskId": "string",
+      "title": "string",
+      "metadata": {
+       "messageCount": "number",
+       "actionCount": "number",
+       "totalSizeKB": "number",
+       "totalSizeBytes": "number",
+       "lastActivity": "string",
+       "createdAt": "string",
+       "mode": "string",
+       "workspace": "string",
+       "hasParent": "boolean",
+       "childrenCount": "number",
+       "depth": "number",
+       "isCompleted": "boolean",
+       "truncatedInstruction": "string",
+       "isCurrentTask": "boolean"
+      }
+     },
+     "tree": [
+      {
+       "taskId": "string",
+       "taskIdShort": "string",
+       "title": "string",
+       "metadata": {
+        "messageCount": "number",
+        "actionCount": "number",
+        "totalSizeKB": "number",
+        "totalSizeBytes": "number",
+        "lastActivity": "string",
+        "createdAt": "string",
+        "mode": "string",
+        "workspace": "string",
+        "hasParent": "boolean",
+        "childrenCount": "number",
+        "depth": "number",
+        "isCompleted": "boolean",
+        "truncatedInstruction": "string",
+        "isCurrentTask": "boolean"
+       },
+       "childrenOmitted": "number",
+       "children": [
+        {
+         "taskId": "string",
+         "taskIdShort": "string",
+         "title": "string",
+         "metadata": {
+          "messageCount": "number",
+          "actionCount": "number",
+          "totalSizeKB": "number",
+          "totalSizeBytes": "number",
+          "lastActivity": "string",
+          "createdAt": "string",
+          "mode": "string",
+          "workspace": "string",
+          "hasParent": "boolean",
+          "childrenCount": "number",
+          "depth": "number",
+          "isCompleted": "boolean",
+          "truncatedInstruction": "string",
+          "isCurrentTask": "boolean"
+         },
+         "parentId": "string",
+         "parentTaskId": "string",
+         "children": [
+          {
+           "taskId": "string",
+           "taskIdShort": "string",
+           "title": "string",
+           "metadata": {
+            "messageCount": "number",
+            "actionCount": "number",
+            "totalSizeKB": "number",
+            "totalSizeBytes": "number",
+            "lastActivity": "string",
+            "createdAt": "string",
+            "mode": "string",
+            "workspace": "string",
+            "hasParent": "boolean",
+            "childrenCount": "number",
+            "depth": "number",
+            "isCompleted": "boolean",
+            "truncatedInstruction": "string",
+            "isCurrentTask": "boolean"
+           },
+           "parentId": "string",
+           "parentTaskId": "string"
+          }
+         ]
+        },
+        {
+         "taskId": "string",
+         "taskIdShort": "string",
+         "title": "string",
+         "metadata": {
+          "messageCount": "number",
+          "actionCount": "number",
+          "totalSizeKB": "number",
+          "totalSizeBytes": "number",
+          "lastActivity": "string",
+          "createdAt": "string",
+          "mode": "string",
+          "workspace": "string",
+          "hasParent": "boolean",
+          "childrenCount": "number",
+          "depth": "number",
+          "isCompleted": "boolean",
+          "truncatedInstruction": "string",
+          "isCurrentTask": "boolean"
+         },
+         "parentId": "string",
+         "parentTaskId": "string"
+        }
+       ]
+      }
+     ],
+     "metadata": {
+      "total_nodes": "number",
+      "max_depth": "number",
+      "generated_at": "string",
+      "include_siblings": "boolean",
+      "output_format": "string"
+     }
+    }
+   }
+  ]
+ },
+ "tree ascii-tree": {"isError":false,"content":[{"type":"text","text":"text"}]},
+ "tree / unknown task": {"isError":true,"content":[{"type":"text","text":"text"}]},
+ "view": {"isError":false,"content":[{"type":"text","text":"text"}]},
+ "summarize trace markdown": {"isError":false,"content":[{"type":"text","text":"text"}]},
+ "summarize trace json": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "format": "string",
+     "version": "string",
+     "exportTime": "string",
+     "summary": {
+      "totalConversations": "number",
+      "totalMessages": "number",
+      "totalSize": "number",
+      "dateRange": {"earliest":"string","latest":"string"}
+     },
+     "conversations": [
+      {
+       "taskId": "string",
+       "firstUserMessage": "string",
+       "isCompleted": "boolean",
+       "workspace": "string",
+       "createdAt": "string",
+       "lastActivity": "string",
+       "messageCount": "number",
+       "actionCount": "number",
+       "totalSize": "number",
+       "children": []
+      }
+     ],
+     "drillDown": {"available":"boolean","endpoint":"string","fullDataEndpoint":"string"},
+     "type": "string"
+    }
+   }
+  ]
+ },
+ "summarize trace json / read from both ends": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "format": "string",
+     "version": "string",
+     "exportTime": "string",
+     "summary": {
+      "totalConversations": "number",
+      "totalMessages": "number",
+      "totalSize": "number",
+      "dateRange": {"earliest":"string","latest":"string"}
+     },
+     "conversations": [
+      {
+       "taskId": "string",
+       "firstUserMessage": "string",
+       "isCompleted": "boolean",
+       "workspace": "string",
+       "createdAt": "string",
+       "lastActivity": "string",
+       "messageCount": "number",
+       "partialRead": "boolean",
+       "actionCount": "number",
+       "totalSize": "number",
+       "children": []
+      }
+     ],
+     "drillDown": {"available":"boolean","endpoint":"string","fullDataEndpoint":"string"},
+     "type": "string"
+    }
+   }
+  ]
+ },
+ "summarize trace / unknown task": {"isError":true,"content":[{"type":"text","text":"text"}]},
+ "summarize cluster markdown": {"isError":false,"content":[{"type":"text","text":"text"}]},
+ "summarize cluster json": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "rootTaskId": "string",
+     "clusterMetadata": {"rootTaskId":"string","totalTasks":"number","clusterMode":"string","generationTimestamp":"string"},
+     "taskIndex": [{"taskId":"string","title":"string","order":"number","size":"number"}],
+     "statistics": {
+      "totalSections": "number",
+      "userMessages": "number",
+      "assistantMessages": "number",
+      "toolResults": "number",
+      "userContentSize": "number",
+      "assistantContentSize": "number",
+      "toolResultsSize": "number",
+      "totalContentSize": "number",
+      "userSizePercentage": "number",
+      "assistantSizePercentage": "number",
+      "toolResultsSizePercentage": "number",
+      "userMessagePercentage": "number",
+      "assistantMessagePercentage": "number",
+      "toolResultsMessagePercentage": "number",
+      "totalTasks": "number",
+      "clusterDepth": "number",
+      "averageTaskSize": "number",
+      "taskDistribution": {
+       "byMode": {"code":"number"},
+       "bySize": {"small":"number","medium":"number","large":"number"},
+       "byActivity": {"Tue Nov 03 2026":"number","Mon Nov 02 2026":"number"}
+      },
+      "clusterTimeSpan": {"startTime":"string","endTime":"string","totalDurationHours":"number"},
+      "clusterContentStats": {
+       "totalUserMessages": "number",
+       "totalAssistantMessages": "number",
+       "totalToolResults": "number",
+       "totalContentSize": "number",
+       "averageMessagesPerTask": "number"
+      },
+      "commonPatterns": {"frequentTools":{},"commonModes":{},"crossTaskTopics":[]}
+     },
+     "format": "string",
+     "size": "number",
+     "content": "string",
+     "type": "string"
+    }
+   }
+  ]
+ },
+ "summarize cluster json / over the limit": {
+  "isError": false,
+  "content": [
+   {
+    "type": "text",
+    "text": {
+     "rootTaskId": "string",
+     "truncation": {
+      "max_output_length": "number",
+      "content_shown": "number",
+      "content_total": "number",
+      "tasks_shown": "number",
+      "tasks_total": "number",
+      "next": "string"
+     },
+     "clusterMetadata": {"rootTaskId":"string","totalTasks":"number","clusterMode":"string","generationTimestamp":"string"},
+     "taskIndex": [{"taskId":"string","title":"string","order":"number","size":"number"}],
+     "statistics": {
+      "totalSections": "number",
+      "userMessages": "number",
+      "assistantMessages": "number",
+      "toolResults": "number",
+      "userContentSize": "number",
+      "assistantContentSize": "number",
+      "toolResultsSize": "number",
+      "totalContentSize": "number",
+      "userSizePercentage": "number",
+      "assistantSizePercentage": "number",
+      "toolResultsSizePercentage": "number",
+      "userMessagePercentage": "number",
+      "assistantMessagePercentage": "number",
+      "toolResultsMessagePercentage": "number",
+      "totalTasks": "number",
+      "clusterDepth": "number",
+      "averageTaskSize": "number",
+      "taskDistribution": {
+       "byMode": {"code":"number"},
+       "bySize": {"small":"number","medium":"number","large":"number"},
+       "byActivity": {"Tue Nov 03 2026":"number","Mon Nov 02 2026":"number"}
+      },
+      "clusterTimeSpan": {"startTime":"string","endTime":"string","totalDurationHours":"number"},
+      "clusterContentStats": {
+       "totalUserMessages": "number",
+       "totalAssistantMessages": "number",
+       "totalToolResults": "number",
+       "totalContentSize": "number",
+       "averageMessagesPerTask": "number"
+      },
+      "commonPatterns": {"frequentTools":{},"commonModes":{},"crossTaskTopics":[]}
+     },
+     "format": "string",
+     "size": "number",
+     "content": "string",
+     "type": "string"
+    }
+   }
+  ]
+ },
+ "summarize synthesis": {"isError":true,"content":[{"type":"text","text":"text"}]},
+ "unknown action": {"isError":true,"content":[{"type":"text","text":"text"}]}
+}
