@@ -171,6 +171,30 @@ const MIN_FILE_CHARS = 50;
 const SEGMENT_CHARS = 1000;
 
 /**
+ * #6107: where the segment that starts at `offset` ends — the next multiple of
+ * SEGMENT_CHARS, moved back by one unit when that would cut a pair of UTF-16
+ * surrogates in two.
+ *
+ * `slice` cuts by code unit, so an emoji astride the boundary left its high half at
+ * the end of one segment and its low half at the start of the next. Neither half is
+ * a string the embedding service reads (`400 TextEncodeInput must be Union[…]`, the
+ * defect ms#1566 fixed in the task indexer): on web2, the batch that carries one was
+ * refused on every pass (its 7 neighbours with it), the pass stayed `partial` and
+ * the head of the workspace never advanced. Measured 01/01 on a one-line fixture of
+ * 318 255 units: 2 segments of 319 carried a lone half.
+ *
+ * The grid is kept: the segment before the pair is one unit shorter (999), the one
+ * after one unit longer (1 001), and every other segment keeps its content and its
+ * hash, so a stored collection is written again for two blocks per pair cut.
+ */
+function segmentEnd(content: string, offset: number): number {
+	// The first boundary at least SEGMENT_CHARS - 1 units ahead: a segment is 999 to 1 001 units.
+	const end = Math.min(Math.ceil((offset + SEGMENT_CHARS - 1) / SEGMENT_CHARS) * SEGMENT_CHARS, content.length);
+	const last = content.charCodeAt(end - 1);
+	return end < content.length && last >= 0xd800 && last <= 0xdbff ? end - 1 : end;
+}
+
+/**
  * The blocks of one code file, in file order.
  *
  * @param absWriterPath The ABSOLUTE writer path Zoo's scanner was invoked with
@@ -250,8 +274,11 @@ export function coverBlocks(
 	for (const { first, last } of coverRanges(root, lines)) {
 		const content = lines.slice(first, last + 1).join('\n');
 		if (first === last && content.length > COVER_MAX_CHARS) {
-			for (let offset = 0; offset < content.length; offset += SEGMENT_CHARS) {
-				push('code_segment', numberOf(first), numberOf(last), content.slice(offset, offset + SEGMENT_CHARS), offset);
+			let offset = 0;
+			while (offset < content.length) {
+				const end = segmentEnd(content, offset);
+				push('code_segment', numberOf(first), numberOf(last), content.slice(offset, end), offset);
+				offset = end;
 			}
 		} else {
 			push('code', numberOf(first), numberOf(last), content);
