@@ -193,7 +193,8 @@ class PapermillExecutor:
             notebook_path: Path to the notebook file
 
         Returns:
-            Best kernel name or None if detection fails
+            Best kernel name, or None if detection fails or if the notebook
+            asks for a missing kernel in another language than Python
         """
         try:
             with open(notebook_path, "r", encoding="utf-8") as f:
@@ -214,6 +215,16 @@ class PapermillExecutor:
                     self.logger.warning(
                         f"Preferred kernel '{preferred_kernel}' not available"
                     )
+                    # The heuristics below end on python3. That suits a Python
+                    # notebook whose environment has another name here; any
+                    # other language would be run as Python, cell after cell.
+                    language = (
+                        nb_data["metadata"].get("language_info", {}).get("name")
+                        or kernel_spec.get("language")
+                        or "python"
+                    )
+                    if language.lower() not in ("python", "ipython"):
+                        return None
 
             # Fallback heuristics
             nb_content = str(nb_data).lower()
@@ -300,7 +311,9 @@ class PapermillExecutor:
             if kernel is None:
                 available_kernels = list(self._get_available_kernels().keys())
                 error_msg = (
-                    f"No suitable kernel found. Available kernels: {available_kernels}"
+                    "No suitable kernel found: the one this notebook asks for is "
+                    "not installed here. Pass kernel_name to choose another. "
+                    f"Available kernels: {available_kernels}"
                 )
                 self.logger.error(error_msg)
                 return ExecutionResult(

@@ -9,7 +9,7 @@ import pytest
 import subprocess
 import time
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, MagicMock, patch
 
@@ -284,7 +284,7 @@ class TestMemoryAndResourceManagement:
                 output_path=f"/mock/output_{i}.ipynb",
                 status=JobStatus.SUCCEEDED,
             )
-            job.ended_at = datetime.now() - timedelta(hours=25)  # Plus de 24h
+            job.ended_at = datetime.now(timezone.utc) - timedelta(hours=25)  # Plus de 24h
 
             # Ajouter des donn�es volumineuses
             job.stdout_buffer.extend([f"Large log {j}" for j in range(100)])

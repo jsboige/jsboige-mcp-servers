@@ -295,6 +295,49 @@ class TestPapermillExecutor:
             assert kernel == "python3"
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "metadata, expected",
+        [
+            # Another language: running it on python3 fails cell after cell.
+            ({"kernelspec": {"name": "lean4-wsl", "language": "lean4"}}, None),
+            (
+                {
+                    "kernelspec": {"name": "rust", "language": "rust"},
+                    "language_info": {"name": "Rust"},
+                },
+                None,
+            ),
+            # A Python environment under another name here: python3 still runs it.
+            (
+                {"kernelspec": {"name": "my-env", "language": "python"}},
+                "python3",
+            ),
+            (
+                {
+                    "kernelspec": {"name": "my-env", "language": "my-env"},
+                    "language_info": {"name": "python"},
+                },
+                "python3",
+            ),
+            ({"kernelspec": {"name": "my-env"}}, "python3"),
+            ({}, "python3"),
+        ],
+    )
+    def test_auto_detect_never_runs_another_language_on_python(
+        self, metadata, expected
+    ):
+        with patch(
+            "papermill_mcp.core.papermill_executor.get_config"
+        ) as mock_get_config:
+            mock_get_config.return_value = Mock(papermill=Mock(output_dir="/test"))
+            executor = PapermillExecutor()
+            executor._available_kernels = {"python3": {}, "lean4": {}}
+            notebook = json.dumps({"cells": [], "metadata": metadata})
+
+            with patch("builtins.open", mock_open(read_data=notebook)):
+                assert executor._auto_detect_kernel("/test/nb.ipynb") == expected
+
+    @pytest.mark.unit
     def test_generate_output_path(self):
         """Test la generation de chemin de sortie"""
         with patch(

@@ -708,7 +708,7 @@ class TestRefusals:
             b'"coursia": {"id": "nb-0000000002"}}, "nbformat": 4, "nbformat_minor": 5}',
             b'{"cells": [], "metadata": {"coursia": {"issue": 1, "issue": 2}}, '
             b'"nbformat": 4, "nbformat_minor": 5}',
-            b'{"cells": [], "metadata": {"language_info": {}, "language_info": {}}, '
+            b'{"cells": [], "metadata": {"language_info": {}, "language_info": {"a": 1}}, '
             b'"nbformat": 4, "nbformat_minor": 5}',
             # No coursia object to hold the id.
             b'{"cells": [], "metadata": {"coursia": "nb-0123456789"}, '
@@ -875,6 +875,80 @@ def _tool_app(monkeypatch):
     app = FastMCP("test_set_notebook_coursia_id")
     register_notebook_tools(app)
     return app
+
+
+class TestIdenticalCopies:
+    """A ``metadata`` key written twice with the same value loses its extra copy.
+
+    Three CoursIA notebooks hold ``coursia`` twice, both copies equal
+    (SemanticKernel 09, 10a and 10b): every setter refused them, and no other
+    tool could repair them without rewriting the whole file.
+    """
+
+    HEAD = '{\n "cells": [],\n "metadata": {\n'
+    TAIL = '  "kernelspec": {"name": "python3"}\n },\n "nbformat": 4,\n "nbformat_minor": 5\n}\n'
+    FIRST = f'  "coursia": {{"id": "{OTHER_ID}"}},\n'
+    LAST = f'  "coursia": {{\n   "id": "{OTHER_ID}"\n  }},\n'
+
+    @pytest.mark.parametrize("crlf", [False, True])
+    def test_the_last_copy_stays_as_it_was_written(self, tmp_path, crlf):
+        eol = "\r\n" if crlf else "\n"
+        raw = (self.HEAD + self.FIRST + self.LAST + self.TAIL).replace("\n", eol)
+        path = tmp_path / NAME
+        path.write_bytes(raw.encode("utf-8"))
+
+        result = FileUtils.set_coursia_id(path, OTHER_ID)
+
+        assert result["changed"] is True
+        assert result["created"] is False
+        assert result["duplicates_removed"] == ["coursia"]
+        expected = (self.HEAD + self.LAST + self.TAIL).replace("\n", eol)
+        assert path.read_bytes() == expected.encode("utf-8")
+        # Nothing is left to repair.
+        again = FileUtils.set_coursia_id(path, OTHER_ID)
+        assert again["changed"] is False
+        assert "duplicates_removed" not in again
+
+    def test_a_dry_run_announces_it_and_writes_nothing(self, tmp_path):
+        raw = self.HEAD + self.FIRST + self.LAST + self.TAIL
+        path = tmp_path / NAME
+        path.write_bytes(raw.encode("utf-8"))
+
+        result = FileUtils.set_coursia_id(path, OTHER_ID, dry_run=True)
+
+        assert result["would_change"] is True
+        assert result["duplicates_removed"] == ["coursia"]
+        assert path.read_bytes() == raw.encode("utf-8")
+
+    def test_the_other_setters_remove_it_too(self, tmp_path):
+        raw = self.HEAD + self.FIRST + self.LAST + self.TAIL
+        path = tmp_path / NAME
+
+        path.write_bytes(raw.encode("utf-8"))
+        result = FileUtils.set_notebook_metadata(path, {"cost": 1})
+        assert result["duplicates_removed"] == ["coursia"]
+        text = path.read_text(encoding="utf-8")
+        assert text.count('"coursia"') == 1 and self.LAST in text
+
+        path.write_bytes(raw.encode("utf-8"))
+        result = FileUtils.set_kernelspec(path, "python3-other")
+        assert result["duplicates_removed"] == ["coursia"]
+        text = path.read_text(encoding="utf-8")
+        assert text.count('"coursia"') == 1 and self.LAST in text
+
+    def test_a_key_repeated_with_another_value_is_still_refused(self, tmp_path):
+        """Even beside a key that could be repaired: no half-repaired file."""
+        other = f'  "coursia": {{"id": "{NEW_ID}"}},\n'
+        raw = (
+            self.HEAD + '  "a": 1,\n  "a": 1,\n' + other + self.LAST + self.TAIL
+        )
+        path = tmp_path / NAME
+        path.write_bytes(raw.encode("utf-8"))
+
+        with pytest.raises(ValueError, match="a key appears twice"):
+            FileUtils.set_coursia_id(path, OTHER_ID)
+
+        assert path.read_bytes() == raw.encode("utf-8")
 
 
 class TestTool:

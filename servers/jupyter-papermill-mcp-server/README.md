@@ -261,8 +261,9 @@ Windows :
   found ») : passer par PowerShell, ou poser `MSYS_NO_PATHCONV=1`.
 - **Noyaux visibles** : ceux de la distribution seulement. Un notebook qui déclare `lean4-wsl` demande
   `kernel_name="lean4"` si la distribution ne connaît que ce nom.
-- **Toujours passer `kernel_name`** : sans lui, un noyau absent n'est pas signalé, et le source Lean part sur le
-  noyau Python. Un `SyntaxError` à la première cellule se lit d'abord ainsi.
+- **Noyau absent** : sans `kernel_name`, un notebook Lean, C# ou Rust dont le noyau manque est refusé, avec la liste
+  des noyaux disponibles. Avant roo-extensions#6108 il partait sur le noyau Python : un `SyntaxError` à la première cellule se lit
+  d'abord ainsi sur un serveur plus ancien. Un notebook Python, lui, se replie toujours sur `python3`.
 - **Mémoire** : tous les noyaux lancés ainsi se partagent la limite de la distribution.
 - Une session déjà ouverte ne voit pas une entrée MCP ajoutée après son démarrage.
 

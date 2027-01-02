@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Any, Tuple, Union
 import nbformat
 from nbformat import NotebookNode
 from nbformat.v4 import new_notebook, new_code_cell, new_markdown_cell, new_raw_cell
+from nbformat.v4.rwbase import rejoin_lines
 
 logger = logging.getLogger(__name__)
 
@@ -484,6 +485,10 @@ class FileUtils:
         A cell is not a valid document on its own, so wrap it in a minimal
         notebook, serialize, and read the cell back: ``split_lines`` and
         ``strip_transient`` apply exactly as in a whole-notebook write.
+        ``split_lines`` only splits strings: a list already in the cell is
+        joined first, as nbformat does when it reads a file. Otherwise a
+        ``source`` cut elsewhere than at its line breaks would not compare to
+        the same cell read back, and an untouched cell would be rewritten.
 
         The wrapper declares 4.5, the first version whose cells may carry an
         ``id``, and nbformat then gives one to any cell that lacks it -- a
@@ -503,7 +508,8 @@ class FileUtils:
             "metadata": {},
             "cells": [wrapped],
         }
-        canonical = json.loads(nbformat.writes(nbformat.from_dict(wrapper)))["cells"][0]
+        document = rejoin_lines(nbformat.from_dict(wrapper))
+        canonical = json.loads(nbformat.writes(document))["cells"][0]
         if not had_id:
             canonical.pop("id", None)
         return canonical
@@ -664,6 +670,56 @@ class FileUtils:
                 continue
             break
         return members
+
+    @staticmethod
+    def _drop_identical_copies(
+        text: str, span: Tuple[int, int]
+    ) -> Tuple[str, List[str]]:
+        """Remove the extra copies of a key the object at ``span`` repeats.
+
+        Only a key whose copies all hold the same value is touched: the last
+        copy, the one ``json.loads`` reads, stays as it is written, and each
+        earlier one goes from its key to the next key's start. A key repeated
+        with different values is left for the caller to refuse: choosing one
+        would lose the other.
+
+        Returns the text and the names of the keys that lost a copy.
+        """
+        decoder = json.JSONDecoder()
+        end = span[1]
+
+        def skip_ws(index: int) -> int:
+            while index < end and text[index] in " \t\r\n":
+                index += 1
+            return index
+
+        # The caller has already parsed the whole document: the walk below
+        # only meets well-formed JSON.
+        members: List[Tuple[str, int, Any]] = []
+        index = skip_ws(span[0] + 1)
+        while text[index] != "}":
+            key, after_key = decoder.raw_decode(text, index)
+            value, after_value = decoder.raw_decode(
+                text, skip_ws(skip_ws(after_key) + 1)
+            )
+            members.append((key, index, value))
+            index = skip_ws(after_value)
+            if text[index] == ",":
+                index = skip_ws(index + 1)
+
+        last = {key: position for position, (key, _, _) in enumerate(members)}
+        differing = {
+            key
+            for key, _, value in members
+            if not FileUtils._json_equal(value, members[last[key]][2])
+        }
+        dropped: List[str] = []
+        for position in reversed(range(len(members))):
+            key, key_start, _ = members[position]
+            if position != last[key] and key not in differing:
+                text = text[:key_start] + text[members[position + 1][1] :]
+                dropped.insert(0, key)
+        return text, dropped
 
     @staticmethod
     def _remove_raw_member(
@@ -1079,6 +1135,9 @@ class FileUtils:
             raise ValueError(
                 f"The notebook has no metadata object to hold a kernelspec: {path}"
             )
+        text, dropped = FileUtils._drop_identical_copies(text, span)
+        if dropped:
+            span = FileUtils._scan_raw_notebook(text)["members"]["metadata"]
         metadata = FileUtils._scan_raw_members(text, span[0], span[1])
         if metadata is None:
             raise ValueError(
@@ -1115,7 +1174,9 @@ class FileUtils:
             "before": before,
             "after": block,
         }
-        if before == block:
+        if dropped:
+            result["duplicates_removed"] = dropped
+        if before == block and not dropped:
             return {**result, "would_change": False, "reason": "already this kernelspec"}
 
         if before is None:
@@ -1123,6 +1184,9 @@ class FileUtils:
                 text, span, "kernelspec", block, empty=not metadata
             )
             result["created"] = True
+        elif before == block:
+            # Only an extra copy to remove: the block itself stays as written.
+            spliced = text
         else:
             block_span = metadata["kernelspec"]
             layout = FileUtils._member_layout(text, block_span)
@@ -1204,12 +1268,15 @@ class FileUtils:
         ``notebook_ids.py`` writes, which mints ``nb-`` followed by ten
         hexadecimal digits. Every other byte -- cells, outputs (base64
         included), cell ids, the other metadata, line endings -- is written
-        back as it was read: the file is spliced, not re-serialized. A value
-        already in place rewrites nothing. The object the member enters is
-        never re-laid out, so no layout is refused. A ``metadata`` key
-        written twice at the root of the notebook is not refused either:
-        the last block is the one ``json.loads`` reads, and the one that
-        receives the id; the earlier block is left as it was read.
+        back as it was read: the file is spliced, not re-serialized. One
+        exception: a ``metadata`` key written twice with the same value loses
+        its extra copy, named in ``duplicates_removed``; with two different
+        values the call is refused. A value already in place rewrites nothing
+        else. The object the member enters is never re-laid out, so no layout
+        is refused. A ``metadata`` key written twice at the root of the
+        notebook is not refused either: the last block is the one
+        ``json.loads`` reads, and the one that receives the id; the earlier
+        block is left as it was read.
 
         Args:
             path: Notebook file to rewrite
@@ -1263,6 +1330,9 @@ class FileUtils:
             raise ValueError(
                 f"The notebook has no metadata object to hold a coursia id: {path}"
             )
+        text, dropped = FileUtils._drop_identical_copies(text, span)
+        if dropped:
+            span = FileUtils._scan_raw_notebook(text)["members"]["metadata"]
         metadata = FileUtils._scan_raw_members(text, span[0], span[1])
         if metadata is None:
             raise ValueError(
@@ -1294,7 +1364,9 @@ class FileUtils:
             "before": before,
             "after": id,
         }
-        if before == id:
+        if dropped:
+            result["duplicates_removed"] = dropped
+        if before == id and not dropped:
             return {**result, "would_change": False, "reason": "already this coursia id"}
 
         if not present:
@@ -1307,6 +1379,9 @@ class FileUtils:
                 insertion = (metadata["coursia"], "id", id, not block)
             spliced = FileUtils._prepend_member(text, *insertion)
             result["created"] = True
+        elif before == id:
+            # Only an extra copy to remove: the id itself stays as written.
+            spliced = text
         else:
             start, end = block["id"]
             spliced = text[:start] + json.dumps(id, ensure_ascii=False) + text[end:]
@@ -1408,6 +1483,8 @@ class FileUtils:
         order the caller gave the keys. Every other byte -- cells, outputs
         (base64 included), cell ids, the other metadata, line endings -- is
         written back as it was read: the file is spliced, not re-serialized.
+        One exception: a ``metadata`` key written twice with the same value
+        loses its extra copy, named in ``duplicates_removed``.
 
         ``metadata.kernelspec`` and ``metadata.coursia.id`` are refused:
         ``set_notebook_kernelspec`` and ``set_notebook_coursia_id`` own them.
@@ -1561,7 +1638,7 @@ class FileUtils:
                 target[parts[-1]] = copy.deepcopy(value)
 
         created: List[str] = []
-        spliced = text
+        spliced, dropped = FileUtils._drop_identical_copies(text, span)
         for key, parts, value in edits:
             # Re-scan at every key: the previous splice moved every offset.
             scan = FileUtils._scan_raw_notebook(spliced)
@@ -1617,6 +1694,8 @@ class FileUtils:
             "before": before,
             "after": after,
         }
+        if dropped:
+            result["duplicates_removed"] = dropped
         if spliced == text:
             return {**result, "would_change": False, "reason": "already these metadata"}
 

@@ -595,8 +595,10 @@ def register_notebook_tools(app: FastMCP) -> None:
         ``nb-`` suivi de dix chiffres hexadécimaux ; l'identifiant ne se tire
         pas ici. Les cellules, les sorties (base64 compris), les ``id`` de
         cellules, les autres métadonnées et les fins de ligne sont réécrits à
-        l'octet près. Le fichier n'est réécrit que si le membre diffère de
-        celui demandé.
+        l'octet près. Une clé de ``metadata`` écrite deux fois avec la même
+        valeur perd sa copie en trop (``duplicates_removed``) ; avec deux
+        valeurs différentes, l'appel est refusé. Le fichier n'est réécrit que
+        s'il y a une copie à retirer ou si le membre diffère.
 
         Args:
             path: Chemin du fichier notebook (.ipynb)
@@ -651,10 +653,12 @@ def register_notebook_tools(app: FastMCP) -> None:
         ``check_execution_signature.py`` (CoursIA). Un membre absent s'ajoute en
         tête de son objet, un objet parent absent est créé. Les cellules, les
         sorties (base64 compris), les ``id`` de cellules, les autres
-        métadonnées et les fins de ligne sont réécrits à l'octet près. Refus
-        sans écriture : ``kernelspec`` et ``coursia.id`` (leurs outils propres
-        existent), un ``set`` vide, un chemin dont un parent n'est pas un
-        objet. Le fichier n'est réécrit que si un membre diffère.
+        métadonnées et les fins de ligne sont réécrits à l'octet près ; une clé
+        de ``metadata`` écrite deux fois avec la même valeur perd sa copie en
+        trop (``duplicates_removed``). Refus sans écriture : ``kernelspec`` et
+        ``coursia.id`` (leurs outils propres existent), un ``set`` vide, un
+        chemin dont un parent n'est pas un objet. Le fichier n'est réécrit que
+        s'il y a une copie à retirer ou si un membre diffère.
 
         Args:
             path: Chemin du fichier notebook (.ipynb)
