@@ -15,7 +15,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Any, IO, Tuple, Union
+from typing import Dict, List, Optional, Any, IO, Set, Tuple, Union
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -211,6 +211,10 @@ class JupyterManager:
         # sequentially; the lock keeps callers from polling the SHARED client's
         # ZMQ sockets concurrently (ZMQ sockets are not thread-safe).
         self._kernel_locks: Dict[str, asyncio.Lock] = {}
+
+        # Cleanups of cancelled starts still running (#6113). asyncio keeps
+        # only a weak reference to a task: this set keeps them until they end.
+        self._start_cleanups: Set[asyncio.Task] = set()
 
         # Streaming executions: execution_id -> StreamExecution
         self._stream_executions: Dict[str, StreamExecution] = {}
@@ -412,6 +416,35 @@ class JupyterManager:
             # attempt -- they are not in any registry.
             _close_kernel_redirect_handles(km)
 
+    def _cleanup_cancelled_start(
+        self,
+        km: KernelManager,
+        kc: Any,
+        kernel_name: str,
+        spawn: Optional[asyncio.Future] = None,
+    ) -> asyncio.Task:
+        """
+        Run ``_cleanup_failed_start`` in a task of its own (#6113).
+
+        An MCP client's cancel reaches the tool through an anyio cancel scope,
+        which cancels every further await of the cancelled coroutine: a cleanup
+        awaited there stops at its first await and the kernel stays alive. Only
+        a one-shot ``task.cancel()`` (asyncio.wait_for) let it finish.
+
+        ``spawn`` is the executor call creating the process, when it may still
+        be running: there is nothing to kill before it returns.
+        """
+
+        async def _run() -> None:
+            if spawn is not None:
+                await asyncio.wait([spawn])
+            await self._cleanup_failed_start(km, kc, kernel_name)
+
+        task = asyncio.create_task(_run())
+        self._start_cleanups.add(task)
+        task.add_done_callback(self._start_cleanups.discard)
+        return task
+
     async def start_kernel(
         self, kernel_name: str = "python3", working_dir: Optional[str] = None
     ) -> str:
@@ -466,9 +499,17 @@ class JupyterManager:
             popen_kwargs.update(redirect)
             if redirect:
                 km._mcp_redirect_handles = (redirect["stdout"], redirect["stderr"])
-            await asyncio.get_event_loop().run_in_executor(
+            spawn = asyncio.get_event_loop().run_in_executor(
                 None, lambda: km.start_kernel(**popen_kwargs)
             )
+            try:
+                await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                # #6113: the worker thread cannot be stopped, the process is
+                # about to exist. Kill it once it does; the caller is released
+                # now, a slow spawn must not hold it beyond its own cap.
+                self._cleanup_cancelled_start(km, None, kernel_name, spawn)
+                raise
             if redirect:
                 self.logger.info(
                     f"Kernel {kernel_id} console -> "
@@ -500,12 +541,13 @@ class JupyterManager:
                 # the #3346 cleanup would be skipped and the spawned kernel
                 # left alive with no registry entry.
                 handshake_abandoned.set()
-                await self._cleanup_failed_start(
+                cleanup = self._cleanup_cancelled_start(
                     km,
                     # Worker still running: it closes the channels itself.
                     kc if handshake_done.is_set() else None,
                     kernel_name,
                 )
+                await asyncio.shield(cleanup)
                 raise
 
             # Store kernel info

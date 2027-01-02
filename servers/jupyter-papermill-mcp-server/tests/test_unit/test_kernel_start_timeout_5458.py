@@ -13,9 +13,11 @@ applies.
 """
 
 import asyncio
+import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from jupyter_client.kernelspec import NoSuchKernel
 
@@ -204,9 +206,14 @@ async def test_a_cancelled_handshake_cleans_up_the_spawned_kernel(redirect_handl
     with patch("papermill_mcp.core.jupyter_manager.KernelManager") as KM:
         km_mock, kc_mock = _spawned_kernel(KM)
         kc_mock.wait_for_ready.side_effect = lambda timeout: time.sleep(0.4)
-        # The tool's transport cap, cut short: outer 0.05 s < handshake 5 s
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(mgr.start_kernel("rust"), timeout=0.05)
+        # wait_for cancels its task once; the same cancel, sent when the
+        # handshake is known to be running rather than after a fixed delay
+        # that a busy machine spends before it.
+        task = asyncio.create_task(mgr.start_kernel("rust"))
+        assert await _wait_until(lambda: kc_mock.wait_for_ready.called)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
         km_mock.shutdown_kernel.assert_called_once_with(now=True)
     assert len(redirect_handles_opened) == 2
     assert all(handle.closed for handle in redirect_handles_opened)
@@ -237,6 +244,86 @@ async def test_a_handshake_finished_before_cancellation_has_its_channels_closed(
     assert isinstance(results[0], asyncio.CancelledError)
     km_mock.shutdown_kernel.assert_called_once_with(now=True)
     kc_mock.stop_channels.assert_called_once()
+    assert mgr._kernel_info == {}
+
+
+# ---------------------------------------------------------------------------
+# roo-extensions#6113: whoever cancels, and whenever, no kernel stays behind.
+# An MCP client's cancel goes through an anyio scope, which cancels EVERY await
+# of the cancelled coroutine; asyncio.wait_for cancels it once.
+# ---------------------------------------------------------------------------
+
+
+def _start_to_cancel(mgr, how):
+    """Start "rust" in a task; returns it with the gesture that cancels it."""
+    if how == "once":
+        task = asyncio.create_task(mgr.start_kernel("rust"))
+        return task, task.cancel
+    scope = anyio.CancelScope()
+
+    async def _in_scope():
+        with scope:
+            await mgr.start_kernel("rust")
+        assert scope.cancelled_caught
+
+    return asyncio.create_task(_in_scope()), scope.cancel
+
+
+@pytest.mark.parametrize("how", ["once", "client"])
+@pytest.mark.asyncio
+async def test_a_start_cancelled_while_the_process_is_created_leaves_no_kernel(
+    how, redirect_handles_opened
+):
+    """The executor call that creates the process cannot be stopped: it returns
+    a live kernel to a caller that is gone. It is killed then, not before."""
+    mgr = _manager({})
+    creating, go_on = threading.Event(), threading.Event()
+    with patch("papermill_mcp.core.jupyter_manager.KernelManager") as KM:
+        km_mock, _ = _spawned_kernel(KM)
+
+        def _create(**popen_kwargs):
+            creating.set()
+            go_on.wait(5)
+
+        km_mock.start_kernel.side_effect = _create
+        task, cancel = _start_to_cancel(mgr, how)
+        assert await _wait_until(creating.is_set)
+        cancel()
+        # the caller is released while the process is still being created
+        await asyncio.wait([task], timeout=2)
+        assert task.done()
+        km_mock.shutdown_kernel.assert_not_called()
+        go_on.set()
+        assert await _wait_until(lambda: not mgr._start_cleanups)
+        km_mock.shutdown_kernel.assert_called_once_with(now=True)
+        km_mock.client.assert_not_called()
+    assert len(redirect_handles_opened) == 2
+    assert all(handle.closed for handle in redirect_handles_opened)
+    assert mgr._active_kernels == {}
+    assert mgr._kernel_info == {}
+
+
+@pytest.mark.asyncio
+async def test_a_handshake_cancelled_by_the_client_leaves_no_kernel(redirect_handles_opened):
+    """Same cleanup as the cap's cancel above, which a scope used to cut at its
+    first await: process alive, console handles open."""
+    mgr = _manager({"kernel_start_timeout": 5})
+    with patch("papermill_mcp.core.jupyter_manager.KernelManager") as KM:
+        km_mock, kc_mock = _spawned_kernel(KM)
+        kc_mock.wait_for_ready.side_effect = lambda timeout: time.sleep(0.4)
+        # a shutdown that takes a while, as a real one does
+        km_mock.shutdown_kernel.side_effect = lambda now: time.sleep(0.1)
+        task, cancel = _start_to_cancel(mgr, "client")
+        assert await _wait_until(lambda: kc_mock.wait_for_ready.called)
+        cancel()
+        await asyncio.wait([task], timeout=2)
+        assert task.done()
+        assert await _wait_until(lambda: not mgr._start_cleanups)
+        km_mock.shutdown_kernel.assert_called_once_with(now=True)
+        assert await _wait_until(lambda: kc_mock.stop_channels.called)
+    assert len(redirect_handles_opened) == 2
+    assert all(handle.closed for handle in redirect_handles_opened)
+    assert mgr._active_kernels == {}
     assert mgr._kernel_info == {}
 
 
