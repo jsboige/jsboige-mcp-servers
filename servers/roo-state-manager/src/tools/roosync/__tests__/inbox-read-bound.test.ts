@@ -104,6 +104,13 @@ let savedEnv: Record<string, string | undefined> = {};
 /** Pool au-dessus du budget et du défaut de rangées (100). */
 const POOL = 150;
 
+/**
+ * Jour des messages semés : hier (UTC), jamais une date écrite en dur. Le
+ * premier inbox d'un processus archive les messages lus de plus de 7 jours : une
+ * date fixe (26/12) a fait perdre au pool ses messages lus le 02/01 à 10:00Z.
+ */
+const SEED_DAY = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10).replaceAll('-', '');
+
 /** Horodatage lu dans l'identifiant (`msg-AAAAMMJJTHHMMSS-…`), comme dans le golden. */
 function seedTimestamp(id: string): string {
   const iso = `${id.slice(4, 8)}-${id.slice(8, 10)}-${id.slice(10, 12)}T${id.slice(13, 15)}:${id.slice(15, 17)}:${id.slice(17, 19)}.000Z`;
@@ -130,7 +137,7 @@ async function seedPool(count: number, opts: { allUnread?: boolean } = {}): Prom
     const hh = Math.floor(t / 3600);
     const mm = Math.floor((t % 3600) / 60);
     const ss = t % 60;
-    const id = `msg-20261226T${pad2(hh)}${pad2(mm)}${pad2(ss)}-b${String(i + 1).padStart(3, '0')}`;
+    const id = `msg-${SEED_DAY}T${pad2(hh)}${pad2(mm)}${pad2(ss)}-b${String(i + 1).padStart(3, '0')}`;
     const message = {
       id,
       from: 'sender-alpha',
@@ -426,7 +433,7 @@ describe('roosync_messages inbox — lecture bornée (#5342 case 2)', { timeout:
     const dir = path.join(holder.storePath!, 'messages', 'inbox');
     await mkdir(dir, { recursive: true });
     const subject = `Long ${'x'.repeat(250)}`;
-    const id = 'msg-20261226T100000-long';
+    const id = `msg-${SEED_DAY}T100000-long`;
     await writeFile(path.join(dir, `${id}.json`), JSON.stringify({
       id, from: 'sender-alpha', to: MACHINE, subject, body: 'B', priority: 'MEDIUM',
       timestamp: seedTimestamp(id), status: 'unread',
