@@ -422,7 +422,8 @@ Paths are relative to `servers/roo-state-manager/`.
   exact historical prefix. Forward slashes are normalized to backslashes; a wrong prefix
   is refused by evidence (the stored segment hashes fail to recompute under it).
 - `bootstrap` (#5197): for `index_code_ws`, when nothing resolves, creates the missing
-  PRIMARY `ws-` collection only. Default false; `dry_run` remains true unless explicitly
+  PRIMARY `ws-` collection only, or fills it when it exists with 0 points
+  (roo-extensions#6127), its config untouched. Default false; `dry_run` remains true unless explicitly
   false. Existing corpora, probe errors, a foreign writer on any sibling variant and
   embedding-space divergence all refuse before creation.
 - `takeover` (#4352, #4736 P3): one writer per collection is enforced in code by a

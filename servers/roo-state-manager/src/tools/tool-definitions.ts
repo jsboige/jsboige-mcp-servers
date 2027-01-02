@@ -209,7 +209,7 @@ export const roosyncIndexingDefinition = {
             // #3254 class; guard: tool-definitions.test.ts enum-equality).
             workspace: { type: 'string', description: 'index_code_*, probe_code_index: workspace whose code collections are resolved; when omitted, resolved like codebase_search.' },
             hash_path_prefix: { type: 'string', description: 'index_code_ws, REQUIRED: absolute writer path prefix Zoo Code hashed under, for point-id parity; forward slashes become backslashes.' },
-            bootstrap: { type: 'boolean', description: 'index_code_ws: create the missing primary ws- collection when nothing resolves.', default: false },
+            bootstrap: { type: 'boolean', description: 'index_code_ws: create or fill the primary ws- collection when nothing resolves.', default: false },
             takeover: { type: 'boolean', description: 'index_code_*: take ownership from another writer (one writer per collection, sentinel record).', default: false },
             max_files: { type: 'number', description: 'index_code_*: files selected per run (0 = all).', default: 0 },
             batch_size: { type: 'number', description: 'index_code_*: chunks per embedding or upsert batch.', default: 32 },
