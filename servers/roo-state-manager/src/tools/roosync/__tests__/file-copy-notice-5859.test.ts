@@ -116,8 +116,11 @@ import {
 
 const PG_URL = 'postgres://t:t@localhost:5432/x';
 const WS = { type: 'workspace', workspace: WORKSPACE } as const;
-const INBOX_NEWEST = '2026-12-27T08:25:00.000Z';
-const INBOX_OLDER = '2026-12-27T07:10:00.000Z';
+// Seeded yesterday, never on a fixed day: the inbox archives an unread message after
+// 90 days, so a fixed day turns this test red on a known date (27/03/2027).
+const SEED_DAY = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+const INBOX_NEWEST = `${SEED_DAY}T08:25:00.000Z`;
+const INBOX_OLDER = `${SEED_DAY}T07:10:00.000Z`;
 
 const WATCHED_ENV = [
   'ROOSYNC_SHARED_PATH',
